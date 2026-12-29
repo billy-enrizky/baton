@@ -1609,6 +1609,90 @@ fn git_ref_exists(path: &Path, name: &str) -> Result<bool> {
     }
 }
 
+struct PreservedDetachedHead {
+    branch: String,
+    head: String,
+}
+
+impl PreservedDetachedHead {
+    fn warning(&self) -> String {
+        format!(
+            "preserved detached commit {} on branch {}",
+            &self.head[..7.min(self.head.len())],
+            self.branch
+        )
+    }
+}
+
+fn is_full_sha(value: &str) -> bool {
+    value.len() == 40 && value.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// A detached checkout has no branch to keep, so park commits that no other
+/// ref holds on a new branch before removal. Run after teardown so a commit
+/// the hook made is parked too. A failed save keeps the checkout.
+fn preserve_detached_head(
+    repo_root: &Path,
+    worktree_path: &Path,
+) -> Result<Option<PreservedDetachedHead>> {
+    let head_ref = git(worktree_path, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .with_context(|| format!("cannot read HEAD of {}", worktree_path.display()))?;
+    if head_ref != "HEAD" {
+        return Ok(None);
+    }
+    let head = git(worktree_path, &["rev-parse", "HEAD"])
+        .with_context(|| format!("cannot read detached HEAD of {}", worktree_path.display()))?;
+    if !is_full_sha(&head) {
+        bail!(
+            "detached HEAD at {} is not a commit: {head}",
+            worktree_path.display()
+        );
+    }
+    // `--all` includes every worktree's HEAD, so limit the walk to this
+    // checkout while it still exists; an unreadable walk keeps the commit.
+    let held = git_optional(
+        repo_root,
+        &[
+            "rev-list",
+            "--max-count=1",
+            &head,
+            "--not",
+            "--single-worktree",
+            "--all",
+        ],
+    );
+    if held.as_deref() == Some("") {
+        return Ok(None);
+    }
+    let folder = worktree_path
+        .file_name()
+        .map(|name| slugify(&name.to_string_lossy()))
+        .unwrap_or_else(|| "workspace".to_string());
+    let base = format!("detached-{folder}-{}", &head[..7]);
+    let mut branch = None;
+    for suffix in 1..=100 {
+        let candidate = if suffix == 1 {
+            base.clone()
+        } else {
+            format!("{base}-{suffix}")
+        };
+        if !git_ref_exists(repo_root, &format!("refs/heads/{candidate}"))? {
+            branch = Some(candidate);
+            break;
+        }
+    }
+    let Some(branch) = branch else {
+        bail!("no free branch name starting with {base}");
+    };
+    // An empty old value makes Git refuse to move a branch created since the name was picked.
+    git(
+        repo_root,
+        &["update-ref", &format!("refs/heads/{branch}"), &head, ""],
+    )
+    .with_context(|| format!("cannot preserve detached commit {head} on branch {branch}"))?;
+    Ok(Some(PreservedDetachedHead { branch, head }))
+}
+
 fn cleanup_blocker(path: &Path) -> Result<Option<CleanupBlocker>> {
     let mut names = vec!["index", "reftable"];
     names.extend(PAUSED_OPERATION_MARKERS.iter().map(|(marker, _)| *marker));
@@ -1858,7 +1942,8 @@ pub fn clean_managed_entry_with_hook(
         .as_ref()
         .map(|branch| shipped_branches.iter().any(|shipped| shipped == branch))
         .unwrap_or(false);
-    if !entry.merged && !shipped && !force {
+    let detached = entry.branch.is_none() && entry.head.is_some();
+    if !entry.merged && !shipped && !force && !detached {
         cleanup.skipped.push(WorktreeSkip {
             path: entry.path.clone(),
             branch: entry.branch.clone(),
@@ -1938,6 +2023,17 @@ pub fn clean_managed_entry_with_hook(
             }
         }
     }
+    let preserved = match preserve_detached_head(&repo_root, &entry.path) {
+        Ok(preserved) => preserved,
+        Err(error) => {
+            cleanup.skipped.push(WorktreeSkip {
+                path: entry.path.clone(),
+                branch: entry.branch.clone(),
+                reason: format!("worktree cleanup refused: {error:#}"),
+            });
+            return cleanup;
+        }
+    };
     let path_text = entry.path.to_string_lossy().to_string();
     let args = if force || submodules_need_force {
         vec!["worktree", "remove", "--force", "--", &path_text]
@@ -1951,6 +2047,9 @@ pub fn clean_managed_entry_with_hook(
             reason: format!("git worktree remove failed: {error}"),
         });
         return cleanup;
+    }
+    if let Some(preserved) = preserved {
+        cleanup.warnings.push(preserved.warning());
     }
     if let Some(branch) = &entry.branch {
         let flag = if force || !entry.merged { "-D" } else { "-d" };
@@ -5783,6 +5882,205 @@ mod tests {
         let cleanup = clean_managed_entry(&entry, false, &[]);
         assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
         assert!(!worktree.path.exists());
+    }
+
+    fn detached_commit(worktree: &Path, file: &str) -> String {
+        git(worktree, &["checkout", "--detach"]).unwrap();
+        std::fs::write(worktree.join(file), format!("{file}\n")).unwrap();
+        git(worktree, &["add", file]).unwrap();
+        git(worktree, &["commit", "-q", "-m", "detached commit"]).unwrap();
+        git(worktree, &["rev-parse", "HEAD"]).unwrap()
+    }
+
+    #[test]
+    fn unforced_cleanup_keeps_detached_commits_on_a_new_branch() {
+        let root = repo();
+        let home = tempfile::tempdir().unwrap();
+        let repo_root = repo_root(root.path()).unwrap();
+        let worktree = create(home.path(), &repo_root, "run-detached", "detached work").unwrap();
+        let sha = detached_commit(&worktree.path, "detached.txt");
+        let branch = format!("detached-detached-work-{}", &sha[..7]);
+
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        assert!(entry.branch.is_none(), "{entry:?}");
+        assert!(!entry.dirty, "{entry:?}");
+        assert!(!entry.merged, "{entry:?}");
+
+        let cleanup = clean_managed_entry(&entry, false, &[]);
+        assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
+        assert!(!worktree.path.exists());
+        assert_eq!(
+            git(&repo_root, &["rev-parse", &format!("refs/heads/{branch}")]).unwrap(),
+            sha
+        );
+        assert_eq!(
+            cleanup.warnings,
+            vec![format!(
+                "preserved detached commit {} on branch {branch}",
+                &sha[..7]
+            )]
+        );
+    }
+
+    #[test]
+    fn detached_cleanup_picks_a_free_branch_name() {
+        let root = repo();
+        let home = tempfile::tempdir().unwrap();
+        let repo_root = repo_root(root.path()).unwrap();
+        let worktree = create(home.path(), &repo_root, "run-taken", "taken name").unwrap();
+        let sha = detached_commit(&worktree.path, "taken.txt");
+        let taken = format!("detached-taken-name-{}", &sha[..7]);
+        let seed = git(&repo_root, &["rev-parse", "HEAD"]).unwrap();
+        git(&repo_root, &["branch", &taken, &seed]).unwrap();
+
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        let cleanup = clean_managed_entry(&entry, false, &[]);
+        assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
+        assert_eq!(
+            git(&repo_root, &["rev-parse", &format!("refs/heads/{taken}")]).unwrap(),
+            seed
+        );
+        assert_eq!(
+            git(&repo_root, &["rev-parse", &format!("refs/heads/{taken}-2")]).unwrap(),
+            sha
+        );
+        assert!(
+            cleanup.warnings[0].contains(&format!("{taken}-2")),
+            "{cleanup:?}"
+        );
+    }
+
+    #[test]
+    fn detached_cleanup_creates_no_branch_for_a_held_commit() {
+        let root = repo();
+        let home = tempfile::tempdir().unwrap();
+        let repo_root = repo_root(root.path()).unwrap();
+        let _worktree = create(home.path(), &repo_root, "run-held", "held commit").unwrap();
+        git(&_worktree.path, &["checkout", "--detach"]).unwrap();
+        let before = git(
+            &repo_root,
+            &["for-each-ref", "--format=%(refname)", "refs/heads"],
+        )
+        .unwrap();
+
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        assert!(entry.branch.is_none(), "{entry:?}");
+        assert!(entry.merged, "{entry:?}");
+        let cleanup = clean_managed_entry(&entry, false, &[]);
+        assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
+        assert!(cleanup.warnings.is_empty(), "{cleanup:?}");
+        assert_eq!(
+            git(
+                &repo_root,
+                &["for-each-ref", "--format=%(refname)", "refs/heads"]
+            )
+            .unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn forced_cleanup_keeps_detached_commits() {
+        let root = repo();
+        let home = tempfile::tempdir().unwrap();
+        let repo_root = repo_root(root.path()).unwrap();
+        let worktree = create(
+            home.path(),
+            &repo_root,
+            "run-force-detached",
+            "force detached",
+        )
+        .unwrap();
+        let sha = detached_commit(&worktree.path, "force.txt");
+        std::fs::write(worktree.path.join("uncommitted.txt"), "scratch\n").unwrap();
+
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        assert!(entry.dirty, "{entry:?}");
+        let cleanup = clean_managed_entry(&entry, true, &[]);
+        assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
+        assert_eq!(
+            git(
+                &repo_root,
+                &[
+                    "rev-parse",
+                    &format!("refs/heads/detached-force-detached-{}", &sha[..7])
+                ]
+            )
+            .unwrap(),
+            sha
+        );
+    }
+
+    #[test]
+    fn a_commit_made_by_teardown_on_a_detached_head_is_preserved() {
+        let root = repo();
+        let home = tempfile::tempdir().unwrap();
+        let repo_root = repo_root(root.path()).unwrap();
+        let _worktree = create(
+            home.path(),
+            &repo_root,
+            "run-hook-detached",
+            "hook detached",
+        )
+        .unwrap();
+        git(&_worktree.path, &["checkout", "--detach"]).unwrap();
+        let hook_sha = std::cell::RefCell::new(None);
+        let hook = |entry: &ManagedWorktree| -> Result<()> {
+            std::fs::write(entry.path.join("hook.txt"), "hook\n")?;
+            git(&entry.path, &["add", "hook.txt"])?;
+            git(&entry.path, &["commit", "-q", "-m", "hook commit"])?;
+            *hook_sha.borrow_mut() = Some(git(&entry.path, &["rev-parse", "HEAD"])?);
+            Ok(())
+        };
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        let cleanup = clean_managed_entry_with_hook(&entry, false, &[], Some(&hook));
+        assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
+        let sha = hook_sha.into_inner().expect("hook committed");
+        let heads = git(
+            &repo_root,
+            &[
+                "for-each-ref",
+                "--format=%(refname:short) %(objectname)",
+                "refs/heads",
+            ],
+        )
+        .unwrap();
+        let row = heads
+            .lines()
+            .find(|line| line.starts_with("detached-hook-detached-"))
+            .unwrap_or_else(|| panic!("no preserved branch in {heads}"));
+        let (branch, oid) = row.split_once(' ').unwrap();
+        assert_eq!(oid, sha, "preserved {branch} points at the hook commit");
+        assert!(branch.ends_with(&sha[..7]), "{branch}");
+    }
+
+    #[test]
+    fn a_broken_ref_still_keeps_the_detached_commit() {
+        let root = repo();
+        let home = tempfile::tempdir().unwrap();
+        let repo_root = repo_root(root.path()).unwrap();
+        let worktree = create(home.path(), &repo_root, "run-broken", "broken ref").unwrap();
+        let sha = detached_commit(&worktree.path, "broken.txt");
+        std::fs::write(
+            repo_root.join(".git/refs/heads/broken"),
+            format!("{}\n", "1".repeat(40)),
+        )
+        .unwrap();
+
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        let cleanup = clean_managed_entry(&entry, false, &[]);
+        assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
+        assert_eq!(
+            git(
+                &repo_root,
+                &[
+                    "rev-parse",
+                    &format!("refs/heads/detached-broken-ref-{}", &sha[..7])
+                ]
+            )
+            .unwrap(),
+            sha
+        );
     }
 
     #[test]

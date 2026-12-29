@@ -43,8 +43,10 @@ bash local_docs/verification/task-folder-state-machine/run.sh
 The real, rollback, and three mutant configs must finish with `all task folder checks passed`.
 
 Worktree hidden tracked edits are proven by `worktree_cleanup_tui_probe.py --removal-guards` (parent `assume-unchanged` and `skip-worktree` edits) and `--submodule-hidden-tracked` (an `assume-unchanged` edit in `deps/sub`), plus the `local_docs/verification/worktree-hidden-edits-state-machine` gate with `IgnoreHiddenEdit`, `IgnoreIncompleteScan`, `ForceBlockedByScan`, and `RefuseClean` mutants.
+Detached commit preservation is proven by `worktree_cleanup_tui_probe.py --detached-commit`, the `worktree::tests` cases `unforced_cleanup_keeps_detached_commits_on_a_new_branch`, `detached_cleanup_picks_a_free_branch_name`, `detached_cleanup_creates_no_branch_for_a_held_commit`, `forced_cleanup_keeps_detached_commits`, `a_commit_made_by_teardown_on_a_detached_head_is_preserved`, and `a_broken_ref_still_keeps_the_detached_commit`, plus the `local_docs/verification/worktree-detached-commit-state-machine` gate with `SkipPreserve`, `RemoveOnPreserveFailure`, `BranchForHeld`, `AllowDirty`, and `TreatUnreadableAsHeld` mutants.
 
 ## Gotchas
+- A clean detached worktree can be cleaned without `--force`: cleanup re-reads HEAD right before removal, parks a detached commit that no durable ref holds on a new `detached-<folder>-<sha7>` branch (first free `-2`, `-3`, ... suffix, never moving an existing branch), creates no branch when a ref already holds the commit, still parks the commit when the reachability walk fails on a broken ref, re-reads after the trusted teardown so a hook commit is parked too, and keeps the checkout with `worktree cleanup refused: <reason>` when the branch cannot be created.
 - A dirty source repository is refused, not snapshotted. Commit or stash first.
 - The branch must be free in every repository; a pre-existing branch in any one refuses the whole plan.
 - Checkout names use the repository basename, so `org-a/api` and `org-b/api` become `api` and `api-2`.

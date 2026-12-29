@@ -101,6 +101,21 @@ describe("checks model", () => {
         { name: "nightly", bucket: "cancel", state: "CANCELLED", description: null, link: null },
       ]),
     ).toBe("fail");
+    // A cancelled check never outranks one that is still running, so the dot
+    // matches the Tasks table rollup in src/tasks.rs.
+    expect(
+      overallChecksTone([
+        { name: "lint", bucket: "pass", state: "SUCCESS", description: null, link: null },
+        { name: "nightly", bucket: "cancel", state: "CANCELLED", description: null, link: null },
+        { name: "e2e", bucket: "pending", state: "IN_PROGRESS", description: null, link: null },
+      ]),
+    ).toBe("pending");
+    expect(
+      overallChecksTone([
+        { name: "deploy", bucket: "fail", state: "ACTION_REQUIRED", description: null, link: null },
+        { name: "nightly", bucket: "cancel", state: "CANCELLED", description: null, link: null },
+      ]),
+    ).toBe("pending");
     expect(
       overallChecksTone([
         { name: "lint", bucket: "pass", state: "SUCCESS", description: null, link: null },

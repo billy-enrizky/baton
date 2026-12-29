@@ -181,21 +181,26 @@ export function summarizeChecks(checks: GitCheckRow[]): CheckSummary {
   };
 }
 
-/// Orca's rollup order: failing (including cancelled), then action required
-/// and pending, then passing, and no dot when every check is unresolved.
+/// Orca's rollup order: failing, then pending or action required, then
+/// cancelled, then passing, and no dot when every check is unresolved. A
+/// cancelled check does not outrank one that is still running, matching the
+/// Tasks table rollup.
 export function overallChecksTone(
   checks: readonly GitCheckRow[] | undefined,
 ): "pass" | "fail" | "pending" | null {
   if (!checks || checks.length === 0) return null;
   let hasPending = false;
+  let hasCancelled = false;
   let hasPass = false;
   for (const check of checks) {
     const tone = checkStatusTone(check);
-    if (tone === "fail" || tone === "cancelled") return "fail";
-    if (tone === "pending" || tone === "action") hasPending = true;
+    if (tone === "fail") return "fail";
+    if (tone === "cancelled") hasCancelled = true;
+    else if (tone === "pending" || tone === "action") hasPending = true;
     else if (tone === "pass") hasPass = true;
   }
   if (hasPending) return "pending";
+  if (hasCancelled) return "fail";
   if (hasPass) return "pass";
   return null;
 }

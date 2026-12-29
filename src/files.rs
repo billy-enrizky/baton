@@ -223,14 +223,19 @@ pub fn prefer_listed_line_target(query: &str, entries: &[String]) -> (String, Op
     let Some(parsed) = parse_line_target(trimmed) else {
         return (unescape_line_path(trimmed), None);
     };
-    let listed = entries.iter().any(|entry| entry == trimmed)
-        || parsed.mark.is_some_and(|mark| {
-            entries
-                .iter()
-                .any(|entry| entry.contains(mark) && path_matches_query(entry, trimmed))
-        });
-    if listed {
+    let unescaped = unescape_line_path(trimmed);
+    let matches = |candidate: &str| {
+        entries.iter().any(|entry| entry == candidate)
+            || parsed.mark.is_some_and(|mark| {
+                entries
+                    .iter()
+                    .any(|entry| entry.contains(mark) && path_matches_query(entry, candidate))
+            })
+    };
+    if matches(trimmed) {
         (trimmed.to_string(), None)
+    } else if matches(&unescaped) {
+        (unescaped, None)
     } else {
         (unescape_line_path(parsed.path), Some(parsed.line))
     }
@@ -250,7 +255,9 @@ fn parse_line_target(query: &str) -> Option<ParsedLineTarget<'_>> {
     // Tool shapes come first: `path:12:5-18:10` also ends in `:10`.
     let parsed = parse_tool_location(candidate).or_else(|| parse_plain_location(candidate))?;
     let path = parsed.path.trim();
-    if path.is_empty() || path.ends_with(':') {
+    // An escaped trailing colon (`notes\::12`) is part of a POSIX filename;
+    // only an unescaped trailing colon (`notes::12`) is ambiguous.
+    if path.is_empty() || (path.ends_with(':') && !path.ends_with("\\:")) {
         return None;
     }
     // `C:12` may name a drive, but `a#L12` and `a(3,5)` can only name a file.
@@ -1427,6 +1434,10 @@ mod tests {
             ("notes:12".into(), Some(3))
         );
         assert_eq!(
+            split_line_target("notes\\::12"),
+            ("notes:".into(), Some(12))
+        );
+        assert_eq!(
             split_line_target("notes\\:12-30"),
             ("notes:12-30".into(), None)
         );
@@ -1451,6 +1462,10 @@ mod tests {
         assert_eq!(
             prefer_listed_line_target("notes:12", &["notes:12".to_string(), "notes".to_string()]),
             ("notes:12".to_string(), None)
+        );
+        assert_eq!(
+            prefer_listed_line_target("notes\\:12#L3", &["notes:12#L3".to_string()]),
+            ("notes:12#L3".to_string(), None)
         );
         assert_eq!(
             prefer_listed_line_target("notes#L12", &["notes.txt".to_string()]),

@@ -10669,12 +10669,31 @@ fn merge_files_picker_matches(entries: &mut Vec<String>, mut matches: Vec<String
 /// Opens a bounded, read-only snapshot of a project file. The preview owns the
 /// screen until Esc; opening the snapshot does not change the thread or store.
 fn open_file_preview(state: &mut TuiState, raw: &str) -> bool {
-    match file_preview::load(
+    let loaded = file_preview::load(
         std::path::Path::new(&state.thread.cwd),
         raw,
         file_preview::MAX_PREVIEW_BYTES,
         file_preview::MAX_PREVIEW_LINES,
-    ) {
+    );
+    show_file_preview(state, loaded)
+}
+
+fn open_file_preview_at(state: &mut TuiState, path: &str, line: Option<u64>) -> bool {
+    let loaded = file_preview::load_at(
+        std::path::Path::new(&state.thread.cwd),
+        path,
+        line,
+        file_preview::MAX_PREVIEW_BYTES,
+        file_preview::MAX_PREVIEW_LINES,
+    );
+    show_file_preview(state, loaded)
+}
+
+fn show_file_preview(
+    state: &mut TuiState,
+    loaded: std::result::Result<file_preview::Preview, anyhow::Error>,
+) -> bool {
+    match loaded {
         Ok(preview) => {
             let scroll = preview
                 .line
@@ -16433,8 +16452,8 @@ fn handle_key(
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
-                let target = format!("{}:{}", preview.preview.display, preview.scroll + 1);
-                if open_file_preview(state, &target) {
+                let line = preview.scroll.saturating_add(1) as u64;
+                if open_file_preview_at(state, &preview.preview.display, Some(line)) {
                     return;
                 }
             }
@@ -23462,13 +23481,9 @@ fn handle_key(
                         .and_then(|index| entries.get(*index))
                         .cloned()
                     {
-                        let raw = match line {
-                            Some(line) => format!("{path}:{line}"),
-                            None => path.clone(),
-                        };
                         let project = crate::files::recent_project_key(&state.thread.cwd);
                         let _ = store.lock().unwrap().record_recent_file(&project, &path);
-                        if open_file_preview(state, &raw) {
+                        if open_file_preview_at(state, &path, line) {
                             cancel_files_picker_search(state);
                             return;
                         }
@@ -24867,14 +24882,19 @@ fn apply_files_picker_loaded(
             };
             state.notice = Some(crate::sanitize::sanitize_terminal_text(&notice).into_owned());
         }
-        Ok(listing) => {
+        Ok(mut listing) => {
             let raw_trimmed = raw_query.trim();
             let raw_listed = split_line_target(raw_trimmed).1.is_some()
                 && crate::files::prefer_listed_line_target(raw_trimmed, &listing.files)
                     .1
                     .is_none();
             if raw_listed {
-                base_query = raw_trimmed.to_string();
+                let literal_query =
+                    crate::files::prefer_listed_line_target(raw_trimmed, &listing.files).0;
+                listing
+                    .files
+                    .retain(|entry| crate::files::path_matches_query(entry, &literal_query));
+                base_query = literal_query;
                 command_line = None;
             }
             let effective_query = if raw_listed && query.trim().is_empty() {
@@ -46030,13 +46050,10 @@ fn files_picker_preview(
             }
         }
     }
-    let raw = match line {
-        Some(line) => format!("{path}:{line}"),
-        None => path.to_string(),
-    };
-    let preview = file_preview::load(
+    let preview = file_preview::load_at(
         std::path::Path::new(&state.thread.cwd),
-        &raw,
+        path,
+        line,
         file_preview::MAX_PREVIEW_BYTES,
         file_preview::MAX_PREVIEW_LINES,
     )
@@ -85510,6 +85527,49 @@ exit 1
     }
 
     #[test]
+    fn file_preview_reload_keeps_a_listed_location_shaped_name() {
+        let home = tempfile::tempdir().unwrap();
+        let literal = (1..=40)
+            .map(|line| format!("literal {line}\n"))
+            .collect::<String>();
+        let wrong = (1..=40)
+            .map(|line| format!("wrong {line}\n"))
+            .collect::<String>();
+        let project = files_project(&[("notes", &wrong), ("notes:12", &literal)]);
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.cwd = project.path().to_string_lossy().to_string();
+        let (engine_command_sender, _engine_command_receiver) =
+            tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/preview notes:12",
+        );
+        let preview = state.file_preview.as_ref().expect("file preview");
+        assert_eq!(preview.preview.display, "notes:12");
+        assert_eq!(preview.preview.lines[0], "literal 1");
+        let _ = render_state(&state, 80, 16);
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+        );
+        let preview = state.file_preview.as_ref().expect("reloaded preview");
+        assert_eq!(preview.preview.display, "notes:12");
+        assert_eq!(preview.preview.line, Some(2));
+        assert_eq!(preview.preview.lines[1], "literal 2");
+    }
+
+    #[test]
     fn bare_preview_opens_the_file_picker() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -85936,6 +85996,10 @@ exit 1
                     filtered.first().and_then(|index| entries.get(*index)),
                     Some(&"notes#L12".to_string())
                 );
+                assert!(
+                    entries.iter().all(|entry| entry == "notes#L12"),
+                    "the loaded inventory keeps only the literal match: {entries:?}"
+                );
             }
             _ => panic!("expected files picker"),
         }
@@ -85946,9 +86010,69 @@ exit 1
             &mut state,
             &store,
             &engine_command_sender,
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+        );
+        match &state.overlay {
+            Overlay::FilesPicker {
+                entries, filtered, ..
+            } => {
+                assert_eq!(entries, &vec!["notes#L12".to_string()]);
+                assert_eq!(filtered, &vec![0]);
+            }
+            _ => panic!("expected files picker"),
+        }
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
         );
         assert_eq!(state.input, "notes#L12 ");
+    }
+
+    #[test]
+    fn files_picker_escaped_location_name_keeps_the_listed_file() {
+        let home = tempfile::tempdir().unwrap();
+        let project = files_project(&[("notes:12#L3", "literal name\n")]);
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.cwd = project.path().to_string_lossy().to_string();
+        let (engine_command_sender, _engine_command_receiver) =
+            tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/files notes\\:12#L3",
+        );
+        finish_files_picker_load(&mut state);
+        match &state.overlay {
+            Overlay::FilesPicker {
+                base_query,
+                line,
+                command_line,
+                filtered,
+                entries,
+                ..
+            } => {
+                assert_eq!(base_query, "notes:12#L3");
+                assert_eq!(*line, None);
+                assert_eq!(*command_line, None);
+                assert_eq!(entries, &vec!["notes:12#L3".to_string()]);
+                assert_eq!(filtered, &vec![0]);
+            }
+            _ => panic!("expected files picker"),
+        }
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(text.contains("files matching \"notes:12#L3\""), "{text}");
+        assert!(!text.contains("line 3"), "{text}");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert_eq!(state.input, "notes:12#L3 ");
     }
 
     #[test]

@@ -52,6 +52,7 @@ def run_files_picker(
     evidence,
     name,
     checks,
+    cleared=None,
 ):
     type_text(master, command, transcript)
     os.write(master, b"\r")
@@ -65,6 +66,13 @@ def run_files_picker(
             )
         )
     screen = screen_text(transcript, args.width, args.height)
+    if cleared is not None:
+        os.write(master, b"\x7f")
+        pump(master, 0.3, transcript)
+        screen = screen_text(transcript, args.width, args.height)
+        for label, needle, expected in cleared:
+            checks.append((label, (needle in screen) is expected))
+        (evidence / f"{name}-cleared.txt").write_text(screen)
     (evidence / f"{name}-picker.txt").write_text(screen)
     for label, needle in unwanted:
         checks.append((label, needle not in screen))
@@ -91,6 +99,55 @@ def run_files_picker(
     checks.append(
         (
             f"{name}: escape clears the composer",
+            wait_for_screen(
+                master, "Ask anything", args.timeout, transcript, args.width, args.height
+            ),
+        )
+    )
+
+
+def run_preview_reload(
+    master,
+    transcript,
+    args,
+    command,
+    wanted,
+    reload_wanted,
+    reload_unwanted,
+    evidence,
+    name,
+    checks,
+):
+    type_text(master, command, transcript)
+    os.write(master, b"\r")
+    for label, needle in wanted:
+        checks.append(
+            (
+                label,
+                wait_for_screen(
+                    master, needle, args.timeout, transcript, args.width, args.height
+                ),
+            )
+        )
+    os.write(master, b"r")
+    for label, needle in reload_wanted:
+        checks.append(
+            (
+                label,
+                wait_for_screen(
+                    master, needle, args.timeout, transcript, args.width, args.height
+                ),
+            )
+        )
+    pump(master, 0.3, transcript)
+    screen = screen_text(transcript, args.width, args.height)
+    (evidence / f"{name}-reload.txt").write_text(screen)
+    for label, needle in reload_unwanted:
+        checks.append((label, needle not in screen))
+    os.write(master, b"\x1b")
+    checks.append(
+        (
+            f"{name}: escape closes the preview",
             wait_for_screen(
                 master, "Ask anything", args.timeout, transcript, args.width, args.height
             ),
@@ -156,6 +213,20 @@ def main() -> int:
     )
     (project / "notes.txt").write_text(
         "\n".join(f"plain note {number}" for number in range(1, NOTE_LINES + 1)) + "\n"
+    )
+    (project / "reload").write_text(
+        "\n".join(f"WRONG_FILE_MARKER {number}" for number in range(1, NOTE_LINES + 1))
+        + "\n"
+    )
+    (project / "reload:12").write_text(
+        "LITERAL_COLON_MARKER\n"
+        + "\n".join(f"colon line {number}" for number in range(2, NOTE_LINES + 1))
+        + "\n"
+    )
+    (project / "notes:12#L3").write_text(
+        "LITERAL_ESCAPED_MARKER\n"
+        + "\n".join(f"escaped line {number}" for number in range(2, NOTE_LINES + 1))
+        + "\n"
     )
     (project / "foo(3,5).md").write_text(
         "PAREN_MARKER\n"
@@ -298,6 +369,26 @@ def main() -> int:
             evidence,
             "listed-hash-name",
             checks,
+            cleared=[
+                ("clearing the query keeps the literal listed file", "❯ notes#L12", True),
+                ("clearing the query drops other scan matches", "notes.txt", False),
+            ],
+        )
+
+        run_files_picker(
+            master,
+            transcript,
+            args,
+            "/files notes\\:12#L3",
+            [
+                ("escaped location name keeps the listed file", 'files matching "notes:12#L3" | 1'),
+                ("escaped location name selects the literal file", "❯ notes:12#L3"),
+            ],
+            [("escaped location name keeps no line", 'files matching "notes:12#L3" | line 3')],
+            "notes:12#L3",
+            evidence,
+            "listed-escaped-name",
+            checks,
         )
 
         run_files_picker(
@@ -375,6 +466,25 @@ def main() -> int:
             [("literal listed file preview does not open the split path", "WRONG_FILE_MARKER")],
             evidence,
             "preview-listed",
+            checks,
+        )
+
+        run_preview_reload(
+            master,
+            transcript,
+            args,
+            "/preview reload:12",
+            [
+                ("colon listed file preview opens", "reload:12 | 1-20/20 lines"),
+                ("colon listed file preview shows its content", "LITERAL_COLON_MARKER"),
+            ],
+            [
+                ("colon listed file reload keeps its name", "reload:12 | 1-20/20 lines"),
+                ("colon listed file reload keeps its content", "LITERAL_COLON_MARKER"),
+            ],
+            [("colon listed file reload does not open the split path", "WRONG_FILE_MARKER")],
+            evidence,
+            "preview-reload-listed",
             checks,
         )
     finally:

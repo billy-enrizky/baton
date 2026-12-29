@@ -70,6 +70,7 @@ pub struct SkillSummary {
     pub source: String,
     pub path: String,
     pub description: Option<String>,
+    pub user_invocable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -279,6 +280,7 @@ fn discover_skills(
             source: skill.source,
             path: skill.path.to_string_lossy().to_string(),
             description: skill.description,
+            user_invocable: skill.user_invocable,
         })
         .collect();
     let extras_for_scan: Vec<(PathBuf, &str)> = sources
@@ -977,5 +979,36 @@ mod tests {
             unknown.to_string().contains("unknown skill harness"),
             "{unknown}"
         );
+    }
+
+    #[test]
+    fn local_import_exposes_user_invocable_skills() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("baton");
+        let cwd = temp.path().join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let sources = sources(temp.path());
+        write(
+            &sources.claude_config_dir.join("skills/agent-only/SKILL.md"),
+            "---\nname: agent-only\ndescription: Agent only\nuser-invocable: false\n---\n",
+        );
+        write(
+            &sources.claude_config_dir.join("skills/manual/SKILL.md"),
+            "---\nname: manual\ndescription: Manual\n---\n",
+        );
+        let report = discover_local_state(&home, &cwd, &sources);
+        let agent_only = report
+            .skills
+            .iter()
+            .find(|skill| skill.name == "agent-only")
+            .expect("agent-only skill");
+        assert!(!agent_only.user_invocable);
+        let manual = report
+            .skills
+            .iter()
+            .find(|skill| skill.name == "manual")
+            .expect("manual skill");
+        assert!(manual.user_invocable);
     }
 }

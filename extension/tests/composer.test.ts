@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
   activeFileMention,
+  activeSkillMention,
   applyFileMention,
+  applySkillMention,
   composerFieldRows,
   composerSelectionKey,
   composerSendState,
@@ -319,6 +321,57 @@ describe("composer @ file mentions", () => {
     expect(applyFileMention("review @dem please", mid!, "demo.txt")).toEqual({
       prompt: "review @demo.txt please",
       cursor: 16,
+    });
+  });
+});
+
+describe("composer $ skill mentions", () => {
+  test("detects an active $ token after whitespace and ignores shell forms", () => {
+    expect(activeSkillMention("$review", 7)).toEqual({
+      start: 0,
+      end: 7,
+      query: "review",
+    });
+    expect(activeSkillMention("use $codex-fixture", 18)).toEqual({
+      start: 4,
+      end: 18,
+      query: "codex-fixture",
+    });
+    expect(activeSkillMention("line one\n$", 10)).toEqual({
+      start: 9,
+      end: 10,
+      query: "",
+    });
+    expect(activeSkillMention("$namespace:skill_name-2", 23)).toEqual({
+      start: 0,
+      end: 23,
+      query: "namespace:skill_name-2",
+    });
+    expect(activeSkillMention("use $home", 9)).toEqual({
+      start: 4,
+      end: 9,
+      query: "home",
+    });
+    expect(activeSkillMention("echo $HOME", 10)).toBeNull();
+    expect(activeSkillMention("echo $PATH", 10)).toBeNull();
+    expect(activeSkillMention("echo $5", 7)).toBeNull();
+    expect(activeSkillMention("echo $(pwd)", 11)).toBeNull();
+    expect(activeSkillMention("echo $foo/bar", 13)).toBeNull();
+    expect(activeSkillMention("echo $foo$bar", 13)).toBeNull();
+    expect(activeSkillMention("costs$5", 7)).toBeNull();
+  });
+
+  test("replaces the active $ token cleanly and advances the cursor", () => {
+    const mention = activeSkillMention("use $cod", 8);
+    expect(mention).not.toBeNull();
+    expect(applySkillMention("use $cod", mention!, "codex-fixture")).toEqual({
+      prompt: "use $codex-fixture ",
+      cursor: 19,
+    });
+    const mid = activeSkillMention("use $cod please", 8);
+    expect(applySkillMention("use $cod please", mid!, "codex-fixture")).toEqual({
+      prompt: "use $codex-fixture please",
+      cursor: 18,
     });
   });
 });

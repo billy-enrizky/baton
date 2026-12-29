@@ -186,6 +186,22 @@ export function activeFileMention(
   return { start, end: clamped, query };
 }
 
+function applyToken(
+  prompt: string,
+  mention: Pick<FileMentionToken, "start" | "end">,
+  sigil: "@" | "$",
+  value: string,
+): { prompt: string; cursor: number } {
+  const before = prompt.slice(0, mention.start);
+  const after = prompt.slice(mention.end);
+  const needsSpace = after.length === 0 || !/^\s/.test(after);
+  const inserted = `${sigil}${value}${needsSpace ? " " : ""}`;
+  return {
+    prompt: `${before}${inserted}${after}`,
+    cursor: before.length + inserted.length,
+  };
+}
+
 /// Replaces the active `@query` token with `@<value> ` and returns the next
 /// cursor. `value` is the file path or the `tab:<id>` mention body.
 export function applyMention(
@@ -193,14 +209,7 @@ export function applyMention(
   mention: Pick<FileMentionToken, "start" | "end">,
   value: string,
 ): { prompt: string; cursor: number } {
-  const before = prompt.slice(0, mention.start);
-  const after = prompt.slice(mention.end);
-  const needsSpace = after.length === 0 || !/^\s/.test(after);
-  const inserted = `@${value}${needsSpace ? " " : ""}`;
-  return {
-    prompt: `${before}${inserted}${after}`,
-    cursor: before.length + inserted.length,
-  };
+  return applyToken(prompt, mention, "@", value);
 }
 
 /// Replaces the active `@query` token with `@path ` and returns the next cursor.
@@ -210,6 +219,44 @@ export function applyFileMention(
   path: string,
 ): { prompt: string; cursor: number } {
   return applyMention(prompt, mention, path);
+}
+
+const SKILL_ENV_VARS = new Set(
+  "PATH HOME USER SHELL PWD TMPDIR TEMP TMP LANG TERM XDG_CONFIG_HOME".split(" "),
+);
+const SKILL_NAME_CHARS = /^[A-Za-z0-9:_-]*$/;
+
+/// Finds an active `$` skill token at the cursor. The `$` must start the
+/// input or follow whitespace, and shell forms (`$HOME`, `$5`, `$(pwd)`,
+/// `$?`, `$foo/bar`) stay literal like Orca's composer trigger.
+export function activeSkillMention(
+  prompt: string,
+  cursor: number,
+): FileMentionToken | null {
+  const clamped = Math.max(0, Math.min(cursor, prompt.length));
+  const prefix = prompt.slice(0, clamped);
+  let start = clamped;
+  while (start > 0 && !/\s/.test(prefix[start - 1] ?? "")) {
+    start -= 1;
+  }
+  const token = prefix.slice(start, clamped);
+  if (!token.startsWith("$")) return null;
+  const query = token.slice(1);
+  if (!SKILL_NAME_CHARS.test(query)) return null;
+  if (query.length === 0) return { start, end: clamped, query };
+  if (/^[0-9_-]/.test(query)) return null;
+  if (!/[A-Za-z]/.test(query)) return null;
+  if (SKILL_ENV_VARS.has(query)) return null;
+  return { start, end: clamped, query };
+}
+
+/// Replaces the active `$query` token with `$name ` and returns the next cursor.
+export function applySkillMention(
+  prompt: string,
+  mention: Pick<FileMentionToken, "start" | "end">,
+  name: string,
+): { prompt: string; cursor: number } {
+  return applyToken(prompt, mention, "$", name);
 }
 
 export type ComposerSendState = "ready" | "queue" | "running" | "handoff" | "sending";

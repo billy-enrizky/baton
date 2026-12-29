@@ -9867,7 +9867,8 @@ button:active:not(:disabled) {
   font-weight: 500;
 }
 
-.suggestions--mentions {
+.suggestions--mentions,
+.suggestions--skills {
   max-height: 220px;
   overflow-y: auto;
 }

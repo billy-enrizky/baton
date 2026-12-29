@@ -486,7 +486,13 @@ export type LocalImportReport = {
   mcp_skipped: string[];
   mcp_error: string | null;
   skills_found: number;
-  skills: { name: string; source: string; path: string; description: string | null }[];
+  skills: {
+    name: string;
+    source: string;
+    path: string;
+    description: string | null;
+    user_invocable?: boolean;
+  }[];
   settings: {
     provider: string;
     supported: boolean;

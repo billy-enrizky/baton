@@ -1566,8 +1566,16 @@ export function App() {
   );
   const pinned = visibleThreads.filter((entry) => pinnedThreads.includes(entry.id));
   const unpinned = visibleThreads.filter((entry) => !pinnedThreads.includes(entry.id));
-  const visibleIndex = new Map(visibleThreads.map((entry, index) => [entry.id, index]));
   const projectGroups = groupThreadsByProject(unpinned, projectLabelFor);
+  // Rows render pinned first, then each expanded project group, so arrow keys
+  // step through exactly what is on screen.
+  const orderedThreads = [
+    ...pinned,
+    ...projectGroups.flatMap((group) =>
+      collapsedProjects.includes(group.cwd) ? [] : group.threads,
+    ),
+  ];
+  const visibleIndex = new Map(orderedThreads.map((entry, index) => [entry.id, index]));
   const renderThreadRow = (
     entry: ThreadSummary,
     index: number,
@@ -2294,6 +2302,13 @@ export function App() {
     document.addEventListener("pointerdown", onPointer);
     return () => document.removeEventListener("pointerdown", onPointer);
   }, [projectPopoverOpen]);
+
+  // The project menu is portaled, so hiding the sidebar has to close it too.
+  useEffect(() => {
+    if (sidebarOpen && !minimalShell) return;
+    setProjectPopoverOpen(false);
+    setProjectQuery("");
+  }, [sidebarOpen, minimalShell]);
 
   // The project popover is portaled to the body and clamped to the viewport
   // so it cannot push a horizontal scrollbar into the narrow sidebar.
@@ -4457,6 +4472,13 @@ export function App() {
     };
   }, [railMenuOpen]);
 
+  useEffect(() => {
+    if (!railMenuOpen) return;
+    railMenuRef.current
+      ?.querySelector<HTMLInputElement>('input[name="railVisible"]')
+      ?.focus();
+  }, [railMenuOpen]);
+
   function revealWorkspace(section: WorkspaceSection, target?: string) {
     setWorkspaceOpen(true);
     setWorkspaceSection(section);
@@ -4806,7 +4828,7 @@ export function App() {
   function threadKey(event: KeyboardEvent<HTMLButtonElement>, index: number) {
     if (event.key === "ArrowDown") {
       event.preventDefault();
-      focusThreadAt(Math.min(index + 1, visibleThreads.length - 1));
+      focusThreadAt(Math.min(index + 1, orderedThreads.length - 1));
     } else if (event.key === "ArrowUp") {
       event.preventDefault();
       focusThreadAt(Math.max(index - 1, 0));
@@ -8082,7 +8104,7 @@ export function App() {
                   type="button"
                   data-rail={item.id}
                   aria-current={workspaceSection === item.id ? "page" : undefined}
-                  aria-expanded={item.id === "workspaces" ? workspaceListOpen : undefined}
+                  aria-expanded={item.id === "projects" ? workspaceListOpen : undefined}
                   aria-label={item.label}
                   title={item.label}
                   onClick={item.onClick}
@@ -8324,7 +8346,7 @@ export function App() {
               <span>{projectScopeLabel}</span>
               <ChevronDownIcon aria-hidden width={12} height={12} />
             </button>
-            {projectPopoverOpen
+            {projectPopoverOpen && sidebarOpen && !minimalShell
               ? createPortal(
                   <div
                     ref={projectPopoverMenuRef}
@@ -8590,7 +8612,7 @@ export function App() {
           >
             <ul className="thread-list">
               {archivedThreads.map((entry, index) =>
-                renderThreadRow(entry, visibleThreads.length + index),
+                renderThreadRow(entry, orderedThreads.length + index),
               )}
             </ul>
           </section>

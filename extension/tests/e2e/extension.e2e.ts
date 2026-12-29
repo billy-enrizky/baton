@@ -1368,6 +1368,17 @@ async function showAllRailDestinations(page: import("playwright").Page) {
   await page.locator('[data-action="rail-customize"]').click();
   const menu = page.locator("[data-rail-menu]");
   await menu.waitFor({ timeout: 15000 });
+  await page.waitForFunction(
+    (firstId) => {
+      const active = document.activeElement as HTMLInputElement | null;
+      return (
+        active?.getAttribute("name") === "railVisible" &&
+        active.getAttribute("value") === firstId
+      );
+    },
+    OPTIONAL_RAIL_IDS[0],
+    { timeout: 5000 },
+  );
   const boxes = menu.locator('input[name="railVisible"]');
   const count = await boxes.count();
   if (count !== OPTIONAL_RAIL_IDS.length) {
@@ -5729,6 +5740,23 @@ try {
   }
   await projectGroupToggle.click();
   await projectGroup.locator(".thread-row-wrap").first().waitFor({ timeout: 15000 });
+  // Arrow keys follow the rendered order, so grouping never desyncs focus.
+  const arrowRows = workspace.locator(".thread-row-wrap .thread-row");
+  const arrowCount = await arrowRows.count();
+  if (arrowCount < 2) {
+    throw new Error(`sidebar needs two rows for arrow navigation, found ${arrowCount}`);
+  }
+  const nextRowId = await arrowRows.nth(1).getAttribute("data-thread-id");
+  await arrowRows.nth(0).focus();
+  await workspace.keyboard.press("ArrowDown");
+  const focusedRowId = await workspace.evaluate(
+    () => document.activeElement?.getAttribute("data-thread-id") ?? null,
+  );
+  if (focusedRowId !== nextRowId) {
+    throw new Error(
+      `ArrowDown landed on ${String(focusedRowId)}, expected ${String(nextRowId)}`,
+    );
+  }
   await openProjectPopover(workspace);
   await assertSidebarFits(workspace);
   if (process.env.BATON_E2E_PROJECT_POPOVER_SCREENSHOT) {
@@ -5752,9 +5780,28 @@ try {
   await workspace.locator(".thread-row-wrap").first().waitFor({ timeout: 15000 });
   await selectProjectScope(workspace, "");
 
-  // Workspaces rail item: open the list, filter by project, and toggle closed.
+  // Hiding the sidebar closes its portaled project popover too.
+  await openProjectPopover(workspace);
+  await workspace.keyboard.press("Control+b");
+  await workspace
+    .locator("[data-project-popover]")
+    .waitFor({ state: "detached", timeout: 15000 });
+  await workspace.keyboard.press("Control+b");
+  await workspace.waitForFunction(
+    () => document.querySelector("#thread-sidebar")?.hasAttribute("hidden") === false,
+    undefined,
+    { timeout: 15000 },
+  );
+
+  // Projects rail item: open the list, filter by project, and toggle closed.
   await workspace.locator('[data-rail="projects"]').click();
   await workspace.locator("[data-workspace-list]").waitFor({ timeout: 15000 });
+  if (
+    (await workspace.locator('[data-rail="projects"]').getAttribute("aria-expanded")) !==
+    "true"
+  ) {
+    throw new Error("Projects rail item did not report its expanded panel");
+  }
   await workspace.locator(`[data-workspace="${projectDir}"]`).click();
   await workspace
     .locator("[data-workspace-list]")
@@ -5769,6 +5816,12 @@ try {
   await workspace
     .locator("[data-workspace-list]")
     .waitFor({ state: "detached", timeout: 15000 });
+  if (
+    (await workspace.locator('[data-rail="projects"]').getAttribute("aria-expanded")) !==
+    "false"
+  ) {
+    throw new Error("Projects rail item kept aria-expanded after the panel closed");
+  }
   await selectProjectScope(workspace, "");
   // Sidebar footer mirrors the T3 utility row: Settings, Tasks, Changes,
   // Usage, and Activity, with the current page marked aria-current.

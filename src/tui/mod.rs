@@ -2494,6 +2494,7 @@ enum Overlay {
         entries: Vec<AgentEntry>,
     },
     EffortPicker {
+        levels: Vec<String>,
         selected: usize,
     },
     HandoffPreview {
@@ -11820,14 +11821,14 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
         }
         "/effort" => {
             if state.thread.provider_key.supports_effort() {
-                for effort in crate::types::effort_values(&state.thread.provider_key) {
+                for effort in effort_levels(state) {
                     push_suggestion(
                         &mut suggestions,
                         command,
-                        effort,
-                        if *effort == "default" {
+                        &effort,
+                        if effort == "default" {
                             "clear thread effort".to_string()
-                        } else if *effort == "persistent" {
+                        } else if effort == "persistent" {
                             "long-running reasoning effort".to_string()
                         } else {
                             format!("reasoning effort {effort}")
@@ -17935,15 +17936,17 @@ fn handle_key(
                 _ => state.overlay = Overlay::FindPicker { selected, matches },
             }
         }
-        Overlay::EffortPicker { mut selected } => {
-            let levels = ["default", "low", "medium", "high", "xhigh", "max"];
+        Overlay::EffortPicker {
+            levels,
+            mut selected,
+        } => {
+            let count = levels.len().max(1);
+            selected = selected.min(count - 1);
             let mut keep = true;
             match key.code {
                 KeyCode::Esc => keep = false,
-                KeyCode::Up | KeyCode::Char('k') => {
-                    selected = (selected + levels.len() - 1) % levels.len()
-                }
-                KeyCode::Down | KeyCode::Char('j') => selected = (selected + 1) % levels.len(),
+                KeyCode::Up | KeyCode::Char('k') => selected = (selected + count - 1) % count,
+                KeyCode::Down | KeyCode::Char('j') => selected = (selected + 1) % count,
                 KeyCode::Enter => {
                     if let Some(level) = levels.get(selected) {
                         handle_command(
@@ -17958,7 +17961,7 @@ fn handle_key(
                 _ => {}
             }
             if keep {
-                state.overlay = Overlay::EffortPicker { selected };
+                state.overlay = Overlay::EffortPicker { levels, selected };
             }
         }
         Overlay::SnoozePicker { mut selected } => {
@@ -32077,90 +32080,99 @@ fn handle_command(
                 }
             }
         },
-        "/effort" => match args.first().map(String::as_str) {
-            None => {
-                if !state.thread.provider_key.supports_effort() {
-                    state.notice = Some(format!(
-                        "{} has no reasoning effort setting; use a harness that advertises one",
-                        state.thread.provider_key
-                    ));
-                    return;
-                }
-                let levels = crate::types::effort_values(&state.thread.provider_key);
-                let selected = state
-                    .thread
-                    .reasoning_effort
-                    .as_deref()
-                    .and_then(|effort| levels.iter().position(|level| *level == effort))
-                    .unwrap_or(0);
-                state.overlay = Overlay::EffortPicker { selected };
-            }
-            Some("off" | "default" | "none") => {
-                let result = {
-                    let guard = store.lock().unwrap();
-                    ensure_persisted(&guard, &mut state.thread)
-                        .and_then(|()| guard.set_thread_effort(&state.thread.id, None))
-                };
-                match result {
-                    Ok(()) => {
-                        state.thread.reasoning_effort = None;
-                        state.invalidate_config();
-                        state.notice = Some("reasoning effort cleared".into());
+        "/effort" => {
+            let offered = effort_levels(state);
+            match args.first().map(String::as_str) {
+                None => {
+                    if !state.thread.provider_key.supports_effort() {
+                        state.notice = Some(format!(
+                            "{} has no reasoning effort setting; use a harness that advertises one",
+                            state.thread.provider_key
+                        ));
+                        return;
                     }
-                    Err(error) => state.notice = Some(format!("cannot clear effort: {error}")),
+                    let selected = state
+                        .thread
+                        .reasoning_effort
+                        .as_deref()
+                        .and_then(|effort| offered.iter().position(|level| level == effort))
+                        .unwrap_or(0);
+                    state.overlay = Overlay::EffortPicker {
+                        levels: offered,
+                        selected,
+                    };
                 }
-            }
-            Some(value)
-                if !crate::types::effort_values(&state.thread.provider_key)
-                    .contains(&value.to_ascii_lowercase().as_str()) =>
-            {
-                if !state.thread.provider_key.supports_effort() {
-                    state.notice = Some(format!(
-                        "{} has no reasoning effort setting; use a harness that advertises one",
-                        state.thread.provider_key
-                    ));
-                    return;
-                }
-                let levels = crate::types::effort_values(&state.thread.provider_key);
-                let selected = state
-                    .thread
-                    .reasoning_effort
-                    .as_deref()
-                    .and_then(|effort| levels.iter().position(|level| *level == effort))
-                    .unwrap_or(0);
-                state.overlay = Overlay::EffortPicker { selected };
-                state.notice = Some(format!(
-                    "unknown effort {value}; choose {}",
-                    levels.join(", ")
-                ));
-            }
-            Some(value) => match normalize_reasoning_effort(value) {
-                Some(effort) if state.thread.provider_key.supports_effort() => {
+                Some("off" | "default" | "none") => {
                     let result = {
                         let guard = store.lock().unwrap();
                         ensure_persisted(&guard, &mut state.thread)
-                            .and_then(|()| guard.set_thread_effort(&state.thread.id, Some(&effort)))
+                            .and_then(|()| guard.set_thread_effort(&state.thread.id, None))
                     };
                     match result {
                         Ok(()) => {
-                            state.thread.reasoning_effort = Some(effort.clone());
+                            state.thread.reasoning_effort = None;
                             state.invalidate_config();
-                            state.notice = Some(format!("reasoning effort set to {effort}"));
+                            state.notice = Some("reasoning effort cleared".into());
                         }
-                        Err(error) => state.notice = Some(format!("cannot set effort: {error}")),
+                        Err(error) => state.notice = Some(format!("cannot clear effort: {error}")),
                     }
                 }
-                Some(_) => {
-                    state.notice = Some(format!(
-                        "{} has no reasoning effort setting; use a harness that advertises one",
-                        state.thread.provider_key
-                    ));
+                Some(value)
+                    if !offered
+                        .iter()
+                        .any(|level| level == &value.to_ascii_lowercase()) =>
+                {
+                    if !state.thread.provider_key.supports_effort() {
+                        state.notice = Some(format!(
+                            "{} has no reasoning effort setting; use a harness that advertises one",
+                            state.thread.provider_key
+                        ));
+                        return;
+                    }
+                    let selected = state
+                        .thread
+                        .reasoning_effort
+                        .as_deref()
+                        .and_then(|effort| offered.iter().position(|level| level == effort))
+                        .unwrap_or(0);
+                    let notice = format!("unknown effort {value}; choose {}", offered.join(", "));
+                    state.overlay = Overlay::EffortPicker {
+                        levels: offered,
+                        selected,
+                    };
+                    state.notice = Some(notice);
                 }
-                None => {
-                    state.notice = Some("usage: /effort default, low, medium, high, xhigh, max, or persistent".into());
-                }
-            },
-        },
+                Some(value) => match normalize_reasoning_effort(value) {
+                    Some(effort) if state.thread.provider_key.supports_effort() => {
+                        let result = {
+                            let guard = store.lock().unwrap();
+                            ensure_persisted(&guard, &mut state.thread).and_then(|()| {
+                                guard.set_thread_effort(&state.thread.id, Some(&effort))
+                            })
+                        };
+                        match result {
+                            Ok(()) => {
+                                state.thread.reasoning_effort = Some(effort.clone());
+                                state.invalidate_config();
+                                state.notice = Some(format!("reasoning effort set to {effort}"));
+                            }
+                            Err(error) => {
+                                state.notice = Some(format!("cannot set effort: {error}"))
+                            }
+                        }
+                    }
+                    Some(_) => {
+                        state.notice = Some(format!(
+                            "{} has no reasoning effort setting; use a harness that advertises one",
+                            state.thread.provider_key
+                        ));
+                    }
+                    None => {
+                        state.notice = Some("usage: /effort default, low, medium, high, xhigh, max, or persistent".into());
+                    }
+                },
+            }
+        }
         "/mode" => {
             if let Some(mode) = args
                 .first()
@@ -35165,7 +35177,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                     + if *expanded { 4 } else { 0 }
             }
             Overlay::FindPicker { matches, .. } => matches.len().min(8) + 3,
-            Overlay::EffortPicker { .. } => 10,
+            Overlay::EffortPicker { levels, .. } => levels.len() + 4,
             Overlay::SnoozePicker { .. } => 9,
             Overlay::SchedulePicker { rows, selected, .. } => {
                 let preview = rows
@@ -35873,8 +35885,8 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::FindPicker { selected, matches } => {
                 draw_find_picker(frame, chunks[2], *selected, matches)
             }
-            Overlay::EffortPicker { selected } => {
-                draw_effort_picker(frame, chunks[2], state, *selected)
+            Overlay::EffortPicker { levels, selected } => {
+                draw_effort_picker(frame, chunks[2], state, levels, *selected)
             }
             Overlay::SnoozePicker { selected } => {
                 draw_snooze_picker(frame, chunks[2], state, *selected)
@@ -40493,8 +40505,34 @@ fn transcript_view_message(state: &TuiState) -> Option<i64> {
         .or_else(|| cached.message_lines.first().map(|(id, _)| *id))
 }
 
-fn draw_effort_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, selected: usize) {
-    let levels = crate::types::effort_values(&state.thread.provider_key);
+/// The effort rows the `/effort` picker and its completion offer for the
+/// current thread: `default` plus the levels the current model reported, or
+/// the provider ladder when the live catalog reported none.
+fn effort_levels(state: &TuiState) -> Vec<String> {
+    let key = &state.thread.provider_key;
+    let Some(provider) = key.builtin() else {
+        return crate::types::effort_values(key)
+            .iter()
+            .map(|level| (*level).to_string())
+            .collect();
+    };
+    let reported = state
+        .thread
+        .current_model
+        .as_deref()
+        .and_then(|model| state.model_efforts.get(model))
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    crate::models::model_effort_choices(provider, reported)
+}
+
+fn draw_effort_picker(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    state: &TuiState,
+    levels: &[String],
+    selected: usize,
+) {
     let current = state
         .thread
         .reasoning_effort
@@ -63514,15 +63552,96 @@ mod tests {
         assert!(matches!(state.overlay, Overlay::None));
         assert_eq!(state.thread.current_provider, ProviderId::Claude);
 
-        handle_command(&mut state, &store, &sender, "/switch opencode");
+        handle_command(&mut state, &store, &sender, "/switch antigravity");
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         assert!(
             matches!(state.overlay, Overlay::None),
             "a harness without effort commits right after the model step"
         );
-        assert_eq!(state.thread.current_provider, ProviderId::OpenCode);
+        assert_eq!(state.thread.current_provider, ProviderId::Antigravity);
         assert_eq!(state.thread.reasoning_effort, None);
+    }
+
+    #[test]
+    fn switch_flow_offers_the_variants_an_opencode_model_reports() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.model_efforts.insert(
+            "myprovider/model-a".to_string(),
+            vec!["low".to_string(), "high".to_string()],
+        );
+        open_switch_effort_picker(
+            &mut state,
+            &store,
+            ProviderId::OpenCode,
+            String::new(),
+            "myprovider/model-a".to_string(),
+        );
+        let levels = match &state.overlay {
+            Overlay::SwitchEffortPicker { levels, .. } => levels.clone(),
+            _ => panic!("opencode opens the effort step with reported variants"),
+        };
+        assert_eq!(levels, vec!["default", "low", "high"]);
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert_eq!(state.thread.current_provider, ProviderId::OpenCode);
+        assert_eq!(
+            state.thread.current_model.as_deref(),
+            Some("myprovider/model-a")
+        );
+        assert_eq!(state.thread.reasoning_effort.as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn effort_picker_offers_the_variants_the_current_model_reports() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::OpenCode;
+        state.thread.provider_key = ProviderId::OpenCode.into();
+        state.thread.current_model = Some("myprovider/model-a".to_string());
+        state.model_efforts.insert(
+            "myprovider/model-a".to_string(),
+            vec!["low".to_string(), "high".to_string(), "minimal".to_string()],
+        );
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/effort");
+        let levels = match &state.overlay {
+            Overlay::EffortPicker { levels, .. } => levels.clone(),
+            _ => panic!("a bare /effort opens the picker"),
+        };
+        assert_eq!(levels, vec!["default", "low", "high", "minimal"]);
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert_eq!(state.thread.reasoning_effort.as_deref(), Some("low"));
+        state.input = "/effort ".to_string();
+        let inserts: Vec<String> = suggestions_for(&state)
+            .into_iter()
+            .map(|suggestion| suggestion.insert)
+            .collect();
+        assert_eq!(
+            inserts,
+            vec![
+                "/effort default",
+                "/effort low",
+                "/effort high",
+                "/effort minimal"
+            ]
+        );
+        handle_command(&mut state, &store, &sender, "/effort thinking");
+        assert_eq!(
+            state.thread.reasoning_effort.as_deref(),
+            Some("low"),
+            "an unoffered level leaves the thread effort alone"
+        );
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(
+            notice.contains("unknown effort thinking") && notice.contains("minimal"),
+            "{notice}"
+        );
     }
 
     #[test]
@@ -84325,7 +84444,10 @@ exit 1
         state.overlay = Overlay::ModePicker { selected: 1 };
         check(&mut state, "mode", "acceptEdits");
 
-        state.overlay = Overlay::EffortPicker { selected: 1 };
+        state.overlay = Overlay::EffortPicker {
+            levels: effort_levels(&state),
+            selected: 1,
+        };
         check(&mut state, "effort", "medium");
 
         state.overlay = Overlay::RetryPicker {

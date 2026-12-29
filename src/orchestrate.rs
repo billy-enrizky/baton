@@ -1241,7 +1241,7 @@ Each task prompt must be self-contained. Never ask a worker to coordinate with a
 Each worker runs in its own git worktree, so tasks must not depend on another task's output and must avoid overlapping files.
 Choose the best installed harness for each task from: PROVIDERS. Default every task to DEFAULT_WORKER. Choose another harness only when the goal explicitly names one.
 When the goal explicitly names a model for a task, set that task's "model" field. Otherwise omit "model" so Baton applies the role default for the default worker provider; a task on another harness uses its config default.
-When the goal explicitly names a reasoning effort, set that task's "effort" field. Use a lowercase value such as low, medium, high, xhigh, or max. Codex and Claude take effort through their CLI, Cursor, Grok, and configured ACP agents take an advertised thinking level, Antigravity encodes the level in the model id, and OpenCode takes none. Otherwise omit "effort" so Baton applies the role default for the default worker provider; another harness uses its default.
+When the goal explicitly names a reasoning effort, set that task's "effort" field. Use a lowercase value such as low, medium, high, xhigh, or max. Codex and Claude take effort through their CLI, Cursor, Grok, and configured ACP agents take an advertised thinking level, Antigravity encodes the level in the model id, and OpenCode sends the model variant. Otherwise omit "effort" so Baton applies the role default for the default worker provider; another harness uses its default.
 Baton runs a reviewer after each completed worker, outside this planning request. Do not wait for a reviewer verdict; return only the plan.
 Every worker starts in its own worktree, so each prompt must refer to the current working directory, never to the source checkout path.
 Return ONLY a JSON object, with no markdown fences or commentary.
@@ -10829,7 +10829,7 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
 
     #[test]
     fn unsupported_provider_effort_fails_the_task_with_a_clear_error() {
-        let plan = r#"{"tasks":[{"title":"worker","provider":"opencode","effort":"high","prompt":"do it"}]}"#;
+        let plan = r#"{"tasks":[{"title":"worker","provider":"antigravity","effort":"high","prompt":"do it"}]}"#;
         let (_repo, _home, _store, report) =
             run_fixture(plan, "printf '%s\n' \"$@\" > worker-args.txt");
         assert_eq!(report.status, "failed");

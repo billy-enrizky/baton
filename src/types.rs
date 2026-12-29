@@ -56,7 +56,10 @@ impl ProviderKey {
     }
 
     pub fn supports_effort(&self) -> bool {
-        matches!(self.effort_kind(), EffortKind::Cli | EffortKind::Acp)
+        matches!(
+            self.effort_kind(),
+            EffortKind::Cli | EffortKind::Acp | EffortKind::Variant
+        )
     }
 }
 
@@ -118,12 +121,15 @@ impl ProviderId {
             ProviderId::Codex | ProviderId::Claude => EffortKind::Cli,
             ProviderId::Cursor | ProviderId::Grok => EffortKind::Acp,
             ProviderId::Antigravity => EffortKind::ModelLevel,
-            ProviderId::OpenCode => EffortKind::None,
+            ProviderId::OpenCode => EffortKind::Variant,
         }
     }
 
     pub fn supports_effort(self) -> bool {
-        matches!(self.effort_kind(), EffortKind::Cli | EffortKind::Acp)
+        matches!(
+            self.effort_kind(),
+            EffortKind::Cli | EffortKind::Acp | EffortKind::Variant
+        )
     }
 
     pub fn supports_native_rewind(self) -> bool {
@@ -150,13 +156,14 @@ impl fmt::Display for ProviderId {
 
 /// Where a harness accepts a reasoning effort. A CLI harness takes it as a
 /// launch flag, an ACP harness as a thought_level config option, Antigravity
-/// encodes it in the model id, and OpenCode takes none.
+/// encodes it in the model id, and OpenCode names a per-model variant in its
+/// session and prompt payloads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EffortKind {
     Cli,
     Acp,
     ModelLevel,
-    None,
+    Variant,
 }
 
 /// Reasoning effort values are passed to provider CLIs as single tokens. Keep
@@ -171,13 +178,20 @@ pub const CODEX_EFFORT_VALUES: [&str; 7] = [
     "max",
     "persistent",
 ];
+/// OpenCode's model variants. `default` keeps the model's own default; the
+/// rest are the ladder models publish, minus `none`, which Baton treats as
+/// clearing the effort. The live catalog can list any other variant id.
+pub const OPENCODE_EFFORT_VALUES: [&str; 7] = [
+    "default", "minimal", "low", "medium", "high", "xhigh", "max",
+];
 
-/// The effort picker values a provider accepts. Codex adds `persistent`.
+/// The effort picker values a provider accepts. Codex adds `persistent`,
+/// OpenCode adds `minimal`.
 pub fn effort_values(provider: &ProviderKey) -> &'static [&'static str] {
-    if provider.builtin() == Some(ProviderId::Codex) {
-        &CODEX_EFFORT_VALUES
-    } else {
-        &EFFORT_VALUES
+    match provider.builtin() {
+        Some(ProviderId::Codex) => &CODEX_EFFORT_VALUES,
+        Some(ProviderId::OpenCode) => &OPENCODE_EFFORT_VALUES,
+        _ => &EFFORT_VALUES,
     }
 }
 
@@ -1042,11 +1056,12 @@ mod tests {
         assert!(!is_effort_clear("high"));
         assert!(ProviderId::Codex.supports_effort());
         assert!(ProviderId::Claude.supports_effort());
-        assert!(!ProviderId::OpenCode.supports_effort());
+        assert!(ProviderId::OpenCode.supports_effort());
         assert!(ProviderId::Cursor.supports_effort());
         assert!(ProviderId::Grok.supports_effort());
         assert!(!ProviderId::Antigravity.supports_effort());
         assert_eq!(ProviderId::Cursor.effort_kind(), EffortKind::Acp);
+        assert_eq!(ProviderId::OpenCode.effort_kind(), EffortKind::Variant);
         assert_eq!(
             ProviderId::Antigravity.effort_kind(),
             EffortKind::ModelLevel
@@ -1057,7 +1072,7 @@ mod tests {
     fn a_configured_agent_takes_effort_through_acp() {
         assert!(ProviderKey::parse("codex").unwrap().supports_effort());
         assert!(ProviderKey::parse("claude").unwrap().supports_effort());
-        assert!(!ProviderKey::parse("opencode").unwrap().supports_effort());
+        assert!(ProviderKey::parse("opencode").unwrap().supports_effort());
         assert!(ProviderKey::parse("my-agent").unwrap().supports_effort());
         assert_eq!(
             ProviderKey::parse("my-agent").unwrap().effort_kind(),

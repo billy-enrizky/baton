@@ -48,9 +48,10 @@ struct OpenCodeRuntime {
     /// Published only after the prompt request was accepted, as one value, so
     /// a steer is scoped to the turn and session it was typed against.
     active_turn: AsyncMutex<Option<ActiveTurn>>,
-    /// The server's model catalog, read once per runtime. Respawned runtimes
-    /// start empty because a new auth profile can change the catalog.
-    catalog: AsyncMutex<Option<Vec<String>>>,
+    /// The server's model catalog with each model's variant ids, read once per
+    /// runtime. Respawned runtimes start empty because a new auth profile can
+    /// change the catalog.
+    catalog: AsyncMutex<Option<Vec<crate::models::ModelListing>>>,
     /// Providers whose event route admitted a prompt without starting its
     /// loop. Later turns for that provider go straight to the synchronous
     /// message route instead of paying the start grace again.
@@ -862,11 +863,12 @@ async fn read_session_outcome(
     Some(session_outcome(&body))
 }
 
-/// Models from the server's provider list. `/config/providers` answers with
-/// the same catalog whether or not the server runs with a password, while
-/// `/api/model` returns an empty list in secure mode.
-fn parse_provider_catalog(frame: &Value) -> Vec<String> {
-    let mut models = Vec::new();
+/// Models from the server's provider list together with the variant ids each
+/// model advertises. `/config/providers` answers with the same catalog whether
+/// or not the server runs with a password, while `/api/model` returns an empty
+/// list in secure mode.
+fn parse_provider_catalog(frame: &Value) -> Vec<crate::models::ModelListing> {
+    let mut models: Vec<crate::models::ModelListing> = Vec::new();
     let Some(providers) = frame.get("providers").and_then(Value::as_array) else {
         return models;
     };
@@ -881,17 +883,59 @@ fn parse_provider_catalog(frame: &Value) -> Vec<String> {
         let Some(entries) = provider.get("models").and_then(Value::as_object) else {
             continue;
         };
-        for id in entries.keys() {
+        for (id, entry) in entries {
             if id.is_empty() || id.chars().any(char::is_control) {
                 continue;
             }
             let slug = format!("{provider_id}/{id}");
-            if !models.contains(&slug) {
-                models.push(slug);
+            if models.iter().any(|known| known.id == slug) {
+                continue;
             }
+            models.push(crate::models::ModelListing {
+                id: slug,
+                efforts: model_variants(entry),
+                default_effort: None,
+            });
         }
     }
     models
+}
+
+/// The variant ids a model entry publishes. The provider list answers with an
+/// object keyed by variant id; `/api/model` answers with an array of rows that
+/// each carry an `id`.
+fn model_variants(entry: &Value) -> Vec<String> {
+    let mut variants: Vec<String> = Vec::new();
+    let mut push = |raw: &str| {
+        let Some(variant) = crate::types::normalize_reasoning_effort(raw) else {
+            return;
+        };
+        if !variants.contains(&variant) {
+            variants.push(variant);
+        }
+    };
+    match entry.get("variants") {
+        Some(Value::Object(map)) => {
+            for key in map.keys() {
+                push(key);
+            }
+        }
+        Some(Value::Array(rows)) => {
+            for row in rows {
+                if let Some(id) = row.get("id").and_then(Value::as_str) {
+                    push(id);
+                }
+            }
+        }
+        _ => {}
+    }
+    variants.sort_by_key(|variant| {
+        (
+            crate::models::effort_rank(variant).unwrap_or(usize::MAX),
+            variant.clone(),
+        )
+    });
+    variants
 }
 
 async fn catalog_request(runtime: &OpenCodeRuntime, path: &str, cwd: &str) -> Option<Value> {
@@ -913,7 +957,10 @@ async fn catalog_request(runtime: &OpenCodeRuntime, path: &str, cwd: &str) -> Op
     response.json().await.ok()
 }
 
-async fn provider_catalog(runtime: &OpenCodeRuntime, cwd: &str) -> Vec<String> {
+async fn provider_catalog(
+    runtime: &OpenCodeRuntime,
+    cwd: &str,
+) -> Vec<crate::models::ModelListing> {
     if let Some(cached) = runtime.catalog.lock().await.clone() {
         return cached;
     }
@@ -931,9 +978,8 @@ async fn provider_catalog(runtime: &OpenCodeRuntime, cwd: &str) -> Vec<String> {
 /// server's catalog, OpenCode admits the prompt and starts nothing, so the
 /// turn uses a catalog model and says so. The harness's own hosted models win
 /// the fallback because they need no provider credentials.
-async fn resolve_turn_model(
-    runtime: &OpenCodeRuntime,
-    cwd: &str,
+fn resolve_turn_model(
+    catalog: &[crate::models::ModelListing],
     requested: &str,
     emit: &TurnEventSender,
 ) -> String {
@@ -942,18 +988,17 @@ async fn resolve_turn_model(
     } else {
         requested
     };
-    let catalog = provider_catalog(runtime, cwd).await;
     if std::env::var("BATON_DEBUG_EVENTS").is_ok() {
         eprintln!("[opencode] catalog={} requested={requested}", catalog.len());
     }
-    if catalog.is_empty() || catalog.iter().any(|model| model == requested) {
+    if catalog.is_empty() || catalog.iter().any(|model| model.id == requested) {
         return requested.to_string();
     }
     let fallback = catalog
         .iter()
-        .find(|model| model.starts_with("opencode/"))
-        .cloned()
-        .unwrap_or_else(|| catalog[0].clone());
+        .find(|model| model.id.starts_with("opencode/"))
+        .map(|model| model.id.clone())
+        .unwrap_or_else(|| catalog[0].id.clone());
     let text = if requested == "default" {
         format!("opencode defaulted to {fallback}; /model changes it")
     } else {
@@ -964,6 +1009,74 @@ async fn resolve_turn_model(
     }
     let _ = emit.send(TurnEvent::Notice { text });
     fallback
+}
+
+/// The variant a turn sends for the requested effort. `default`, `off`, and
+/// `none` keep the model's own default. A model the catalog knows only runs
+/// the variants it lists, so an unlisted one is dropped; when the catalog has
+/// no entry for the model the request passes through unvalidated.
+fn opencode_variant(requested: Option<&str>, listed: Option<&[String]>) -> Option<String> {
+    let requested = requested?.trim().to_ascii_lowercase();
+    if requested.is_empty() || crate::types::is_effort_clear(&requested) {
+        return None;
+    }
+    match listed {
+        Some(variants) if !variants.contains(&requested) => None,
+        _ => Some(requested),
+    }
+}
+
+/// The model reference the v2 API carries: provider, model, and the variant
+/// when one is in effect. v2 stores the variant on the session's model so
+/// later prompts run with it.
+fn model_ref(provider_id: &str, model_id: &str, variant: Option<&str>) -> Value {
+    let mut model = json!({ "providerID": provider_id, "id": model_id });
+    if let Some(variant) = variant {
+        model["variant"] = json!(variant);
+    }
+    model
+}
+
+/// The variant the server reports for the session's active model, read back
+/// so a variant the server dropped or replaced is visible instead of silently
+/// ignored.
+async fn session_model_variant(runtime: &OpenCodeRuntime, session_id: &str) -> Option<String> {
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        runtime
+            .http
+            .get(format!("{}/api/session/{session_id}", runtime.base_url))
+            .header("Authorization", &runtime.auth_header)
+            .send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let body: Value = response.json().await.ok()?;
+    body.pointer("/data/model/variant")
+        .or_else(|| body.pointer("/model/variant"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+async fn read_back_variant(
+    runtime: &OpenCodeRuntime,
+    session_id: &str,
+    requested: &str,
+    model: &str,
+    emit: &TurnEventSender,
+) {
+    let Some(reported) = session_model_variant(runtime, session_id).await else {
+        return;
+    };
+    if reported != requested {
+        let _ = emit.send(TurnEvent::Notice {
+            text: format!("opencode reports variant {reported} for {model}, not {requested}"),
+        });
+    }
 }
 
 struct SyncTool {
@@ -1058,12 +1171,16 @@ async fn run_sync_turn(
     session_id: &str,
     model: &str,
     prompt: &str,
+    variant: Option<&str>,
 ) -> Result<SyncTurn> {
     let (provider_id, model_id) = parse_model_slug(model)?;
-    let body = json!({
+    let mut body = json!({
         "model": { "providerID": provider_id, "modelID": model_id },
         "parts": [ { "type": "text", "text": prompt } ]
     });
+    if let Some(variant) = variant {
+        body["variant"] = json!(variant);
+    }
     let response = runtime
         .http
         .post(format!("{}/session/{session_id}/message", runtime.base_url))
@@ -1929,10 +2046,7 @@ impl BatonAdapter for OpenCodeAdapter {
         let runtime = self.ensure_runtime(&input.auth_env).await?;
         let models = provider_catalog(&runtime, &input.cwd).await;
         if !models.is_empty() {
-            return Ok(models
-                .into_iter()
-                .map(crate::models::ModelListing::id_only)
-                .collect());
+            return Ok(models);
         }
         if runtime.version != OpenCodeVersion::V2 {
             return Ok(Vec::new());
@@ -1950,7 +2064,7 @@ impl BatonAdapter for OpenCodeAdapter {
             anyhow::bail!("opencode /api/model failed ({status}): {text}");
         }
         let frame: Value = serde_json::from_str(&text)?;
-        let mut models: Vec<String> = Vec::new();
+        let mut models: Vec<crate::models::ModelListing> = Vec::new();
         if let Some(data) = frame.get("data").and_then(Value::as_array) {
             for model in data {
                 let provider = model
@@ -1964,16 +2078,18 @@ impl BatonAdapter for OpenCodeAdapter {
                     .filter(|value| !value.is_empty());
                 if let (Some(provider), Some(id)) = (provider, id) {
                     let slug = format!("{provider}/{id}");
-                    if !models.contains(&slug) {
-                        models.push(slug);
+                    if models.iter().any(|known| known.id == slug) {
+                        continue;
                     }
+                    models.push(crate::models::ModelListing {
+                        id: slug,
+                        efforts: model_variants(model),
+                        default_effort: None,
+                    });
                 }
             }
         }
-        Ok(models
-            .into_iter()
-            .map(crate::models::ModelListing::id_only)
-            .collect())
+        Ok(models)
     }
 
     async fn warm(&mut self, input: crate::adapters::WarmInput) -> Result<()> {
@@ -1989,19 +2105,34 @@ impl BatonAdapter for OpenCodeAdapter {
     ) -> Result<()> {
         let _turn_guard = AdapterTurnGuard::new(self.lifecycle.clone());
         self.lifecycle.starting(&input.thread_id);
-        if input.effort.is_some() {
-            anyhow::bail!(
-                "opencode does not support reasoning effort; use a harness that advertises one"
-            );
-        }
         let runtime = self.ensure_runtime(&input.auth_env).await?;
         *runtime.current_emit.lock().await = Some(emit.clone());
         let _ = &self.current_model;
-        let model = resolve_turn_model(&runtime, &input.cwd, &input.model, &emit).await;
+        let catalog = provider_catalog(&runtime, &input.cwd).await;
+        let model = resolve_turn_model(&catalog, &input.model, &emit);
         let (model_provider, _) = match parse_model_slug(&model) {
             Ok(value) => value,
             Err(error) => return fail_start_turn(&runtime, error).await,
         };
+        let listed = catalog
+            .iter()
+            .find(|entry| entry.id == model)
+            .map(|entry| entry.efforts.as_slice());
+        let requested_variant = input
+            .effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_ascii_lowercase)
+            .filter(|value| !crate::types::is_effort_clear(value));
+        let variant = opencode_variant(requested_variant.as_deref(), listed);
+        if let (Some(requested), None) = (requested_variant.as_deref(), variant.as_deref()) {
+            let _ = emit.send(TurnEvent::Notice {
+                text: format!(
+                    "opencode model {model} has no variant {requested}; using its default"
+                ),
+            });
+        }
         let sync_first = runtime
             .sync_providers
             .lock()
@@ -2015,7 +2146,7 @@ impl BatonAdapter for OpenCodeAdapter {
                     let (provider_id, model_id) = parse_model_slug(&model)?;
                     let body = json!({
                         "location": { "directory": input.cwd },
-                        "model": { "providerID": provider_id, "id": model_id }
+                        "model": model_ref(&provider_id, &model_id, variant.as_deref())
                     });
                     let created = self.post(&runtime, "/api/session", body).await?;
                     match created
@@ -2069,7 +2200,14 @@ impl BatonAdapter for OpenCodeAdapter {
             // prompt without running it. The synchronous route is the one
             // that executes, so use it directly and keep the turn fast.
             self.lifecycle.turn_running(&input.thread_id);
-            let result = run_sync_turn(&runtime, &session_id, &model, &input.prompt).await;
+            let result = run_sync_turn(
+                &runtime,
+                &session_id,
+                &model,
+                &input.prompt,
+                variant.as_deref(),
+            )
+            .await;
             *runtime.active_session.lock().await = None;
             *runtime.current_emit.lock().await = None;
             return match result {
@@ -2096,10 +2234,14 @@ impl BatonAdapter for OpenCodeAdapter {
         match runtime.version {
             OpenCodeVersion::V2 => {
                 let (provider_id, model_id) = parse_model_slug(&model)?;
-                let body = json!({ "model": { "providerID": provider_id, "id": model_id } });
+                let body =
+                    json!({ "model": model_ref(&provider_id, &model_id, variant.as_deref()) });
                 let _ = self
                     .post(&runtime, &format!("/api/session/{session_id}/model"), body)
                     .await;
+                if let Some(requested) = variant.as_deref() {
+                    read_back_variant(&runtime, &session_id, requested, &model, &emit).await;
+                }
                 // opencode >= 2 wraps the prompt text and accepts file parts.
                 let prompt_body = match prompt_body(&input.prompt, std::path::Path::new(&input.cwd))
                 {
@@ -2140,10 +2282,13 @@ impl BatonAdapter for OpenCodeAdapter {
                     anyhow::bail!("opencode 2 or newer is required for file attachments");
                 }
                 let (provider_id, model_id) = parse_model_slug(&model)?;
-                let body = json!({
+                let mut body = json!({
                     "model": { "providerID": provider_id, "modelID": model_id },
                     "parts": [ { "type": "text", "text": input.prompt } ]
                 });
+                if let Some(variant) = variant.as_deref() {
+                    body["variant"] = json!(variant);
+                }
                 match self
                     .post(
                         &runtime,
@@ -2208,8 +2353,14 @@ impl BatonAdapter for OpenCodeAdapter {
                                 // without starting its agent loop. The
                                 // synchronous message route runs the turn, so
                                 // settle from it instead of failing the prompt.
-                                match run_sync_turn(&runtime, &session_id, &model, &input.prompt)
-                                    .await
+                                match run_sync_turn(
+                                    &runtime,
+                                    &session_id,
+                                    &model,
+                                    &input.prompt,
+                                    variant.as_deref(),
+                                )
+                                .await
                                 {
                                     Ok(turn) => {
                                         runtime
@@ -2596,20 +2747,76 @@ mod tests {
     }
 
     #[test]
-    fn the_provider_list_is_a_flat_model_catalog() {
+    fn the_provider_list_is_a_flat_model_catalog_with_variants() {
         let frame = json!({
             "providers": [
-                {"id": "anthropic", "models": {"claude-x": {}, "claude-y": {}}},
-                {"id": "opencode", "models": {"free": {}}},
+                {
+                    "id": "anthropic",
+                    "models": {
+                        "claude-x": {"variants": {"low": {}, "high": {}}},
+                        "claude-y": {}
+                    }
+                },
+                {"id": "opencode", "models": {"free": {"variants": [{"id": "none"}, {"id": "high"}]}}},
                 {"id": "", "models": {"skipped": {}}},
                 {"id": "empty", "models": {}}
             ]
         });
+        let models = parse_provider_catalog(&frame);
+        let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
         assert_eq!(
-            parse_provider_catalog(&frame),
+            ids,
             vec!["anthropic/claude-x", "anthropic/claude-y", "opencode/free"]
         );
+        assert_eq!(models[0].efforts, vec!["low", "high"]);
+        assert!(models[1].efforts.is_empty());
+        assert_eq!(models[2].efforts, vec!["none", "high"]);
         assert!(parse_provider_catalog(&json!({"providers": "bad"})).is_empty());
+    }
+
+    #[test]
+    fn opencode_variants_only_survive_when_the_catalog_lists_them() {
+        let listed = vec!["low".to_string(), "high".to_string()];
+        assert_eq!(
+            opencode_variant(Some("high"), Some(&listed)),
+            Some("high".to_string())
+        );
+        assert_eq!(
+            opencode_variant(Some(" High "), Some(&listed)),
+            Some("high".to_string())
+        );
+        assert_eq!(opencode_variant(Some("max"), Some(&listed)), None);
+        assert_eq!(opencode_variant(Some("high"), Some(&[])), None);
+        assert_eq!(
+            opencode_variant(Some("high"), None),
+            Some("high".to_string())
+        );
+        assert_eq!(opencode_variant(Some("default"), Some(&listed)), None);
+        assert_eq!(opencode_variant(Some("none"), Some(&listed)), None);
+        assert_eq!(opencode_variant(None, Some(&listed)), None);
+    }
+
+    #[test]
+    fn a_model_ref_carries_the_variant_only_when_one_is_set() {
+        assert_eq!(
+            model_ref("opencode", "free", Some("high")),
+            json!({"providerID": "opencode", "id": "free", "variant": "high"})
+        );
+        assert_eq!(
+            model_ref("opencode", "free", None),
+            json!({"providerID": "opencode", "id": "free"})
+        );
+    }
+
+    #[test]
+    fn model_variants_drops_invalid_and_duplicate_ids() {
+        let entry = json!({"variants": {"high": {}, "": {}, "bad id": {}, "HIGH": {}}});
+        assert_eq!(model_variants(&entry), vec!["high".to_string()]);
+        assert_eq!(
+            model_variants(&json!({"variants": [{"id": "low"}, {"id": ""}, {"id": "low"}]})),
+            vec!["low".to_string()]
+        );
+        assert!(model_variants(&json!({"variants": "bad"})).is_empty());
     }
 
     #[test]

@@ -298,7 +298,8 @@ mod tests {
             .unwrap()
             .contains(&json!("persistent")));
         let opencode = rows.iter().find(|row| row["id"] == "opencode").unwrap();
-        assert_eq!(opencode["effort"]["supported"], false);
+        assert_eq!(opencode["effort"]["supported"], true);
+        assert_eq!(opencode["effort"]["kind"], "variant");
     }
 
     #[test]
@@ -601,6 +602,11 @@ mod tests {
             .as_array()
             .unwrap()
             .contains(&json!("persistent")));
-        assert_eq!(efforts(ProviderId::OpenCode)["effort"]["supported"], false);
+        assert_eq!(efforts(ProviderId::OpenCode)["effort"]["supported"], true);
+        assert_eq!(efforts(ProviderId::OpenCode)["effort"]["kind"], "variant");
+        assert!(efforts(ProviderId::OpenCode)["effort"]["values"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("minimal")));
     }
 }

@@ -1572,3 +1572,423 @@ async fn opencode_rescues_a_prompt_that_started_no_step() {
         "the second turn settles"
     );
 }
+
+/// A server whose provider list carries per-model variants, records every
+/// request, and reports the session row the adapter reads back after setting a
+/// model. `session_json` is the body of `GET /api/session/ses_test`.
+fn variant_opencode_server(
+    listener: std::net::TcpListener,
+    session_json: &'static str,
+    catalog: Option<&'static str>,
+    requests: Requests,
+) {
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else { break };
+        let requests = requests.clone();
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 8192];
+            let mut head = Vec::new();
+            let header_end = loop {
+                let read = match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => return,
+                    Ok(read) => read,
+                };
+                head.extend_from_slice(&buffer[..read]);
+                if let Some(end) = find_header_end(&head) {
+                    break end;
+                }
+            };
+            let mut body = head.split_off(header_end);
+            let head_text = String::from_utf8_lossy(&head).to_string();
+            let content_length = head_text
+                .to_ascii_lowercase()
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map(|value| value.trim().parse::<usize>().unwrap_or(0))
+                .unwrap_or(0);
+            while body.len() < content_length {
+                let read = match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => return,
+                    Ok(read) => read,
+                };
+                body.extend_from_slice(&buffer[..read]);
+            }
+            let path = head_text
+                .lines()
+                .next()
+                .unwrap_or("")
+                .split(' ')
+                .nth(1)
+                .unwrap_or("")
+                .to_string();
+            requests
+                .lock()
+                .unwrap()
+                .push((path.clone(), String::from_utf8_lossy(&body).to_string()));
+            let respond_json = |stream: &mut std::net::TcpStream, status: &str, body: &str| {
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            };
+            match path.as_str() {
+                "/api/info" => respond_json(&mut stream, "200 OK", r#"{"version":"fake"}"#),
+                path if path.starts_with("/config/providers") => match catalog {
+                    Some(body) => respond_json(&mut stream, "200 OK", body),
+                    None => respond_json(&mut stream, "404 Not Found", "{}"),
+                },
+                "/api/session" => {
+                    respond_json(&mut stream, "200 OK", r#"{"data":{"id":"ses_test"}}"#)
+                }
+                "/api/session/ses_test" => respond_json(&mut stream, "200 OK", session_json),
+                "/api/session/ses_test/model" => respond_json(&mut stream, "204 No Content", ""),
+                "/api/session/ses_test/revert/clear" => respond_json(&mut stream, "200 OK", ""),
+                "/api/session/ses_test/prompt" => {
+                    respond_json(&mut stream, "200 OK", r#"{"data":{"id":"msg_1"}}"#)
+                }
+                "/api/event" => {
+                    let headers = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: keep-alive\r\n\r\n";
+                    if stream.write_all(headers.as_bytes()).is_err() {
+                        return;
+                    }
+                    for frame in [
+                        json!({"type": "session.next.step.started", "data": {"sessionID": "ses_test"}}),
+                        json!({"type": "session.next.text.ended", "data": {"sessionID": "ses_test", "text": "ok"}}),
+                        json!({"type": "session.next.step.ended", "data": {"sessionID": "ses_test", "finish": "stop", "tokens": {"input": 1, "output": 1, "reasoning": 0, "cache": {"read": 0, "write": 0}}}}),
+                    ] {
+                        let payload =
+                            format!("data: {}\n\n", serde_json::to_string(&frame).unwrap());
+                        if stream.write_all(payload.as_bytes()).is_err() {
+                            return;
+                        }
+                    }
+                    let _ = stream.flush();
+                    std::thread::sleep(Duration::from_secs(20));
+                }
+                _ => respond_json(&mut stream, "404 Not Found", "{}"),
+            }
+        });
+    }
+}
+
+const VARIANT_CATALOG: &str = r#"{"providers":[{"id":"myprovider","models":{"model-a":{"variants":{"low":{},"high":{}}},"model-b":{}}},{"id":"opencode","models":{"free":{}}}]}"#;
+
+fn variant_opencode_adapter(session_json: &'static str) -> (OpenCodeAdapter, Requests) {
+    variant_opencode_adapter_with_catalog(session_json, Some(VARIANT_CATALOG))
+}
+
+fn variant_opencode_adapter_with_catalog(
+    session_json: &'static str,
+    catalog: Option<&'static str>,
+) -> (OpenCodeAdapter, Requests) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let requests_for_server = requests.clone();
+    std::thread::spawn(move || {
+        variant_opencode_server(listener, session_json, catalog, requests_for_server)
+    });
+    let spawner: OpenCodeSpawner = Arc::new(move |_auth_env: &[(String, String)]| {
+        let child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .stdout(std::process::Stdio::null())
+            .spawn()?;
+        Ok(OpenCodeChild {
+            port,
+            password: "pw".to_string(),
+            child,
+        })
+    });
+    (OpenCodeAdapter::new(spawner), requests)
+}
+
+fn recorded_body(requests: &Requests, path: &str) -> String {
+    requests
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(recorded, body)| recorded == path && !body.is_empty())
+        .map(|(_, body)| body.clone())
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn opencode_sends_the_requested_variant_and_reads_it_back() {
+    let (mut adapter, requests) = variant_opencode_adapter(
+        r#"{"data":{"id":"ses_test","model":{"providerID":"myprovider","id":"model-a","variant":"high"}}}"#,
+    );
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    let mut input = silent_turn_input();
+    input.model = "myprovider/model-a".into();
+    input.effort = Some("high".into());
+    adapter
+        .start_turn(input, None, event_sender)
+        .await
+        .expect("the turn finishes with the variant");
+    let created = recorded_body(&requests, "/api/session");
+    assert!(
+        created.contains(r#""variant":"high""#),
+        "session create carries the variant: {created}"
+    );
+    let selected = recorded_body(&requests, "/api/session/ses_test/model");
+    assert!(
+        selected.contains(r#""variant":"high""#),
+        "model select carries the variant: {selected}"
+    );
+    assert!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(path, _)| path == "/api/session/ses_test"),
+        "the adapter reads the session back after setting the variant"
+    );
+    let notices: Vec<String> = event_receiver
+        .try_iter()
+        .filter_map(|event| match event {
+            baton::adapters::TurnEvent::Notice { text } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        notices.iter().all(|text| !text.contains("variant")),
+        "a matching read-back stays quiet: {notices:?}"
+    );
+}
+
+#[tokio::test]
+async fn opencode_drops_a_variant_the_model_does_not_list() {
+    let (mut adapter, requests) = variant_opencode_adapter(r#"{"data":{"id":"ses_test"}}"#);
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    let mut input = silent_turn_input();
+    input.model = "myprovider/model-a".into();
+    input.effort = Some("max".into());
+    adapter
+        .start_turn(input, None, event_sender)
+        .await
+        .expect("the turn finishes on the model default");
+    let created = recorded_body(&requests, "/api/session");
+    assert!(
+        !created.contains("variant"),
+        "session create drops an unlisted variant: {created}"
+    );
+    let selected = recorded_body(&requests, "/api/session/ses_test/model");
+    assert!(
+        !selected.contains("variant"),
+        "model select drops an unlisted variant: {selected}"
+    );
+    let notices: Vec<String> = event_receiver
+        .try_iter()
+        .filter_map(|event| match event {
+            baton::adapters::TurnEvent::Notice { text } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        notices
+            .iter()
+            .any(|text| text.contains("has no variant max") && text.contains("myprovider/model-a")),
+        "the turn says the variant was dropped: {notices:?}"
+    );
+}
+
+#[tokio::test]
+async fn opencode_notices_when_the_read_back_keeps_the_model_default() {
+    let (mut adapter, _requests) = variant_opencode_adapter(
+        r#"{"data":{"id":"ses_test","model":{"providerID":"myprovider","id":"model-a","variant":"default"}}}"#,
+    );
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    let mut input = silent_turn_input();
+    input.model = "myprovider/model-a".into();
+    input.effort = Some("high".into());
+    adapter
+        .start_turn(input, None, event_sender)
+        .await
+        .expect("the turn finishes");
+    let notices: Vec<String> = event_receiver
+        .try_iter()
+        .filter_map(|event| match event {
+            baton::adapters::TurnEvent::Notice { text } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        notices.iter().any(|text| text
+            == "opencode reports variant default for myprovider/model-a, not high"),
+        "the read-back names the variant the server kept: {notices:?}"
+    );
+}
+
+#[tokio::test]
+async fn opencode_passes_a_variant_through_when_the_catalog_has_no_entry() {
+    let (mut adapter, requests) =
+        variant_opencode_adapter_with_catalog(r#"{"data":{"id":"ses_test"}}"#, None);
+    let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+    let mut input = silent_turn_input();
+    input.model = "otherprovider/other-model".into();
+    input.effort = Some("thinking".into());
+    adapter
+        .start_turn(input, None, event_sender)
+        .await
+        .expect("the turn finishes");
+    let created = recorded_body(&requests, "/api/session");
+    assert!(
+        created.contains(r#""variant":"thinking""#),
+        "an absent catalog entry trusts the requested variant: {created}"
+    );
+}
+
+#[tokio::test]
+async fn opencode_lists_the_variants_each_model_reports() {
+    let (mut adapter, _requests) = variant_opencode_adapter(r#"{"data":{"id":"ses_test"}}"#);
+    let models = adapter
+        .list_models(ModelListInput {
+            cwd: "/work".into(),
+            auth_env: vec![],
+        })
+        .await
+        .unwrap();
+    let a = models
+        .iter()
+        .find(|model| model.id == "myprovider/model-a")
+        .unwrap();
+    assert_eq!(a.efforts, vec!["low".to_string(), "high".to_string()]);
+    let b = models
+        .iter()
+        .find(|model| model.id == "myprovider/model-b")
+        .unwrap();
+    assert!(b.efforts.is_empty());
+}
+
+/// A 1.x server: `/api/info` misses, and the event route admits the prompt
+/// without starting a step, so the turn settles on the synchronous message
+/// route. Both prompt routes must carry the variant.
+fn serve_v1_variant(listener: std::net::TcpListener, requests: Requests) {
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else { break };
+        let requests = requests.clone();
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 8192];
+            let mut head = Vec::new();
+            let header_end = loop {
+                let read = match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => return,
+                    Ok(read) => read,
+                };
+                head.extend_from_slice(&buffer[..read]);
+                if let Some(end) = find_header_end(&head) {
+                    break end;
+                }
+            };
+            let mut body = head.split_off(header_end);
+            let head_text = String::from_utf8_lossy(&head).to_string();
+            let content_length = head_text
+                .to_ascii_lowercase()
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map(|value| value.trim().parse::<usize>().unwrap_or(0))
+                .unwrap_or(0);
+            while body.len() < content_length {
+                let read = match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => return,
+                    Ok(read) => read,
+                };
+                body.extend_from_slice(&buffer[..read]);
+            }
+            let path = head_text
+                .lines()
+                .next()
+                .unwrap_or("")
+                .split(' ')
+                .nth(1)
+                .unwrap_or("")
+                .to_string();
+            requests
+                .lock()
+                .unwrap()
+                .push((path.clone(), String::from_utf8_lossy(&body).to_string()));
+            let respond_json = |stream: &mut std::net::TcpStream, status: &str, body: &str| {
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            };
+            match path.as_str() {
+                path if path.starts_with("/config/providers") => respond_json(
+                    &mut stream,
+                    "200 OK",
+                    r#"{"providers":[{"id":"myprovider","models":{"model-a":{"variants":{"low":{},"high":{}}}}}]}"#,
+                ),
+                "/session" => respond_json(&mut stream, "200 OK", r#"{"id":"ses_test"}"#),
+                "/session/ses_test/prompt_async" => respond_json(&mut stream, "200 OK", "{}"),
+                "/session/ses_test/message" if head_text.starts_with("GET") => {
+                    respond_json(&mut stream, "200 OK", r#"{"data":[]}"#)
+                }
+                "/session/ses_test/message" => respond_json(
+                    &mut stream,
+                    "200 OK",
+                    r#"{"info":{"role":"assistant","finish":"stop","tokens":{"input":2,"output":1,"cache":{"read":0,"write":0}}},"parts":[{"type":"text","text":"V1_OK"}]}"#,
+                ),
+                "/api/event" => {
+                    let headers = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: keep-alive\r\n\r\n";
+                    if stream.write_all(headers.as_bytes()).is_err() {
+                        return;
+                    }
+                    let _ = stream.flush();
+                    std::thread::sleep(Duration::from_secs(20));
+                }
+                _ => respond_json(&mut stream, "404 Not Found", "{}"),
+            }
+        });
+    }
+}
+
+#[tokio::test]
+async fn opencode_sends_the_variant_on_a_v1_prompt() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let requests_for_server = requests.clone();
+    std::thread::spawn(move || serve_v1_variant(listener, requests_for_server));
+    let spawner: OpenCodeSpawner = Arc::new(move |_auth_env: &[(String, String)]| {
+        let child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .stdout(std::process::Stdio::null())
+            .spawn()?;
+        Ok(OpenCodeChild {
+            port,
+            password: "pw".to_string(),
+            child,
+        })
+    });
+    let mut adapter = OpenCodeAdapter::new(spawner).with_start_grace(Duration::from_millis(300));
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    let mut input = silent_turn_input();
+    input.model = "myprovider/model-a".into();
+    input.effort = Some("high".into());
+    adapter
+        .start_turn(input, None, event_sender)
+        .await
+        .expect("the v1 turn settles on the synchronous route");
+    let prompt_async = recorded_body(&requests, "/session/ses_test/prompt_async");
+    assert!(
+        prompt_async.contains(r#""variant":"high""#),
+        "prompt_async carries the variant: {prompt_async}"
+    );
+    let sync_message = recorded_body(&requests, "/session/ses_test/message");
+    assert!(
+        sync_message.contains(r#""variant":"high""#),
+        "the synchronous message route carries the variant: {sync_message}"
+    );
+    let completed = event_receiver.try_iter().any(|event| {
+        matches!(
+            event,
+            baton::adapters::TurnEvent::TurnCompleted { final_text, .. } if final_text == "V1_OK"
+        )
+    });
+    assert!(completed, "the v1 turn completes");
+}

@@ -588,7 +588,7 @@ mod tests {
             r#"{"roles":{"reviewer":{"provider":"claude"}}}"#,
             r#"{"roles":{"reviewer":{"provider":"claude","model":""}}}"#,
             r#"{"roles":{"reviewer":{"provider":"codex","model":"bad\nmodel"}}}"#,
-            r#"{"roles":{"reviewer":{"provider":"opencode","model":"big-pickle","effort":"high"}}}"#,
+            r#"{"roles":{"reviewer":{"provider":"antigravity","model":"gemini-3-pro","effort":"high"}}}"#,
             r#"{"roles":{"reviewer":{"provider":"codex","model":"gpt-6.2-astra"},"unknown":{}}}"#,
             r#"{"schema_version":2}"#,
         ] {

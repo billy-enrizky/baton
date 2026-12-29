@@ -640,12 +640,14 @@ fn gitlab_merge(
     match detailed.as_str() {
         "mergeable" => match checks {
             "failing" => "checks_failing",
+            "action_required" => "checks_action_required",
             "pending" => "checks_pending",
             "cancelled" => "checks_cancelled",
             _ => "ready",
         },
         "ci_must_pass" | "security_policy_pipeline_check" => match checks {
             "failing" => "checks_failing",
+            "action_required" => "checks_action_required",
             "pending" => "checks_pending",
             "cancelled" => "checks_cancelled",
             _ => "checks_required",
@@ -962,6 +964,8 @@ fn github_checks(value: &serde_json::Value) -> &'static str {
     if items.is_empty() {
         return "none";
     }
+    let mut failing = false;
+    let mut action_required = false;
     let mut pending = false;
     let mut cancelled = false;
     let mut passed = false;
@@ -978,9 +982,9 @@ fn github_checks(value: &serde_json::Value) -> &'static str {
                 "NEUTRAL" => neutral = true,
                 "CANCELLED" | "CANCELED" => cancelled = true,
                 "FAILURE" | "TIMED_OUT" | "STARTUP_FAILURE" | "ERROR" | "STALE" => {
-                    return "failing"
+                    failing = true
                 }
-                "ACTION_REQUIRED" => pending = true,
+                "ACTION_REQUIRED" => action_required = true,
                 _ => pending = true,
             }
             continue;
@@ -1003,15 +1007,20 @@ fn github_checks(value: &serde_json::Value) -> &'static str {
             match state.as_str() {
                 "SUCCESS" | "SKIPPED" => passed = true,
                 "NEUTRAL" => neutral = true,
-                "FAILURE" | "ERROR" => return "failing",
-                "PENDING" | "EXPECTED" => pending = true,
+                "FAILURE" | "ERROR" | "STARTUP_FAILURE" | "STALE" => failing = true,
+                "CANCELLED" | "CANCELED" => cancelled = true,
+                "ACTION_REQUIRED" => action_required = true,
                 _ => pending = true,
             }
             continue;
         }
         pending = true;
     }
-    if pending {
+    if failing {
+        "failing"
+    } else if action_required {
+        "action_required"
+    } else if pending {
         "pending"
     } else if cancelled {
         "cancelled"
@@ -1055,18 +1064,21 @@ fn github_merge(
         "BEHIND" => "behind",
         "CLEAN" | "HAS_HOOKS" | "UNSTABLE" => match checks {
             "failing" => "checks_failing",
+            "action_required" => "checks_action_required",
             "pending" => "checks_pending",
             "cancelled" => "checks_cancelled",
             _ => "ready",
         },
         "BLOCKED" => match checks {
             "failing" => "checks_failing",
+            "action_required" => "checks_action_required",
             "pending" => "checks_pending",
             "cancelled" => "checks_cancelled",
             _ => "blocked",
         },
         _ if mergeable == "MERGEABLE" && state.is_empty() => match checks {
             "failing" => "checks_failing",
+            "action_required" => "checks_action_required",
             "pending" => "checks_pending",
             "cancelled" => "checks_cancelled",
             _ => "ready",
@@ -1504,7 +1516,36 @@ exit 1"#,
             github_checks(&rollup(serde_json::json!([
                 {"status": "COMPLETED", "conclusion": "ACTION_REQUIRED"}
             ]))),
-            "pending"
+            "action_required"
+        );
+        assert_eq!(
+            github_checks(&rollup(serde_json::json!([
+                {"status": "COMPLETED", "conclusion": "SUCCESS"},
+                {"status": "COMPLETED", "conclusion": "ACTION_REQUIRED"},
+                {"status": "IN_PROGRESS", "conclusion": null}
+            ]))),
+            "action_required"
+        );
+        assert_eq!(
+            github_checks(&rollup(serde_json::json!([
+                {"status": "COMPLETED", "conclusion": "SUCCESS"},
+                {"status": "COMPLETED", "conclusion": "CANCELLED"}
+            ]))),
+            "cancelled"
+        );
+        assert_eq!(
+            github_checks(&rollup(serde_json::json!([
+                {"status": "COMPLETED", "conclusion": "SUCCESS"},
+                {"status": "COMPLETED", "conclusion": "SKIPPED"}
+            ]))),
+            "passing"
+        );
+        assert_eq!(
+            github_checks(&rollup(serde_json::json!([
+                {"status": "COMPLETED", "conclusion": "ACTION_REQUIRED"},
+                {"status": "COMPLETED", "conclusion": "FAILURE"}
+            ]))),
+            "failing"
         );
         assert_eq!(
             github_checks(&rollup(serde_json::json!([
@@ -1543,6 +1584,10 @@ exit 1"#,
         assert_eq!(
             github_merge(&clean, false, "approved", "pending"),
             "checks_pending"
+        );
+        assert_eq!(
+            github_merge(&clean, false, "approved", "action_required"),
+            "checks_action_required"
         );
         assert_eq!(
             github_merge(&clean, false, "approved", "cancelled"),

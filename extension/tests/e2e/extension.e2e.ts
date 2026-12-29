@@ -178,7 +178,7 @@ if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
 fi
 if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
   case " $* " in *" --repo github.com/billy-enrizky/baton-task-fixture "*) ;; *) exit 1 ;; esac
-  printf '%s\\n' '[{"number":34,"title":"Wire the PR tab","url":"https://github.com/billy-enrizky/baton-task-fixture/pull/34","state":"OPEN","isDraft":false,"reviewDecision":"APPROVED","reviewRequests":[],"latestReviews":[{"author":{"login":"maya"},"state":"APPROVED"}],"mergeStateStatus":"CLEAN","mergeable":"MERGEABLE","statusCheckRollup":[{"status":"COMPLETED","conclusion":"SUCCESS"}],"updatedAt":"2026-12-25T00:00:00Z"},{"number":33,"title":"Draft parser","url":"https://github.com/billy-enrizky/baton-task-fixture/pull/33","state":"OPEN","isDraft":true,"reviewDecision":"CHANGES_REQUESTED","reviewRequests":[{"login":"lee"}],"mergeStateStatus":"DIRTY","mergeable":"CONFLICTING","statusCheckRollup":[{"status":"COMPLETED","conclusion":"FAILURE"}],"updatedAt":"2026-12-24T23:00:00Z"}]'
+  printf '%s\\n' '[{"number":34,"title":"Wire the PR tab","url":"https://github.com/billy-enrizky/baton-task-fixture/pull/34","state":"OPEN","isDraft":false,"reviewDecision":"APPROVED","reviewRequests":[],"latestReviews":[{"author":{"login":"maya"},"state":"APPROVED"}],"mergeStateStatus":"CLEAN","mergeable":"MERGEABLE","statusCheckRollup":[{"status":"COMPLETED","conclusion":"SUCCESS"}],"updatedAt":"2026-12-25T00:00:00Z"},{"number":33,"title":"Draft parser","url":"https://github.com/billy-enrizky/baton-task-fixture/pull/33","state":"OPEN","isDraft":true,"reviewDecision":"CHANGES_REQUESTED","reviewRequests":[{"login":"lee"}],"mergeStateStatus":"DIRTY","mergeable":"CONFLICTING","statusCheckRollup":[{"status":"COMPLETED","conclusion":"FAILURE"}],"updatedAt":"2026-12-24T23:00:00Z"},{"number":35,"title":"Wait for deploy approval","url":"https://github.com/billy-enrizky/baton-task-fixture/pull/35","state":"OPEN","isDraft":false,"reviewDecision":"APPROVED","reviewRequests":[],"latestReviews":[{"author":{"login":"maya"},"state":"APPROVED"}],"mergeStateStatus":"BLOCKED","mergeable":"MERGEABLE","statusCheckRollup":[{"status":"COMPLETED","conclusion":"ACTION_REQUIRED"}],"updatedAt":"2026-12-24T22:00:00Z"}]'
   exit 0
 fi
 if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
@@ -200,7 +200,7 @@ if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
   exit 0
 fi
 if [ "$1" = "pr" ] && [ "$2" = "checks" ]; then
-  printf '%s\\n' '[{"name":"CI / Build","state":"SUCCESS","bucket":"pass","description":"Build succeeded","link":"https://github.com/billy-enrizky/baton-task-fixture/actions/runs/1"},{"name":"CI / Lint","state":"SUCCESS","bucket":"pass","description":"Lint succeeded","link":"https://github.com/billy-enrizky/baton-task-fixture/actions/runs/2"}]'
+  printf '%s\\n' '[{"name":"CI / Build","state":"SUCCESS","bucket":"pass","description":"Build succeeded","link":"https://github.com/billy-enrizky/baton-task-fixture/actions/runs/1"},{"name":"CI / Lint","state":"SUCCESS","bucket":"pass","description":"Lint succeeded","link":"https://github.com/billy-enrizky/baton-task-fixture/actions/runs/2"},{"name":"CI / Docs","state":"SKIPPED","bucket":"skipping","description":"No docs changes","link":"https://github.com/billy-enrizky/baton-task-fixture/actions/runs/3"},{"name":"Deploy / Approval","state":"ACTION_REQUIRED","bucket":"fail","description":"Waiting for approval","link":"https://github.com/billy-enrizky/baton-task-fixture/actions/runs/4"},{"name":"CI / Nightly","state":"CANCELLED","bucket":"cancel","description":"Cancelled","link":"https://github.com/billy-enrizky/baton-task-fixture/actions/runs/5"},{"name":"CI / Matrix","state":"PENDING","bucket":"pending","description":"Running","link":"https://github.com/billy-enrizky/baton-task-fixture/actions/runs/6"},{"name":"CI / Stale","state":"STALE","bucket":"pending","description":"Stale run","link":"https://github.com/billy-enrizky/baton-task-fixture/actions/runs/7"},{"name":"CI / Unknown","state":"NEUTRAL","bucket":"skipping","description":"No verdict","link":"https://github.com/billy-enrizky/baton-task-fixture/actions/runs/8"}]'
   exit 0
 fi
 if [ "$1" = "pr" ] && [ "$2" = "review" ]; then
@@ -972,6 +972,41 @@ async function assertPullRequestTableLayout(
     result.rowRight > result.panelRight + 1
   ) {
     throw new Error(`PR row leaves its panel at ${label}: ${JSON.stringify(result)}`);
+  }
+}
+
+
+async function assertTasksLayout(
+  page: import("playwright").Page,
+  label: string,
+) {
+  const result = await page.evaluate(() => {
+    const tasks = document.querySelector("[data-tasks]");
+    if (!tasks) return null;
+    const rect = tasks.getBoundingClientRect();
+    const footnote = tasks.querySelector(".tasks__footnote");
+    const footnoteRect = footnote?.getBoundingClientRect();
+    return {
+      width: rect.width,
+      right: rect.right,
+      viewport: window.innerWidth,
+      footnoteRight: footnoteRect?.right ?? null,
+      footnoteScrollWidth: footnote?.scrollWidth ?? 0,
+      footnoteClientWidth: footnote?.clientWidth ?? 0,
+    };
+  });
+  if (!result) throw new Error(`Tasks surface is missing at ${label}`);
+  if (result.width > 980.5) {
+    throw new Error(`Tasks surface is wider than 980px at ${label}: ${result.width}`);
+  }
+  if (result.right > result.viewport - 16) {
+    throw new Error(`Tasks surface reaches the viewport edge at ${label}: ${JSON.stringify(result)}`);
+  }
+  if (result.footnoteRight !== null && result.footnoteRight > result.viewport - 16) {
+    throw new Error(`Tasks footnote reaches the viewport edge at ${label}: ${JSON.stringify(result)}`);
+  }
+  if (result.footnoteScrollWidth > result.footnoteClientWidth + 1) {
+    throw new Error(`Tasks footnote overflows at ${label}: ${JSON.stringify(result)}`);
   }
 }
 
@@ -9510,6 +9545,59 @@ try {
   await workspace.locator('[data-right-tab="checks"] [data-checks-dot]').waitFor({
     timeout: 10000,
   });
+  const checksSummary = workspace.locator("[data-checks-summary]");
+  for (const [count, expected] of [
+    ["total", "8 checks"],
+    ["passed", "3 passing"],
+    ["failed", "1 failing"],
+    ["cancelled", "1 cancelled"],
+    ["action-required", "1 action required"],
+    ["pending", "1 pending"],
+    ["neutral", "1 unresolved"],
+  ] as const) {
+    const text = (
+      await checksSummary.locator(`[data-check-count="${count}"]`).textContent()
+    )?.trim();
+    if (!text?.includes(expected)) {
+      throw new Error(`checks summary ${count} is wrong: ${text}`);
+    }
+  }
+  for (const [name, tone, label] of [
+    ["CI / Build", "pass", "Passed"],
+    ["CI / Docs", "pass", "Skipped"],
+    ["Deploy / Approval", "action", "Action required"],
+    ["CI / Nightly", "cancelled", "Cancelled"],
+    ["CI / Matrix", "pending", "Pending"],
+    ["CI / Stale", "fail", "Stale"],
+    ["CI / Unknown", "neutral", "Neutral"],
+  ] as const) {
+    const row = workspace
+      .locator("[data-check-rows] li")
+      .filter({ hasText: name })
+      .first();
+    const actualTone = await row.getAttribute("data-check-status");
+    if (actualTone !== tone) {
+      throw new Error(`check ${name} tone is ${actualTone}, expected ${tone}`);
+    }
+    const pill = (await row.locator(".checks__pill").textContent())?.trim();
+    if (pill !== label) {
+      throw new Error(`check ${name} pill is ${pill}, expected ${label}`);
+    }
+  }
+  const checksDotTone = await workspace
+    .locator('[data-right-tab="checks"] [data-checks-dot]')
+    .getAttribute("data-checks-dot");
+  if (checksDotTone !== "fail") {
+    throw new Error(`checks tab dot is ${checksDotTone}, expected fail`);
+  }
+  if (process.env.BATON_E2E_CHECKS_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.evaluate(() => window.scrollTo(0, 0));
+    await settleTransitions(workspace);
+    await workspace.screenshot({ path: process.env.BATON_E2E_CHECKS_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
   if (process.env.BATON_E2E_RIGHT_PANEL_SCREENSHOT) {
     const previous = workspace.viewportSize();
     await workspace.setViewportSize({ width: 1448, height: 1018 });
@@ -9750,6 +9838,32 @@ try {
       throw new Error(`draft PR row missing ${expected}: ${draftPrText}`);
     }
   }
+  const approvalPr = workspace.locator('[data-task-pr="35"]');
+  await approvalPr.waitFor({ timeout: 15000 });
+  const approvalPrText = await approvalPr.textContent();
+  for (const expected of [
+    "#35",
+    "Wait for deploy approval",
+    "Approved",
+    "maya",
+    "Action required",
+  ]) {
+    if (!approvalPrText?.includes(expected)) {
+      throw new Error(`approval PR row missing ${expected}: ${approvalPrText}`);
+    }
+  }
+  const approvalChecksState = await approvalPr
+    .locator(".tasks__pr-checks .tasks__status")
+    .getAttribute("data-state");
+  if (approvalChecksState !== "action_required") {
+    throw new Error(`approval PR check state is wrong: ${approvalChecksState}`);
+  }
+  const approvalMergeState = await approvalPr
+    .locator(".tasks__pr-merge .tasks__status")
+    .getAttribute("data-state");
+  if (approvalMergeState !== "checks_action_required") {
+    throw new Error(`approval PR merge state is wrong: ${approvalMergeState}`);
+  }
   const readyPrHref = await workspace
     .locator('[data-task-pr="34"] a')
     .getAttribute("href");
@@ -9796,19 +9910,21 @@ try {
     }));
   if (
     taskSummary.repo !== "billy-enrizky/baton-task-fixture" ||
-    taskSummary.prs !== "2" ||
+    taskSummary.prs !== "3" ||
     taskSummary.github !== "2" ||
     taskSummary.linear !== "0"
   ) {
     throw new Error(`unexpected task summary: ${JSON.stringify(taskSummary)}`);
   }
   await assertPullRequestTableLayout(workspace, "tasks pr 1280x900");
+  await assertTasksLayout(workspace, "tasks pr 1280x900");
   if (process.env.BATON_E2E_TASKS_PR_SCREENSHOT) {
     const previous = workspace.viewportSize();
     await workspace.setViewportSize({ width: 1448, height: 1018 });
     await workspace.evaluate(() => window.scrollTo(0, 0));
     await settleTransitions(workspace);
     await assertPullRequestTableLayout(workspace, "tasks pr 1448x1018");
+    await assertTasksLayout(workspace, "tasks pr 1448x1018");
     await workspace.screenshot({ path: process.env.BATON_E2E_TASKS_PR_SCREENSHOT });
     if (previous) await workspace.setViewportSize(previous);
   }

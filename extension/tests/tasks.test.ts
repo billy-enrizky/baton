@@ -116,6 +116,7 @@ describe("task page helpers", () => {
     expect(pullRequestChecksLabel("passing")).toBe("Passing");
     expect(pullRequestChecksLabel("failing")).toBe("Failing");
     expect(pullRequestChecksLabel("pending")).toBe("Pending");
+    expect(pullRequestChecksLabel("action_required")).toBe("Action required");
     expect(pullRequestChecksLabel("cancelled")).toBe("Cancelled");
     expect(pullRequestChecksLabel("neutral")).toBe("Neutral");
     expect(pullRequestChecksLabel("required")).toBe("Required");
@@ -126,6 +127,7 @@ describe("task page helpers", () => {
     expect(pullRequestMergeLabel("behind")).toBe("Behind");
     expect(pullRequestMergeLabel("checks_failing")).toBe("Checks failed");
     expect(pullRequestMergeLabel("checks_pending")).toBe("Checks pending");
+    expect(pullRequestMergeLabel("checks_action_required")).toBe("Action required");
     expect(pullRequestMergeLabel("checks_cancelled")).toBe("Cancelled");
     expect(pullRequestMergeLabel("checks_required")).toBe("Checks must pass");
     expect(pullRequestMergeLabel("checking")).toBe("Checking");

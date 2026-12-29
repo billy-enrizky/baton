@@ -4,7 +4,7 @@ use crate::git_workflow::{run_command_with_timeout, run_command_with_timeout_can
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -180,6 +180,398 @@ fn unforced_worktree_remove_args(path: &str) -> Vec<&str> {
         path,
     ]);
     args
+}
+
+/// Bounds for the hidden tracked edit scan. A sparse index can list many
+/// skip-worktree entries that do not exist on disk, so the retained index
+/// listing and the hashed bytes have separate caps.
+const MAX_HIDDEN_TRACKED_LIST_BYTES: usize = 32 * 1024 * 1024;
+const MAX_HIDDEN_TRACKED_HASH_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_HIDDEN_TRACKED_PRESENT_FILES: usize = 500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HiddenEditMode {
+    BestEffort,
+    Cleanup,
+    RequireComplete,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HiddenTrackedEntry {
+    mode: String,
+    oid: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HiddenTrackedScan {
+    paths: Vec<String>,
+    complete: bool,
+}
+
+impl HiddenTrackedScan {
+    fn incomplete() -> Self {
+        Self {
+            paths: Vec::new(),
+            complete: false,
+        }
+    }
+}
+
+/// `git ls-files -v --stage -z` tags an assume-unchanged entry with a
+/// lowercase letter and a skip-worktree entry with `S`, and lists its mode
+/// after the tag. Only regular files and symlinks can be compared as blobs.
+fn is_hidden_tracked_record(record: &[u8]) -> bool {
+    if record.len() < 4 {
+        return false;
+    }
+    let tag = record[0];
+    (tag == b'S' || tag.is_ascii_lowercase())
+        && record[1] == b' '
+        && record[2] == b'1'
+        && (record[3] == b'0' || record[3] == b'2')
+}
+
+fn parse_hidden_tracked_record(record: &[u8]) -> Option<(String, HiddenTrackedEntry)> {
+    let tab = record.iter().position(|&byte| byte == b'\t')?;
+    let meta = std::str::from_utf8(&record[..tab]).ok()?;
+    let mut parts = meta.split(' ');
+    let _tag = parts.next()?;
+    let mode = parts.next()?;
+    let oid = parts.next()?;
+    let _stage = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let path = std::str::from_utf8(&record[tab + 1..]).ok()?;
+    Some((
+        path.to_string(),
+        HiddenTrackedEntry {
+            mode: mode.to_string(),
+            oid: oid.to_string(),
+        },
+    ))
+}
+
+fn read_hidden_tracked_index(worktree: &Path) -> Result<(Vec<(String, HiddenTrackedEntry)>, bool)> {
+    let mut child = Command::new("git")
+        .args(["ls-files", "-v", "--stage", "-z"])
+        .current_dir(worktree)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("cannot list tracked files in {}", worktree.display()))?;
+    let mut stdout = child.stdout.take().expect("git ls-files stdout is piped");
+    let mut carry: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    let mut remaining = MAX_HIDDEN_TRACKED_LIST_BYTES;
+    let mut files: Vec<(String, HiddenTrackedEntry)> = Vec::new();
+    let mut complete = true;
+    let mut unreadable_path = false;
+    'read: loop {
+        let count = stdout
+            .read(&mut chunk)
+            .with_context(|| format!("cannot read tracked file list in {}", worktree.display()))?;
+        if count == 0 {
+            break;
+        }
+        carry.extend_from_slice(&chunk[..count]);
+        let mut start = 0;
+        while let Some(offset) = carry[start..].iter().position(|&byte| byte == 0) {
+            let end = start + offset;
+            let record = &carry[start..end];
+            if is_hidden_tracked_record(record) {
+                if record.len() + 1 > remaining {
+                    complete = false;
+                    break 'read;
+                }
+                remaining -= record.len() + 1;
+                match parse_hidden_tracked_record(record) {
+                    Some(entry) => files.push(entry),
+                    None => unreadable_path = true,
+                }
+            }
+            start = end + 1;
+        }
+        carry.drain(..start);
+    }
+    if complete && !carry.is_empty() {
+        complete = false;
+    }
+    if !complete || unreadable_path {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok((Vec::new(), false));
+    }
+    drop(stdout);
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = pipe.read_to_string(&mut stderr);
+    }
+    let status = child.wait().with_context(|| {
+        format!(
+            "cannot finish listing tracked files in {}",
+            worktree.display()
+        )
+    })?;
+    if !status.success() {
+        bail!(
+            "git ls-files failed in {}: {}",
+            worktree.display(),
+            stderr.trim()
+        );
+    }
+    Ok((files, true))
+}
+
+fn hidden_bool_config(worktree: &Path, key: &str, default: bool) -> bool {
+    match git_optional(worktree, &["config", "--bool", "--get", key]) {
+        Some(value) => value.trim() == "true",
+        None => default,
+    }
+}
+
+/// Returns `Some(true)` when the on-disk mode matches the index, `Some(false)`
+/// when it differs, and `None` when the platform cannot verify it.
+fn hidden_file_mode_matches(
+    worktree: &Path,
+    index_mode: &str,
+    metadata: &std::fs::Metadata,
+    file_mode: &mut Option<bool>,
+    symlinks: &mut Option<bool>,
+) -> Option<bool> {
+    if index_mode == "120000" {
+        let enabled =
+            *symlinks.get_or_insert_with(|| hidden_bool_config(worktree, "core.symlinks", true));
+        return Some(!enabled);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let executable = metadata.permissions().mode() & 0o100 != 0;
+        if executable == (index_mode == "100755") {
+            return Some(true);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // Neither Windows nor the portable metadata API exposes the executable
+        // bit, so a plain mode 100644 entry has nothing to compare.
+        if index_mode != "100755" {
+            return Some(true);
+        }
+    }
+    let enabled =
+        *file_mode.get_or_insert_with(|| hidden_bool_config(worktree, "core.fileMode", true));
+    #[cfg(unix)]
+    {
+        Some(!enabled)
+    }
+    #[cfg(not(unix))]
+    {
+        if enabled {
+            None
+        } else {
+            Some(true)
+        }
+    }
+}
+
+fn unsupported_hidden_path(path: &str) -> bool {
+    path.starts_with('"') || path.contains(['\r', '\n'])
+}
+
+/// Finds tracked file edits behind `assume-unchanged` or `skip-worktree`,
+/// which `git status` omits. `BestEffort` reports an incomplete scan for a
+/// display warning; the removal modes fail closed when the scan cannot prove
+/// the checkout clean within the limits.
+fn hidden_tracked_edits(worktree: &Path, mode: HiddenEditMode) -> Result<HiddenTrackedScan> {
+    let required = mode != HiddenEditMode::BestEffort;
+    let (files, listed) = match read_hidden_tracked_index(worktree) {
+        Ok(listing) => listing,
+        Err(error) => {
+            if required {
+                return Err(error);
+            }
+            return Ok(HiddenTrackedScan::incomplete());
+        }
+    };
+    if !listed {
+        if required {
+            bail!("cannot verify hidden tracked files within cleanup limits");
+        }
+        return Ok(HiddenTrackedScan::incomplete());
+    }
+    let mut complete = true;
+    let mut file_mode = None;
+    let mut symlinks = None;
+    let mut present = 0usize;
+    let mut hashed_bytes = 0u64;
+    let mut candidates: Vec<(String, HiddenTrackedEntry)> = Vec::new();
+    let mut edited: Vec<String> = Vec::new();
+    for (path, entry) in files {
+        let full = worktree.join(&path);
+        let metadata = match std::fs::symlink_metadata(&full) {
+            Ok(metadata) => metadata,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                // A sparse index can list a skip-worktree file that is absent.
+                continue;
+            }
+            Err(error) => {
+                if required {
+                    return Err(error)
+                        .with_context(|| format!("cannot inspect hidden tracked file {path}"));
+                }
+                complete = false;
+                continue;
+            }
+        };
+        if mode == HiddenEditMode::RequireComplete {
+            present += 1;
+            if present > MAX_HIDDEN_TRACKED_PRESENT_FILES {
+                bail!("cannot verify hidden tracked files within cleanup limits");
+            }
+        }
+        if metadata.file_type().is_symlink() && entry.mode == "120000" {
+            let target = match std::fs::read_link(&full) {
+                Ok(target) => target,
+                Err(error) => {
+                    if required {
+                        return Err(error)
+                            .with_context(|| format!("cannot read hidden tracked link {path}"));
+                    }
+                    complete = false;
+                    continue;
+                }
+            };
+            let bytes = target.as_os_str().as_encoded_bytes();
+            if hashed_bytes.saturating_add(bytes.len() as u64) > MAX_HIDDEN_TRACKED_HASH_BYTES {
+                if required {
+                    bail!("cannot verify hidden tracked files within cleanup limits");
+                }
+                complete = false;
+                continue;
+            }
+            hashed_bytes += bytes.len() as u64;
+            let hash = match git_raw(
+                worktree,
+                &["hash-object", "--no-filters", "--stdin"],
+                &[],
+                Some(bytes),
+            ) {
+                Ok(output) => output,
+                Err(error) => {
+                    if required {
+                        return Err(error)
+                            .with_context(|| format!("cannot hash hidden tracked link {path}"));
+                    }
+                    complete = false;
+                    continue;
+                }
+            };
+            if String::from_utf8_lossy(&hash).trim() != entry.oid {
+                edited.push(path);
+            }
+            continue;
+        }
+        if !metadata.is_file() {
+            edited.push(path);
+            continue;
+        }
+        match hidden_file_mode_matches(
+            worktree,
+            &entry.mode,
+            &metadata,
+            &mut file_mode,
+            &mut symlinks,
+        ) {
+            Some(true) => {}
+            Some(false) => {
+                edited.push(path);
+                continue;
+            }
+            None => {
+                if required {
+                    bail!("cannot verify the mode of hidden tracked file {path}");
+                }
+                complete = false;
+            }
+        }
+        if unsupported_hidden_path(&path) {
+            if required {
+                bail!("cannot verify hidden tracked files within cleanup limits");
+            }
+            complete = false;
+            continue;
+        }
+        let size = metadata.len();
+        if hashed_bytes.saturating_add(size) > MAX_HIDDEN_TRACKED_HASH_BYTES {
+            if required {
+                bail!("cannot verify hidden tracked files within cleanup limits");
+            }
+            complete = false;
+            continue;
+        }
+        hashed_bytes += size;
+        candidates.push((path, entry));
+    }
+    let mut pending = candidates;
+    for pass in 0..2 {
+        if pending.is_empty() {
+            break;
+        }
+        let mut input = String::new();
+        for (path, _) in &pending {
+            input.push_str(path);
+            input.push('\n');
+        }
+        let args: &[&str] = if pass == 0 {
+            &["hash-object", "--no-filters", "--stdin-paths"]
+        } else {
+            &["hash-object", "--stdin-paths"]
+        };
+        let output = match git_raw(worktree, args, &[], Some(input.as_bytes())) {
+            Ok(output) => output,
+            Err(error) => {
+                if required {
+                    return Err(error)
+                        .context("cannot compare hidden tracked files with the index");
+                }
+                return Ok(HiddenTrackedScan::incomplete());
+            }
+        };
+        let text = String::from_utf8_lossy(&output);
+        let oids: Vec<&str> = text.lines().map(str::trim).collect();
+        if oids.len() != pending.len() {
+            if required {
+                bail!("cannot compare hidden tracked files with the index");
+            }
+            return Ok(HiddenTrackedScan::incomplete());
+        }
+        let mut remaining = Vec::new();
+        for ((path, entry), oid) in pending.into_iter().zip(oids) {
+            if oid != entry.oid {
+                // With core.symlinks=false, Git stores link text in a regular
+                // file without clean filters; changed text is an edit.
+                if pass == 0 && entry.mode == "120000" {
+                    edited.push(path);
+                    return Ok(HiddenTrackedScan {
+                        paths: edited,
+                        complete,
+                    });
+                }
+                remaining.push((path, entry));
+            }
+        }
+        pending = remaining;
+    }
+    let mut paths: Vec<String> = pending.into_iter().map(|(path, _)| path).collect();
+    paths.extend(edited);
+    Ok(HiddenTrackedScan { paths, complete })
 }
 
 fn git_with_git_dir(cwd: &Path, git_dir: &Path, args: &[&str]) -> Result<String> {
@@ -832,6 +1224,12 @@ fn worktree_status(path: &Path) -> Option<(Option<String>, Option<String>, bool)
         } else if !line.starts_with('#') {
             dirty = true;
         }
+    }
+    if !dirty {
+        dirty = match hidden_tracked_edits(path, HiddenEditMode::BestEffort) {
+            Ok(scan) => !scan.complete || !scan.paths.is_empty(),
+            Err(_) => true,
+        };
     }
     Some((branch, head, dirty))
 }
@@ -1519,6 +1917,27 @@ pub fn clean_managed_entry_with_hook(
             return cleanup;
         }
     }
+    if !force && !submodules_need_force {
+        match hidden_tracked_edits(&entry.path, HiddenEditMode::Cleanup) {
+            Ok(scan) if scan.paths.is_empty() && scan.complete => {}
+            Ok(_) => {
+                cleanup.skipped.push(WorktreeSkip {
+                    path: entry.path.clone(),
+                    branch: entry.branch.clone(),
+                    reason: "worktree cleanup refused: worktree has tracked edits hidden from git status".to_string(),
+                });
+                return cleanup;
+            }
+            Err(error) => {
+                cleanup.skipped.push(WorktreeSkip {
+                    path: entry.path.clone(),
+                    branch: entry.branch.clone(),
+                    reason: format!("worktree cleanup refused: {error:#}"),
+                });
+                return cleanup;
+            }
+        }
+    }
     let path_text = entry.path.to_string_lossy().to_string();
     let args = if force || submodules_need_force {
         vec!["worktree", "remove", "--force", "--", &path_text]
@@ -1603,6 +2022,14 @@ fn submodule_removal_preflight(worktree: &Path) -> Result<bool> {
     if !parent_changes.is_empty() {
         bail!("worktree has uncommitted or untracked changes");
     }
+    let parent_hidden = hidden_tracked_edits(worktree, HiddenEditMode::Cleanup)
+        .context("cannot verify hidden tracked edits in the worktree")?;
+    if !parent_hidden.paths.is_empty() {
+        bail!("worktree has tracked edits hidden from git status");
+    }
+    if !parent_hidden.complete {
+        bail!("cannot verify hidden tracked edits in the worktree");
+    }
     if listing.is_empty() {
         return Ok(false);
     }
@@ -1638,6 +2065,16 @@ fn submodule_removal_preflight(worktree: &Path) -> Result<bool> {
             .with_context(|| format!("cannot inspect submodule {relative}"))?;
         if !changes.is_empty() {
             bail!("submodule {relative} has uncommitted or untracked changes");
+        }
+        let submodule_hidden = hidden_tracked_edits(&checkout, HiddenEditMode::RequireComplete)
+            .with_context(|| {
+                format!("cannot verify hidden tracked edits in submodule {relative}")
+            })?;
+        if !submodule_hidden.paths.is_empty() {
+            bail!("submodule {relative} has tracked edits hidden from git status");
+        }
+        if !submodule_hidden.complete {
+            bail!("cannot verify hidden tracked edits in submodule {relative}");
         }
         let unpushed = git(
             &checkout,
@@ -5171,6 +5608,32 @@ mod tests {
     }
 
     #[test]
+    fn unforced_cleanup_keeps_a_hook_hidden_tracked_edit() {
+        let root = repo();
+        let home = tempfile::tempdir().unwrap();
+        let repo_root = repo_root(root.path()).unwrap();
+        let worktree = create(home.path(), &repo_root, "run-hook-skip", "hook hidden").unwrap();
+        let hide_edit = |entry: &ManagedWorktree| -> Result<()> {
+            git(&entry.path, &["update-index", "--skip-worktree", "a.txt"])?;
+            std::fs::write(entry.path.join("a.txt"), "hook edit\n")?;
+            Ok(())
+        };
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        let cleanup = clean_managed_entry_with_hook(&entry, false, &[], Some(&hide_edit));
+        assert!(cleanup.removed.is_empty(), "{cleanup:?}");
+        assert!(
+            cleanup.skipped[0]
+                .reason
+                .contains("tracked edits hidden from git status"),
+            "{cleanup:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(worktree.path.join("a.txt")).unwrap(),
+            "hook edit\n"
+        );
+    }
+
+    #[test]
     fn cleanup_keeps_a_same_size_edit_hidden_by_minimal_stat_config() {
         let root = repo();
         let home = tempfile::tempdir().unwrap();
@@ -5215,6 +5678,241 @@ mod tests {
         assert!(cleanup.removed.is_empty(), "{cleanup:?}");
         assert_eq!(cleanup.skipped[0].reason, "dirty", "{cleanup:?}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "bbbb\n");
+    }
+
+    #[test]
+    fn unforced_cleanup_keeps_an_assume_unchanged_edit() {
+        let root = repo();
+        let home = tempfile::tempdir().unwrap();
+        let repo_root = repo_root(root.path()).unwrap();
+        let worktree = create(home.path(), &repo_root, "run-assume", "hidden edit").unwrap();
+        let file = worktree.path.join("a.txt");
+        git(
+            &worktree.path,
+            &["update-index", "--assume-unchanged", "a.txt"],
+        )
+        .unwrap();
+        std::fs::write(&file, "hidden edit\n").unwrap();
+        assert!(git(&worktree.path, &["status", "--porcelain"])
+            .unwrap()
+            .is_empty());
+
+        let preflight = submodule_removal_preflight(&worktree.path).unwrap_err();
+        assert!(
+            preflight
+                .to_string()
+                .contains("tracked edits hidden from git status"),
+            "unexpected preflight error: {preflight:#}"
+        );
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        assert!(
+            entry.dirty,
+            "managed status must see the hidden edit: {entry:?}"
+        );
+        let cleanup = clean_managed_entry(&entry, false, &[]);
+        assert!(cleanup.removed.is_empty(), "{cleanup:?}");
+        assert_eq!(cleanup.skipped[0].reason, "dirty", "{cleanup:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "hidden edit\n");
+
+        std::fs::write(&file, "base\n").unwrap();
+        git(
+            &worktree.path,
+            &["update-index", "--no-assume-unchanged", "a.txt"],
+        )
+        .unwrap();
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        let cleanup = clean_managed_entry(&entry, false, &[]);
+        assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
+    }
+
+    #[test]
+    fn unforced_cleanup_keeps_a_skip_worktree_edit() {
+        let root = repo();
+        let home = tempfile::tempdir().unwrap();
+        let repo_root = repo_root(root.path()).unwrap();
+        let worktree = create(home.path(), &repo_root, "run-skip", "skip edit").unwrap();
+        let file = worktree.path.join("a.txt");
+        git(
+            &worktree.path,
+            &["update-index", "--skip-worktree", "a.txt"],
+        )
+        .unwrap();
+        std::fs::write(&file, "hidden skip edit\n").unwrap();
+        assert!(git(&worktree.path, &["status", "--porcelain"])
+            .unwrap()
+            .is_empty());
+
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        assert!(
+            entry.dirty,
+            "managed status must see the skip-worktree edit: {entry:?}"
+        );
+        let cleanup = clean_managed_entry(&entry, false, &[]);
+        assert!(cleanup.removed.is_empty(), "{cleanup:?}");
+        assert_eq!(cleanup.skipped[0].reason, "dirty", "{cleanup:?}");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "hidden skip edit\n"
+        );
+
+        std::fs::write(&file, "base\n").unwrap();
+        git(
+            &worktree.path,
+            &["update-index", "--no-skip-worktree", "a.txt"],
+        )
+        .unwrap();
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        let cleanup = clean_managed_entry(&entry, false, &[]);
+        assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
+    }
+
+    #[test]
+    fn a_clean_skip_worktree_file_does_not_block_cleanup() {
+        let root = repo();
+        let home = tempfile::tempdir().unwrap();
+        let repo_root = repo_root(root.path()).unwrap();
+        let worktree = create(home.path(), &repo_root, "run-skip-clean", "clean skip").unwrap();
+        git(
+            &worktree.path,
+            &["update-index", "--skip-worktree", "a.txt"],
+        )
+        .unwrap();
+
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        assert!(!entry.dirty, "{entry:?}");
+        let cleanup = clean_managed_entry(&entry, false, &[]);
+        assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
+        assert!(!worktree.path.exists());
+    }
+
+    #[test]
+    fn submodule_hidden_tracked_edit_blocks_unforced_cleanup() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = submodule_source_with_remote(temp.path(), "sub-source");
+        let parent = repo_in(temp.path(), "parent");
+        add_submodule(&parent, &source);
+        let home = tempfile::tempdir().unwrap();
+        let repo_root = repo_root(&parent).unwrap();
+        let worktree = create(
+            home.path(),
+            &repo_root,
+            "run-sub-hidden",
+            "submodule hidden",
+        )
+        .unwrap();
+        init_submodule(&worktree.path);
+        let submodule = worktree.path.join("deps/sub");
+        let file = submodule.join("a.txt");
+        git(&submodule, &["update-index", "--assume-unchanged", "a.txt"]).unwrap();
+        std::fs::write(&file, "hidden submodule edit\n").unwrap();
+        assert!(git(&submodule, &["status", "--porcelain"])
+            .unwrap()
+            .is_empty());
+        assert!(git(&worktree.path, &["status", "--porcelain"])
+            .unwrap()
+            .is_empty());
+
+        let preflight = submodule_removal_preflight(&worktree.path).unwrap_err();
+        assert!(
+            preflight
+                .to_string()
+                .contains("submodule deps/sub has tracked edits hidden from git status"),
+            "unexpected preflight error: {preflight:#}"
+        );
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        assert!(
+            !entry.dirty,
+            "a submodule hidden edit stays hidden from parent status: {entry:?}"
+        );
+        let cleanup = clean_managed_entry(&entry, false, &[]);
+        assert!(cleanup.removed.is_empty(), "{cleanup:?}");
+        assert!(
+            cleanup.skipped[0]
+                .reason
+                .starts_with("worktree cleanup refused:"),
+            "{cleanup:?}"
+        );
+        assert!(
+            cleanup.skipped[0].reason.contains("submodule deps/sub"),
+            "{cleanup:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "hidden submodule edit\n"
+        );
+
+        std::fs::write(&file, "base\n").unwrap();
+        git(
+            &submodule,
+            &["update-index", "--no-assume-unchanged", "a.txt"],
+        )
+        .unwrap();
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        let cleanup = clean_managed_entry(&entry, false, &[]);
+        assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hidden_tracked_edits_detect_mode_and_symlink_changes() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = repo();
+        std::fs::write(root.path().join("run.sh"), "#!/bin/sh\necho ok\n").unwrap();
+        std::fs::set_permissions(
+            root.path().join("run.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        symlink("a.txt", root.path().join("link")).unwrap();
+        git(root.path(), &["add", "run.sh", "link"]).unwrap();
+        git(root.path(), &["commit", "-q", "-m", "mode and symlink"]).unwrap();
+
+        let home = tempfile::tempdir().unwrap();
+        let repo_root = repo_root(root.path()).unwrap();
+        let worktree = create(home.path(), &repo_root, "run-mode", "hidden mode").unwrap();
+        git(
+            &worktree.path,
+            &["update-index", "--skip-worktree", "run.sh"],
+        )
+        .unwrap();
+        git(
+            &worktree.path,
+            &["update-index", "--assume-unchanged", "link"],
+        )
+        .unwrap();
+
+        std::fs::set_permissions(
+            worktree.path.join("run.sh"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert!(git(&worktree.path, &["status", "--porcelain"])
+            .unwrap()
+            .is_empty());
+        let scan = hidden_tracked_edits(&worktree.path, HiddenEditMode::Cleanup).unwrap();
+        assert_eq!(scan.paths, vec!["run.sh".to_string()], "{scan:?}");
+        assert!(scan.complete);
+
+        std::fs::set_permissions(
+            worktree.path.join("run.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::remove_file(worktree.path.join("link")).unwrap();
+        symlink("README.md", worktree.path.join("link")).unwrap();
+        assert!(git(&worktree.path, &["status", "--porcelain"])
+            .unwrap()
+            .is_empty());
+        let scan = hidden_tracked_edits(&worktree.path, HiddenEditMode::Cleanup).unwrap();
+        assert_eq!(scan.paths, vec!["link".to_string()], "{scan:?}");
+        assert!(scan.complete);
+
+        std::fs::remove_file(worktree.path.join("link")).unwrap();
+        symlink("a.txt", worktree.path.join("link")).unwrap();
+        let scan = hidden_tracked_edits(&worktree.path, HiddenEditMode::Cleanup).unwrap();
+        assert!(scan.paths.is_empty(), "{scan:?}");
+        assert!(scan.complete);
     }
 
     #[test]

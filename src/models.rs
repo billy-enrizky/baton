@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use unicode_normalization::char::is_combining_mark;
 
 use crate::types::ProviderId;
 
@@ -51,6 +52,79 @@ impl From<String> for ModelListing {
     fn from(id: String) -> Self {
         Self::id_only(id)
     }
+}
+
+/// The folded query variants a composer `@` model mention tries: `:` and `/`
+/// split words, then a second variant splits hyphens too. A mention shorter
+/// than two non-space characters matches nothing, so `@g` does not flood the
+/// picker with models.
+pub fn model_mention_queries(query: &str) -> Vec<String> {
+    let spaced = crate::search::fold_search_text(query)
+        .split([':', '/'])
+        .collect::<Vec<_>>()
+        .join(" ");
+    let spaced = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    if spaced.is_empty() {
+        return Vec::new();
+    }
+    let unhyphenated = spaced
+        .replace('-', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if unhyphenated
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .count()
+        < 2
+    {
+        return Vec::new();
+    }
+    if unhyphenated == spaced {
+        vec![spaced]
+    } else {
+        vec![spaced, unhyphenated]
+    }
+}
+
+/// True when every word of a mention query starts a word of the folded
+/// provider and model search text, as T3's model mention matcher does.
+pub fn model_mention_matches_words(search_text: &str, words: &str) -> bool {
+    words.split_whitespace().all(|token| {
+        let mut rest = search_text;
+        if token.is_empty() {
+            return false;
+        }
+        while let Some(index) = rest.find(token) {
+            let boundary = rest[..index].chars().next_back().is_none_or(|character| {
+                !character.is_alphanumeric() && !is_combining_mark(character)
+            });
+            if boundary {
+                return true;
+            }
+            let step = rest[index..]
+                .chars()
+                .next()
+                .map(char::len_utf8)
+                .unwrap_or(token.len());
+            rest = &rest[index + step..];
+        }
+        false
+    })
+}
+
+/// True when a model mention query matches the folded provider and model
+/// search text.
+pub fn model_mention_matches(search_text: &str, query: &str) -> bool {
+    model_mention_queries(query)
+        .iter()
+        .any(|words| model_mention_matches_words(search_text, words))
+}
+
+/// Folded words that find a model in the composer `@` picker: the harness
+/// name and the model id.
+pub fn model_mention_search_text(provider: &str, model: &str) -> String {
+    crate::search::fold_search_text(&format!("{provider} {model}"))
 }
 
 /// The effort rows the `/switch` effort step offers for one model: `default`
@@ -1277,5 +1351,52 @@ mod tests {
         assert_eq!(listings[0].efforts, vec!["low", "max"]);
         assert_eq!(listings[0].default_effort.as_deref(), Some("max"));
         assert_eq!(listings[1].default_effort, None);
+    }
+
+    #[test]
+    fn model_mention_matches_provider_and_model_words() {
+        let search = model_mention_search_text("opencode", "openrouter/moonshotai/kimi-k3");
+        for query in [
+            "openrouter kimi",
+            "moonshotai kimi",
+            "kimi openrouter",
+            "opencode kimi",
+            "openrouter/moonshotai",
+            "opencode:moonshotai",
+            "opencode-moonshotai",
+            "kimi-k3",
+        ] {
+            assert!(
+                model_mention_matches(&search, query),
+                "expected a match for {query}"
+            );
+        }
+        for query in ["", " ", ":", "/", "g", "openrouter other", "kimi missing"] {
+            assert!(
+                !model_mention_matches(&search, query),
+                "expected no match for {query}"
+            );
+        }
+    }
+
+    #[test]
+    fn model_mention_matches_requires_a_word_start() {
+        let search = model_mention_search_text("codex", "gpt-6.1-sol");
+        assert!(model_mention_matches(&search, "gpt"));
+        assert!(model_mention_matches(&search, "6.1"));
+        assert!(model_mention_matches(&search, "sol"));
+        assert!(!model_mention_matches(&search, "pt"));
+        assert!(!model_mention_matches(&search, "odex"));
+        let opener = model_mention_search_text("opencode", "anthropic/claude-opus-5-5");
+        assert!(!model_mention_matches(&opener, "pus"));
+        assert!(model_mention_matches(&opener, "opus"));
+    }
+
+    #[test]
+    fn model_mention_matches_folds_accents_and_keeps_non_latin_marks() {
+        let cafe = model_mention_search_text("pi", "Café Pro");
+        assert!(model_mention_matches(&cafe, "cafe\u{301}"));
+        let cyrillic = model_mention_search_text("pi", "Х\u{308}уз");
+        assert!(!model_mention_matches(&cyrillic, "уз"));
     }
 }

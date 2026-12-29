@@ -1419,13 +1419,12 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn the_droid_side_channel_runs_load_then_compact() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let capture = dir.path().join("capture.txt");
         let script = dir.path().join("droid");
-        std::fs::write(
+        crate::test_support::write_executable(
             &script,
-            format!(
+            &format!(
                 r#"#!/bin/sh
 set -eu
 read -r first
@@ -1437,9 +1436,7 @@ printf '%s\n' '{{"type":"response","id":"compact","result":{{"removedCount":2}}}
 "#,
                 capture = capture.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let agent = droid_agent_fixture(&script.to_string_lossy());
         let cwd = dir.path().to_string_lossy().to_string();
         let args = droid_compact_args(&agent, &cwd).unwrap();
@@ -1458,10 +1455,9 @@ printf '%s\n' '{{"type":"response","id":"compact","result":{{"removedCount":2}}}
     #[cfg(unix)]
     #[tokio::test]
     async fn a_droid_load_failure_reports_the_stderr_tail() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("droid");
-        std::fs::write(
+        crate::test_support::write_executable(
             &script,
             r#"#!/bin/sh
 set -eu
@@ -1469,9 +1465,7 @@ read -r first
 printf 'load failed: no session\n' >&2
 printf '%s\n' '{"type":"response","id":"load","error":{"message":"no session"}}'
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let agent = droid_agent_fixture(&script.to_string_lossy());
         let cwd = dir.path().to_string_lossy().to_string();
         let args = droid_compact_args(&agent, &cwd).unwrap();

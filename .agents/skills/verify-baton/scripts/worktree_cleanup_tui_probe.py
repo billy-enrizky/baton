@@ -109,7 +109,12 @@ def main() -> int:
     modes.add_argument(
         "--removal-guards",
         action="store_true",
-        help="keep a same-size edit and a hidden untracked file through unforced cleanup, then clean through the TUI",
+        help="keep a same-size edit, hidden tracked edits, and a hidden untracked file through unforced cleanup, then clean through the TUI",
+    )
+    modes.add_argument(
+        "--submodule-hidden-tracked",
+        action="store_true",
+        help="keep an assume-unchanged edit inside an initialized submodule through unforced cleanup, then clean through the TUI",
     )
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve())
@@ -161,7 +166,12 @@ def main() -> int:
         }}))
         git("add", "README.md", "baton.json")
         git("commit", "-qm", "init")
-        if args.submodule or args.submodule_paused or args.task_submodule_paused:
+        if (
+            args.submodule
+            or args.submodule_paused
+            or args.task_submodule_paused
+            or args.submodule_hidden_tracked
+        ):
             source_git = ["git", "-C", str(submodule_source)]
             remote_git = ["git", "-C", str(submodule_remote)]
             for command in (
@@ -262,7 +272,12 @@ def main() -> int:
             result = git_at(cwd, "rev-parse", "--path-format=absolute", "--git-path", name)
             return Path(result.stdout.strip())
 
-        if args.submodule or args.submodule_paused or args.task_submodule_paused:
+        if (
+            args.submodule
+            or args.submodule_paused
+            or args.task_submodule_paused
+            or args.submodule_hidden_tracked
+        ):
             initialized = subprocess.run(
                 [
                     "git",
@@ -348,6 +363,60 @@ def main() -> int:
             readme.write_text(original)
             git_at(worktree, "config", "--unset", "core.checkStat", check=False)
             git_at(worktree, "config", "--unset", "core.trustctime", check=False)
+
+            git_at(worktree, "update-index", "--assume-unchanged", "README.md")
+            readme.write_text(edited)
+            metrics["hidden_tracked_status"] = git_at(
+                worktree, "status", "--porcelain"
+            ).stdout
+            assert (
+                metrics["hidden_tracked_status"] == ""
+            ), metrics["hidden_tracked_status"]
+            listed_tracked = run_list(repo)
+            metrics["hidden_tracked_dirty"] = any(
+                row.get("dirty") for row in listed_tracked.get("worktrees", [])
+            )
+            assert metrics["hidden_tracked_dirty"] is True, listed_tracked
+            started = time.time()
+            refused_tracked = run_clean(repo, force=False)
+            metrics["hidden_tracked_skip_ms"] = int((time.time() - started) * 1000)
+            tracked_reasons = [
+                row.get("reason", "") for row in refused_tracked.get("skipped", [])
+            ]
+            metrics["hidden_tracked_reasons"] = tracked_reasons
+            metrics["hidden_tracked_kept"] = (
+                readme.exists() and readme.read_text() == edited
+            )
+            metrics["hidden_tracked_teardown_ran"] = marker.exists()
+            assert metrics["hidden_tracked_kept"] is True, refused_tracked
+            assert any(
+                "dirty" in reason for reason in tracked_reasons
+            ), refused_tracked
+            assert (
+                metrics["hidden_tracked_teardown_ran"] is False
+            ), "teardown ran on an assume-unchanged edit"
+            readme.write_text(original)
+            git_at(worktree, "update-index", "--no-assume-unchanged", "README.md")
+            git_at(worktree, "update-index", "--skip-worktree", "README.md")
+            readme.write_text(edited)
+            assert git_at(worktree, "status", "--porcelain").stdout == ""
+            refused_skip = run_clean(repo, force=False)
+            metrics["hidden_skip_worktree_reasons"] = [
+                row.get("reason", "") for row in refused_skip.get("skipped", [])
+            ]
+            metrics["hidden_skip_worktree_kept"] = (
+                readme.exists() and readme.read_text() == edited
+            )
+            assert metrics["hidden_skip_worktree_kept"] is True, refused_skip
+            assert any(
+                "dirty" in reason
+                for reason in metrics["hidden_skip_worktree_reasons"]
+            ), refused_skip
+            readme.write_text(original)
+            git_at(worktree, "update-index", "--no-skip-worktree", "README.md")
+            (evidence / "hidden-tracked.json").write_text(
+                json.dumps(refused_tracked, indent=2)
+            )
 
             started = time.time()
             refused_hidden = run_clean(repo, force=False)
@@ -568,6 +637,47 @@ def main() -> int:
 
             def resolve_paused() -> None:
                 git_at(submodule, "cherry-pick", "--abort")
+        elif args.submodule_hidden_tracked:
+            submodule = worktree / "deps/sub"
+            file = submodule / "sub.txt"
+            original = file.read_text()
+            edited = original.replace("submodule", "SUBMODULE")
+            git_at(submodule, "update-index", "--assume-unchanged", "sub.txt")
+            file.write_text(edited)
+            metrics["submodule_hidden_status"] = git_at(
+                submodule, "status", "--porcelain"
+            ).stdout
+            metrics["parent_status_with_submodule_hidden"] = git_at(
+                worktree, "status", "--porcelain"
+            ).stdout
+            assert metrics["submodule_hidden_status"] == ""
+            assert metrics["parent_status_with_submodule_hidden"] == ""
+            started = time.time()
+            refused = run_clean(repo, force=False)
+            metrics["submodule_hidden_skip_ms"] = int((time.time() - started) * 1000)
+            reasons = [row.get("reason", "") for row in refused.get("skipped", [])]
+            metrics["submodule_hidden_reasons"] = reasons
+            metrics["submodule_hidden_kept"] = (
+                file.exists() and file.read_text() == edited
+            )
+            metrics["submodule_hidden_checkout_kept"] = target.exists()
+            metrics["submodule_hidden_teardown_ran"] = marker.exists()
+            assert metrics["submodule_hidden_kept"] is True, refused
+            assert metrics["submodule_hidden_checkout_kept"] is True, refused
+            assert any(
+                reason.startswith("worktree cleanup refused:")
+                and "submodule deps/sub" in reason
+                and "tracked edits hidden from git status" in reason
+                for reason in reasons
+            ), refused
+            assert (
+                metrics["submodule_hidden_teardown_ran"] is False
+            ), "teardown ran on a submodule hidden edit"
+            (evidence / "submodule-hidden.json").write_text(
+                json.dumps(refused, indent=2)
+            )
+            file.write_text(original)
+            git_at(submodule, "update-index", "--no-assume-unchanged", "sub.txt")
 
         tui_pid, master = pty.fork()
         if tui_pid == 0:
@@ -695,7 +805,10 @@ def main() -> int:
             and metrics.get("removed_seen") is True
             and metrics.get("worktree_gone") is True
             and metrics.get("teardown_marker") is True
-            and (not args.submodule or metrics.get("submodule_initialized") is True)
+            and (
+                not (args.submodule or args.submodule_hidden_tracked)
+                or metrics.get("submodule_initialized") is True
+            )
         )
     return 0 if ok else 1
 

@@ -10,7 +10,7 @@
 - A `creating` marker lets `baton worktrees --clean --force` finish an interrupted removal.
 - `baton worktrees` lists a task folder as one entry with its shared branch and combined dirty/merged state.
 - `baton worktrees --clean` removes a clean, merged task folder atomically; a dirty or unmerged folder needs `--force`.
-- Cleanup keeps a checkout whose untracked files are hidden by `status.showUntrackedFiles=no` and whose same-size edit is hidden by `core.checkStat=minimal` with `core.trustctime=false`; the managed listing marks it dirty, `--clean` skips it with `dirty`, and an unforced removal that still encounters a hidden file refuses with `git worktree remove failed`.
+- Cleanup keeps a checkout whose untracked files are hidden by `status.showUntrackedFiles=no`, whose same-size edit is hidden by `core.checkStat=minimal` with `core.trustctime=false`, and whose tracked edit is hidden by `assume-unchanged` or `skip-worktree` in the checkout or an initialized submodule; the managed listing marks a hidden tracked edit dirty, `--clean` skips it with `dirty`, an unforced removal that still encounters a hidden file refuses with `git worktree remove failed`, and a submodule hidden tracked edit refuses with `worktree cleanup refused: submodule <path> has tracked edits hidden from git status`. The scan runs before teardown and again before removal, compares content with and without clean filters, the executable bit under `core.fileMode`, and symlink link text, bounds 32 MiB of retained flagged paths and 32 MiB of hashed content (500 present files in a submodule), and fails closed when it cannot prove the checkout clean.
 
 ## How to get to it (user POV)
 Type `/worktree Cross repo --repo ../api --repo ../web`, or run `baton worktrees create "Cross repo" --repo ../api --repo ../web`.
@@ -41,6 +41,8 @@ bash local_docs/verification/task-folder-state-machine/run.sh
 ```
 
 The real, rollback, and three mutant configs must finish with `all task folder checks passed`.
+
+Worktree hidden tracked edits are proven by `worktree_cleanup_tui_probe.py --removal-guards` (parent `assume-unchanged` and `skip-worktree` edits) and `--submodule-hidden-tracked` (an `assume-unchanged` edit in `deps/sub`), plus the `local_docs/verification/worktree-hidden-edits-state-machine` gate with `IgnoreHiddenEdit`, `IgnoreIncompleteScan`, `ForceBlockedByScan`, and `RefuseClean` mutants.
 
 ## Gotchas
 - A dirty source repository is refused, not snapshotted. Commit or stash first.

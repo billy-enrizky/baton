@@ -142,7 +142,8 @@ import {
 } from "./goalModel";
 import { harnessAuthNotice, type HarnessAuthNotice } from "./auth";
 import { BrandLogo } from "./BrandLogo";
-import { ProviderSetup } from "./ProviderSetup";
+import { ProviderSetup, ProviderSetupSkeleton } from "./ProviderSetup";
+import { readyHarness } from "./providerSetupModel";
 import { HelperSetup } from "./HelperSetup";
 import { SidebarSkeleton } from "./SidebarSkeleton";
 import { helperPollDelay } from "./helperInstall";
@@ -1168,9 +1169,28 @@ export function App() {
   }
 
   const chooseProjectView = !workspaceOpen && !thread && messages.length === 0;
+  const onboardingLanding =
+    !chooseProjectView &&
+    workspaceSection === "threads" &&
+    !thread &&
+    messages.length === 0 &&
+    !providerOnboardingDismissed;
+  const helperVisible =
+    (chooseProjectView || onboardingLanding) && bridge.kind === "unavailable";
+  const firstRunLanding = onboardingLanding && !helperVisible;
+  const firstRunReady =
+    firstRunLanding && readyHarness(harnesses, profileCatalog) !== null;
+  // The tour spotlights the real workspace, so the simplified shell yields to
+  // the normal one while the overlay is open. Outside the tour, the first
+  // home page shows only the project, the setup sheet, and a ready composer.
+  const minimalShell =
+    chooseProjectView || helperVisible || (firstRunLanding && tourStep === null);
+  const shellPanelOpen =
+    rightPanelOpen && !minimalShell && !firstRunLanding;
   // The transcript scrolls the window, and Settings, Files, and Usage share
   // that document, so follow only while the transcript is on screen.
-  const transcriptVisible = !chooseProjectView && workspaceSection === "threads";
+  const transcriptVisible =
+    !chooseProjectView && !firstRunLanding && workspaceSection === "threads";
   const transcriptVisibleRef = useRef(transcriptVisible);
   useEffect(() => {
     transcriptVisibleRef.current = transcriptVisible;
@@ -1386,7 +1406,6 @@ export function App() {
   const projectScopeLabel = projectScope
     ? projectLabelFor(projectScope)
     : "All projects";
-  const helperVisible = chooseProjectView && bridge.kind === "unavailable";
   const openBrowserState = !openBrowser
     ? "checking"
     : openBrowser.cli.installed &&
@@ -4365,6 +4384,17 @@ export function App() {
       setProjectChoiceError(String(caught));
     } finally {
       setProjectPickerBusy(false);
+    }
+  }
+
+  function reopenProjectChooser() {
+    setWorkspaceOpen(false);
+    setWorkspaceSection("threads");
+    setProjectInput(cwd.trim() || defaultCwd || "");
+    try {
+      sessionStorage.removeItem("batonWorkspaceOpen");
+    } catch {
+      // Session storage can be unavailable in a restricted extension context.
     }
   }
 
@@ -7861,14 +7891,15 @@ export function App() {
     <div
       className="workspace-shell"
       data-choose-project={chooseProjectView ? "true" : "false"}
+      data-first-run={minimalShell && !chooseProjectView ? "true" : "false"}
       data-helper={helperVisible ? "true" : "false"}
       data-openbrowser-state={openBrowserState}
       data-rail-auto-hide={railAutoHide ? "true" : "false"}
       data-section={workspaceSection}
-      data-panel={rightPanelOpen ? "open" : "closed"}
+      data-panel={shellPanelOpen ? "open" : "closed"}
       style={{ "--right-panel-width": `${rightPanelWidth}px` } as CSSProperties}
     >
-      {!chooseProjectView ? (
+      {!minimalShell ? (
         <nav
           className="app-rail"
           aria-label="Workspace sections"
@@ -7971,7 +8002,7 @@ export function App() {
         id="thread-sidebar"
         className="sidebar"
         aria-label="Threads"
-        hidden={!sidebarOpen}
+        hidden={!sidebarOpen || minimalShell}
         style={{ width: sidebarWidth }}
       >
         <div className="sidebar__scroll">
@@ -8443,21 +8474,48 @@ export function App() {
       </aside>
       <main className="workspace">
         <header className="workspace__header">
-          <button
-            type="button"
-            className="workspace__toggle"
-            data-action="toggle-sidebar"
-            aria-expanded={sidebarOpen}
-            aria-controls="thread-sidebar"
-            aria-label="Toggle sidebar"
-            title="Toggle sidebar (Ctrl+B)"
-            onClick={toggleSidebar}
-          >
-            <HamburgerMenuIcon aria-hidden width={16} height={16} />
-            <span className="sr-only">Threads</span>
-          </button>
-          {chooseProjectView ? (
-            <h1 title={workspaceTitle}>{workspaceTitle}</h1>
+          {!minimalShell ? (
+            <button
+              type="button"
+              className="workspace__toggle"
+              data-action="toggle-sidebar"
+              aria-expanded={sidebarOpen}
+              aria-controls="thread-sidebar"
+              aria-label="Toggle sidebar"
+              title="Toggle sidebar (Ctrl+B)"
+              onClick={toggleSidebar}
+            >
+              <HamburgerMenuIcon aria-hidden width={16} height={16} />
+              <span className="sr-only">Threads</span>
+            </button>
+          ) : null}
+          {minimalShell ? (
+            <>
+              <div className="workspace__onboarding-brand">
+                <span className="brand-mark" aria-hidden="true">
+                  B
+                </span>
+                <h1 title="Baton">Baton</h1>
+                {!chooseProjectView ? (
+                  <span
+                    className="workspace__project-name"
+                    title={activeCwd || "Workspace"}
+                  >
+                    {projectLabel}
+                  </span>
+                ) : null}
+              </div>
+              {!chooseProjectView && !helperVisible ? (
+                <button
+                  type="button"
+                  className="workspace__change-project"
+                  data-action="change-project"
+                  onClick={reopenProjectChooser}
+                >
+                  Change project
+                </button>
+              ) : null}
+            </>
           ) : (
             <div className="workspace__crumbs">
               <span className="project-mark" aria-hidden="true">
@@ -8475,7 +8533,7 @@ export function App() {
               <h1 title={workspaceTitle}>{workspaceTitle}</h1>
             </div>
           )}
-          {!chooseProjectView ? (
+          {!minimalShell ? (
             <div className="workspace__actions">
               <span className="workspace__version sr-only">v{version}</span>
               <button
@@ -8605,6 +8663,27 @@ export function App() {
             </div>
           ) : null}
         </section>
+      ) : firstRunLanding ? (
+        <section
+          className="onboarding-landing"
+          data-onboarding-landing
+          aria-label="Get started"
+        >
+          {harnesses.length > 0 ? (
+            <ProviderSetup
+              harnesses={harnesses}
+              profiles={profileCatalog}
+              projectName={projectLabel}
+              onConnected={handleProviderConnected}
+              onStartChatting={startFirstThread}
+              onDemo={runOrchestrationDemo}
+              onTour={startTour}
+              onDismiss={dismissProviderOnboarding}
+            />
+          ) : error ? null : (
+            <ProviderSetupSkeleton />
+          )}
+        </section>
       ) : null}
       <section className="workspace__status" aria-live="polite" data-state={bridge.kind}>
         <p>{status}</p>
@@ -8623,7 +8702,7 @@ export function App() {
           </div>
         ) : null}
       </section>
-      {!chooseProjectView && workspaceSection === "threads" && localImport && hasLocalImport ? (
+      {!minimalShell && !firstRunLanding && workspaceSection === "threads" && localImport && hasLocalImport ? (
         <details className="local-import" data-local-details>
           <summary>
             <ChevronRightIcon aria-hidden width={12} height={12} className="disclosure-chevron" />
@@ -8735,7 +8814,7 @@ export function App() {
           {error}
         </p>
       ) : null}
-      {!chooseProjectView ? (
+      {!minimalShell && !firstRunLanding ? (
         <div className="thread-inspector" data-thread-inspector>
           {workspaceSection === "threads" ? (
             <aside
@@ -10859,21 +10938,9 @@ export function App() {
         ) : null}
       </section>
       ) : null}
-      {!chooseProjectView && workspaceSection === "threads" ? (
+      {!minimalShell && !firstRunLanding && workspaceSection === "threads" ? (
       <section className="transcript" aria-labelledby="transcript-heading" aria-live="polite">
         <h2 id="transcript-heading" className="sr-only">Transcript</h2>
-        {!providerOnboardingDismissed && harnesses.length > 0 && !thread && messages.length === 0 ? (
-          <ProviderSetup
-            harnesses={harnesses}
-            profiles={profileCatalog}
-            projectName={projectLabel}
-            onConnected={handleProviderConnected}
-            onStartChatting={startFirstThread}
-            onDemo={runOrchestrationDemo}
-            onTour={startTour}
-            onDismiss={dismissProviderOnboarding}
-          />
-        ) : null}
         {findOpen ? (
           <div className="find-bar" data-find>
             <input
@@ -11037,7 +11104,7 @@ export function App() {
         ) : null}
       </section>
       ) : null}
-      {!chooseProjectView && workspaceSection === "threads" ? (
+      {!minimalShell && !firstRunLanding && workspaceSection === "threads" ? (
         <>
       {handoff ? (
         <section className="handoff" aria-label="Handoff preview" data-handoff>
@@ -11191,7 +11258,7 @@ export function App() {
       ) : null}
         </>
       ) : null}
-      {!chooseProjectView && workspaceSection === "threads" ? (
+      {!minimalShell && !firstRunLanding && workspaceSection === "threads" ? (
         <details className="quick-commands" data-quick-commands>
           <summary>
             <ChevronRightIcon aria-hidden width={12} height={12} className="disclosure-chevron" />
@@ -11262,7 +11329,7 @@ export function App() {
           </div>
         </details>
       ) : null}
-      {chooseProjectView || workspaceSection !== "threads" ? null : (
+      {chooseProjectView || helperVisible || workspaceSection !== "threads" || (minimalShell && !firstRunReady) ? null : (
       <section
         className="composer"
         aria-labelledby="composer-heading"
@@ -11754,6 +11821,7 @@ export function App() {
               {turnNotice}
             </p>
           ) : null}
+          {!firstRunLanding ? (
           <details
             className="session-settings"
             data-session-settings
@@ -11812,11 +11880,13 @@ export function App() {
                 </div>
               </div>
           </details>
+          ) : null}
         </div>
       </section>
       )}
-      {!chooseProjectView &&
-      !rightPanelOpen &&
+      {!minimalShell &&
+      !firstRunLanding &&
+      !shellPanelOpen &&
       (workspaceSection === "activity" ||
         workspaceSection === "changes" ||
         workspaceSection === "files" ||
@@ -11826,7 +11896,7 @@ export function App() {
         </div>
       ) : null}
       </main>
-      {rightPanelOpen ? (
+      {shellPanelOpen ? (
         <aside
           className="right-panel"
           aria-label="Right panel"
@@ -11915,7 +11985,7 @@ export function App() {
           />
         </aside>
       ) : null}
-      {rightPanelOpen && rightPanelSlot
+      {shellPanelOpen && rightPanelSlot
         ? createPortal(
             surfaceLauncherOpen ? (
               <SurfaceLauncher
@@ -11940,7 +12010,7 @@ export function App() {
             rightPanelSlot,
           )
         : null}
-      {selectedSubagent ? (
+      {!minimalShell && !firstRunLanding && selectedSubagent ? (
         <aside className="subagent-sheet" aria-label="Subagent detail" data-subagent-sheet>
           <div className="section-header">
             <h2>{selectedSubagent.name}</h2>
@@ -11962,7 +12032,7 @@ export function App() {
           </ul>
         </aside>
       ) : null}
-      {!chooseProjectView ? (
+      {!minimalShell && !firstRunLanding ? (
       <footer className="status-bar" data-status-bar>
         {usageChip ? (
           <button

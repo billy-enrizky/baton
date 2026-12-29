@@ -1085,6 +1085,54 @@ async function openSessionSettings(page: import("playwright").Page) {
   await details.locator('input[name="cwd"]').waitFor({ timeout: 15000 });
 }
 
+async function assertFirstRunLanding(page: import("playwright").Page) {
+  await page.locator('[data-first-run="true"]').waitFor({ timeout: 15000 });
+  await page.locator("[data-onboarding-landing]").waitFor({ timeout: 15000 });
+  const state = await page.evaluate(() => {
+    const sidebar = document.querySelector<HTMLElement>(".sidebar");
+    const sidebarVisible = Boolean(sidebar && sidebar.getClientRects().length > 0);
+    return {
+      rail: document.querySelectorAll(".app-rail").length > 0,
+      sidebarVisible,
+      localImport: document.querySelectorAll("[data-local-import]").length > 0,
+      quickCommands: document.querySelectorAll("[data-quick-commands]").length > 0,
+      sessionSettings: document.querySelectorAll("[data-session-settings]").length > 0,
+      statusBar: document.querySelectorAll("[data-status-bar]").length > 0,
+      contextCard: document.querySelectorAll("[data-context-card]").length > 0,
+      threadInspector: document.querySelectorAll("[data-thread-inspector]").length > 0,
+      tabActivity: document.querySelectorAll("[data-tab-activity]").length > 0,
+      changeProject: document.querySelectorAll('[data-action="change-project"]').length,
+      brandHeading: document.querySelector(".workspace__onboarding-brand h1")?.textContent ?? "",
+      projectName:
+        document.querySelector(".workspace__onboarding-brand .workspace__project-name")
+          ?.textContent ?? "",
+    };
+  });
+  const leaked = [
+    state.rail && "rail",
+    state.sidebarVisible && "sidebar",
+    state.localImport && "local import",
+    state.quickCommands && "quick commands",
+    state.sessionSettings && "session settings",
+    state.statusBar && "status bar",
+    state.contextCard && "context card",
+    state.threadInspector && "thread inspector",
+    state.tabActivity && "tab activity",
+  ].filter(Boolean);
+  if (leaked.length > 0) {
+    throw new Error(`first-run landing showed secondary chrome: ${leaked.join(", ")}`);
+  }
+  if (state.changeProject !== 1) {
+    throw new Error("first-run landing is missing Change project");
+  }
+  if (state.brandHeading !== "Baton") {
+    throw new Error(`first-run landing heading was ${state.brandHeading}`);
+  }
+  if (!state.projectName.trim()) {
+    throw new Error("first-run landing is missing the project name");
+  }
+}
+
 async function waitForUndoClear(page: import("playwright").Page) {
   await page.waitForFunction(
     () => document.querySelectorAll(".undo-bar").length === 0,
@@ -1347,9 +1395,54 @@ try {
     { timeout: 15000 },
   );
   await workspace.locator('[data-action="choose-project"]').click();
+  await assertFirstRunLanding(workspace);
+  await workspace
+    .locator('[data-provider-setup="choose"], [data-provider-setup="ready"]')
+    .waitFor({ timeout: 15000 });
+  if (process.env.BATON_E2E_LANDING_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({ path: process.env.BATON_E2E_LANDING_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  // Open the Connect AI method picker from the landing so the screenshot hook
+  // captures the same sheet a first-time user sees.
+  if (
+    (await workspace
+      .locator("[data-provider-setup]")
+      .first()
+      .getAttribute("data-provider-setup")) === "ready"
+  ) {
+    await workspace
+      .locator("[data-provider-setup] [data-action='add-provider']")
+      .first()
+      .click();
+  }
+  await workspace.locator('[data-provider-setup="choose"]').waitFor({ timeout: 15000 });
+  if (process.env.BATON_E2E_CONNECT_AI_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({ path: process.env.BATON_E2E_CONNECT_AI_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  // Change project returns to the chooser with the current folder filled in
+  // and reopens the same landing.
+  await workspace.locator('[data-action="change-project"]').click();
+  await workspace.locator('[data-choose-project="true"]').waitFor({ timeout: 15000 });
+  const chooserValue = await workspace.locator('input[name="projectPath"]').inputValue();
+  if (!chooserValue.trim()) {
+    throw new Error("Change project did not fill the chooser with the current folder");
+  }
+  await workspace.locator('[data-action="choose-project"]').click();
+  await assertFirstRunLanding(workspace);
+  await workspace
+    .locator("[data-provider-setup] [data-action='dismiss-provider-setup']")
+    .click();
+  await workspace.locator('[data-first-run="false"]').waitFor({ timeout: 15000 });
   await workspace.locator("[data-session-settings]").waitFor({ timeout: 15000 });
   await workspace.locator(".sidebar").waitFor({ timeout: 15000 });
-  await workspace.locator("[data-provider-setup]").waitFor({ timeout: 15000 });
   const sessionSettings = workspace.locator("[data-session-settings]");
   if ((await sessionSettings.getAttribute("open")) !== null) {
     throw new Error("session settings did not start collapsed");
@@ -10182,6 +10275,7 @@ try {
   await workspace.locator('[data-choose-project="true"]').waitFor({ timeout: 15000 });
   await workspace.locator('[data-action="start-without-folder"]').click();
   await workspace.locator('[data-choose-project="false"]').waitFor({ timeout: 15000 });
+  await assertFirstRunLanding(workspace);
   await workspace.locator('textarea[name="prompt"]').waitFor({ timeout: 15000 });
   const scratchDir = realpathSync(join(batonHome, "scratch"));
   if (!existsSync(scratchDir)) {

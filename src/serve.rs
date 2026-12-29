@@ -2342,12 +2342,16 @@ where
                     | "gateway-models-fetch"
                     | "update-check"
                     | "update-apply"
+                    | "openbrowser-status"
+                    | "openbrowser-ensure"
+                    | "openbrowser-install"
             )
         ) {
             // Installer planning probes the local binary, provider tests and
-            // update downloads wait on the network. Verify the grant under the
-            // store lock, then drop it so pings and other socket requests stay
-            // responsive.
+            // update downloads wait on the network, and OpenBrowser setup can
+            // run an installer for up to five minutes. Verify the grant under
+            // the store lock, then drop it so pings and other socket requests
+            // stay responsive.
             let store = store.clone();
             let engine = engine.clone();
             let home = home.clone();
@@ -2650,11 +2654,124 @@ fn finish_local_import(
     }
 }
 
-/// Runs install planning, provider connection probes, and helper update
-/// checks off the socket loop without holding the store lock during executable
-/// discovery, version probes, or network waits. The grant is checked under a
-/// short lock; a terminal install job is finalized under another short lock
-/// before the response goes out.
+fn openbrowser_status_response(home: &std::path::Path, id: Value, value: &Value) -> Value {
+    let args = value.get("args").and_then(Value::as_object);
+    let cwd = args
+        .and_then(|args| args.get("cwd"))
+        .and_then(Value::as_str)
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| home.to_path_buf());
+    response(id, crate::openbrowser::status(&cwd))
+}
+
+fn run_openbrowser_ensure(value: &Value) -> Value {
+    let args = value.get("args").and_then(Value::as_object);
+    let cwd = args
+        .and_then(|args| args.get("cwd"))
+        .and_then(Value::as_str)
+        .filter(|cwd| !cwd.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(crate::paths::user_home);
+    let targets: Vec<String> = args
+        .and_then(|args| args.get("targets"))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    crate::openbrowser::ensure(&cwd, &targets)
+}
+
+fn record_openbrowser_ensure_audit(
+    store: &BatonStore,
+    grant: &crate::store::GrantSummary,
+    engine: Option<&EnginePool>,
+    result: &Value,
+) {
+    let environment = engine
+        .map(EnginePool::environment)
+        .unwrap_or_else(|| "unclaimed".into());
+    let ok = result["ok"].as_bool().unwrap_or(false);
+    if let Ok(event) = crate::audit::grant_event(
+        &grant.grant_id,
+        &environment,
+        None,
+        None,
+        crate::audit::AuditAction::OpenBrowserInstall,
+        &json!({"kind": "ensure", "ok": ok, "targets": result["mcp"]}),
+    ) {
+        let _ = store.append_audit_event(&event);
+    }
+}
+
+fn run_openbrowser_install(
+    home: &std::path::Path,
+    value: &Value,
+) -> std::result::Result<Value, (&'static str, String)> {
+    let args = value.get("args").and_then(Value::as_object);
+    let kind = args
+        .and_then(|args| args.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let cwd = args
+        .and_then(|args| args.get("cwd"))
+        .and_then(Value::as_str)
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| home.to_path_buf());
+    let internal = |error: anyhow::Error| ("internal", error.to_string());
+    match kind {
+        "cli" => crate::openbrowser::install_cli(&cwd).map_err(internal),
+        "mcp" => {
+            let target = args
+                .and_then(|args| args.get("target"))
+                .and_then(Value::as_str)
+                .unwrap_or("claude");
+            crate::openbrowser::install_mcp(&cwd, target).map_err(internal)
+        }
+        "skills" => crate::openbrowser::install_skills(&cwd).map_err(internal),
+        _ => Err(("malformed_line", "unknown OpenBrowser install kind".to_string())),
+    }
+}
+
+fn record_openbrowser_install_audit(
+    store: &BatonStore,
+    grant: &crate::store::GrantSummary,
+    engine: Option<&EnginePool>,
+    request: &Value,
+    result: &Value,
+) {
+    let environment = engine
+        .map(EnginePool::environment)
+        .unwrap_or_else(|| "unclaimed".into());
+    let kind = request
+        .get("args")
+        .and_then(|args| args.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let target = result.get("target").and_then(Value::as_str).unwrap_or("");
+    let ok = result.get("ok").and_then(Value::as_bool).unwrap_or(true);
+    if let Ok(event) = crate::audit::grant_event(
+        &grant.grant_id,
+        &environment,
+        None,
+        None,
+        crate::audit::AuditAction::OpenBrowserInstall,
+        &json!({"kind": kind, "target": target, "ok": ok}),
+    ) {
+        let _ = store.append_audit_event(&event);
+    }
+}
+
+/// Runs install planning, provider connection probes, OpenBrowser setup, and
+/// helper update checks off the socket loop without holding the store lock
+/// during executable discovery, installer waits, version probes, or network
+/// waits. The grant is checked under a short lock; audit rows and terminal
+/// install jobs are recorded under another short lock before the response goes
+/// out.
 fn handle_unlocked_onboarding_shared(
     store: &Arc<Mutex<BatonStore>>,
     home: &std::path::Path,
@@ -2687,6 +2804,25 @@ fn handle_unlocked_onboarding_shared(
     }
     if command == "gateway-models-fetch" {
         return crate::host_commands::gateway_models_fetch(home, id, &value);
+    }
+    if command == "openbrowser-status" {
+        return openbrowser_status_response(home, id, &value);
+    }
+    if command == "openbrowser-ensure" {
+        let result = run_openbrowser_ensure(&value);
+        let store = store.lock().unwrap();
+        record_openbrowser_ensure_audit(&store, &grant, engine, &result);
+        return response(id, result);
+    }
+    if command == "openbrowser-install" {
+        return match run_openbrowser_install(home, &value) {
+            Ok(result) => {
+                let store = store.lock().unwrap();
+                record_openbrowser_install_audit(&store, &grant, engine, &value, &result);
+                response(id, result)
+            }
+            Err((code, message)) => error_response(id, code, message),
+        };
     }
     if command == "update-check" {
         return crate::host_commands::update_check(id);
@@ -2924,49 +3060,12 @@ fn handle_socket_line_with_pty(
         return response(id, crate::host_catalog::efforts(provider));
     }
     if command == "openbrowser-status" {
-        let args = value.get("args").and_then(Value::as_object);
-        let cwd = args
-            .and_then(|args| args.get("cwd"))
-            .and_then(Value::as_str)
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| home.to_path_buf());
-        return response(id, crate::openbrowser::status(&cwd));
+        return openbrowser_status_response(home, id, &value);
     }
     if command == "openbrowser-ensure" {
         let grant = grant.expect("openbrowser-ensure requires a verified grant");
-        let args = value.get("args").and_then(Value::as_object);
-        let cwd = args
-            .and_then(|args| args.get("cwd"))
-            .and_then(Value::as_str)
-            .filter(|cwd| !cwd.trim().is_empty())
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(crate::paths::user_home);
-        let targets: Vec<String> = args
-            .and_then(|args| args.get("targets"))
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let result = crate::openbrowser::ensure(&cwd, &targets);
-        let environment = engine
-            .map(EnginePool::environment)
-            .unwrap_or_else(|| "unclaimed".into());
-        let ok = result["ok"].as_bool().unwrap_or(false);
-        if let Ok(event) = crate::audit::grant_event(
-            &grant.grant_id,
-            &environment,
-            None,
-            None,
-            crate::audit::AuditAction::OpenBrowserInstall,
-            &json!({"kind": "ensure", "ok": ok, "targets": result["mcp"]}),
-        ) {
-            let _ = store.append_audit_event(&event);
-        }
+        let result = run_openbrowser_ensure(&value);
+        record_openbrowser_ensure_audit(store, &grant, engine, &result);
         return response(id, result);
     }
     if command == "project-list" {
@@ -3133,48 +3232,12 @@ fn handle_socket_line_with_pty(
     }
     if command == "openbrowser-install" {
         let grant = grant.expect("openbrowser-install requires a verified grant");
-        let args = value.get("args").and_then(Value::as_object);
-        let kind = args
-            .and_then(|args| args.get("kind"))
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let cwd = args
-            .and_then(|args| args.get("cwd"))
-            .and_then(Value::as_str)
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| home.to_path_buf());
-        let result = match kind {
-            "cli" => crate::openbrowser::install_cli(&cwd),
-            "mcp" => {
-                let target = args
-                    .and_then(|args| args.get("target"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("claude");
-                crate::openbrowser::install_mcp(&cwd, target)
+        return match run_openbrowser_install(home, &value) {
+            Ok(result) => {
+                record_openbrowser_install_audit(store, &grant, engine, &value, &result);
+                response(id, result)
             }
-            "skills" => crate::openbrowser::install_skills(&cwd),
-            _ => return error_response(id, "malformed_line", "unknown OpenBrowser install kind"),
-        };
-        return match result {
-            Ok(value) => {
-                let environment = engine
-                    .map(EnginePool::environment)
-                    .unwrap_or_else(|| "unclaimed".into());
-                let target = value.get("target").and_then(Value::as_str).unwrap_or("");
-                let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(true);
-                if let Ok(event) = crate::audit::grant_event(
-                    &grant.grant_id,
-                    &environment,
-                    None,
-                    None,
-                    crate::audit::AuditAction::OpenBrowserInstall,
-                    &json!({"kind": kind, "target": target, "ok": ok}),
-                ) {
-                    let _ = store.append_audit_event(&event);
-                }
-                response(id, value)
-            }
-            Err(error) => error_response(id, "internal", error.to_string()),
+            Err((code, message)) => error_response(id, code, message),
         };
     }
     if command == "local-import" {
@@ -19316,6 +19379,149 @@ exit 1
                 None => std::env::remove_var(name),
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn off_loop_openbrowser_install_keeps_ping_and_status_responsive() {
+        use crate::grants::{mint, GrantRequest, Scope};
+        use std::io::Write as _;
+        use std::os::unix::ffi::OsStrExt;
+
+        let _env = crate::test_support::ENV_LOCK.lock().unwrap();
+        let previous = std::env::var_os("BATON_OPENBROWSER_INSTALL_COMMAND");
+        let root = tempfile::tempdir().unwrap();
+        let fifo = root.path().join("install.fifo");
+        let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0, "mkfifo");
+        std::env::set_var(
+            "BATON_OPENBROWSER_INSTALL_COMMAND",
+            format!("cat '{}' >/dev/null", fifo.display()),
+        );
+
+        let (_dir, store) = claimed_store();
+        let store = std::sync::Arc::new(std::sync::Mutex::new(store));
+        let home = tempfile::tempdir().unwrap();
+        let grant = mint(
+            &store.lock().unwrap(),
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let read_only = mint(
+            &store.lock().unwrap(),
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read]),
+        )
+        .unwrap();
+        let denied = handle_unlocked_onboarding_shared(
+            &store,
+            home.path(),
+            None,
+            &json!({
+                "v": 1,
+                "kind": "request",
+                "id": 9,
+                "command": "openbrowser-ensure",
+                "grant_id": read_only.summary.grant_id,
+                "secret": read_only.secret,
+            })
+            .to_string(),
+        );
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (answered, install_reply, task_finished, audited) = runtime.block_on(async {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            let (server, client) = tokio::net::UnixStream::pair().unwrap();
+            let task = tokio::spawn(serve_socket_client(
+                store.clone(),
+                server,
+                None,
+                home.path().to_path_buf(),
+                crate::pty_host::PtyRegistry::default(),
+            ));
+            let (read, mut write) = client.into_split();
+            let mut reader = BufReader::new(read);
+            for (id, command) in [
+                (1u64, "openbrowser-install"),
+                (2, "ping"),
+                (3, "status"),
+            ] {
+                let line = json!({
+                    "v": 1,
+                    "kind": "request",
+                    "id": id,
+                    "command": command,
+                    "grant_id": grant.summary.grant_id,
+                    "secret": grant.secret,
+                    "args": {"kind": "cli", "cwd": root.path().to_string_lossy()},
+                })
+                .to_string();
+                write.write_all(line.as_bytes()).await.unwrap();
+                write.write_all(b"\n").await.unwrap();
+            }
+            write.flush().await.unwrap();
+
+            let mut first = String::new();
+            let mut second = String::new();
+            let answered = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                reader.read_line(&mut first).await.unwrap();
+                reader.read_line(&mut second).await.unwrap();
+            })
+            .await
+            .is_ok();
+            let mut ids: Vec<u64> = [&first, &second]
+                .iter()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter_map(|value| value["id"].as_u64())
+                .collect();
+            ids.sort_unstable();
+
+            if let Ok(mut writer) = std::fs::OpenOptions::new().write(true).open(&fifo) {
+                let _ = writer.write_all(b"done\n");
+            }
+            let mut third = String::new();
+            let install_reply = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                reader.read_line(&mut third),
+            )
+            .await
+            .ok()
+            .and_then(|_| serde_json::from_str::<Value>(&third).ok());
+
+            drop(write);
+            let task_finished = tokio::time::timeout(std::time::Duration::from_secs(10), task)
+                .await
+                .is_ok();
+            let audited = store
+                .lock()
+                .unwrap()
+                .list_audit_events(20)
+                .unwrap()
+                .iter()
+                .any(|event| event.action == "openbrowser.install");
+            (ids == vec![2, 3] && answered, install_reply, task_finished, audited)
+        });
+
+        match previous {
+            Some(value) => std::env::set_var("BATON_OPENBROWSER_INSTALL_COMMAND", value),
+            None => std::env::remove_var("BATON_OPENBROWSER_INSTALL_COMMAND"),
+        }
+
+        assert_eq!(denied["error"]["code"], "not_permitted", "{denied}");
+        assert!(
+            answered,
+            "ping and status must answer while openbrowser-install is blocked"
+        );
+        let install_reply = install_reply.expect("openbrowser-install answered after release");
+        assert_eq!(install_reply["id"], 1, "{install_reply}");
+        assert_eq!(install_reply["ok"], true, "{install_reply}");
+        assert!(task_finished, "socket client should finish after the client closes");
+        assert!(audited, "openbrowser install should append an audit row");
     }
 
     #[test]

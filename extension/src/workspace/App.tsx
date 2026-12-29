@@ -143,7 +143,7 @@ import {
 import { harnessAuthNotice, type HarnessAuthNotice } from "./auth";
 import { BrandLogo } from "./BrandLogo";
 import { ProviderSetup, ProviderSetupSkeleton } from "./ProviderSetup";
-import { readyHarness } from "./providerSetupModel";
+import { harnessReady, pickInitialHarness, readyHarness } from "./providerSetupModel";
 import { HelperSetup } from "./HelperSetup";
 import { SidebarSkeleton } from "./SidebarSkeleton";
 import { helperPollDelay } from "./helperInstall";
@@ -1178,8 +1178,19 @@ export function App() {
   const helperVisible =
     (chooseProjectView || onboardingLanding) && bridge.kind === "unavailable";
   const firstRunLanding = onboardingLanding && !helperVisible;
+  const selectedHarness = harnesses.find((entry) => entry.id === selected);
   const firstRunReady =
-    firstRunLanding && readyHarness(harnesses, profileCatalog) !== null;
+    firstRunLanding &&
+    selectedHarness !== undefined &&
+    harnessReady(selectedHarness, profileCatalog);
+  // The setup card names the first ready harness, so keep the selected harness
+  // first to match the harness the composer sends to.
+  const providerSetupHarnesses = selectedHarness
+    ? [
+        selectedHarness,
+        ...harnesses.filter((entry) => entry.id !== selectedHarness.id),
+      ]
+    : harnesses;
   // The tour spotlights the real workspace, so the simplified shell yields to
   // the normal one while the overlay is open. Outside the tour, the first
   // home page shows only the project, the setup sheet, and a ready composer.
@@ -1422,7 +1433,6 @@ export function App() {
   const workspaceTitle = chooseProjectView
     ? "Baton"
     : thread?.title?.trim() || "New thread";
-  const selectedHarness = harnesses.find((entry) => entry.id === selected);
   const activeProviderProfiles = profileCatalog?.providers.find(
     (entry) => entry.id === selected,
   );
@@ -1892,21 +1902,22 @@ export function App() {
             detail: reply?.error ?? reply?.response?.error?.message ?? "no response",
           });
         }
-        const catalog = await request<{ harnesses: Harness[] }>("harnesses");
+        const [catalog, profiles] = await Promise.all([
+          request<{ harnesses: Harness[] }>("harnesses"),
+          request<ProfileCatalog>("profiles", {}).catch((caught) => {
+            if (active) setError(String(caught));
+            return null;
+          }),
+        ]);
         if (!active) return;
         setHarnesses(catalog.harnesses);
-        void request<ProfileCatalog>("profiles", {})
-          .then((profiles) => {
-            if (active) applyProfiles(profiles);
-          })
-          .catch((caught) => {
-            if (active) setError(String(caught));
-          });
+        if (profiles) applyProfiles(profiles);
         const storedThread = stored.thread as Thread | undefined;
-        const initialHarness =
-          (storedThread?.provider
-            ? catalog.harnesses.find((entry) => entry.id === storedThread.provider)
-            : undefined) ?? catalog.harnesses[0];
+        const initialHarness = pickInitialHarness(
+          catalog.harnesses,
+          profiles,
+          storedThread?.provider,
+        );
         if (initialHarness) {
           setSelected(initialHarness.id);
           const initialKey = composerSelectionKey(
@@ -2323,6 +2334,10 @@ export function App() {
   }
 
   function startFirstThread() {
+    if (!firstRunReady) {
+      const ready = readyHarness(harnesses, profileCatalog);
+      if (ready) void switchHarness(ready);
+    }
     dismissProviderOnboarding();
     if (tourDone) {
       focusComposer();
@@ -3613,6 +3628,13 @@ export function App() {
     }
   }
 
+  function resumeLocalSession() {
+    if (firstRunLanding) dismissProviderOnboarding();
+    setSidebarOpen(true);
+    void chrome.storage.local.set({ sidebarOpen: true });
+    void loadSessions();
+  }
+
   async function resumeSession(session: SessionSummary) {
     setResumeBusy(true);
     setError(null);
@@ -4474,15 +4496,18 @@ export function App() {
 
   function toggleRightPanel() {
     setSurfaceLauncherOpen(false);
-    setRightPanelOpen((current) => {
-      const next = !current;
-      void chrome.storage.local.set({ rightPanelOpen: next });
-      if (next) void chrome.storage.local.set({ rightPanelTab });
-      return next;
-    });
+    if (shellPanelOpen) {
+      setRightPanelOpen(false);
+      void chrome.storage.local.set({ rightPanelOpen: false });
+      return;
+    }
+    if (firstRunLanding) dismissProviderOnboarding();
+    setRightPanelOpen(true);
+    void chrome.storage.local.set({ rightPanelOpen: true, rightPanelTab });
   }
 
   function openRightPanel(tab: RightTab) {
+    if (firstRunLanding) dismissProviderOnboarding();
     setSurfaceLauncherOpen(false);
     setRightPanelTab(tab);
     setRightPanelOpen(true);
@@ -4547,7 +4572,7 @@ export function App() {
   }
 
   function toggleTerminalPanel() {
-    if (rightPanelOpen && rightPanelTab === "terminal") {
+    if (shellPanelOpen && rightPanelTab === "terminal") {
       setRightPanelOpen(false);
       void chrome.storage.local.set({ rightPanelOpen: false });
       return;
@@ -6465,7 +6490,7 @@ export function App() {
       revealWorkspace("threads");
       setFindOpen(true);
     },
-    resume: () => void loadSessions(),
+    resume: () => resumeLocalSession(),
     "next-thread": () => cycleThread(1),
     "previous-thread": () => cycleThread(-1),
     steer: () => void steerRunning(),
@@ -8061,7 +8086,7 @@ export function App() {
               data-action="resume-session"
               aria-label="Resume local session"
               title="Resume local session"
-              onClick={() => void loadSessions()}
+              onClick={() => resumeLocalSession()}
             >
               <ReaderIcon aria-hidden width={14} height={14} />
               <span className="sidebar__action-label">Resume</span>
@@ -8671,12 +8696,12 @@ export function App() {
         >
           {harnesses.length > 0 ? (
             <ProviderSetup
-              harnesses={harnesses}
+              harnesses={providerSetupHarnesses}
               profiles={profileCatalog}
               projectName={projectLabel}
               onConnected={handleProviderConnected}
               onStartChatting={startFirstThread}
-              onDemo={runOrchestrationDemo}
+              onDemo={firstRunReady ? runOrchestrationDemo : undefined}
               onTour={startTour}
               onDismiss={dismissProviderOnboarding}
             />

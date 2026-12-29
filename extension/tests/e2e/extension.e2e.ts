@@ -1085,7 +1085,10 @@ async function openSessionSettings(page: import("playwright").Page) {
   await details.locator('input[name="cwd"]').waitFor({ timeout: 15000 });
 }
 
-async function assertFirstRunLanding(page: import("playwright").Page) {
+async function assertFirstRunLanding(
+  page: import("playwright").Page,
+  expectedProject?: string,
+) {
   await page.locator('[data-first-run="true"]').waitFor({ timeout: 15000 });
   await page.locator("[data-onboarding-landing]").waitFor({ timeout: 15000 });
   const state = await page.evaluate(() => {
@@ -1101,6 +1104,10 @@ async function assertFirstRunLanding(page: import("playwright").Page) {
       contextCard: document.querySelectorAll("[data-context-card]").length > 0,
       threadInspector: document.querySelectorAll("[data-thread-inspector]").length > 0,
       tabActivity: document.querySelectorAll("[data-tab-activity]").length > 0,
+      transcript: document.querySelectorAll(".transcript").length > 0,
+      rightPanel: document.querySelectorAll("[data-right-panel]").length > 0,
+      handoff: document.querySelectorAll("[data-handoff]").length > 0,
+      subagentSheet: document.querySelectorAll("[data-subagent-sheet]").length > 0,
       changeProject: document.querySelectorAll('[data-action="change-project"]').length,
       brandHeading: document.querySelector(".workspace__onboarding-brand h1")?.textContent ?? "",
       projectName:
@@ -1118,6 +1125,10 @@ async function assertFirstRunLanding(page: import("playwright").Page) {
     state.contextCard && "context card",
     state.threadInspector && "thread inspector",
     state.tabActivity && "tab activity",
+    state.transcript && "transcript",
+    state.rightPanel && "right panel",
+    state.handoff && "handoff",
+    state.subagentSheet && "subagent sheet",
   ].filter(Boolean);
   if (leaked.length > 0) {
     throw new Error(`first-run landing showed secondary chrome: ${leaked.join(", ")}`);
@@ -1130,6 +1141,11 @@ async function assertFirstRunLanding(page: import("playwright").Page) {
   }
   if (!state.projectName.trim()) {
     throw new Error("first-run landing is missing the project name");
+  }
+  if (expectedProject !== undefined && state.projectName.trim() !== expectedProject) {
+    throw new Error(
+      `first-run landing showed project ${state.projectName}, expected ${expectedProject}`,
+    );
   }
 }
 
@@ -1395,7 +1411,7 @@ try {
     { timeout: 15000 },
   );
   await workspace.locator('[data-action="choose-project"]').click();
-  await assertFirstRunLanding(workspace);
+  await assertFirstRunLanding(workspace, projectDir.split("/").pop());
   await workspace
     .locator('[data-provider-setup="choose"], [data-provider-setup="ready"]')
     .waitFor({ timeout: 15000 });
@@ -1435,8 +1451,19 @@ try {
   if (!chooserValue.trim()) {
     throw new Error("Change project did not fill the chooser with the current folder");
   }
+  let canonicalChooser = "";
+  try {
+    canonicalChooser = realpathSync(chooserValue.trim());
+  } catch {
+    throw new Error(`Change project filled the chooser with a missing folder: ${chooserValue}`);
+  }
+  if (canonicalChooser !== realpathSync(projectDir)) {
+    throw new Error(
+      `Change project filled the chooser with ${chooserValue}, not ${projectDir}`,
+    );
+  }
   await workspace.locator('[data-action="choose-project"]').click();
-  await assertFirstRunLanding(workspace);
+  await assertFirstRunLanding(workspace, projectDir.split("/").pop());
   await workspace
     .locator("[data-provider-setup] [data-action='dismiss-provider-setup']")
     .click();
@@ -10275,7 +10302,7 @@ try {
   await workspace.locator('[data-choose-project="true"]').waitFor({ timeout: 15000 });
   await workspace.locator('[data-action="start-without-folder"]').click();
   await workspace.locator('[data-choose-project="false"]').waitFor({ timeout: 15000 });
-  await assertFirstRunLanding(workspace);
+  await assertFirstRunLanding(workspace, "scratch");
   await workspace.locator('textarea[name="prompt"]').waitFor({ timeout: 15000 });
   const scratchDir = realpathSync(join(batonHome, "scratch"));
   if (!existsSync(scratchDir)) {
@@ -10494,6 +10521,87 @@ try {
     await workspace.screenshot({ path: process.env.BATON_E2E_PROVIDER_SETUP_SCREENSHOT });
     if (previous) await workspace.setViewportSize(previous);
   }
+
+  // Explicit workspace commands leave the first-run landing: Resume local
+  // session opens the sidebar with its session list, and Alt+T opens the
+  // terminal panel instead of staying hidden behind the simplified shell.
+  await Promise.all([
+    workspace.waitForNavigation({ waitUntil: "domcontentloaded" }),
+    workspace.evaluate(async () => {
+      sessionStorage.setItem("batonWorkspaceOpen", "1");
+      window.history.replaceState({ batonThread: null }, "");
+      await chrome.storage.local.remove([
+        "thread",
+        "providerOnboardingDismissed",
+        "sidebarOpen",
+        "rightPanelOpen",
+        "rightPanelTab",
+        "terminalOpen",
+      ]);
+      location.reload();
+    }),
+  ]);
+  await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  await assertFirstRunLanding(workspace, "scratch");
+  await workspace.keyboard.press("Control+k");
+  await workspace.locator(".command-palette").waitFor({ timeout: 15000 });
+  await workspace.locator('[data-palette-command="resume"]').click();
+  await workspace.locator(".resume-panel").waitFor({ timeout: 15000 });
+  await workspace.locator('#thread-sidebar:not([hidden])').waitFor({ timeout: 15000 });
+  await workspace.locator('[data-first-run="false"]').waitFor({ timeout: 15000 });
+  await Promise.all([
+    workspace.waitForNavigation({ waitUntil: "domcontentloaded" }),
+    workspace.evaluate(async () => {
+      await chrome.storage.local.remove([
+        "providerOnboardingDismissed",
+        "sidebarOpen",
+      ]);
+      location.reload();
+    }),
+  ]);
+  await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  await assertFirstRunLanding(workspace, "scratch");
+  await workspace.keyboard.press("Alt+t");
+  await workspace
+    .locator('[data-right-panel][data-active="terminal"]')
+    .waitFor({ timeout: 15000 });
+  await workspace.locator('[data-first-run="false"]').waitFor({ timeout: 15000 });
+  // The first-run composer only targets a ready harness: selecting an
+  // uninstalled harness hides it, and Start a thread switches back to the
+  // ready harness before leaving onboarding.
+  await Promise.all([
+    workspace.waitForNavigation({ waitUntil: "domcontentloaded" }),
+    workspace.evaluate(async () => {
+      await chrome.storage.local.remove([
+        "providerOnboardingDismissed",
+        "sidebarOpen",
+        "rightPanelOpen",
+        "rightPanelTab",
+        "terminalOpen",
+      ]);
+      location.reload();
+    }),
+  ]);
+  await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  await assertFirstRunLanding(workspace, "scratch");
+  await workspace.locator('textarea[name="prompt"]').waitFor({ timeout: 15000 });
+  await openComposerPicker(workspace);
+  await workspace.locator('[data-picker-harness="cursor"]').click();
+  await workspace
+    .locator('textarea[name="prompt"]')
+    .waitFor({ state: "detached", timeout: 15000 });
+  await workspace
+    .locator('[data-provider-setup] [data-action="start-chatting"]')
+    .click();
+  await workspace.locator('[data-first-run="false"]').waitFor({ timeout: 15000 });
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-action="open-composer-picker"]')
+        ?.getAttribute("data-harness") === "claude",
+    undefined,
+    { timeout: 15000 },
+  );
 
   if (errors.length > 0) throw new Error(`console errors: ${errors.join("; ")}`);
   const userAgent = await workspace.evaluate(() => navigator.userAgent);

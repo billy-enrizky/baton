@@ -1,3 +1,13 @@
+## 2026-12-29 startup store schema seal
+
+Four main Performance runs failed only the startup store and total budgets on slower runners: `startup.store` 1.53 to 1.57 ms against 1.51 ms and `startup.total` 1.67 to 1.70 ms against 1.66 ms on runs 52520467956, 52525739806, 52589481451, and 52599911376. On a Darwin arm64 host the same code measured `startup.store` 1.54 ms and total 1.67 ms against the recorded 0.63 and 0.69 ms baselines, with a 7.73 ms control spawn.
+
+Each `open_client` call prepared the no-row completeness query, which resolves every expected table and column and cost about 0.5 ms of the store phase in a debug build, then re-ran the rate-limit rebuild and audit index checks. The store now keeps one `schema_seal` row: `seal_version` (`SCHEMA_VERSION` 42) and SQLite's `PRAGMA schema_version` cookie at the moment the probe passed. A matching seal skips the probe and the DDL repairs; any DDL bumps the cookie and makes the seal stale, so the next open probes, repairs, and reseals. A schema-41 store migrates once and seals, and the previous 0.4.409 binary refuses the schema-42 store with `schema_too_new`.
+
+After the change on the same host, `startup.store` minimum fell from 1.54 ms to 1.02 ms and total from 1.67 ms to 1.15 ms (three whole-sample repeats with `scripts/bench.py --check scripts/bench-baseline.json --repeat 3`; runs in gitignored `local_docs/perf/store-schema-seal/before.json` and `after2.json`). `store_schema_seal_probe.py` passed 16 of 16 checks against the previous release: schema 41 with no seal before, schema 42 with seal `[42, 85]` at cookie 85 after the open, cookie 86 after external DDL, repair and reseal to `[42, 87]`, previous binary refused with exit 1 and left the store untouched, and the TUI rendered `/status` and exited cleanly on `/quit`. The previous binary failed four of the probe checks as the control. The `schema-seal-state-machine` gate checks 38 states, 22 distinct, depth 6, and catches the `TrustStaleSeal`, `SkipProbeWithoutSeal`, `SealBeforeProbe`, `NoSealAfterMigration`, `StaleSealAfterProbe`, and `MigrateWithoutRepair` mutants. `store::tests` 191 passed.
+
+Cost: one PR run and one main run; no new secret, account, or spend.
+
 ## 2026-12-29 prose scan in the trusted self-test
 
 Docs-only PR 2431 skipped the Rust test jobs, so a literal middle dot in the new `extension-thread-delete.md` feature file passed PR checks and failed main push CI 52462982688 (`Test (lib-1)`, `tui::tests::repository_prose_avoids_the_middot_and_dashes`). PR 2432 fixed the line (`7a3cf2ca1`). `ci/prose-guard.sh` now scans the same files as that Rust test and runs inside `ci/selftest.sh`, which the Selection guard runs from the trusted base on every pull request, including docs-only ones.

@@ -661,6 +661,17 @@ if reject_restated_sweep_counts "${current_maps[@]}" >/dev/null; then
   exit 1
 fi
 
+bash "$root/prose-guard.sh" "$repo_root"
+prose_root=$(mktemp -d)
+mkdir -p "$prose_root/docs"
+printf 'A middle dot rule: x\xc2\xb7y\n' >"$prose_root/docs/bad.md"
+if bash "$root/prose-guard.sh" "$prose_root" >/dev/null 2>&1; then
+  echo "the prose guard missed a middle dot" >&2
+  exit 1
+fi
+printf 'Plain prose.\n' >"$prose_root/docs/bad.md"
+bash "$root/prose-guard.sh" "$prose_root" >/dev/null
+
 bash "$root/shard-tests-selftest.sh"
 
 python3 "$repo_root/scripts/rss_probe.py" --self-test

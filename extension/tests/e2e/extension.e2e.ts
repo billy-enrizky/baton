@@ -43,6 +43,7 @@ const budgetLimits = {
   jsHeapBytes: 48 * 1024 * 1024,
 };
 const budgets: Record<string, number> = {};
+let pingDuringPushMs: number | null = null;
 // Repository hooks can hold a commit or push past the ordinary 15s wait.
 const GIT_RESULT_TIMEOUT_MS = 180000;
 const tabServer = Bun.serve({
@@ -9529,6 +9530,7 @@ try {
         `ping waited ${pingWhilePushing.elapsed}ms behind a running git push`,
       );
     }
+    pingDuringPushMs = pingWhilePushing.elapsed;
   }
   await pushPrSection.locator("[data-push-result]").waitFor({ timeout: GIT_RESULT_TIMEOUT_MS });
   const pushResultText = (
@@ -10779,6 +10781,7 @@ try {
       tabAuditRows: tabActions.length,
       snapshotRedacted: true,
       consoleErrors: errors.length,
+      pingDuringPushMs,
       budgets,
       budgetLimits,
     }),

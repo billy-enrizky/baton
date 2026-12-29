@@ -2252,6 +2252,32 @@ where
             }
         }
     });
+    // Store-dependent requests run on one blocking worker in arrival order,
+    // so a slow git, task, session, or provider command cannot finish after a
+    // later selection (such as two back-to-back model changes) and overwrite
+    // it. The reader loop stays free to answer pings while the worker waits.
+    let (store_lines, mut store_lines_receiver) =
+        tokio::sync::mpsc::unbounded_channel::<String>();
+    let store_worker = {
+        let store = store.clone();
+        let engine = engine.clone();
+        let home = home.clone();
+        let pty = pty.clone();
+        let responses = responses.clone();
+        tokio::task::spawn_blocking(move || {
+            while let Some(line) = store_lines_receiver.blocking_recv() {
+                let response = {
+                    let store = store.lock().unwrap();
+                    handle_socket_line_with_pty(&store, &home, &line, engine.as_ref(), &pty)
+                };
+                if let Ok(text) = serde_json::to_vec(&response) {
+                    if responses.send(text).is_err() {
+                        break;
+                    }
+                }
+            }
+        })
+    };
     let mut lines = BufReader::new(read).lines();
     let mut read_error = None;
     loop {
@@ -2319,92 +2345,15 @@ where
             });
             continue;
         }
-        if matches!(
-            command.as_deref(),
-            Some(
-                "auth-save"
-                    | "auth-api-key"
-                    | "auth-login"
-                    | "auth-login-status"
-                    | "auth-login-cancel"
-                    | "harness-install-status"
-                    | "git-settings"
-                    | "git-settings-set"
-                    | "git-workflow-status"
-                    | "git-branches"
-                    | "git-switch-branch"
-                    | "git-checks"
-                    | "git-commit"
-                    | "git-push"
-                    | "git-pr-create"
-                    | "git-pr-review"
-                    | "git-pr-merge"
-                    | "tasks-list"
-                    | "task-start"
-                    | "openbrowser-status"
-                    | "openbrowser-install"
-                    | "openbrowser-ensure"
-                    | "worktrees"
-                    | "files"
-                    | "grep"
-                    | "checkpoint-diff"
-                    | "session-import"
-                    | "sessions"
-                    | "skill-publish"
-                    | "attach-stage"
-            )
-        ) {
-            // Credential probes, OS keychain calls, git and gh subprocesses,
-            // browser-tool installs, session scans, and attachment writes can
-            // wait on the network, a hook, or an unlock prompt, so keep the
-            // socket reader (and pings) responsive.
-            let store = store.clone();
-            let engine = engine.clone();
-            let home = home.clone();
-            let pty = pty.clone();
-            let responses = responses.clone();
-            tokio::task::spawn_blocking(move || {
-                let response = {
-                    let store = store.lock().unwrap();
-                    handle_socket_line_with_pty(&store, &home, &line, engine.as_ref(), &pty)
-                };
-                if let Ok(text) = serde_json::to_vec(&response) {
-                    let _ = responses.send(text);
-                }
-            });
-            continue;
-        }
-        // A quick request still needs the store. When a long command holds
-        // it, run the request on a blocking thread so the reader loop keeps
-        // reading and pings still answer at once; a free store answers inline
-        // in arrival order.
-        match store.try_lock() {
-            Ok(store) => {
-                let response =
-                    handle_socket_line_with_pty(&store, &home, &line, engine.as_ref(), &pty);
-                let text = serde_json::to_vec(&response)?;
-                responses
-                    .send(text)
-                    .map_err(|_| anyhow::anyhow!("socket writer stopped"))?;
-            }
-            Err(_) => {
-                let store = store.clone();
-                let engine = engine.clone();
-                let home = home.clone();
-                let pty = pty.clone();
-                let responses = responses.clone();
-                tokio::task::spawn_blocking(move || {
-                    let response = {
-                        let store = store.lock().unwrap();
-                        handle_socket_line_with_pty(&store, &home, &line, engine.as_ref(), &pty)
-                    };
-                    if let Ok(text) = serde_json::to_vec(&response) {
-                        let _ = responses.send(text);
-                    }
-                });
-            }
+        // Credential probes, OS keychain calls, git and gh subprocesses,
+        // browser-tool installs, session scans, attachment writes, and every
+        // ordinary store request are handled in arrival order by the worker.
+        if store_lines.send(line).is_err() {
+            break;
         }
     }
+    drop(store_lines);
+    let _ = store_worker.await;
     drop(responses);
     let _ = writer.await;
     match read_error {

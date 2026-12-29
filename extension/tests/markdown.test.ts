@@ -46,6 +46,37 @@ describe("markdown rendering", () => {
     expect(html).toContain("<li>first<ol>\n<li>nested</li>\n</ol>\n</li>");
   });
 
+  test("a multi-digit ordered list widens its gutter and single digits leave it alone", () => {
+    const html = renderMarkdown(
+      ["98. ninety-eight", "99. ninety-nine", "100. one hundred", "101. one hundred one"].join(
+        "\n",
+      ),
+      raw,
+    );
+    expect(html).toContain('<ol start="98" data-list-gutter="3">');
+    expect(html).toContain("<li>one hundred</li>");
+    const single = renderMarkdown("1. one\n2. two", raw);
+    expect(single).toContain("<ol>");
+    expect(single).not.toContain("data-list-gutter");
+    const nineties = renderMarkdown("9. nine\n10. ten", raw);
+    expect(nineties).toContain('<ol start="9" data-list-gutter="2">');
+  });
+
+  test("GFM task items and mixed list nesting keep their structure", () => {
+    const tasks = renderMarkdown("- [ ] open\n- [x] done", raw);
+    expect(tasks).toContain('<li class="md-task-item">');
+    expect(tasks).toContain(
+      '<span class="md-task" role="checkbox" tabindex="0" aria-checked="false" data-md-task></span> open',
+    );
+    expect(tasks).toContain('aria-checked="true"');
+    const mixed = renderMarkdown(
+      "- top\n  1. numbered inside a bullet\n     - bullet inside a number",
+      raw,
+    );
+    expect(mixed).toContain("<li>top<ol>\n<li>numbered inside a bullet<ul>");
+    expect(mixed).toContain("<li>bullet inside a number</li>");
+  });
+
   test("a known code fence gets highlight classes", () => {
     const html = renderMarkdown("```rust\nfn main() {}\n```", raw);
     expect(html).toContain('class="hljs language-rust"');

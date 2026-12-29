@@ -27,6 +27,11 @@ const projectDir = mkdtempSync(join(tmpdir(), "baton-extension-project-"));
 const bareRemote = mkdtempSync(join(tmpdir(), "baton-extension-remote-"));
 const demoFile = join(projectDir, "demo.txt");
 const followGate = join(mkdtempSync(join(tmpdir(), "baton-follow-gate-")), "go");
+const streamRichGate = join(mkdtempSync(join(tmpdir(), "baton-stream-rich-gate-")), "go");
+const streamRichDoneGate = join(
+  mkdtempSync(join(tmpdir(), "baton-stream-rich-done-")),
+  "go",
+);
 const errors: string[] = [];
 const budgetLimits = {
   startupMs: 1500,
@@ -640,6 +645,8 @@ const forwardedEnv = {
   BATON_DEMO_STREAM_HOLD_SECONDS: "1",
   BATON_DEMO_APPROVAL_DELAY_SECONDS: "2",
   BATON_DEMO_FOLLOW_GATE: followGate,
+  BATON_DEMO_STREAM_RICH_GATE: streamRichGate,
+  BATON_DEMO_STREAM_RICH_DONE_GATE: streamRichDoneGate,
   BATON_DEMO_REASONING_HOLD_SECONDS: "1.2",
   BATON_DEMO_SLOW_SECONDS: "14",
   BATON_DEMO_STEER_WINDOW_SECONDS: "20",
@@ -3737,6 +3744,265 @@ try {
     if (previous) await workspace.setViewportSize(previous);
   }
 
+  // Tables, tasks, and multi-digit numbering: a three-column table with
+  // aligned columns and a gap between them, math inside one cell, task boxes
+  // that toggle by click and keyboard, a widened gutter for a multi-digit
+  // ordered list, and mixed list nesting.
+  await waitForSendState(workspace, "ready");
+  const assistantCountBeforeTable = await workspace
+    .locator('.transcript article[data-role="assistant"]')
+    .count();
+  await promptInput.fill("table sample");
+  await workspace.locator('[data-action="send"]').click();
+  await workspace.waitForFunction(
+    (count) =>
+      document.querySelectorAll('.transcript article[data-role="assistant"]').length > count,
+    assistantCountBeforeTable,
+    { timeout: 30000 },
+  );
+  const tableArticle = workspace
+    .locator('.transcript article[data-role="assistant"]')
+    .last();
+  await tableArticle.locator(".table-wrap table").first().waitFor({ timeout: 30000 });
+  await waitForSendState(workspace, "ready");
+  const tableToggle = tableArticle.locator(".message-body__toggle");
+  if (
+    (await tableToggle.count()) > 0 &&
+    (await tableToggle.first().getAttribute("aria-expanded")) !== "true"
+  ) {
+    await tableToggle.first().click();
+    await workspace.waitForFunction(
+      () => {
+        const articles = document.querySelectorAll(
+          '.transcript article[data-role="assistant"]',
+        );
+        const last = articles[articles.length - 1];
+        return (
+          last?.querySelector(".message-body__content")?.getAttribute("data-collapsed") !==
+          "true"
+        );
+      },
+      undefined,
+      { timeout: 5000 },
+    );
+  }
+  await tableArticle.locator("td .md-math--typeset .katex").first().waitFor({ timeout: 30000 });
+  const tableMetrics = await tableArticle.evaluate((article) => {
+    const body = article.querySelector(".message-body__markdown");
+    const wrap = article.querySelector<HTMLElement>(".table-wrap");
+    const table = wrap?.querySelector<HTMLTableElement>("table");
+    if (!body || !wrap || !table) return null;
+    const headers = Array.from(table.querySelectorAll<HTMLTableCellElement>("thead th"));
+    const rows = Array.from(table.querySelectorAll<HTMLTableRowElement>("tbody tr"));
+    const firstCells = Array.from(rows[0]?.querySelectorAll<HTMLTableCellElement>("td") ?? []);
+    const wraps = Array.from(article.querySelectorAll<HTMLElement>(".table-wrap"));
+    const css = (node: Element | null | undefined) => {
+      if (!node) return null;
+      const style = getComputedStyle(node);
+      return {
+        textAlign: style.textAlign,
+        paddingLeft: parseFloat(style.paddingLeft),
+        paddingRight: parseFloat(style.paddingRight),
+        paddingTop: parseFloat(style.paddingTop),
+        fontSize: parseFloat(style.fontSize),
+        fontWeight: parseFloat(style.fontWeight),
+        color: style.color,
+      };
+    };
+    const tasks = Array.from(article.querySelectorAll<HTMLLIElement>("li.md-task-item"));
+    const ordered = Array.from(article.querySelectorAll<HTMLOListElement>("ol"));
+    const wide = ordered.find((list) => list.dataset.listGutter === "3") ?? null;
+    const plain =
+      ordered.find(
+        (list) =>
+          !list.dataset.listGutter && (list.textContent ?? "").includes("Install the helper"),
+      ) ?? null;
+    const listStyle = (selector: string) => {
+      const node = article.querySelector<HTMLElement>(selector);
+      return node ? getComputedStyle(node).listStyleType : "";
+    };
+    return {
+      headers: headers.map((th) => th.textContent?.trim() ?? ""),
+      labels: firstCells.map((td) => td.dataset.label ?? ""),
+      rowCount: rows.length,
+      headerStyles: headers.map((th) => css(th)),
+      cellStyles: firstCells.map((td) => css(td)),
+      bodyColor: getComputedStyle(body).color,
+      wrapOverflowX: getComputedStyle(wrap).overflowX,
+      wrapOverflow: wrap.scrollWidth - wrap.clientWidth,
+      tableWraps: wraps.length,
+      tableOverflows: wraps.map((node) => node.scrollWidth - node.clientWidth),
+      tableFits: table.getBoundingClientRect().width <= wrap.getBoundingClientRect().width + 1,
+      mathCells: table.querySelectorAll("td .md-math").length,
+      mathTypeset: table.querySelectorAll("td .md-math--typeset .katex").length,
+      taskCount: tasks.length,
+      taskStyle: tasks[0] ? getComputedStyle(tasks[0]).listStyleType : "",
+      wideStart: wide?.getAttribute("start") ?? "",
+      widePadding: wide ? parseFloat(getComputedStyle(wide).paddingLeft) : 0,
+      plainPadding: plain ? parseFloat(getComputedStyle(plain).paddingLeft) : 0,
+      wideText: wide?.textContent ?? "",
+      mixed: {
+        ulInOl: article.querySelectorAll("ol ul li").length,
+        olInUl: article.querySelectorAll("ul ol li").length,
+        olInOl: article.querySelectorAll("ol ol li").length,
+        olStyleInUl: listStyle("ul ol"),
+        ulStyleInOl: listStyle("ol ul"),
+        alphaStyle: listStyle("ol ol"),
+      },
+      transcriptOverflow:
+        document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    };
+  });
+  if (!tableMetrics) throw new Error("table sample did not render a table");
+  if (
+    tableMetrics.headers.join(",") !== "Check,Status,Total" ||
+    tableMetrics.labels.join(",") !== "Check,Status,Total" ||
+    tableMetrics.rowCount !== 3
+  ) {
+    throw new Error(`table structure is wrong: ${JSON.stringify(tableMetrics)}`);
+  }
+  const tableHeader = tableMetrics.headerStyles;
+  const tableCells = tableMetrics.cellStyles;
+  if (
+    !tableHeader.every(Boolean) ||
+    !tableCells.every(Boolean) ||
+    tableHeader[0]!.textAlign !== "left" ||
+    tableHeader[1]!.textAlign !== "center" ||
+    tableHeader[2]!.textAlign !== "right" ||
+    tableCells[0]!.textAlign !== "left" ||
+    tableCells[1]!.textAlign !== "center" ||
+    tableCells[2]!.textAlign !== "right"
+  ) {
+    throw new Error(`table column alignment is wrong: ${JSON.stringify(tableMetrics)}`);
+  }
+  if (
+    tableHeader[0]!.paddingLeft !== 0 ||
+    tableHeader[1]!.paddingLeft < 8 ||
+    tableHeader[2]!.paddingRight !== 0 ||
+    tableHeader[0]!.fontWeight !== 550 ||
+    tableHeader[0]!.fontSize !== 12 ||
+    tableHeader[0]!.color === tableMetrics.bodyColor
+  ) {
+    throw new Error(`table header spacing or tone is wrong: ${JSON.stringify(tableMetrics)}`);
+  }
+  if (
+    tableMetrics.wrapOverflowX !== "auto" ||
+    !tableMetrics.tableFits ||
+    tableMetrics.wrapOverflow > 1 ||
+    tableMetrics.tableWraps !== 2 ||
+    Math.max(...tableMetrics.tableOverflows) <= 1 ||
+    tableMetrics.transcriptOverflow > 1
+  ) {
+    throw new Error(`table overflows its lane: ${JSON.stringify(tableMetrics)}`);
+  }
+  if (tableMetrics.mathCells !== 1 || tableMetrics.mathTypeset < 1) {
+    throw new Error(`table math cell did not stay in one cell: ${JSON.stringify(tableMetrics)}`);
+  }
+  if (
+    tableMetrics.taskCount !== 3 ||
+    tableMetrics.taskStyle !== "none" ||
+    tableMetrics.wideStart !== "98" ||
+    tableMetrics.widePadding <= tableMetrics.plainPadding ||
+    !tableMetrics.wideText.includes("one hundred") ||
+    !tableMetrics.wideText.includes("one hundred one") ||
+    tableMetrics.mixed.ulInOl < 2 ||
+    tableMetrics.mixed.olInUl < 1 ||
+    tableMetrics.mixed.olInOl < 2 ||
+    tableMetrics.mixed.olStyleInUl !== "decimal" ||
+    tableMetrics.mixed.ulStyleInOl !== "circle" ||
+    tableMetrics.mixed.alphaStyle !== "lower-alpha"
+  ) {
+    throw new Error(`task or nested list metrics are wrong: ${JSON.stringify(tableMetrics)}`);
+  }
+
+  const firstTask = tableArticle.locator("li.md-task-item").first();
+  const firstTaskBox = firstTask.locator("[data-md-task]");
+  if ((await firstTaskBox.getAttribute("aria-checked")) !== "false") {
+    throw new Error("the first task box did not start unchecked");
+  }
+  await firstTaskBox.click();
+  await workspace.waitForFunction(
+    () => {
+      const article = document.querySelectorAll('.transcript article[data-role="assistant"]');
+      const last = article[article.length - 1];
+      const box = last?.querySelector<HTMLElement>("li.md-task-item [data-md-task]");
+      return (
+        box?.getAttribute("aria-checked") === "true" &&
+        box.closest("li")?.classList.contains("md-task--done") === true
+      );
+    },
+    undefined,
+    { timeout: 5000 },
+  );
+  await firstTaskBox.focus();
+  await workspace.keyboard.press("Space");
+  await workspace.waitForFunction(
+    () => {
+      const article = document.querySelectorAll('.transcript article[data-role="assistant"]');
+      const last = article[article.length - 1];
+      const box = last?.querySelector<HTMLElement>("li.md-task-item [data-md-task]");
+      return (
+        box?.getAttribute("aria-checked") === "false" &&
+        box.closest("li")?.classList.contains("md-task--done") === false
+      );
+    },
+    undefined,
+    { timeout: 5000 },
+  );
+
+  if (process.env.BATON_E2E_TABLE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1100 });
+    await tableArticle.scrollIntoViewIfNeeded();
+    await settleTransitions(workspace);
+    await workspace.screenshot({ path: process.env.BATON_E2E_TABLE_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+
+  const tableViewport = workspace.viewportSize();
+  await workspace.setViewportSize({ width: 540, height: 900 });
+  await workspace.waitForFunction(
+    () => {
+      const articles = document.querySelectorAll('.transcript article[data-role="assistant"]');
+      const table = articles[articles.length - 1]?.querySelector("table");
+      return table != null && getComputedStyle(table).display === "block";
+    },
+    undefined,
+    { timeout: 5000 },
+  );
+  const narrowTable = await tableArticle.evaluate((article) => {
+    const table = article.querySelector<HTMLTableElement>("table");
+    const head = table?.querySelector("thead");
+    const row = table?.querySelector("tbody tr");
+    const cell = row?.querySelector<HTMLTableCellElement>("td");
+    const wrap = article.querySelector<HTMLElement>(".table-wrap");
+    if (!table || !head || !row || !cell || !wrap) return null;
+    const cellStyle = getComputedStyle(cell);
+    return {
+      tableDisplay: getComputedStyle(table).display,
+      headDisplay: getComputedStyle(head).display,
+      rowBorder: parseFloat(getComputedStyle(row).borderBottomWidth),
+      rowPaddingTop: parseFloat(getComputedStyle(row).paddingTop),
+      cellBorder: parseFloat(cellStyle.borderBottomWidth),
+      cellPaddingTop: parseFloat(cellStyle.paddingTop),
+      label: getComputedStyle(cell, "::before").content,
+      overflow: wrap.scrollWidth - wrap.clientWidth,
+    };
+  });
+  if (tableViewport) await workspace.setViewportSize(tableViewport);
+  if (
+    !narrowTable ||
+    narrowTable.tableDisplay !== "block" ||
+    narrowTable.headDisplay !== "none" ||
+    narrowTable.rowBorder < 1 ||
+    narrowTable.cellBorder !== 0 ||
+    narrowTable.cellPaddingTop !== 2 ||
+    !narrowTable.label.includes("Check") ||
+    narrowTable.overflow > 1
+  ) {
+    throw new Error(`narrow table did not stack cleanly: ${JSON.stringify(narrowTable)}`);
+  }
+
   // Rich transcript: nested Markdown, a GitHub alert callout, an inline SVG
   // chart with legend toggles, hover readout, source toggle, and data table,
   // a ui card with stats, checklist, progress, slider, and buttons, and the
@@ -4008,6 +4274,147 @@ try {
   }
   await activity.locator('[data-action="clear-tab-activity"]').click();
   await activity.waitFor({ state: "detached", timeout: 5000 });
+
+  // Streaming rich blocks: the fake harness holds after the first chunk, then
+  // emits a second chunk and holds again, so the test proves a chart legend,
+  // a checklist, a slider, and live prose math keep their state across a
+  // streamed update and stay usable before the turn settles.
+  await waitForSendState(workspace, "ready");
+  const assistantCountBeforeStreamRich = await workspace
+    .locator('.transcript article[data-role="assistant"]')
+    .count();
+  await promptInput.fill("stream rich sample");
+  await workspace.locator('[data-action="send"]').click();
+  await workspace.waitForFunction(
+    (count) =>
+      document.querySelectorAll('.transcript article[data-role="assistant"]').length > count,
+    assistantCountBeforeStreamRich,
+    { timeout: 30000 },
+  );
+  const streamingArticle = workspace.locator('.transcript article[data-live="true"]');
+  await streamingArticle
+    .locator("[data-rich-block='chart'] svg.chart__svg")
+    .waitFor({ timeout: 15000 });
+  await streamingArticle.locator("[data-rich-block='ui']").waitFor({ timeout: 15000 });
+  await streamingArticle.locator(".md-math--typeset .katex").first().waitFor({ timeout: 15000 });
+  if (
+    (await streamingArticle.locator(".message-body__markdown").getAttribute("data-streaming")) !==
+    "true"
+  ) {
+    throw new Error("streaming article lost its data-streaming marker");
+  }
+  const streamingChart = streamingArticle.locator("[data-rich-block='chart']");
+  await streamingChart.locator("[data-chart-legend='0']").click();
+  await workspace.waitForFunction(
+    () =>
+      document.querySelectorAll(
+        '.transcript article[data-live="true"] [data-rich-block="chart"] [data-chart-mark]',
+      ).length === 2,
+    undefined,
+    { timeout: 5000 },
+  );
+  const streamingUi = streamingArticle.locator("[data-rich-block='ui']");
+  await streamingUi.locator("[data-rich-check]").first().check();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector('.transcript article[data-live="true"] [data-rich-checklist-count]')
+        ?.textContent?.trim() === "1 of 2 done",
+    undefined,
+    { timeout: 5000 },
+  );
+  await streamingUi.locator("[data-rich-slider]").evaluate((element) => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    setter?.call(element, "5");
+    element.dispatchEvent(new Event("input", { bubbles: true }));
+    element.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector('.transcript article[data-live="true"] [data-rich-slider-value]')
+        ?.textContent?.trim() === "Middle",
+    undefined,
+    { timeout: 5000 },
+  );
+  writeFileSync(streamRichGate, "go");
+  await workspace.waitForFunction(
+    () =>
+      (
+        document.querySelector('.transcript article[data-live="true"]')?.textContent ?? ""
+      ).includes("Streaming complete."),
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.waitForFunction(
+    () => {
+      const article = document.querySelector('.transcript article[data-live="true"]');
+      const legend = article?.querySelector<HTMLButtonElement>("[data-chart-legend='0']");
+      const marks =
+        article?.querySelectorAll("[data-rich-block='chart'] [data-chart-mark]") ?? [];
+      const checklist = article?.querySelector("[data-rich-checklist-count]");
+      const slider = article?.querySelector<HTMLInputElement>("[data-rich-slider]");
+      const sliderValue = article?.querySelector("[data-rich-slider-value]");
+      return (
+        article !== null &&
+        article
+          .querySelector(".message-body__markdown")
+          ?.getAttribute("data-streaming") === "true" &&
+        legend?.getAttribute("aria-pressed") === "false" &&
+        marks.length === 2 &&
+        checklist?.textContent?.trim() === "1 of 2 done" &&
+        slider?.value === "5" &&
+        sliderValue?.textContent?.trim() === "Middle"
+      );
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  await streamingArticle.locator(".md-math--typeset .katex").first().waitFor({ timeout: 15000 });
+  if (process.env.BATON_E2E_STREAM_RICH_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({ path: process.env.BATON_E2E_STREAM_RICH_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  writeFileSync(streamRichDoneGate, "go");
+  await streamingArticle.waitFor({ state: "detached", timeout: 15000 });
+  await waitForSendState(workspace, "ready");
+  const settledStreamArticle = workspace
+    .locator('.transcript article[data-role="assistant"]')
+    .last();
+  await settledStreamArticle
+    .locator("[data-rich-block='chart'] svg.chart__svg")
+    .waitFor({ timeout: 15000 });
+  if ((await settledStreamArticle.locator("[data-rich-block='chart'] [data-chart-mark]").count()) !== 4) {
+    throw new Error("the settled streamed chart did not return to its default series");
+  }
+
+  // Rich user bubbles: inline code, links, and nested lists render inside the
+  // sent message instead of raw Markdown.
+  await sendPromptAndWaitForReply(
+    workspace,
+    "**Bold request** with `inline code` and [docs](https://example.com)\n\n- first item\n  - nested item",
+    "rewrote the file",
+  );
+  const userBubble = await workspace
+    .locator('.transcript article[data-role="user"]')
+    .last()
+    .evaluate((article) => ({
+      strong: article.querySelectorAll("strong").length,
+      code: article.querySelector("code")?.textContent ?? "",
+      href: article.querySelector("a")?.getAttribute("href") ?? "",
+      nested: article.querySelectorAll("ul ul li").length,
+    }));
+  if (
+    userBubble.strong < 1 ||
+    userBubble.code !== "inline code" ||
+    userBubble.href !== "https://example.com" ||
+    userBubble.nested !== 1
+  ) {
+    throw new Error(`rich user bubble did not render its Markdown: ${JSON.stringify(userBubble)}`);
+  }
 
   // Transcript follow: new output off screen raises Scroll to end; the button
   // returns to the end and hides the pill, follow keeps the end in view while

@@ -17,6 +17,16 @@ describe("rich transcript rendering", () => {
     expect(markup).toContain("alpha");
   });
 
+  test("a table cell keeps math in one cell and labels every column", () => {
+    const markup = body("| Formula | Value |\n| --- | ---: |\n| $\\frac{a}{b}$ | 0.5 |");
+    expect(markup).toContain("<table>");
+    expect(markup).toContain('data-label="Formula"');
+    expect(markup).toContain('data-label="Value"');
+    expect(markup.match(/<td/g)?.length).toBe(2);
+    expect(markup).toContain("md-math");
+    expect(markup).toContain('align="right"');
+  });
+
   test("keeps prose around the table", () => {
     const text = "Here is the result:\n\n| A |\n| --- |\n| 1 |\n\nDone.";
     const markup = body(text);

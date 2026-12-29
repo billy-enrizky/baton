@@ -1,7 +1,12 @@
 import { describe, expect, it } from "bun:test";
 import {
   harnessPreviewModel,
+  initialHostHealth,
+  isHelperMissingError,
+  isHostDisconnectError,
   isTransportError,
+  reduceHostHealth,
+  shouldRetryBootProbe,
   transportDetailMessage,
 } from "../src/workspace/hostHealth";
 
@@ -32,6 +37,88 @@ describe("host health helpers", () => {
       "Baton Helper is not responding.",
     );
     expect(transportDetailMessage("no thread matches abc")).toBe("no thread matches abc");
+  });
+
+  it("separates a missing helper manifest from ordinary transport failures", () => {
+    expect(isHelperMissingError("Specified native messaging host not found.")).toBe(true);
+    expect(isHelperMissingError("Error: native host timed out (profiles)")).toBe(false);
+    expect(isHelperMissingError("native host unavailable")).toBe(false);
+    expect(isHostDisconnectError("native host disconnected")).toBe(true);
+    expect(isHostDisconnectError("native host unavailable")).toBe(true);
+    expect(isHostDisconnectError("Native host has exited.")).toBe(true);
+    expect(isHostDisconnectError("Error: native host timed out (profiles)")).toBe(false);
+  });
+
+  it("keeps the workspace stable on one timeout and only flips after a confirmed disconnect", () => {
+    let state = reduceHostHealth(initialHostHealth, {
+      type: "boot-failed",
+      detail: "Specified native messaging host not found.",
+    });
+    expect(state.bridge).toEqual({
+      kind: "unavailable",
+      detail: "Specified native messaging host not found.",
+      helperMissing: true,
+    });
+
+    // A stray successful command never leaves helper setup; only the helper
+    // recovery action does.
+    state = reduceHostHealth(state, { type: "transport-ok" });
+    expect(state.bridge.kind).toBe("unavailable");
+    state = reduceHostHealth(state, { type: "helper-probe-succeeded" });
+    expect(state.bridge.kind).toBe("connected");
+
+    state = reduceHostHealth(state, {
+      type: "transport-failed",
+      detail: "Error: native host timed out (profiles)",
+    });
+    expect(state.bridge.kind).toBe("connected");
+    expect(state.transportFailures).toBe(1);
+    state = reduceHostHealth(state, { type: "transport-ok" });
+    expect(state.bridge.kind).toBe("connected");
+    expect(state.transportFailures).toBe(0);
+
+    state = reduceHostHealth(state, {
+      type: "transport-failed",
+      detail: "Error: native host timed out (projects)",
+    });
+    state = reduceHostHealth(state, {
+      type: "transport-failed",
+      detail: "Error: native host timed out (project-pick-folder)",
+    });
+    expect(state.bridge.kind).toBe("unavailable");
+    if (state.bridge.kind === "unavailable") {
+      expect(state.bridge.helperMissing).toBe(false);
+    }
+
+    state = reduceHostHealth(state, { type: "boot-connected" });
+    state = reduceHostHealth(state, {
+      type: "transport-failed",
+      detail: "Native host has exited.",
+    });
+    expect(state.bridge.kind).toBe("unavailable");
+    if (state.bridge.kind === "unavailable") {
+      expect(state.bridge.helperMissing).toBe(false);
+    }
+    state = reduceHostHealth(state, { type: "reconnect-start" });
+    expect(state.bridge.kind).toBe("connecting");
+
+    // The transport has already reset its port when it reports the host as
+    // unavailable, so that counts as a disconnect rather than a slow command.
+    state = reduceHostHealth(state, { type: "boot-connected" });
+    state = reduceHostHealth(state, {
+      type: "transport-failed",
+      detail: "native host unavailable",
+    });
+    expect(state.bridge.kind).toBe("unavailable");
+  });
+
+  it("bounds boot retries and stops as soon as the manifest is missing", () => {
+    expect(shouldRetryBootProbe("Specified native messaging host not found.", 0)).toBe(false);
+    expect(shouldRetryBootProbe("Error: native host timed out (status)", 0)).toBe(false);
+    expect(shouldRetryBootProbe("native host unavailable", 0)).toBe(false);
+    expect(shouldRetryBootProbe("native host disconnected", 0)).toBe(true);
+    expect(shouldRetryBootProbe("native host disconnected", 10)).toBe(true);
+    expect(shouldRetryBootProbe("native host disconnected", 11)).toBe(false);
   });
 
   it("picks remembered or target harness model immediately on harness switch", () => {

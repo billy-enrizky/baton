@@ -4,6 +4,7 @@ import {
   useEffect,
   useLayoutEffect,
   useMemo,
+  useReducer,
   useRef,
   useState,
   type CSSProperties,
@@ -239,7 +240,14 @@ import {
   skillSourceLabel,
   type McpSyncHarnessId,
 } from "./skills";
-import { harnessPreviewModel, transportDetailMessage } from "./hostHealth";
+import {
+  harnessPreviewModel,
+  initialHostHealth,
+  isTransportError,
+  reduceHostHealth,
+  shouldRetryBootProbe,
+  transportDetailMessage,
+} from "./hostHealth";
 import { workedForTurn, workingForLabel } from "./turnStatus";
 import {
   canMergePr,
@@ -783,18 +791,52 @@ function diffStats(diff: string | null) {
   return { files, additions, deletions };
 }
 
-type BridgeState =
-  | { kind: "connecting" }
-  | { kind: "connected" }
-  | { kind: "unavailable"; detail: string };
+type HostStatusPayload = {
+  permission_ceiling?: string;
+  usage?: unknown;
+};
+
+type DirectReply = {
+  ok?: boolean;
+  error?: string;
+  response?: { ok?: boolean; result?: unknown; error?: { message?: string } };
+};
+
+/// Health probes talk to the service worker directly so they do not emit
+/// transport-health events back into the page. The explicit host-health
+/// reducer remains the single owner of reachability state.
+async function sendDirectRequest<T>(
+  command: string,
+  args: Record<string, unknown> = {},
+): Promise<T> {
+  let reply: DirectReply | null = null;
+  try {
+    reply = (await chrome.runtime.sendMessage({
+      type: "baton-request",
+      request: { v: 1, kind: "request", id: 1, command, args },
+    })) as DirectReply | null;
+  } catch (caught) {
+    throw new Error(String(caught));
+  }
+  if (!reply?.ok) throw new Error(reply?.error ?? "bridge error");
+  if (!reply.response?.ok) {
+    throw new Error(reply.response?.error?.message ?? "host error");
+  }
+  return reply.response.result as T;
+}
 
 export function App() {
   const version = chrome.runtime.getManifest().version;
-  const [bridge, setBridge] = useState<BridgeState>({ kind: "connecting" });
+  const [hostHealth, dispatchHostHealth] = useReducer(
+    reduceHostHealth,
+    initialHostHealth,
+  );
+  const bridge = hostHealth.bridge;
   const [reconnecting, setReconnecting] = useState(false);
   const [helperChecking, setHelperChecking] = useState(false);
   const [bootNonce, setBootNonce] = useState(0);
   const helperRecoveredRef = useRef(false);
+  const recoveredHostRef = useRef<HostStatusPayload | null>(null);
   const [hostInfo, setHostInfo] = useState<HostUpdateInfo>({
     version: null,
     protocol: null,
@@ -1319,7 +1361,9 @@ export function App() {
     messages.length === 0 &&
     !providerOnboardingDismissed;
   const helperVisible =
-    (chooseProjectView || onboardingLanding) && bridge.kind === "unavailable";
+    (chooseProjectView || onboardingLanding) &&
+    bridge.kind === "unavailable" &&
+    bridge.helperMissing;
   const firstRunLanding = onboardingLanding && !helperVisible;
   const selectedHarness = harnesses.find((entry) => entry.id === selected);
   const firstRunReady =
@@ -2045,90 +2089,83 @@ export function App() {
           setThread(savedThread);
           setTranscriptLoading(true);
           setPolling(true);
+        }
+
+        // Boot owns one readiness gate: no catalog, queue, project, or
+        // OpenBrowser request runs until a real `status` reply proves the
+        // host is awake. Helper recovery can hand off the reply it already
+        // proved so the same transition does not probe twice.
+        let hostStatus = recoveredHostRef.current;
+        recoveredHostRef.current = null;
+        let hostFailure = "";
+        if (!hostStatus) {
+          for (let attempt = 0; attempt < 12; attempt++) {
+            try {
+              hostStatus = await sendDirectRequest<HostStatusPayload>("status");
+              break;
+            } catch (caught) {
+              hostFailure = String(caught);
+              if (!shouldRetryBootProbe(hostFailure, attempt)) break;
+              await new Promise((resolve) => setTimeout(resolve, 250));
+            }
+          }
+        }
+        if (!active) return;
+        setHelperChecking(false);
+        if (!hostStatus) {
+          dispatchHostHealth({
+            type: "boot-failed",
+            detail: hostFailure || "no response",
+          });
+          setProfilesLoading(false);
+          setModelsLoading(false);
+          setProjectListLoading(false);
+          return;
+        }
+
+        dispatchHostHealth({ type: "boot-connected" });
+        if (
+          typeof hostStatus.permission_ceiling === "string" &&
+          hostStatus.permission_ceiling
+        ) {
+          setGrantCeiling(hostStatus.permission_ceiling);
+        }
+        setHostUsage(parseHostUsage(hostStatus.usage));
+        setProjectListLoading(true);
+
+        // The chooser's recent list starts before the slower harness catalog
+        // and model requests, and always clears its own loading flag.
+        void request<{ projects: ProjectListRow[] }>("project-list", { limit: 8 })
+          .then((page) => {
+            if (active) setProjectList(page.projects);
+          })
+          .catch(() => {
+            // Recent projects are optional; typed paths still work.
+          })
+          .finally(() => {
+            if (active) setProjectListLoading(false);
+          });
+        void refreshThreads();
+        void sendDirectRequest<HostPing>("ping")
+          .then((ping) => {
+            if (active) setHostInfo(parseHostPing(ping));
+          })
+          .catch(() => undefined);
+        if (active) void refreshHelperUpdate();
+
+        if (active && savedThread?.id) {
           void request<QueuePage>("queue", { thread: savedThread.id })
             .then((page) => {
               if (active) setQueue(page.queue);
             })
             .catch((caught) => {
-              if (active) setError(String(caught));
+              if (active && !isTransportError(String(caught))) {
+                setError(String(caught));
+              }
             });
           void refreshSubagents(savedThread.id);
         }
-        type BridgeReply = {
-          ok?: boolean;
-          response?: {
-            ok?: boolean;
-            result?: { permission_ceiling?: string; usage?: unknown };
-            error?: { message?: string };
-          };
-          error?: string;
-        };
-        let reply: BridgeReply | null = null;
-        for (let attempt = 0; attempt < 12; attempt++) {
-          try {
-            reply = (await chrome.runtime.sendMessage({
-              type: "baton-request",
-              request: { v: 1, kind: "request", id: 1, command: "status" },
-            })) as BridgeReply;
-          } catch {
-            reply = null;
-          }
-          if (reply?.ok && reply.response?.ok) break;
-          await new Promise((resolve) => setTimeout(resolve, 250));
-        }
-        if (!active) return;
-        setHelperChecking(false);
-        if (reply?.ok && reply.response?.ok) {
-          setBridge({ kind: "connected" });
-          const ceiling = reply.response.result?.permission_ceiling;
-          if (typeof ceiling === "string" && ceiling) setGrantCeiling(ceiling);
-          setHostUsage(parseHostUsage(reply.response.result?.usage));
-          void refreshThreads();
-          void request<HostPing>("ping")
-            .then((ping) => {
-              if (active) setHostInfo(parseHostPing(ping));
-            })
-            .catch(() => undefined);
-          if (active) void refreshHelperUpdate();
-        } else {
-          setBridge({
-            kind: "unavailable",
-            detail: reply?.error ?? reply?.response?.error?.message ?? "no response",
-          });
-        }
-        const [catalog, profiles] = await Promise.all([
-          request<{ harnesses: Harness[] }>("harnesses"),
-          request<ProfileCatalog>("profiles", {}).catch((caught) => {
-            if (active) setError(String(caught));
-            return null;
-          }),
-        ]);
-        if (!active) return;
-        setHarnesses(catalog.harnesses);
-        if (profiles) applyProfiles(profiles);
-        setProfilesLoading(false);
-        const storedThread = stored.thread as Thread | undefined;
-        const initialHarness = pickInitialHarness(
-          catalog.harnesses,
-          profiles,
-          storedThread?.provider,
-        );
-        if (initialHarness) {
-          setSelected(initialHarness.id);
-          const initialKey = composerSelectionKey(
-            initialHarness.id,
-            initialHarness.profile,
-          );
-          const remembered = savedSelections[initialKey];
-          await loadHarness(
-            initialHarness,
-            {
-              model: storedThread?.model ?? remembered?.model,
-              effort: storedThread?.effort ?? remembered?.effort,
-            },
-            initialHarness.profile,
-          );
-        }
+
         void request<LocalImportReport>("local-import", {})
           .then(async (report) => {
             if (!active) return;
@@ -2136,18 +2173,13 @@ export function App() {
             await refreshThreads();
           })
           .catch((caught) => {
-            if (active) setError(String(caught));
+            if (active && !isTransportError(String(caught))) {
+              setError(String(caught));
+            }
           });
-        void request<{ projects: ProjectListRow[] }>("project-list", { limit: 8 })
-          .then((page) => {
-            if (!active) return;
-            setProjectList(page.projects);
-            setProjectListLoading(false);
-          })
-          .catch(() => {
-            // The recent list is optional; the chooser still accepts typed paths.
-            if (active) setProjectListLoading(false);
-          });
+
+        // OpenBrowser is optional and its installer can run for minutes. The
+        // host runs it off the store lock, and it never blocks the chooser.
         void request<OpenBrowserStatus>("openbrowser-status", {})
           .then((status) => {
             if (!active) return;
@@ -2200,16 +2232,70 @@ export function App() {
                 );
               })
               .catch((caught) => {
-                if (active) setOpenBrowserMessage(String(caught));
+                if (active && !isTransportError(String(caught))) {
+                  setOpenBrowserMessage(String(caught));
+                }
               });
           })
           .catch((caught) => {
-            if (active) setError(String(caught));
+            if (active && !isTransportError(String(caught))) {
+              setOpenBrowserMessage(String(caught));
+            }
           });
-        const origins = await listGrants();
-        if (active) setGrants(origins);
-        const sessions = await hasSessionsPermission();
-        if (active) setSessionsGranted(sessions);
+
+        const [catalog, profiles] = await Promise.all([
+          request<{ harnesses: Harness[] }>("harnesses").catch((caught) => {
+            if (active) setError(String(caught));
+            return null;
+          }),
+          request<ProfileCatalog>("profiles", {}).catch((caught) => {
+            if (active) setError(String(caught));
+            return null;
+          }),
+        ]);
+        if (!active) return;
+        if (catalog) setHarnesses(catalog.harnesses);
+        if (profiles) applyProfiles(profiles);
+        setProfilesLoading(false);
+        if (catalog) {
+          const initialHarness = pickInitialHarness(
+            catalog.harnesses,
+            profiles,
+            savedThread?.provider,
+          );
+          if (initialHarness) {
+            setSelected(initialHarness.id);
+            const initialKey = composerSelectionKey(
+              initialHarness.id,
+              initialHarness.profile,
+            );
+            const remembered = savedSelections[initialKey];
+            await loadHarness(
+              initialHarness,
+              {
+                model: savedThread?.model ?? remembered?.model,
+                effort: savedThread?.effort ?? remembered?.effort,
+              },
+              initialHarness.profile,
+            );
+          } else {
+            setModelsLoading(false);
+          }
+        } else {
+          setModelsLoading(false);
+        }
+        try {
+          const origins = await listGrants();
+          if (active) setGrants(origins);
+        } catch {
+          // Grant listing is not needed for the chooser or composer.
+        }
+        try {
+          const sessions = await hasSessionsPermission();
+          if (active) setSessionsGranted(sessions);
+        } catch {
+          // Session permission state is refreshed when the browser panel opens.
+        }
       } catch (caught) {
         if (active) {
           setError(String(caught));
@@ -2225,6 +2311,7 @@ export function App() {
   }, [bootNonce]);
 
   useEffect(() => {
+    setProjectChoiceError(null);
     if (!chooseProjectView) return;
     const input = projectInput.trim();
     if (!input) {
@@ -2256,6 +2343,13 @@ export function App() {
       window.clearTimeout(timer);
     };
   }, [projectInput, chooseProjectView]);
+
+  useEffect(() => {
+    if (bridge.kind !== "connected") return;
+    setProjectChoiceError((current) =>
+      current && isTransportError(current) ? null : current,
+    );
+  }, [bridge.kind]);
 
   const pollThreadId = thread?.id;
 
@@ -2691,14 +2785,36 @@ export function App() {
     await switchProfile(provider, profile);
   }
 
+  /// Every page-level action error is cleared once a real host request
+  /// succeeds again, so a transport timeout cannot linger in a banner,
+  /// sidebar, or action notice after the host is reachable.
+  function clearTransportErrors() {
+    const clear = (setter: (update: (current: string | null) => string | null) => void) =>
+      setter((current) => (current && isTransportError(current) ? null : current));
+    clear(setError);
+    clear(setBrowserError);
+    clear(setProjectChoiceError);
+    clear(setFilesError);
+    clear(setOpenBrowserMessage);
+    clear(setBranchError);
+    clear(setCommitError);
+    clear(setPushError);
+    clear(setPrCreateError);
+    clear(setPrReviewError);
+    clear(setPrMergeError);
+    clear(setThreadsError);
+    clear(setThreadDeleteError);
+    clear(setProfileMessage);
+    clear(setUpdateNotice);
+  }
+
   useEffect(() => {
     return subscribeTransportHealth((event) => {
       if (event.ok) {
-        setBridge((current) =>
-          current.kind === "connected" ? current : { kind: "connected" },
-        );
+        dispatchHostHealth({ type: "transport-ok" });
+        clearTransportErrors();
       } else {
-        setBridge({ kind: "unavailable", detail: event.detail });
+        dispatchHostHealth({ type: "transport-failed", detail: event.detail });
       }
     });
   }, []);
@@ -2706,53 +2822,49 @@ export function App() {
   async function reconnectHost() {
     if (reconnecting) return;
     setReconnecting(true);
-    setBridge({ kind: "connecting" });
+    dispatchHostHealth({ type: "reconnect-start" });
     setError(null);
     try {
-      const ping = await request<HostPing>("ping");
+      const result = await sendDirectRequest<HostStatusPayload>("status");
+      const ping = await sendDirectRequest<HostPing>("ping");
       setHostInfo(parseHostPing(ping));
-      const result = await request<{
-        permission_ceiling?: string;
-        usage?: unknown;
-      }>("status");
-      setBridge({ kind: "connected" });
+      dispatchHostHealth({ type: "boot-connected" });
       if (typeof result.permission_ceiling === "string" && result.permission_ceiling) {
         setGrantCeiling(result.permission_ceiling);
       }
       setHostUsage(parseHostUsage(result.usage));
       void refreshThreads();
-      void refreshHarnesses();
+      void refreshHarnesses().catch(() => undefined);
       void refreshHelperUpdate();
     } catch (caught) {
-      setBridge({ kind: "unavailable", detail: String(caught) });
+      dispatchHostHealth({ type: "reconnect-failed", detail: String(caught) });
     } finally {
       setReconnecting(false);
     }
   }
 
-  /// Pings the native host without touching the shared transport state, so
-  /// the helper screen keeps polling quietly until the helper answers.
-  async function probeHelper(): Promise<boolean> {
-    type PingReply = { ok?: boolean; response?: { ok?: boolean } };
+  /// A real host readiness probe: `status` traverses the store worker, so a
+  /// wedged store cannot masquerade as a connected helper the way a bare ping
+  /// can. It bypasses transport-health events so polling stays quiet.
+  async function probeHelper(): Promise<HostStatusPayload | null> {
     try {
-      const reply = (await chrome.runtime.sendMessage({
-        type: "baton-request",
-        request: { v: 1, kind: "request", id: 1, command: "ping" },
-      })) as PingReply;
-      return Boolean(reply?.ok && reply.response?.ok);
+      return await sendDirectRequest<HostStatusPayload>("status");
     } catch {
-      return false;
+      return null;
     }
   }
 
   /// One recovery per helper screen: a manual retry and the background poll
-  /// can both answer, and only the first may reload the workspace.
-  function finishHelperRecovery() {
+  /// can both answer, and only the first may advance into the workspace.
+  function finishHelperRecovery(status: HostStatusPayload) {
     if (helperRecoveredRef.current) return;
     helperRecoveredRef.current = true;
+    recoveredHostRef.current = status;
     setError(null);
-    setBridge({ kind: "connected" });
-    setHelperChecking(true);
+    dispatchHostHealth({ type: "helper-probe-succeeded" });
+    setHelperChecking(false);
+    setProjectListLoading(true);
+    setProfilesLoading(true);
     setBootNonce((value) => value + 1);
   }
 
@@ -2760,12 +2872,12 @@ export function App() {
     if (helperChecking) return;
     setHelperChecking(true);
     setError(null);
-    void probeHelper().then((ok) => {
-      if (!ok) {
+    void probeHelper().then((status) => {
+      if (!status) {
         setHelperChecking(false);
         return;
       }
-      finishHelperRecovery();
+      finishHelperRecovery(status);
     });
   }
 
@@ -2780,10 +2892,10 @@ export function App() {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const tick = async () => {
       if (cancelled) return;
-      const ok = await probeHelper();
+      const status = await probeHelper();
       if (cancelled) return;
-      if (ok) {
-        finishHelperRecovery();
+      if (status) {
+        finishHelperRecovery(status);
         return;
       }
       timer = setTimeout(() => {
@@ -7527,7 +7639,7 @@ export function App() {
         ) : null}
         {filesError ? (
           <div className="files__state" role="alert">
-            <span>{filesError}</span>
+            <span>{transportDetailMessage(filesError)}</span>
             <button type="button" onClick={() => void loadFiles(true)}>
               Retry
             </button>
@@ -7842,7 +7954,7 @@ export function App() {
             ) : null}
             {commitError ? (
               <p className="workspace__error" role="alert" data-commit-error>
-                {commitError}
+                {transportDetailMessage(commitError)}
               </p>
             ) : null}
           </div>
@@ -7919,7 +8031,7 @@ export function App() {
             ) : null}
             {pushError ? (
               <p className="workspace__error" role="alert" data-push-error>
-                {pushError}
+                {transportDetailMessage(pushError)}
               </p>
             ) : null}
             <hr className="commit-box__divider" />
@@ -7990,7 +8102,7 @@ export function App() {
             ) : null}
             {prCreateError ? (
               <p className="workspace__error" role="alert" data-pr-create-error>
-                {prCreateError}
+                {transportDetailMessage(prCreateError)}
               </p>
             ) : null}
           </div>
@@ -8204,7 +8316,7 @@ export function App() {
                 ) : null}
                 {prReviewError ? (
                   <p className="workspace__error" role="alert" data-pr-review-error>
-                    {prReviewError}
+                    {transportDetailMessage(prReviewError)}
                   </p>
                 ) : null}
               </div>
@@ -8282,7 +8394,7 @@ export function App() {
                 ) : null}
                 {prMergeError ? (
                   <p className="workspace__error" role="alert" data-pr-merge-error>
-                    {prMergeError}
+                    {transportDetailMessage(prMergeError)}
                   </p>
                 ) : null}
               </div>
@@ -8991,7 +9103,7 @@ export function App() {
             </ul>
           </section>
         ) : null}
-        {threadsError ? <p className="sidebar__error">{threadsError}</p> : null}
+        {threadsError ? <p className="sidebar__error">{transportDetailMessage(threadsError)}</p> : null}
         {!threadsLoaded ? <SidebarSkeleton /> : null}
         {threadsLoaded && visibleThreads.length === 0 ? (
           <p className="sidebar__empty">
@@ -9574,7 +9686,7 @@ export function App() {
       ) : null}
       {error && !helperVisible ? (
         <p className="workspace__error" role="alert">
-          {error}
+          {transportDetailMessage(error)}
         </p>
       ) : null}
       {!minimalShell && !firstRunLanding ? (
@@ -11168,7 +11280,7 @@ export function App() {
         )}
         {profileMessage ? (
           <p className="workspace__detail" role="status" data-profile-message>
-            {profileMessage}
+            {transportDetailMessage(profileMessage)}
         </p>
         ) : null}
         <h3 id="settings-project">Current project</h3>
@@ -11464,7 +11576,7 @@ export function App() {
         )}
         {openBrowserMessage ? (
           <p className="workspace__detail" role="status">
-            {openBrowserMessage}
+            {transportDetailMessage(openBrowserMessage)}
           </p>
         ) : null}
       </section>
@@ -11508,7 +11620,7 @@ export function App() {
         </div>
         {browserError ? (
           <p className="workspace__error" role="alert">
-            {browserError}
+            {transportDetailMessage(browserError)}
           </p>
         ) : null}
         {grants.length > 0 ? (

@@ -4,6 +4,30 @@ export type TransportHealthEvent =
   | { ok: true }
   | { ok: false; detail: string };
 
+export type BridgeState =
+  | { kind: "connecting" }
+  | { kind: "connected" }
+  | { kind: "unavailable"; detail: string; helperMissing: boolean };
+
+export type HostHealthState = {
+  bridge: BridgeState;
+  transportFailures: number;
+};
+
+export type HostHealthAction =
+  | { type: "boot-connected" }
+  | { type: "boot-failed"; detail: string }
+  | { type: "transport-ok" }
+  | { type: "transport-failed"; detail: string }
+  | { type: "reconnect-start" }
+  | { type: "reconnect-failed"; detail: string }
+  | { type: "helper-probe-succeeded" };
+
+export const initialHostHealth: HostHealthState = {
+  bridge: { kind: "connecting" },
+  transportFailures: 0,
+};
+
 const TRANSPORT_ERROR_PATTERNS = [
   "native host timed out",
   "native host ping timed out",
@@ -19,6 +43,17 @@ const TRANSPORT_ERROR_PATTERNS = [
   "message port closed",
 ];
 
+const DISCONNECT_ERROR_PATTERNS = [
+  "native host disconnected",
+  "native host unavailable",
+  "native host has exited",
+  "message port closed",
+  "receiving end does not exist",
+  "could not establish connection",
+  "extension context invalidated",
+  "bridge error",
+];
+
 /// Identifies transport-level bridge errors where the local Baton host or
 /// native messaging pipe is unreachable, distinct from host-returned command
 /// errors (such as `not_found`, `git_error`, or `not_permitted`).
@@ -26,6 +61,101 @@ export function isTransportError(detail: string): boolean {
   const lower = detail.trim().toLowerCase();
   if (!lower) return false;
   return TRANSPORT_ERROR_PATTERNS.some((pattern) => lower.includes(pattern));
+}
+
+/// Only a missing native messaging host manifest means the user still needs
+/// to install the helper. A timeout or an unavailable ping while a host was
+/// already reachable is a command failure, never a reason to leave the page.
+export function isHelperMissingError(detail: string): boolean {
+  const lower = detail.trim().toLowerCase();
+  return (
+    lower.includes("specified native messaging host not found") ||
+    lower.includes("native messaging host not found")
+  );
+}
+
+/// A closed port or gone native host is an explicit disconnect. Timeouts need
+/// two consecutive command failures before the status strip flips, so one slow
+/// request cannot flicker the whole workspace.
+export function isHostDisconnectError(detail: string): boolean {
+  const lower = detail.trim().toLowerCase();
+  return DISCONNECT_ERROR_PATTERNS.some((pattern) => lower.includes(pattern));
+}
+
+export const TRANSPORT_FAILURE_THRESHOLD = 2;
+export const BOOT_PROBE_ATTEMPTS = 12;
+
+/// A missing manifest is terminal. A real timeout already exhausted the
+/// service worker's cold-start budget, so retrying would only stretch the
+/// wait; a quick disconnect while the service worker or native host wakes up
+/// gets a short bounded retry.
+export function shouldRetryBootProbe(detail: string, attempt: number): boolean {
+  if (isHelperMissingError(detail)) return false;
+  if (attempt + 1 >= BOOT_PROBE_ATTEMPTS) return false;
+  const lower = detail.trim().toLowerCase();
+  if (lower.includes("timed out") || lower.includes("native host unavailable")) {
+    return false;
+  }
+  return true;
+}
+
+export function reduceHostHealth(
+  state: HostHealthState,
+  action: HostHealthAction,
+): HostHealthState {
+  switch (action.type) {
+    case "reconnect-start":
+      return { bridge: { kind: "connecting" }, transportFailures: 0 };
+    case "boot-connected":
+    case "helper-probe-succeeded":
+      return { bridge: { kind: "connected" }, transportFailures: 0 };
+    case "boot-failed": {
+      const helperMissing = isHelperMissingError(action.detail);
+      return {
+        bridge: { kind: "unavailable", detail: action.detail, helperMissing },
+        transportFailures: 0,
+      };
+    }
+    case "reconnect-failed":
+      return {
+        bridge: { kind: "unavailable", detail: action.detail, helperMissing: false },
+        transportFailures: 0,
+      };
+    case "transport-ok": {
+      if (state.bridge.kind === "connecting") return state;
+      if (state.bridge.kind === "unavailable" && state.bridge.helperMissing) {
+        return state;
+      }
+      return { bridge: { kind: "connected" }, transportFailures: 0 };
+    }
+    case "transport-failed": {
+      if (state.bridge.kind !== "connected") {
+        return { ...state, transportFailures: 0 };
+      }
+      if (isHostDisconnectError(action.detail)) {
+        return {
+          bridge: {
+            kind: "unavailable",
+            detail: action.detail,
+            helperMissing: false,
+          },
+          transportFailures: 0,
+        };
+      }
+      const transportFailures = state.transportFailures + 1;
+      if (transportFailures < TRANSPORT_FAILURE_THRESHOLD) {
+        return { bridge: state.bridge, transportFailures };
+      }
+      return {
+        bridge: {
+          kind: "unavailable",
+          detail: action.detail,
+          helperMissing: false,
+        },
+        transportFailures: 0,
+      };
+    }
+  }
 }
 
 /// Status-bar sentence for an unreachable helper. Transport wording stays in

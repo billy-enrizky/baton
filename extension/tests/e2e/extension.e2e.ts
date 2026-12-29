@@ -10927,9 +10927,10 @@ try {
     .locator("[data-composer-picker]")
     .waitFor({ state: "detached", timeout: 15000 });
 
-  // Host reachability truth check: a transport timeout flips the status to
-  // unavailable instead of claiming reachable, and Reconnect runs a real ping
-  // + status check against the host to restore connected state.
+  // Host reachability truth check: one transport timeout keeps the workspace
+  // connected instead of flickering, and consecutive timeouts flip the status
+  // to unavailable instead of claiming reachable. Reconnect then runs a real
+  // ping + status check against the host to restore connected state.
   await workspace.evaluate(() => {
     const runtime = chrome.runtime as unknown as {
       sendMessage: (...args: unknown[]) => Promise<unknown>;
@@ -10938,13 +10939,54 @@ try {
     (
       window as unknown as { __batonOrigTransport?: typeof original }
     ).__batonOrigTransport = original;
+    const probe = window as unknown as { __batonTimeoutFailures?: number };
+    probe.__batonTimeoutFailures = 0;
+    let failuresLeft = 1;
+    runtime.sendMessage = (async (...args: unknown[]) => {
+      if (failuresLeft > 0) {
+        failuresLeft -= 1;
+        probe.__batonTimeoutFailures = (probe.__batonTimeoutFailures ?? 0) + 1;
+        return { ok: false, error: "Error: native host timed out" };
+      }
+      return original(...args);
+    }) as typeof runtime.sendMessage;
+  });
+  await workspace.locator('[data-rail="activity"]').click();
+  const refreshActivityButton = workspace.locator('[data-action="refresh-activity"]');
+  await refreshActivityButton.click();
+  await workspace.waitForFunction(
+    () =>
+      ((window as unknown as { __batonTimeoutFailures?: number }).__batonTimeoutFailures ??
+        0) >= 1,
+    undefined,
+    { timeout: 10000 },
+  );
+  await workspace
+    .locator('[data-action="refresh-activity"]:not([aria-busy])')
+    .waitFor({ timeout: 10000 });
+  const stateAfterOneTimeout = await workspace
+    .locator(".workspace__status")
+    .getAttribute("data-state");
+  if (stateAfterOneTimeout !== "connected") {
+    throw new Error(
+      `one transport timeout must not flip the host state: ${stateAfterOneTimeout}`,
+    );
+  }
+  const bannerAfterRecovery = await workspace.locator(".workspace__error").count();
+  if (bannerAfterRecovery !== 0) {
+    throw new Error("a recovered transport error stayed in the page banner");
+  }
+
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
     runtime.sendMessage = (async () => ({
       ok: false,
       error: "Error: native host timed out",
     })) as typeof runtime.sendMessage;
   });
-  await workspace.locator('[data-rail="activity"]').click();
-  await workspace.locator('[data-action="refresh-activity"]').click();
+  await refreshActivityButton.click();
   await workspace
     .locator('.workspace__status[data-state="unavailable"]')
     .waitFor({ timeout: 10000 });

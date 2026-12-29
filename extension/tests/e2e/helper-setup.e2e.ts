@@ -403,6 +403,59 @@ try {
     throw new Error("native host did not bootstrap its grant after install");
   }
 
+  // Flicker regression: a slow `project-pick-folder` request that times out
+  // while the chooser is visible must keep the chooser on screen, keep the
+  // host strip connected, and show plain recovery copy instead of raw
+  // transport wording or a jump back to helper setup.
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    (
+      window as unknown as { __batonOrigTransport?: typeof original }
+    ).__batonOrigTransport = original;
+    let failuresLeft = 1;
+    runtime.sendMessage = (async (...args: unknown[]) => {
+      if (failuresLeft > 0) {
+        failuresLeft -= 1;
+        return { ok: false, error: "Error: native host timed out (project-pick-folder)" };
+      }
+      return original(...args);
+    }) as typeof runtime.sendMessage;
+  });
+  await workspace.locator('[data-action="pick-project-folder"]').click();
+  await workspace
+    .locator("[data-project-preview][data-state='error']")
+    .waitFor({ timeout: 10000 });
+  if ((await workspace.locator("[data-helper-setup]").count()) !== 0) {
+    throw new Error("a single timeout pushed the page back to helper setup");
+  }
+  if ((await workspace.locator('[data-choose-project="true"]').count()) !== 1) {
+    throw new Error("a single timeout dropped the project chooser");
+  }
+  if (
+    (await workspace.locator(".workspace__status").getAttribute("data-state")) !==
+    "connected"
+  ) {
+    throw new Error("a single timeout flipped the host strip to unavailable");
+  }
+  const chooserErrorCopy = (
+    await workspace.locator("[data-project-preview]").textContent()
+  )?.trim();
+  if (chooserErrorCopy !== "Baton Helper is not responding.") {
+    throw new Error(`chooser error copy is wrong: ${chooserErrorCopy}`);
+  }
+  const chooserText = await workspace.evaluate(() => document.body.innerText);
+  if (/native host timed out/i.test(chooserText)) {
+    throw new Error(`raw transport wording leaked into the chooser: ${chooserText}`);
+  }
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as { sendMessage: unknown };
+    const saved = (window as unknown as { __batonOrigTransport?: unknown }).__batonOrigTransport;
+    if (saved) runtime.sendMessage = saved;
+  });
+
   // Service-worker suspension: stop the MV3 worker, then prove a page request
   // respawns it, the host stays connected, and a real host request succeeds.
   type SwVersion = { versionId: string; scriptURL: string; runningStatus: string };

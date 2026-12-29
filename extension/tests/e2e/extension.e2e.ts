@@ -1289,6 +1289,112 @@ async function currentProjectScope(page: import("playwright").Page) {
   );
 }
 
+const OPTIONAL_RAIL_IDS = [
+  "activity",
+  "changes",
+  "files",
+  "skills",
+  "automations",
+  "tasks",
+  "usage",
+  "browser",
+  "openbrowser",
+];
+
+/// Progressive disclosure: a first run shows only Projects and Threads on the
+/// rail and only Settings in the sidebar footer; the rest wait in Customize.
+async function assertRailProgressiveDisclosure(page: import("playwright").Page) {
+  const state = await page.evaluate(() => ({
+    rail: Array.from(document.querySelectorAll<HTMLElement>(".app-rail [data-rail]")).map(
+      (element) => element.dataset.rail ?? "",
+    ),
+    footer: Array.from(
+      document.querySelectorAll<HTMLElement>(".sidebar__footer [data-action]"),
+    ).map((element) => element.dataset.action ?? ""),
+    customize: document.querySelectorAll('[data-action="rail-customize"]').length,
+  }));
+  if (state.rail.join(",") !== "projects,threads,settings") {
+    throw new Error(`first run rail showed more than Projects and Threads: ${state.rail.join(",")}`);
+  }
+  if (state.footer.join(",") !== "footer-settings") {
+    throw new Error(`first run sidebar footer showed more than Settings: ${state.footer.join(",")}`);
+  }
+  if (state.customize !== 1) {
+    throw new Error("the rail customize button is missing");
+  }
+  await assertSidebarFits(page);
+}
+
+/// A narrow sidebar must not show a horizontal scrollbar; report the widest
+/// offending descendants when it does.
+async function assertSidebarFits(page: import("playwright").Page) {
+  const overflow = await page.evaluate(() => {
+    const targets = Array.from(
+      document.querySelectorAll<HTMLElement>(".sidebar, .sidebar__scroll"),
+    );
+    const scroll = targets.find((element) => element.scrollWidth > element.clientWidth);
+    if (!scroll) return null;
+    const box = scroll.getBoundingClientRect();
+    const offenders = Array.from(scroll.querySelectorAll<HTMLElement>("*"))
+      .map((element) => {
+        const rect = element.getBoundingClientRect();
+        return {
+          name: `${element.tagName.toLowerCase()}.${String(element.className)}`,
+          left: Math.round(rect.left),
+          right: Math.round(rect.right),
+          width: Math.round(rect.width),
+        };
+      })
+      .filter((entry) => entry.right > box.right - 1 || entry.left < box.left + 1)
+      .sort((a, b) => b.right - a.right)
+      .slice(0, 8);
+    return {
+      selector: scroll.className,
+      scrollWidth: scroll.scrollWidth,
+      clientWidth: scroll.clientWidth,
+      boxLeft: Math.round(box.left),
+      boxRight: Math.round(box.right),
+      offenders,
+    };
+  });
+  if (overflow) {
+    throw new Error(`the sidebar scrolls horizontally: ${JSON.stringify(overflow)}`);
+  }
+}
+
+/// Opens Customize rail and adds every optional destination, so the rest of
+/// the run can exercise each surface through the rail.
+async function showAllRailDestinations(page: import("playwright").Page) {
+  await page.locator('[data-action="rail-customize"]').click();
+  const menu = page.locator("[data-rail-menu]");
+  await menu.waitFor({ timeout: 15000 });
+  await page.waitForFunction(
+    (firstId) => {
+      const active = document.activeElement as HTMLInputElement | null;
+      return (
+        active?.getAttribute("name") === "railVisible" &&
+        active.getAttribute("value") === firstId
+      );
+    },
+    OPTIONAL_RAIL_IDS[0],
+    { timeout: 5000 },
+  );
+  const boxes = menu.locator('input[name="railVisible"]');
+  const count = await boxes.count();
+  if (count !== OPTIONAL_RAIL_IDS.length) {
+    throw new Error(`rail menu offered ${count} optional destinations, expected ${OPTIONAL_RAIL_IDS.length}`);
+  }
+  for (const id of OPTIONAL_RAIL_IDS) {
+    const box = menu.locator(`input[name="railVisible"][value="${id}"]`);
+    if (!(await box.isChecked())) await box.check();
+  }
+  await page.keyboard.press("Escape");
+  await menu.waitFor({ state: "detached", timeout: 15000 });
+  for (const id of OPTIONAL_RAIL_IDS) {
+    await page.locator(`[data-rail="${id}"]`).waitFor({ timeout: 15000 });
+  }
+}
+
 function watch(page: import("playwright").Page) {
   page.on("console", (message) => {
     if (message.type() === "error") errors.push(message.text());
@@ -1506,6 +1612,16 @@ try {
   await workspace.locator('[data-first-run="false"]').waitFor({ timeout: 15000 });
   await workspace.locator("[data-session-settings]").waitFor({ timeout: 15000 });
   await workspace.locator(".sidebar").waitFor({ timeout: 15000 });
+  await assertRailProgressiveDisclosure(workspace);
+  if (process.env.BATON_E2E_DEFAULT_RAIL_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await assertSidebarFits(workspace);
+    await workspace.screenshot({ path: process.env.BATON_E2E_DEFAULT_RAIL_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await showAllRailDestinations(workspace);
   const sessionSettings = workspace.locator("[data-session-settings]");
   if ((await sessionSettings.getAttribute("open")) !== null) {
     throw new Error("session settings did not start collapsed");
@@ -5603,11 +5719,51 @@ try {
   await workspace
     .locator('[data-thread-section="pinned"]')
     .waitFor({ state: "detached", timeout: 15000 });
+  // Project groups: threads sit inside the project they belong to, and the
+  // whole header collapses and expands the group.
+  const projectGroup = workspace.locator("[data-project-group]").first();
+  await projectGroup.waitFor({ timeout: 15000 });
+  const projectGroupToggle = projectGroup.locator('[data-action="toggle-project-group"]');
+  if ((await projectGroupToggle.getAttribute("aria-expanded")) !== "true") {
+    throw new Error("project group did not start expanded");
+  }
+  if ((await projectGroup.locator(".thread-row-wrap").count()) === 0) {
+    throw new Error("project group has no threads inside it");
+  }
+  await projectGroupToggle.click();
+  await projectGroup
+    .locator(".thread-row-wrap")
+    .first()
+    .waitFor({ state: "detached", timeout: 15000 });
+  if ((await projectGroupToggle.getAttribute("aria-expanded")) !== "false") {
+    throw new Error("project group did not collapse");
+  }
+  await projectGroupToggle.click();
+  await projectGroup.locator(".thread-row-wrap").first().waitFor({ timeout: 15000 });
+  // Arrow keys follow the rendered order, so grouping never desyncs focus.
+  const arrowRows = workspace.locator(".thread-row-wrap .thread-row");
+  const arrowCount = await arrowRows.count();
+  if (arrowCount < 2) {
+    throw new Error(`sidebar needs two rows for arrow navigation, found ${arrowCount}`);
+  }
+  const nextRowId = await arrowRows.nth(1).getAttribute("data-thread-id");
+  await arrowRows.nth(0).focus();
+  await workspace.keyboard.press("ArrowDown");
+  const focusedRowId = await workspace.evaluate(
+    () => document.activeElement?.getAttribute("data-thread-id") ?? null,
+  );
+  if (focusedRowId !== nextRowId) {
+    throw new Error(
+      `ArrowDown landed on ${String(focusedRowId)}, expected ${String(nextRowId)}`,
+    );
+  }
   await openProjectPopover(workspace);
+  await assertSidebarFits(workspace);
   if (process.env.BATON_E2E_PROJECT_POPOVER_SCREENSHOT) {
     const previous = workspace.viewportSize();
     await workspace.setViewportSize({ width: 1448, height: 1018 });
     await workspace.evaluate(() => window.scrollTo(0, 0));
+    await assertSidebarFits(workspace);
     await workspace.screenshot({
       path: process.env.BATON_E2E_PROJECT_POPOVER_SCREENSHOT,
     });
@@ -5624,9 +5780,28 @@ try {
   await workspace.locator(".thread-row-wrap").first().waitFor({ timeout: 15000 });
   await selectProjectScope(workspace, "");
 
-  // Workspaces rail item: open the list, filter by project, and toggle closed.
-  await workspace.locator('[data-rail="workspaces"]').click();
+  // Hiding the sidebar closes its portaled project popover too.
+  await openProjectPopover(workspace);
+  await workspace.keyboard.press("Control+b");
+  await workspace
+    .locator("[data-project-popover]")
+    .waitFor({ state: "detached", timeout: 15000 });
+  await workspace.keyboard.press("Control+b");
+  await workspace.waitForFunction(
+    () => document.querySelector("#thread-sidebar")?.hasAttribute("hidden") === false,
+    undefined,
+    { timeout: 15000 },
+  );
+
+  // Projects rail item: open the list, filter by project, and toggle closed.
+  await workspace.locator('[data-rail="projects"]').click();
   await workspace.locator("[data-workspace-list]").waitFor({ timeout: 15000 });
+  if (
+    (await workspace.locator('[data-rail="projects"]').getAttribute("aria-expanded")) !==
+    "true"
+  ) {
+    throw new Error("Projects rail item did not report its expanded panel");
+  }
   await workspace.locator(`[data-workspace="${projectDir}"]`).click();
   await workspace
     .locator("[data-workspace-list]")
@@ -5635,12 +5810,18 @@ try {
   if (workspaceScope !== projectDir) {
     throw new Error(`workspace list did not apply project scope: ${workspaceScope}`);
   }
-  await workspace.locator('[data-rail="workspaces"]').click();
+  await workspace.locator('[data-rail="projects"]').click();
   await workspace.locator("[data-workspace-list]").waitFor({ timeout: 15000 });
-  await workspace.locator('[data-rail="workspaces"]').click();
+  await workspace.locator('[data-rail="projects"]').click();
   await workspace
     .locator("[data-workspace-list]")
     .waitFor({ state: "detached", timeout: 15000 });
+  if (
+    (await workspace.locator('[data-rail="projects"]').getAttribute("aria-expanded")) !==
+    "false"
+  ) {
+    throw new Error("Projects rail item kept aria-expanded after the panel closed");
+  }
   await selectProjectScope(workspace, "");
   // Sidebar footer mirrors the T3 utility row: Settings, Tasks, Changes,
   // Usage, and Activity, with the current page marked aria-current.
@@ -5727,9 +5908,14 @@ try {
     throw new Error(`auto-hide rail did not collapse: ${hiddenRailWidth}px`);
   }
   await workspace.locator(".app-rail").hover();
-  const peekRailWidth = await workspace
-    .locator(".app-rail__inner")
-    .evaluate((element) => element.getBoundingClientRect().left);
+  let peekRailWidth = -Infinity;
+  for (let attempt = 0; attempt < 60; attempt++) {
+    peekRailWidth = await workspace
+      .locator(".app-rail__inner")
+      .evaluate((element) => element.getBoundingClientRect().left);
+    if (peekRailWidth >= 0) break;
+    await workspace.waitForTimeout(50);
+  }
   if (peekRailWidth < 0) {
     throw new Error(`auto-hide rail did not peek on hover: left ${peekRailWidth}px`);
   }

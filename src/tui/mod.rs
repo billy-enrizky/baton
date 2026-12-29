@@ -14407,7 +14407,48 @@ fn launch_picker_editor(
     path: &str,
     line: Option<u64>,
 ) -> bool {
-    match prepare_editor_open(&state.thread.cwd, path, line) {
+    launch_picker_editor_in(state, store, surface, path, None, line)
+}
+
+/// Prefers a file the transcript scan already resolved (a git path can sit
+/// outside the thread folder in the repository root) while keeping the printed label.
+fn prepare_resolved_editor_open(
+    target: &std::path::Path,
+    display: &str,
+    line: Option<u64>,
+) -> Result<PendingEditorOpen, String> {
+    let editor = crate::files::editor_from_env().ok_or_else(|| {
+        "no editor configured; set VISUAL or EDITOR before launching from a picker".to_string()
+    })?;
+    let command = crate::files::build_open_command_at_line(&editor, target, line)
+        .map_err(|error| error.to_string())?;
+    if crate::doctor::find_executable(&command.program).is_none() {
+        return Err(format!(
+            "editor {} is not on PATH; set VISUAL or EDITOR to an installed editor",
+            command.program
+        ));
+    }
+    let label = match line {
+        Some(line) => format!("{display}:{line}"),
+        None => display.to_string(),
+    };
+    let label = crate::sanitize::sanitize_terminal_text(&label).into_owned();
+    Ok(PendingEditorOpen { command, label })
+}
+
+fn launch_picker_editor_in(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    surface: &str,
+    path: &str,
+    resolved: Option<&std::path::Path>,
+    line: Option<u64>,
+) -> bool {
+    let prepared = match resolved {
+        Some(target) => prepare_resolved_editor_open(target, path, line),
+        None => prepare_editor_open(&state.thread.cwd, path, line),
+    };
+    match prepared {
         Ok(open) => {
             let project = crate::files::recent_project_key(&state.thread.cwd);
             let _ = store.lock().unwrap().record_recent_file(&project, path);
@@ -17559,7 +17600,14 @@ fn handle_key(
             KeyCode::Enter => {
                 if let Some(link) = links.get(selected).cloned() {
                     state.overlay = Overlay::None;
-                    launch_picker_editor(state, store, "links", &link.path, link.line);
+                    launch_picker_editor_in(
+                        state,
+                        store,
+                        "links",
+                        &link.path,
+                        Some(link.absolute.as_path()),
+                        link.line,
+                    );
                 } else {
                     state.overlay = Overlay::FileLinkPicker { selected, links };
                 }
@@ -84487,6 +84535,59 @@ exit 1
         assert_eq!(
             open.command.args.last().map(String::as_str),
             Some(format!("{}:7", target.display()).as_str())
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn links_picker_opens_a_repo_root_path_from_a_subfolder() {
+        let _editor_env = EDITOR_ENV_LOCK.lock().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".git")).unwrap();
+        std::fs::create_dir_all(repo.path().join("sub")).unwrap();
+        std::fs::create_dir_all(repo.path().join("packages/web")).unwrap();
+        std::fs::write(repo.path().join("packages/web/app.ts"), "x\n").unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.cwd = repo.path().join("sub").to_string_lossy().to_string();
+        seed_messages(
+            &store,
+            &[MessageRow {
+                id: 1,
+                thread_id: state.thread.id.clone(),
+                turn: 1,
+                role: "assistant".into(),
+                provider: None,
+                model: None,
+                text: "12      3       packages/web/app.ts".into(),
+                created_at: String::new(),
+            }],
+        );
+        state.history = store
+            .lock()
+            .unwrap()
+            .list_messages(&state.thread.id)
+            .unwrap();
+        let (engine_command_sender, _engine_command_receiver) =
+            tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/links");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        let open = state
+            .pending_editor_open
+            .as_ref()
+            .expect("prepared editor launch");
+        assert_eq!(open.label, "packages/web/app.ts");
+        let target = std::fs::canonicalize(repo.path().join("packages/web/app.ts")).unwrap();
+        assert_eq!(
+            open.command.args.last().map(String::as_str),
+            Some(target.to_string_lossy().as_ref())
         );
         assert!(matches!(state.overlay, Overlay::None));
     }

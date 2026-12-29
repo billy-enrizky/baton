@@ -27,7 +27,7 @@ Copy an image or a screenshot in any application, then press Ctrl+V in the compo
 | `/grep` | Search project contents, insert `path:line`, or open the match |
 | `/find` | Search the conversation; the picker jumps to a matching message |
 
-`/files` and `/grep` use `rg` when it is installed and fall back to `git ls-files` and `git grep` inside a repository. Ctrl+O opens the selected file in `VISUAL` or `EDITOR`.
+`/files` and `/grep` use `rg` when it is installed and fall back to `git ls-files` and `git grep` inside a repository. Ctrl+O opens the selected file in `VISUAL` or `EDITOR`. `/files` accepts `path:line`, `path:line:col`, `path(line,col)`, `path#L12` with an optional column or range, and `path:12-20` or `path:12:5-18:10` ranges, plus one trailing colon; a range opens at its first line, a zero column keeps the line, and a listed file whose name holds one of those shapes opens literally.
 
 ## Attach a file
 

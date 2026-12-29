@@ -1139,6 +1139,7 @@ enum FilesPickerEvent {
     Loaded {
         request: u64,
         base_query: String,
+        raw_query: String,
         result: Result<crate::files::FileListing, String>,
     },
     Searched {
@@ -10506,6 +10507,22 @@ fn split_line_target(query: &str) -> (String, Option<u64>) {
     crate::files::split_line_target(query)
 }
 
+fn files_picker_target(entries: &[String], query: &str) -> (String, Option<u64>) {
+    crate::files::prefer_listed_line_target(query, entries)
+}
+
+fn files_picker_line(entries: &[String], query: &str, command_line: Option<u64>) -> Option<u64> {
+    let (_, typed_line) = files_picker_target(entries, query);
+    if typed_line.is_none()
+        && !query.trim().is_empty()
+        && crate::files::split_line_target(query).1.is_some()
+    {
+        None
+    } else {
+        typed_line.or(command_line)
+    }
+}
+
 fn grep_filter_indices(matches: &[crate::grep::ContentMatch], query: &str) -> Vec<usize> {
     let tokens = query
         .trim()
@@ -10568,7 +10585,10 @@ fn maybe_start_files_picker_search(state: &mut TuiState) {
         } => (*request, query.clone(), *truncated, *loading),
         _ => return,
     };
-    let (filter, _) = split_line_target(&query);
+    let (filter, _) = match &state.overlay {
+        Overlay::FilesPicker { entries, .. } => files_picker_target(entries, &query),
+        _ => return,
+    };
     let needs_search = match &state.overlay {
         Overlay::FilesPicker { entries, .. } => {
             files_picker_needs_full_tree_search(entries, &filter, truncated, loading)
@@ -10702,7 +10722,9 @@ fn open_files_picker(
             _ => terms.push(arg.clone()),
         }
     }
-    let (base_query, line) = split_line_target(&terms.join(" "));
+    let terms_joined = terms.join(" ");
+    let raw_query = terms_joined.trim().to_string();
+    let (base_query, line) = split_line_target(&terms_joined);
     cancel_files_picker_search(state);
     let request = state.files_picker_request + 1;
     state.files_picker_request = request;
@@ -10741,6 +10763,7 @@ fn open_files_picker(
         let _ = sender.send(FilesPickerEvent::Loaded {
             request,
             base_query,
+            raw_query,
             result,
         });
     });
@@ -23400,8 +23423,8 @@ fn handle_key(
                 KeyCode::Backspace => {
                     query.pop();
                     selected = 0;
-                    let (filter, typed_line) = split_line_target(&query);
-                    line = typed_line.or(command_line);
+                    let (filter, _) = files_picker_target(&entries, &query);
+                    line = files_picker_line(&entries, &query, command_line);
                     filtered = files_filter_indices(&entries, &filter, &recent);
                 }
                 KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -23465,15 +23488,15 @@ fn handle_key(
                         crate::keymap::composer_action(&key).expect("line edit action resolves");
                     crate::keymap::edit_line(line_action, &mut query);
                     selected = 0;
-                    let (filter, typed_line) = split_line_target(&query);
-                    line = typed_line.or(command_line);
+                    let (filter, _) = files_picker_target(&entries, &query);
+                    line = files_picker_line(&entries, &query, command_line);
                     filtered = files_filter_indices(&entries, &filter, &recent);
                 }
                 KeyCode::Char(character) if is_text_input_key(key) => {
                     query.push(character);
                     selected = 0;
-                    let (filter, typed_line) = split_line_target(&query);
-                    line = typed_line.or(command_line);
+                    let (filter, _) = files_picker_target(&entries, &query);
+                    line = files_picker_line(&entries, &query, command_line);
                     filtered = files_filter_indices(&entries, &filter, &recent);
                 }
                 KeyCode::Up => {
@@ -24790,8 +24813,9 @@ fn apply_files_picker_event(state: &mut TuiState, event: FilesPickerEvent) {
         FilesPickerEvent::Loaded {
             request,
             base_query,
+            raw_query,
             result,
-        } => apply_files_picker_loaded(state, request, base_query, result),
+        } => apply_files_picker_loaded(state, request, base_query, &raw_query, result),
         FilesPickerEvent::Searched {
             request,
             search,
@@ -24804,10 +24828,11 @@ fn apply_files_picker_event(state: &mut TuiState, event: FilesPickerEvent) {
 fn apply_files_picker_loaded(
     state: &mut TuiState,
     request: u64,
-    base_query: String,
+    mut base_query: String,
+    raw_query: &str,
     result: Result<crate::files::FileListing, String>,
 ) {
-    let (query, command_line, recent) = match &state.overlay {
+    let (query, mut command_line, recent) = match &state.overlay {
         Overlay::FilesPicker {
             request: current,
             query,
@@ -24817,12 +24842,12 @@ fn apply_files_picker_loaded(
         } if *current == request => (query.clone(), *command_line, recent.clone()),
         _ => return,
     };
-    let (filter, typed_line) = split_line_target(&query);
-    let line = typed_line.or(command_line);
     match result {
         Ok(listing) if listing.files.is_empty() => {
             cancel_files_picker_search(state);
             state.overlay = Overlay::None;
+            let (_, typed_line) = split_line_target(&query);
+            let line = typed_line.or(command_line);
             let line_note = line
                 .map(|line| format!(" (line {line})"))
                 .unwrap_or_default();
@@ -24843,6 +24868,22 @@ fn apply_files_picker_loaded(
             state.notice = Some(crate::sanitize::sanitize_terminal_text(&notice).into_owned());
         }
         Ok(listing) => {
+            let raw_trimmed = raw_query.trim();
+            let raw_listed = split_line_target(raw_trimmed).1.is_some()
+                && crate::files::prefer_listed_line_target(raw_trimmed, &listing.files)
+                    .1
+                    .is_none();
+            if raw_listed {
+                base_query = raw_trimmed.to_string();
+                command_line = None;
+            }
+            let effective_query = if raw_listed && query.trim().is_empty() {
+                raw_query
+            } else {
+                query.as_str()
+            };
+            let (filter, _) = files_picker_target(&listing.files, effective_query);
+            let line = files_picker_line(&listing.files, effective_query, command_line);
             let filtered = files_filter_indices(&listing.files, &filter, &recent);
             state.overlay = Overlay::FilesPicker {
                 selected: 0,
@@ -24876,15 +24917,15 @@ fn apply_files_picker_searched(
     query: &str,
     result: Result<crate::files::FileListing, String>,
 ) {
-    let matches_request = matches!(
-        &state.overlay,
+    let matches_request = match &state.overlay {
         Overlay::FilesPicker {
             request: current,
             query: current_query,
+            entries,
             ..
-        } if *current == request
-            && split_line_target(current_query).0.as_str() == query
-    );
+        } => *current == request && files_picker_target(entries, current_query).0 == query,
+        _ => false,
+    };
     if !matches_request {
         return;
     }
@@ -24906,14 +24947,18 @@ fn apply_files_picker_searched(
         query: current_query,
         entries,
         filtered,
+        line,
+        command_line,
         recent,
         ..
     } = &mut state.overlay
     else {
         return;
     };
-    let (filter, _) = split_line_target(current_query);
+    let (filter, _) = files_picker_target(entries, current_query);
     merge_files_picker_matches(entries, listing.files, &filter);
+    let (filter, _) = files_picker_target(entries, current_query);
+    *line = files_picker_line(entries, current_query, *command_line);
     *filtered = files_filter_indices(entries, &filter, recent);
     if *selected >= filtered.len() {
         *selected = filtered.len().saturating_sub(1);
@@ -46026,7 +46071,7 @@ fn draw_files_picker(frame: &mut ratatui::Frame, area: Rect, view: FilesPickerVi
     } = view;
     let base_query = crate::sanitize::sanitize_terminal_text(base_query);
     let base_query = base_query.as_ref();
-    let (filter, _) = split_line_target(query);
+    let (filter, _) = files_picker_target(entries, query);
     let filter = crate::sanitize::sanitize_terminal_text(&filter);
     let filter = filter.as_ref();
     let highlight = if filter.is_empty() {
@@ -85384,6 +85429,23 @@ exit 1
             ("main.go".to_string(), Some(12))
         );
         assert_eq!(split_line_target("12:30"), ("12".to_string(), Some(30)));
+        assert_eq!(
+            split_line_target("src/app.ts(3,5)"),
+            ("src/app.ts".to_string(), Some(3))
+        );
+        assert_eq!(
+            split_line_target("src/app.py#L10-L20"),
+            ("src/app.py".to_string(), Some(10))
+        );
+        assert_eq!(
+            split_line_target("src/app.py:12-20:"),
+            ("src/app.py".to_string(), Some(12))
+        );
+        assert_eq!(
+            split_line_target("src/app.py:12:5-18:10"),
+            ("src/app.py".to_string(), Some(12))
+        );
+        assert_eq!(split_line_target("C:12"), ("C:12".to_string(), None));
     }
 
     #[test]
@@ -85692,6 +85754,256 @@ exit 1
     }
 
     #[test]
+    fn files_picker_parses_tool_location_shapes_typed_in_the_filter() {
+        for (query, expected_filter, expected_line) in [
+            ("pmod(7,5)", "pmod", 7),
+            ("pmod#L10-L20", "pmod", 10),
+            ("pmod#L10C5-L20C2", "pmod", 10),
+            ("pmod:12-20", "pmod", 12),
+            ("pmod:12:5-18:10", "pmod", 12),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+            let mut state = test_state(home.path(), &store, Vec::new());
+            state.overlay = Overlay::FilesPicker {
+                selected: 0,
+                query: String::new(),
+                entries: vec!["src/other.rs".into(), "src/parser/mod.rs".into()],
+                filtered: vec![0, 1],
+                base_query: String::new(),
+                line: None,
+                command_line: None,
+                recent: Vec::new(),
+                truncated: false,
+                loading: false,
+                request: 0,
+            };
+            let (engine_command_sender, _engine_command_receiver) =
+                tokio::sync::mpsc::unbounded_channel();
+            for character in query.chars() {
+                handle_key(
+                    &mut state,
+                    &store,
+                    &engine_command_sender,
+                    KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+                );
+            }
+            match &state.overlay {
+                Overlay::FilesPicker { line, filtered, .. } => {
+                    assert_eq!(*line, Some(expected_line), "{query}");
+                    assert_eq!(filtered, &vec![1], "{query}");
+                }
+                _ => panic!("expected files picker"),
+            }
+            let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+            assert!(
+                text.contains(&format!("filter \"{expected_filter}\"")),
+                "{query}: {text}"
+            );
+            assert!(
+                text.contains(&format!("line {expected_line}")),
+                "{query}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn files_picker_prefers_a_listed_file_with_a_location_shaped_name() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::FilesPicker {
+            selected: 0,
+            query: String::new(),
+            entries: vec!["notes#L12".into(), "notes.txt".into()],
+            filtered: vec![0, 1],
+            base_query: String::new(),
+            line: Some(12),
+            command_line: Some(12),
+            recent: Vec::new(),
+            truncated: false,
+            loading: false,
+            request: 0,
+        };
+        let (engine_command_sender, _engine_command_receiver) =
+            tokio::sync::mpsc::unbounded_channel();
+        for character in "notes#L12".chars() {
+            handle_key(
+                &mut state,
+                &store,
+                &engine_command_sender,
+                KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+            );
+        }
+        match &state.overlay {
+            Overlay::FilesPicker { line, filtered, .. } => {
+                assert_eq!(*line, None);
+                assert_eq!(filtered, &vec![0]);
+            }
+            _ => panic!("expected files picker"),
+        }
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(text.contains("filter \"notes#L12\""), "{text}");
+        assert!(!text.contains("line 12"), "{text}");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert_eq!(state.input, "notes#L12 ");
+    }
+
+    #[test]
+    fn files_picker_tool_location_prefers_a_listed_file_holding_the_mark() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::FilesPicker {
+            selected: 0,
+            query: String::new(),
+            entries: vec!["foo(3,5).md".into(), "src/foo.rs".into()],
+            filtered: vec![0, 1],
+            base_query: String::new(),
+            line: Some(3),
+            command_line: Some(3),
+            recent: Vec::new(),
+            truncated: false,
+            loading: false,
+            request: 0,
+        };
+        let (engine_command_sender, _engine_command_receiver) =
+            tokio::sync::mpsc::unbounded_channel();
+        for character in "foo(3,5)".chars() {
+            handle_key(
+                &mut state,
+                &store,
+                &engine_command_sender,
+                KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+            );
+        }
+        match &state.overlay {
+            Overlay::FilesPicker { line, filtered, .. } => {
+                assert_eq!(*line, None);
+                assert_eq!(filtered, &vec![0]);
+            }
+            _ => panic!("expected files picker"),
+        }
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(text.contains("filter \"foo(3,5)\""), "{text}");
+        assert!(!text.contains("line 3"), "{text}");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert_eq!(state.input, "foo(3,5).md ");
+    }
+
+    #[test]
+    fn files_picker_command_with_a_listed_location_name_clears_the_line() {
+        let home = tempfile::tempdir().unwrap();
+        let project = files_project(&[
+            ("notes#L12", "literal name\n"),
+            ("notes.txt", "other file\n"),
+        ]);
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.cwd = project.path().to_string_lossy().to_string();
+        let (engine_command_sender, _engine_command_receiver) =
+            tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/files notes#L12",
+        );
+        finish_files_picker_load(&mut state);
+        match &state.overlay {
+            Overlay::FilesPicker {
+                base_query,
+                line,
+                command_line,
+                filtered,
+                entries,
+                ..
+            } => {
+                assert_eq!(base_query, "notes#L12");
+                assert_eq!(*line, None);
+                assert_eq!(*command_line, None);
+                assert_eq!(
+                    filtered.first().and_then(|index| entries.get(*index)),
+                    Some(&"notes#L12".to_string())
+                );
+            }
+            _ => panic!("expected files picker"),
+        }
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(text.contains("files matching \"notes#L12\""), "{text}");
+        assert!(!text.contains("line 12"), "{text}");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert_eq!(state.input, "notes#L12 ");
+    }
+
+    #[test]
+    fn files_picker_search_result_can_turn_a_location_into_a_listed_file() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::FilesPicker {
+            selected: 0,
+            query: "foo(3,5)".into(),
+            entries: vec!["src/foo.rs".into()],
+            filtered: vec![0],
+            base_query: String::new(),
+            line: Some(3),
+            command_line: Some(3),
+            recent: Vec::new(),
+            truncated: true,
+            loading: false,
+            request: 7,
+        };
+        state.files_picker_searching = true;
+        state.files_picker_search_query = "foo".into();
+        state.files_picker_search_token.store(5, Ordering::SeqCst);
+        apply_files_picker_event(
+            &mut state,
+            FilesPickerEvent::Searched {
+                request: 7,
+                search: 5,
+                query: "foo".into(),
+                result: Ok(crate::files::FileListing {
+                    files: vec!["foo(3,5).md".into()],
+                    truncated: false,
+                    capped: false,
+                }),
+            },
+        );
+        match &state.overlay {
+            Overlay::FilesPicker {
+                line,
+                entries,
+                filtered,
+                ..
+            } => {
+                assert_eq!(*line, None);
+                assert_eq!(
+                    filtered.first().and_then(|index| entries.get(*index)),
+                    Some(&"foo(3,5).md".to_string())
+                );
+            }
+            _ => panic!("expected files picker"),
+        }
+        assert!(!state.files_picker_searching);
+    }
+
+    #[test]
     fn file_row_marks_matches_and_keeps_the_gutter() {
         let base = Style::default().fg(COLORS.muted);
         let line = file_row("❯", "src/parser/mod.rs", "pmod", base);
@@ -85910,6 +86222,7 @@ exit 1
             FilesPickerEvent::Loaded {
                 request: 1,
                 base_query: "stale".into(),
+                raw_query: "stale".into(),
                 result: Ok(crate::files::FileListing {
                     files: vec!["stale.rs".into()],
                     truncated: false,
@@ -85935,6 +86248,7 @@ exit 1
             FilesPickerEvent::Loaded {
                 request: 2,
                 base_query: "second".into(),
+                raw_query: "second".into(),
                 result: Ok(crate::files::FileListing {
                     files: vec!["second.rs".into()],
                     truncated: false,
@@ -86266,6 +86580,7 @@ exit 1
             FilesPickerEvent::Loaded {
                 request: 42,
                 base_query: String::new(),
+                raw_query: String::new(),
                 result: Ok(crate::files::FileListing {
                     files: Vec::new(),
                     truncated: false,

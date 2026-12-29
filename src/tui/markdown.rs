@@ -3185,6 +3185,12 @@ mod tests {
     }
 
     #[test]
+    fn prose_dollars_stay_literal_in_cjk_text() {
+        let input = "把$name改成$title，再检查“$user”和“$pass”。每月100$到200$左右。";
+        assert_eq!(text(&render(input, 80)), input);
+    }
+
+    #[test]
     fn links_keep_the_label_and_url_unless_they_match() {
         let rendered = text(&render("[docs](https://example.com)", 80));
         assert_eq!(rendered, "docs (https://example.com)");

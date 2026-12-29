@@ -1590,6 +1590,11 @@ body {
   color: var(--accent);
 }
 
+.checks__pill--action {
+  border-color: color-mix(in srgb, #e0a93c 45%, var(--border));
+  color: #e0a93c;
+}
+
 .terminal-section {
   padding-top: 24px;
 }
@@ -5518,6 +5523,7 @@ details[open] > summary > .disclosure-chevron {
 .workspace-shell[data-choose-project="false"] .workspace .files,
 .workspace-shell[data-choose-project="false"] .workspace .changes,
 .workspace-shell[data-choose-project="false"] .workspace .checks,
+.workspace-shell[data-choose-project="false"] .workspace .tasks,
 .workspace-shell[data-choose-project="false"] .workspace .usage,
 .workspace-shell[data-choose-project="false"] .workspace .activity,
 .workspace-shell[data-choose-project="false"] .workspace .worktrees,
@@ -8691,6 +8697,8 @@ button:active:not(:disabled) {
 
 .tasks__status[data-state="pending"],
 .tasks__status[data-state="checks_pending"],
+.tasks__status[data-state="checks_action_required"],
+.tasks__status[data-state="action_required"],
 .tasks__status[data-state="review_required"],
 .tasks__status[data-state="blocked"],
 .tasks__status[data-state="behind"] {

@@ -111,6 +111,8 @@ export function pullRequestChecksLabel(checks: string | null | undefined) {
       return "Failing";
     case "pending":
       return "Pending";
+    case "action_required":
+      return "Action required";
     case "cancelled":
       return "Cancelled";
     case "neutral":
@@ -136,6 +138,8 @@ export function pullRequestMergeLabel(merge: string | null | undefined) {
       return "Checks failed";
     case "checks_pending":
       return "Checks pending";
+    case "checks_action_required":
+      return "Action required";
     case "checks_cancelled":
       return "Cancelled";
     case "checks_required":

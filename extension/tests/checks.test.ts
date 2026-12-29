@@ -13,7 +13,7 @@ import {
 } from "../src/workspace/checksModel";
 
 describe("checks model", () => {
-  it("maps pass, fail, pending, and neutral check buckets", () => {
+  it("classifies states ahead of gh buckets, including action required and skipped", () => {
     expect(checkStatusTone({ bucket: "pass", state: "SUCCESS" })).toBe("pass");
     expect(checkStatusLabel({ bucket: "pass", state: "SUCCESS" })).toBe("Passed");
 
@@ -21,20 +21,55 @@ describe("checks model", () => {
     expect(checkStatusLabel({ bucket: "fail", state: "FAILURE" })).toBe("Failed");
 
     expect(checkStatusTone({ bucket: "pending", state: "IN_PROGRESS" })).toBe("pending");
-    expect(checkStatusLabel({ bucket: "pending", state: "IN_PROGRESS" })).toBe("Pending");
+    expect(checkStatusLabel({ bucket: "pending", state: "IN_PROGRESS" })).toBe("In progress");
 
-    expect(checkStatusTone({ bucket: "skipping", state: "SKIPPED" })).toBe("neutral");
-    expect(checkStatusLabel({ bucket: "skipping", state: "SKIPPED" })).toBe("SKIPPED");
+    // gh buckets ACTION_REQUIRED as fail, but the run waits on a human.
+    expect(checkStatusTone({ bucket: "fail", state: "ACTION_REQUIRED" })).toBe("action");
+    expect(checkStatusLabel({ bucket: "fail", state: "ACTION_REQUIRED" })).toBe(
+      "Action required",
+    );
+
+    // gh buckets STALE as pending, but the run never finishes on its own.
+    expect(checkStatusTone({ bucket: "pending", state: "STALE" })).toBe("fail");
+    expect(checkStatusLabel({ bucket: "pending", state: "STALE" })).toBe("Stale");
+
+    expect(checkStatusTone({ bucket: "cancel", state: "CANCELLED" })).toBe("cancelled");
+    expect(checkStatusLabel({ bucket: "cancel", state: "CANCELLED" })).toBe("Cancelled");
+
+    // Skipped counts as passing, matching Orca's provider summary.
+    expect(checkStatusTone({ bucket: "skipping", state: "SKIPPED" })).toBe("pass");
+    expect(checkStatusLabel({ bucket: "skipping", state: "SKIPPED" })).toBe("Skipped");
+
+    expect(checkStatusTone({ bucket: "skipping", state: "NEUTRAL" })).toBe("neutral");
+    expect(checkStatusLabel({ bucket: "skipping", state: "NEUTRAL" })).toBe("Neutral");
+    expect(checkStatusTone({ bucket: "skipping", state: "MANUAL" })).toBe("neutral");
+    expect(checkStatusLabel({ bucket: "skipping", state: "MANUAL" })).toBe("Neutral");
+    expect(checkStatusTone({ bucket: "pending", state: "WAITING_FOR_RESOURCE" })).toBe("pending");
+    expect(checkStatusLabel({ bucket: "pending", state: "WAITING_FOR_RESOURCE" })).toBe("Pending");
+    expect(checkStatusTone({ bucket: "cancel", state: "CANCELING" })).toBe("cancelled");
+    expect(checkStatusLabel({ bucket: "skipping", state: "" })).toBe("Skipped");
   });
 
-  it("summarizes mixed check outcomes", () => {
+  it("summarizes mixed check outcomes with Orca's check counts", () => {
     const summary = summarizeChecks([
       { name: "lint", bucket: "pass", state: "SUCCESS", description: null, link: null },
       { name: "unit", bucket: "fail", state: "FAILURE", description: null, link: null },
       { name: "e2e", bucket: "pending", state: "QUEUED", description: null, link: null },
       { name: "docs", bucket: "skipping", state: "SKIPPED", description: null, link: null },
+      { name: "deploy", bucket: "fail", state: "ACTION_REQUIRED", description: null, link: null },
+      { name: "nightly", bucket: "cancel", state: "CANCELLED", description: null, link: null },
+      { name: "matrix", bucket: "pending", state: "STALE", description: null, link: null },
+      { name: "unknown", bucket: "skipping", state: "NEUTRAL", description: null, link: null },
     ]);
-    expect(summary).toEqual({ total: 4, passed: 1, failed: 1, pending: 1 });
+    expect(summary).toEqual({
+      total: 8,
+      passed: 2,
+      failed: 2,
+      cancelled: 1,
+      actionRequired: 1,
+      pending: 1,
+      neutral: 1,
+    });
     expect(overallChecksTone(undefined)).toBeNull();
     expect(overallChecksTone([])).toBeNull();
     expect(
@@ -48,6 +83,24 @@ describe("checks model", () => {
         { name: "e2e", bucket: "pending", state: "QUEUED", description: null, link: null },
       ]),
     ).toBe("pending");
+    expect(
+      overallChecksTone([
+        { name: "lint", bucket: "pass", state: "SUCCESS", description: null, link: null },
+        { name: "docs", bucket: "skipping", state: "SKIPPED", description: null, link: null },
+      ]),
+    ).toBe("pass");
+    expect(
+      overallChecksTone([
+        { name: "lint", bucket: "pass", state: "SUCCESS", description: null, link: null },
+        { name: "deploy", bucket: "fail", state: "ACTION_REQUIRED", description: null, link: null },
+      ]),
+    ).toBe("pending");
+    expect(
+      overallChecksTone([
+        { name: "lint", bucket: "pass", state: "SUCCESS", description: null, link: null },
+        { name: "nightly", bucket: "cancel", state: "CANCELLED", description: null, link: null },
+      ]),
+    ).toBe("fail");
     expect(
       overallChecksTone([
         { name: "lint", bucket: "pass", state: "SUCCESS", description: null, link: null },

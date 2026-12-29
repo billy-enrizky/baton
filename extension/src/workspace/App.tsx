@@ -7404,10 +7404,29 @@ export function App() {
           return (
             <>
               <div className="checks__summary" data-checks-summary>
-                <span>{summary.total} checks</span>
-                {summary.passed > 0 ? <span>{summary.passed} passed</span> : null}
-                {summary.failed > 0 ? <span>{summary.failed} failed</span> : null}
-                {summary.pending > 0 ? <span>{summary.pending} pending</span> : null}
+                <span data-check-count="total">
+                  {summary.total} {summary.total === 1 ? "check" : "checks"}
+                </span>
+                {summary.passed > 0 ? (
+                  <span data-check-count="passed">{summary.passed} passing</span>
+                ) : null}
+                {summary.failed > 0 ? (
+                  <span data-check-count="failed">{summary.failed} failing</span>
+                ) : null}
+                {summary.cancelled > 0 ? (
+                  <span data-check-count="cancelled">{summary.cancelled} cancelled</span>
+                ) : null}
+                {summary.actionRequired > 0 ? (
+                  <span data-check-count="action-required">
+                    {summary.actionRequired} action required
+                  </span>
+                ) : null}
+                {summary.pending > 0 ? (
+                  <span data-check-count="pending">{summary.pending} pending</span>
+                ) : null}
+                {summary.neutral > 0 ? (
+                  <span data-check-count="neutral">{summary.neutral} unresolved</span>
+                ) : null}
               </div>
               <ul className="checks__list" data-check-rows>
                 {checksReport.checks.map((check) => {

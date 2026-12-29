@@ -157,7 +157,13 @@ import {
 } from "./updateModel";
 import { Tour } from "./Tour";
 import { TOUR_DONE_KEY } from "./tourModel";
-import { parseRailHidden, toggleRailHidden } from "./rail";
+import {
+  defaultRailHidden,
+  isOptionalRailId,
+  parseRailHidden,
+  toggleRailHidden,
+} from "./rail";
+import { groupThreadsByProject } from "./sidebarGroups";
 import { parseHostUsage, usageStatusChip, type HostUsage } from "./usage";
 import { TasksPage } from "./TasksPage";
 import { taskKey, taskStartLabel, type TaskReport, type TaskStart } from "./tasks";
@@ -1029,8 +1035,13 @@ export function App() {
   );
   const [projectScope, setProjectScope] = useState("");
   const [projectPopoverOpen, setProjectPopoverOpen] = useState(false);
+  const [projectPopoverPosition, setProjectPopoverPosition] = useState<{
+    left: number;
+    top: number;
+  } | null>(null);
   const [projectQuery, setProjectQuery] = useState("");
   const projectPopoverRef = useRef<HTMLDivElement>(null);
+  const projectPopoverMenuRef = useRef<HTMLDivElement>(null);
   const projectSearchRef = useRef<HTMLInputElement>(null);
   const [workspaceListOpen, setWorkspaceListOpen] = useState(false);
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
@@ -1054,10 +1065,16 @@ export function App() {
   const [workspaceSection, setWorkspaceSection] =
     useState<WorkspaceSection>("threads");
   const [sidebarWidth, setSidebarWidth] = useState(280);
-  const [railHidden, setRailHidden] = useState<string[]>([]);
+  const [railHidden, setRailHidden] = useState<string[]>(() => defaultRailHidden());
+  const [collapsedProjects, setCollapsedProjects] = useState<string[]>([]);
   const [railAutoHide, setRailAutoHide] = useState(false);
   const [railMenuOpen, setRailMenuOpen] = useState(false);
+  const [railMenuPosition, setRailMenuPosition] = useState<{
+    left: number;
+    top: number;
+  } | null>(null);
   const railCustomizeRef = useRef<HTMLDivElement>(null);
+  const railMenuRef = useRef<HTMLDivElement>(null);
   const [openBrowser, setOpenBrowser] = useState<OpenBrowserStatus | null>(null);
   const [openBrowserTarget, setOpenBrowserTarget] = useState("claude");
   const [openBrowserBusy, setOpenBrowserBusy] = useState(false);
@@ -1549,9 +1566,13 @@ export function App() {
   );
   const pinned = visibleThreads.filter((entry) => pinnedThreads.includes(entry.id));
   const unpinned = visibleThreads.filter((entry) => !pinnedThreads.includes(entry.id));
-  const running = unpinned.filter((entry) => entry.running_turns > 0);
-  const idle = unpinned.filter((entry) => entry.running_turns === 0);
-  const renderThreadRow = (entry: ThreadSummary, index: number) => {
+  const visibleIndex = new Map(visibleThreads.map((entry, index) => [entry.id, index]));
+  const projectGroups = groupThreadsByProject(unpinned, projectLabelFor);
+  const renderThreadRow = (
+    entry: ThreadSummary,
+    index: number,
+    showProject = true,
+  ) => {
     const entryProject =
       projectSettings[entry.cwd]?.name?.trim() || workspaceName(entry.cwd);
     const isPinned = pinnedThreads.includes(entry.id);
@@ -1573,33 +1594,39 @@ export function App() {
           onKeyDown={(event) => threadKey(event, index)}
         >
           <span className="thread-row__eyebrow">
-            <span className="project-mark" aria-hidden="true">
-              {projectInitials(entryProject)}
+            <span className="thread-row__eyebrow-main">
+              {showProject ? (
+                <>
+                  <span className="project-mark" aria-hidden="true">
+                    {projectInitials(entryProject)}
+                  </span>
+                  <span className="thread-row__project">{entryProject}</span>
+                </>
+              ) : null}
+              {pendingApprovals + pendingQuestions > 0 ? (
+                <span
+                  className="thread-row__approval"
+                  data-thread-approval
+                  title={
+                    pendingApprovals > 0
+                      ? "Waiting for approval"
+                      : "Waiting for an answer"
+                  }
+                >
+                  <ExclamationTriangleIcon aria-hidden width={10} height={10} />
+                  {pendingApprovals > 0 ? "Approval" : "Question"}
+                </span>
+              ) : null}
+              {entry.running_turns > 0 ? (
+                <span className="thread-row__state">
+                  <span className="live-dot" aria-hidden="true" />
+                  Running
+                </span>
+              ) : null}
+              {entry.archived ? (
+                <span className="thread-row__state">Archived</span>
+              ) : null}
             </span>
-            <span className="thread-row__project">{entryProject}</span>
-            {pendingApprovals + pendingQuestions > 0 ? (
-              <span
-                className="thread-row__approval"
-                data-thread-approval
-                title={
-                  pendingApprovals > 0
-                    ? "Waiting for approval"
-                    : "Waiting for an answer"
-                }
-              >
-                <ExclamationTriangleIcon aria-hidden width={10} height={10} />
-                {pendingApprovals > 0 ? "Approval" : "Question"}
-              </span>
-            ) : null}
-            {entry.running_turns > 0 ? (
-              <span className="thread-row__state">
-                <span className="live-dot" aria-hidden="true" />
-                Running
-              </span>
-            ) : null}
-            {entry.archived ? (
-              <span className="thread-row__state">Archived</span>
-            ) : null}
             {entry.updated_at ? (
               <time className="thread-row__time" dateTime={entry.updated_at}>
                 {formatRelativeTime(entry.updated_at)}
@@ -2254,9 +2281,11 @@ export function App() {
   useEffect(() => {
     if (!projectPopoverOpen) return;
     const onPointer = (event: globalThis.PointerEvent) => {
+      const target = event.target as Node;
       if (
         projectPopoverRef.current &&
-        !projectPopoverRef.current.contains(event.target as Node)
+        !projectPopoverRef.current.contains(target) &&
+        !projectPopoverMenuRef.current?.contains(target)
       ) {
         setProjectPopoverOpen(false);
         setProjectQuery("");
@@ -2264,6 +2293,43 @@ export function App() {
     };
     document.addEventListener("pointerdown", onPointer);
     return () => document.removeEventListener("pointerdown", onPointer);
+  }, [projectPopoverOpen]);
+
+  // The project popover is portaled to the body and clamped to the viewport
+  // so it cannot push a horizontal scrollbar into the narrow sidebar.
+  useLayoutEffect(() => {
+    if (!projectPopoverOpen) {
+      setProjectPopoverPosition(null);
+      return;
+    }
+    const place = () => {
+      const trigger = projectPopoverRef.current?.querySelector<HTMLElement>(
+        '[data-action="open-project-scope"]',
+      );
+      const menu = projectPopoverMenuRef.current;
+      if (!trigger || !menu) return;
+      const triggerRect = trigger.getBoundingClientRect();
+      const menuRect = menu.getBoundingClientRect();
+      const margin = 12;
+      const maxLeft = Math.max(margin, window.innerWidth - menuRect.width - margin);
+      const left = Math.min(Math.max(triggerRect.left, margin), maxLeft);
+      const below = triggerRect.bottom + 6;
+      const maxTop = Math.max(margin, window.innerHeight - menuRect.height - margin);
+      const top = Math.min(Math.max(below, margin), maxTop);
+      setProjectPopoverPosition((current) =>
+        current && current.left === left && current.top === top ? current : { left, top },
+      );
+    };
+    place();
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(place);
+    if (projectPopoverMenuRef.current) observer?.observe(projectPopoverMenuRef.current);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place, true);
+    };
   }, [projectPopoverOpen]);
 
   useEffect(() => {
@@ -3942,6 +4008,14 @@ export function App() {
     });
   }
 
+  function toggleProjectGroup(cwd: string) {
+    setCollapsedProjects((current) =>
+      current.includes(cwd)
+        ? current.filter((entry) => entry !== cwd)
+        : [...current, cwd],
+    );
+  }
+
   function cycleThread(delta: number) {
     if (threads.length === 0) return;
     const index = threads.findIndex((entry) => entry.id === thread?.id);
@@ -4321,15 +4395,66 @@ export function App() {
   useEffect(() => {
     if (!railMenuOpen) return;
     const onPointer = (event: globalThis.PointerEvent) => {
+      const target = event.target as Node;
       if (
         railCustomizeRef.current &&
-        !railCustomizeRef.current.contains(event.target as Node)
+        !railCustomizeRef.current.contains(target) &&
+        !railMenuRef.current?.contains(target)
       ) {
         setRailMenuOpen(false);
       }
     };
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      setRailMenuOpen(false);
+      requestAnimationFrame(() =>
+        document
+          .querySelector<HTMLButtonElement>('[data-action="rail-customize"]')
+          ?.focus(),
+      );
+    };
     document.addEventListener("pointerdown", onPointer);
-    return () => document.removeEventListener("pointerdown", onPointer);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onPointer);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [railMenuOpen]);
+
+  // The rail menu is portaled to the body so the auto-hide rail's transform
+  // cannot trap it; clamp it to the viewport so lower items stay reachable.
+  useLayoutEffect(() => {
+    if (!railMenuOpen) {
+      setRailMenuPosition(null);
+      return;
+    }
+    const place = () => {
+      const trigger = railCustomizeRef.current;
+      const menu = railMenuRef.current;
+      if (!trigger || !menu) return;
+      const triggerRect = trigger.getBoundingClientRect();
+      const menuRect = menu.getBoundingClientRect();
+      const margin = 12;
+      const maxLeft = Math.max(margin, window.innerWidth - menuRect.width - margin);
+      const left = Math.min(Math.max(triggerRect.right + 10, margin), maxLeft);
+      const centered = triggerRect.top + triggerRect.height / 2 - menuRect.height / 2;
+      const maxTop = Math.max(margin, window.innerHeight - menuRect.height - margin);
+      const top = Math.min(Math.max(centered, margin), maxTop);
+      setRailMenuPosition((current) =>
+        current && current.left === left && current.top === top ? current : { left, top },
+      );
+    };
+    place();
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(place);
+    if (railMenuRef.current) observer?.observe(railMenuRef.current);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place, true);
+    };
   }, [railMenuOpen]);
 
   function revealWorkspace(section: WorkspaceSection, target?: string) {
@@ -7836,8 +7961,8 @@ export function App() {
     onClick: () => void;
   }[] = [
     {
-      id: "workspaces",
-      label: "Workspaces",
+      id: "projects",
+      label: "Projects",
       icon: <LayersIcon aria-hidden width={16} height={16} />,
       onClick: () => {
         openThreads();
@@ -7980,53 +8105,53 @@ export function App() {
                 <DotsHorizontalIcon aria-hidden width={16} height={16} />
                 <span className="rail-label">Customize rail</span>
               </button>
-              {railMenuOpen ? (
-                <div
-                  className="rail-menu"
-                  role="dialog"
-                  aria-label="Customize rail"
-                  data-rail-menu
-                  onKeyDown={(event) => {
-                    if (event.key === "Escape") {
-                      event.preventDefault();
-                      setRailMenuOpen(false);
-                      requestAnimationFrame(() =>
-                        document
-                          .querySelector<HTMLButtonElement>('[data-action="rail-customize"]')
-                          ?.focus(),
-                      );
-                    }
-                  }}
-                >
-                  <p className="rail-menu__title">Show on the rail</p>
-                  <ul className="rail-menu__list">
-                    {railDestinations.map((item) => (
-                      <li key={item.id}>
-                        <label>
-                          <input
-                            type="checkbox"
-                            name="railVisible"
-                            value={item.id}
-                            checked={!railHidden.includes(item.id)}
-                            onChange={() => toggleRailItem(item.id)}
-                          />
-                          <span>{item.label}</span>
-                        </label>
-                      </li>
-                    ))}
-                  </ul>
-                  <div className="rail-menu__divider" aria-hidden="true" />
-                  <label className="rail-menu__toggle">
-                    <input
-                      type="checkbox"
-                      name="railAutoHide"
-                      checked={railAutoHide}
-                      onChange={() => setRailAutoHidePreference(!railAutoHide)}
-                    />
-                    <span>Auto-hide rail</span>
-                  </label>
-                </div>
-              ) : null}
+              {railMenuOpen
+                ? createPortal(
+                    <div
+                      ref={railMenuRef}
+                      className="rail-menu"
+                      role="dialog"
+                      aria-label="Customize rail"
+                      data-rail-menu
+                      style={
+                        railMenuPosition
+                          ? { left: railMenuPosition.left, top: railMenuPosition.top }
+                          : undefined
+                      }
+                    >
+                      <p className="rail-menu__title">Show on the rail</p>
+                      <ul className="rail-menu__list">
+                        {railDestinations
+                          .filter((item) => isOptionalRailId(item.id))
+                          .map((item) => (
+                            <li key={item.id}>
+                              <label>
+                                <input
+                                  type="checkbox"
+                                  name="railVisible"
+                                  value={item.id}
+                                  checked={!railHidden.includes(item.id)}
+                                  onChange={() => toggleRailItem(item.id)}
+                                />
+                                <span>{item.label}</span>
+                              </label>
+                            </li>
+                          ))}
+                      </ul>
+                      <div className="rail-menu__divider" aria-hidden="true" />
+                      <label className="rail-menu__toggle">
+                        <input
+                          type="checkbox"
+                          name="railAutoHide"
+                          checked={railAutoHide}
+                          onChange={() => setRailAutoHidePreference(!railAutoHide)}
+                        />
+                        <span>Auto-hide rail</span>
+                      </label>
+                    </div>,
+                    document.body,
+                  )
+                : null}
             </div>
             <button
               type="button"
@@ -8199,73 +8324,87 @@ export function App() {
               <span>{projectScopeLabel}</span>
               <ChevronDownIcon aria-hidden width={12} height={12} />
             </button>
-            {projectPopoverOpen ? (
-              <div
-                id="project-popover"
-                className="project-popover"
-                role="dialog"
-                aria-label="Projects"
-                data-project-popover
-                onKeyDown={(event) => {
-                  if (event.key === "Escape") {
-                    event.preventDefault();
-                    closeProjectPopover();
-                  }
-                }}
-              >
-                <label className="project-popover__search">
-                  <MagnifyingGlassIcon aria-hidden width={13} height={13} />
-                  <input
-                    ref={projectSearchRef}
-                    type="search"
-                    name="projectQuery"
-                    placeholder="Search projects..."
-                    aria-label="Search projects"
-                    value={projectQuery}
-                    onChange={(event) => setProjectQuery(event.target.value)}
+            {projectPopoverOpen
+              ? createPortal(
+                  <div
+                    ref={projectPopoverMenuRef}
+                    id="project-popover"
+                    className="project-popover"
+                    role="dialog"
+                    aria-label="Projects"
+                    data-project-popover
+                    style={
+                      projectPopoverPosition
+                        ? {
+                            left: projectPopoverPosition.left,
+                            top: projectPopoverPosition.top,
+                          }
+                        : undefined
+                    }
                     onKeyDown={(event) => {
-                      const first = visibleProjects[0];
-                      if (event.key === "Enter" && first) {
+                      if (event.key === "Escape") {
                         event.preventDefault();
-                        chooseProjectScope(first.cwd);
+                        closeProjectPopover();
                       }
                     }}
-                  />
-                </label>
-                <button
-                  type="button"
-                  className="project-popover__row"
-                  data-project-option="all"
-                  aria-current={projectScope === "" ? "true" : undefined}
-                  onClick={() => chooseProjectScope("")}
-                >
-                  <span>All projects</span>
-                  {projectScope === "" ? (
-                    <CheckIcon aria-hidden width={12} height={12} />
-                  ) : null}
-                </button>
-                {visibleProjects.length === 0 ? (
-                  <p className="project-popover__empty">No projects match this search.</p>
-                ) : (
-                  visibleProjects.map((entry) => (
+                  >
+                    <label className="project-popover__search">
+                      <MagnifyingGlassIcon aria-hidden width={13} height={13} />
+                      <input
+                        ref={projectSearchRef}
+                        type="search"
+                        name="projectQuery"
+                        placeholder="Search projects..."
+                        aria-label="Search projects"
+                        value={projectQuery}
+                        onChange={(event) => setProjectQuery(event.target.value)}
+                        onKeyDown={(event) => {
+                          const first = visibleProjects[0];
+                          if (event.key === "Enter" && first) {
+                            event.preventDefault();
+                            chooseProjectScope(first.cwd);
+                          }
+                        }}
+                      />
+                    </label>
                     <button
-                      key={entry.cwd}
                       type="button"
                       className="project-popover__row"
-                      data-project-option={entry.cwd}
-                      aria-current={projectScope === entry.cwd ? "true" : undefined}
-                      onClick={() => chooseProjectScope(entry.cwd)}
+                      data-project-option="all"
+                      aria-current={projectScope === "" ? "true" : undefined}
+                      onClick={() => chooseProjectScope("")}
                     >
-                      <span className="project-popover__label">{entry.label}</span>
-                      <span className="project-popover__count">{entry.count}</span>
-                      {projectScope === entry.cwd ? (
+                      <span>All projects</span>
+                      {projectScope === "" ? (
                         <CheckIcon aria-hidden width={12} height={12} />
                       ) : null}
                     </button>
-                  ))
-                )}
-              </div>
-            ) : null}
+                    {visibleProjects.length === 0 ? (
+                      <p className="project-popover__empty">
+                        No projects match this search.
+                      </p>
+                    ) : (
+                      visibleProjects.map((entry) => (
+                        <button
+                          key={entry.cwd}
+                          type="button"
+                          className="project-popover__row"
+                          data-project-option={entry.cwd}
+                          aria-current={projectScope === entry.cwd ? "true" : undefined}
+                          onClick={() => chooseProjectScope(entry.cwd)}
+                        >
+                          <span className="project-popover__label">{entry.label}</span>
+                          <span className="project-popover__count">{entry.count}</span>
+                          {projectScope === entry.cwd ? (
+                            <CheckIcon aria-hidden width={12} height={12} />
+                          ) : null}
+                        </button>
+                      ))
+                    )}
+                  </div>,
+                  document.body,
+                )
+              : null}
           </div>
           <label className="sidebar__scope">
             <span className="sr-only">Status</span>
@@ -8289,12 +8428,12 @@ export function App() {
         {workspaceListOpen ? (
           <section
             className="workspace-list"
-            aria-label="Workspaces"
+            aria-label="Projects"
             data-workspace-list
           >
-            <h3>Workspaces</h3>
+            <h3>Projects</h3>
             {projects.length === 0 ? (
-              <p className="sidebar__empty">No workspaces yet.</p>
+              <p className="sidebar__empty">No projects yet.</p>
             ) : (
               <ul className="thread-list">
                 <li>
@@ -8386,32 +8525,61 @@ export function App() {
               <span>{pinned.length}</span>
             </h3>
             <ul className="thread-list">
-              {pinned.map((entry, index) => renderThreadRow(entry, index))}
+              {pinned.map((entry, index) =>
+                renderThreadRow(entry, visibleIndex.get(entry.id) ?? index),
+              )}
             </ul>
           </section>
         ) : null}
-        <section data-thread-section={running.length > 0 ? "active" : "threads"}>
-          <h3>
-            <span>{running.length > 0 ? "Active" : "Threads"}</span>
-            <span>{running.length > 0 ? running.length : idle.length}</span>
-          </h3>
-          <ul className="thread-list">
-            {(running.length > 0 ? running : idle).map((entry, index) =>
-              renderThreadRow(entry, index),
-            )}
-          </ul>
-        </section>
-        {running.length > 0 && idle.length > 0 ? (
-          <section data-thread-section="settled">
-            <h3>
-              <span>Settled</span>
-              <span>{idle.length}</span>
-            </h3>
-            <ul className="thread-list">
-              {idle.map((entry, index) =>
-                renderThreadRow(entry, running.length + index),
-              )}
-            </ul>
+        {projectGroups.length > 0 ? (
+          <section className="sidebar-projects" aria-label="Projects" data-sidebar-projects>
+            {projectGroups.map((group) => {
+              const collapsed = collapsedProjects.includes(group.cwd);
+              return (
+                <section
+                  key={group.cwd}
+                  className="sidebar-project"
+                  data-project-group={group.cwd}
+                >
+                  <h3>
+                    <button
+                      type="button"
+                      className="sidebar-project__toggle"
+                      data-action="toggle-project-group"
+                      data-project-group={group.cwd}
+                      aria-expanded={!collapsed}
+                      title={group.label}
+                      onClick={() => toggleProjectGroup(group.cwd)}
+                    >
+                      <span className="project-mark" aria-hidden="true">
+                        {projectInitials(group.label)}
+                      </span>
+                      <span className="sidebar-project__label">{group.label}</span>
+                      <span className="sidebar-project__count">
+                        {group.threads.length}
+                      </span>
+                      <ChevronRightIcon
+                        aria-hidden
+                        width={12}
+                        height={12}
+                        className="sidebar-project__chevron"
+                      />
+                    </button>
+                  </h3>
+                  {collapsed ? null : (
+                    <ul className="thread-list">
+                      {group.threads.map((entry, index) =>
+                        renderThreadRow(
+                          entry,
+                          visibleIndex.get(entry.id) ?? index,
+                          false,
+                        ),
+                      )}
+                    </ul>
+                  )}
+                </section>
+              );
+            })}
           </section>
         ) : null}
         {settledOpen && archivedThreads.length > 0 ? (
@@ -8470,50 +8638,58 @@ export function App() {
             <GearIcon aria-hidden width={15} height={15} />
             <span className="sr-only">Settings</span>
           </button>
-          <button
-            type="button"
-            data-action="footer-tasks"
-            aria-current={workspaceSection === "tasks" ? "page" : undefined}
-            aria-label="Tasks"
-            title="Tasks (Alt+K)"
-            onClick={() => revealWorkspace("tasks", "tasks-heading")}
-          >
-            <CheckboxIcon aria-hidden width={15} height={15} />
-            <span className="sr-only">Tasks</span>
-          </button>
-          <button
-            type="button"
-            data-action="footer-changes"
-            aria-current={workspaceSection === "changes" ? "page" : undefined}
-            aria-label="Changes"
-            title="Changes (Alt+C)"
-            onClick={() => revealWorkspace("changes", "changes-heading")}
-          >
-            <CodeIcon aria-hidden width={15} height={15} />
-            <span className="sr-only">Changes</span>
-          </button>
-          <button
-            type="button"
-            data-action="footer-usage"
-            aria-current={workspaceSection === "usage" ? "page" : undefined}
-            aria-label="Usage"
-            title="Usage (Alt+U)"
-            onClick={() => revealWorkspace("usage", "usage-heading")}
-          >
-            <BarChartIcon aria-hidden width={15} height={15} />
-            <span className="sr-only">Usage</span>
-          </button>
-          <button
-            type="button"
-            data-action="footer-activity"
-            aria-current={workspaceSection === "activity" ? "page" : undefined}
-            aria-label="Activity"
-            title="Activity (Alt+A)"
-            onClick={() => revealWorkspace("activity", "activity-heading")}
-          >
-            <ActivityLogIcon aria-hidden width={15} height={15} />
-            <span className="sr-only">Activity</span>
-          </button>
+          {!railHidden.includes("tasks") ? (
+            <button
+              type="button"
+              data-action="footer-tasks"
+              aria-current={workspaceSection === "tasks" ? "page" : undefined}
+              aria-label="Tasks"
+              title="Tasks (Alt+K)"
+              onClick={() => revealWorkspace("tasks", "tasks-heading")}
+            >
+              <CheckboxIcon aria-hidden width={15} height={15} />
+              <span className="sr-only">Tasks</span>
+            </button>
+          ) : null}
+          {!railHidden.includes("changes") ? (
+            <button
+              type="button"
+              data-action="footer-changes"
+              aria-current={workspaceSection === "changes" ? "page" : undefined}
+              aria-label="Changes"
+              title="Changes (Alt+C)"
+              onClick={() => revealWorkspace("changes", "changes-heading")}
+            >
+              <CodeIcon aria-hidden width={15} height={15} />
+              <span className="sr-only">Changes</span>
+            </button>
+          ) : null}
+          {!railHidden.includes("usage") ? (
+            <button
+              type="button"
+              data-action="footer-usage"
+              aria-current={workspaceSection === "usage" ? "page" : undefined}
+              aria-label="Usage"
+              title="Usage (Alt+U)"
+              onClick={() => revealWorkspace("usage", "usage-heading")}
+            >
+              <BarChartIcon aria-hidden width={15} height={15} />
+              <span className="sr-only">Usage</span>
+            </button>
+          ) : null}
+          {!railHidden.includes("activity") ? (
+            <button
+              type="button"
+              data-action="footer-activity"
+              aria-current={workspaceSection === "activity" ? "page" : undefined}
+              aria-label="Activity"
+              title="Activity (Alt+A)"
+              onClick={() => revealWorkspace("activity", "activity-heading")}
+            >
+              <ActivityLogIcon aria-hidden width={15} height={15} />
+              <span className="sr-only">Activity</span>
+            </button>
+          ) : null}
         </div>
       </aside>
       <main className="workspace">

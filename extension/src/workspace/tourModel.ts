@@ -24,9 +24,9 @@ export const TOUR_STEPS: readonly TourStep[] = [
   },
   {
     id: "tools",
-    target: '[data-rail="files"]',
-    title: "Open your tools",
-    body: "Files, terminal, changes, and browser tabs stay one click away.",
+    target: '[data-action="rail-customize"]',
+    title: "Add your tools",
+    body: "Add Files, Changes, Usage, and browser tabs to the rail when you want them.",
   },
   {
     id: "project",

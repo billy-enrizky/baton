@@ -56,6 +56,7 @@ import {
   DownloadIcon,
   ExclamationTriangleIcon,
   ExternalLinkIcon,
+  EyeNoneIcon,
   FileIcon,
   FileTextIcon,
   FrameIcon,
@@ -187,7 +188,21 @@ import {
 import { SurfaceIcon } from "./SurfaceIcon";
 import { SurfaceLauncher } from "./SurfaceLauncher";
 import type { PermissionMode } from "./permissions";
-import { filterProjects, projectChoiceView, projectParentPath } from "./projects";
+import {
+  filterProjects,
+  projectChoiceView,
+  projectInitials,
+  projectParentPath,
+} from "./projects";
+import { HiddenProjectsSection } from "./HiddenProjectsSection";
+import {
+  hideProject,
+  parseHiddenProjects,
+  projectDisplayLabels,
+  showProject,
+  sortHiddenProjects,
+  type HiddenProject,
+} from "./hiddenProjects";
 import { profileOptionLabel, profileSwitchMessage } from "./profiles";
 import { formatRelativeTime } from "./relativeTime";
 import {
@@ -750,17 +765,6 @@ function workspaceName(path: string) {
   return segment || clean;
 }
 
-function projectInitials(name: string) {
-  const parts = name
-    .replace(/[^a-zA-Z0-9]+/g, " ")
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean);
-  const first = parts[0]?.[0] ?? "W";
-  const second = parts[1]?.[0] ?? "";
-  return `${first}${second}`.toUpperCase();
-}
-
 function diffStats(diff: string | null) {
   if (!diff) return { files: 0, additions: 0, deletions: 0 };
   let files = 0;
@@ -1125,7 +1129,7 @@ export function App() {
   const projectPopoverRef = useRef<HTMLDivElement>(null);
   const projectPopoverMenuRef = useRef<HTMLDivElement>(null);
   const projectSearchRef = useRef<HTMLInputElement>(null);
-  const [workspaceListOpen, setWorkspaceListOpen] = useState(false);
+  const [hiddenProjects, setHiddenProjects] = useState<HiddenProject[]>([]);
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
   const [rightPanelTab, setRightPanelTab] = useState<RightTab>("files");
   const [rightPanelWidth, setRightPanelWidth] = useState(480);
@@ -1514,18 +1518,38 @@ export function App() {
     if (threadStatus === "archived") return entry.archived;
     return true;
   });
+  const hiddenProjectSet = new Set(hiddenProjects.map((entry) => entry.cwd));
   const projects = Array.from(new Set(statusThreads.map((entry) => entry.cwd))).sort();
   const projectLabelFor = (cwd: string) =>
     projectSettings[cwd]?.name?.trim() || workspaceName(cwd);
-  const projectOptions = projects.map((cwd) => ({
+  const sidebarProjectLabels = projectDisplayLabels(
+    Array.from(
+      new Set([
+        ...projectList.map((entry) => entry.root),
+        ...threads.map((entry) => entry.cwd),
+        ...hiddenProjects.map((entry) => entry.cwd),
+      ]),
+    ).map((cwd) => ({ cwd, label: projectLabelFor(cwd) })),
+  );
+  const sidebarProjectLabelFor = (cwd: string) =>
+    sidebarProjectLabels.get(cwd) ?? projectLabelFor(cwd);
+  const listedProjects = projects.filter((cwd) => !hiddenProjectSet.has(cwd));
+  const projectOptions = listedProjects.map((cwd) => ({
     cwd,
-    label: projectLabelFor(cwd),
+    label: sidebarProjectLabelFor(cwd),
     count: statusThreads.filter((entry) => entry.cwd === cwd).length,
   }));
   const visibleProjects = filterProjects(projectOptions, projectQuery);
   const projectScopeLabel = projectScope
-    ? projectLabelFor(projectScope)
+    ? sidebarProjectLabelFor(projectScope)
     : "All projects";
+  const hiddenProjectViews = sortHiddenProjects(
+    hiddenProjects,
+    sidebarProjectLabelFor,
+  ).map((entry) => ({
+    cwd: entry.cwd,
+    label: sidebarProjectLabelFor(entry.cwd),
+  }));
   const openBrowserState = !openBrowser
     ? "checking"
     : openBrowser.cli.installed &&
@@ -1642,6 +1666,7 @@ export function App() {
   const visibleSchedules = filterSchedules(schedules, scheduleQuery);
   const scheduleFormError = validateScheduleForm(scheduleForm);
   const matchesSidebarFilter = (entry: ThreadSummary) => {
+    if (hiddenProjectSet.has(entry.cwd)) return false;
     if (projectScope && entry.cwd !== projectScope) return false;
     const query = threadQuery.trim().toLowerCase();
     if (!query) return true;
@@ -1658,7 +1683,7 @@ export function App() {
   );
   const pinned = visibleThreads.filter((entry) => pinnedThreads.includes(entry.id));
   const unpinned = visibleThreads.filter((entry) => !pinnedThreads.includes(entry.id));
-  const projectGroups = groupThreadsByProject(unpinned, projectLabelFor);
+  const projectGroups = groupThreadsByProject(unpinned, sidebarProjectLabelFor);
   // Rows render pinned first, then each expanded project group, so arrow keys
   // step through exactly what is on screen.
   const orderedThreads = [
@@ -1886,9 +1911,11 @@ export function App() {
           "rightPanelWidth",
           "railHidden",
           "railAutoHide",
+          "hiddenProjects",
         ]);
         if (active) {
           setRailHidden(parseRailHidden(stored.railHidden));
+          setHiddenProjects(parseHiddenProjects(stored.hiddenProjects));
           if (typeof stored.railAutoHide === "boolean") {
             setRailAutoHide(stored.railAutoHide);
           }
@@ -4132,6 +4159,28 @@ export function App() {
     );
   }
 
+  function hideProjectFromSidebar(cwd: string) {
+    if (!cwd.trim()) return;
+    setHiddenProjects((current) => {
+      const next = hideProject(current, cwd);
+      void chrome.storage.local.set({ hiddenProjects: next });
+      return next;
+    });
+    setProjectScope((current) => (current === cwd ? "" : current));
+    setProjectPopoverOpen(false);
+    setProjectQuery("");
+  }
+
+  function showProjectInSidebar(cwd: string) {
+    if (!cwd.trim()) return;
+    setHiddenProjects((current) => {
+      const next = showProject(current, cwd);
+      void chrome.storage.local.set({ hiddenProjects: next });
+      return next;
+    });
+    setCollapsedProjects((current) => current.filter((entry) => entry !== cwd));
+  }
+
   function cycleThread(delta: number) {
     if (threads.length === 0) return;
     const index = threads.findIndex((entry) => entry.id === thread?.id);
@@ -4165,11 +4214,6 @@ export function App() {
       void chrome.storage.local.set({ sidebarOpen: next });
       return next;
     });
-  }
-
-  function toggleWorkspaceList() {
-    setSidebarOpen(true);
-    setWorkspaceListOpen((current) => !current);
   }
 
   function closeProjectPopover() {
@@ -8171,15 +8215,6 @@ export function App() {
     onClick: () => void;
   }[] = [
     {
-      id: "projects",
-      label: "Projects",
-      icon: <LayersIcon aria-hidden width={16} height={16} />,
-      onClick: () => {
-        openThreads();
-        toggleWorkspaceList();
-      },
-    },
-    {
       id: "threads",
       label: "Threads",
       icon: <ChatBubbleIcon aria-hidden width={16} height={16} />,
@@ -8292,7 +8327,6 @@ export function App() {
                   type="button"
                   data-rail={item.id}
                   aria-current={workspaceSection === item.id ? "page" : undefined}
-                  aria-expanded={item.id === "projects" ? workspaceListOpen : undefined}
                   aria-label={item.label}
                   title={item.label}
                   onClick={item.onClick}
@@ -8635,60 +8669,6 @@ export function App() {
             </select>
           </label>
         </div>
-        {workspaceListOpen ? (
-          <section
-            className="workspace-list"
-            aria-label="Projects"
-            data-workspace-list
-          >
-            <h3>Projects</h3>
-            {projects.length === 0 ? (
-              <p className="sidebar__empty">No projects yet.</p>
-            ) : (
-              <ul className="thread-list">
-                <li>
-                  <button
-                    type="button"
-                    className="thread-row"
-                    data-workspace=""
-                    aria-current={projectScope === ""}
-                    onClick={() => {
-                      setProjectScope("");
-                      setWorkspaceListOpen(false);
-                    }}
-                  >
-                    <span className="thread-row__title">All projects</span>
-                    <span className="thread-row__provider">
-                      {countLabel(statusThreads.length, "thread")}
-                    </span>
-                  </button>
-                </li>
-                {projects.map((cwd) => (
-                  <li key={cwd}>
-                    <button
-                      type="button"
-                      className="thread-row"
-                      data-workspace={cwd}
-                      aria-current={projectScope === cwd}
-                      onClick={() => {
-                        setProjectScope(cwd);
-                        setWorkspaceListOpen(false);
-                      }}
-                    >
-                      <span className="thread-row__title">{projectLabelFor(cwd)}</span>
-                      <span className="thread-row__provider">
-                        {countLabel(
-                          statusThreads.filter((entry) => entry.cwd === cwd).length,
-                          "thread",
-                        )}
-                      </span>
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </section>
-        ) : null}
         {Object.keys(drafts).length > 0 ? (
           <section className="drafts" aria-label="Drafts" data-drafts>
             <h3>Drafts</h3>
@@ -8751,7 +8731,7 @@ export function App() {
                   className="sidebar-project"
                   data-project-group={group.cwd}
                 >
-                  <h3>
+                  <h3 className="sidebar-project__heading">
                     <button
                       type="button"
                       className="sidebar-project__toggle"
@@ -8775,6 +8755,17 @@ export function App() {
                         className="sidebar-project__chevron"
                       />
                     </button>
+                    <button
+                      type="button"
+                      className="sidebar-project__hide"
+                      data-action="hide-project"
+                      data-project-group={group.cwd}
+                      aria-label={`Hide ${group.label} from sidebar`}
+                      title="Hide from sidebar"
+                      onClick={() => hideProjectFromSidebar(group.cwd)}
+                    >
+                      <EyeNoneIcon aria-hidden width={12} height={12} />
+                    </button>
                   </h3>
                   {collapsed ? null : (
                     <ul className="thread-list">
@@ -8791,6 +8782,12 @@ export function App() {
               );
             })}
           </section>
+        ) : null}
+        {hiddenProjectViews.length > 0 ? (
+          <HiddenProjectsSection
+            projects={hiddenProjectViews}
+            onShow={showProjectInSidebar}
+          />
         ) : null}
         {settledOpen && archivedThreads.length > 0 ? (
           <section

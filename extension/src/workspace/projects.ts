@@ -67,3 +67,23 @@ export function projectChoiceView(
     actionLabel: "Open project",
   };
 }
+
+/// The last path segment, used for project marks and parent-folder labels.
+export function projectFolderName(path: string): string {
+  const trimmed = path.trim().replace(/[\\/]+$/, "");
+  if (!trimmed) return "";
+  const index = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  return index >= 0 ? trimmed.slice(index + 1) : trimmed;
+}
+
+/// A compact two-letter mark for a project label.
+export function projectInitials(name: string): string {
+  const parts = name
+    .replace(/[^a-zA-Z0-9]+/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  const first = parts[0]?.[0] ?? "W";
+  const second = parts[1]?.[0] ?? "";
+  return `${first}${second}`.toUpperCase();
+}

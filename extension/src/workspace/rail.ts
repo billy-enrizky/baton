@@ -1,7 +1,7 @@
-/// Rail destinations. Projects and Threads always show; the rest are optional
-/// and stay off the rail until the user adds them from Customize rail.
+/// Rail destinations. Threads always shows and projects are the collapsible
+/// groups inside it, so there is no separate Projects destination. The rest
+/// are optional and stay off the rail until added from Customize rail.
 export const RAIL_DESTINATIONS = [
-  { id: "projects", label: "Projects", optional: false },
   { id: "threads", label: "Threads", optional: false },
   { id: "activity", label: "Activity", optional: true },
   { id: "changes", label: "Changes", optional: true },
@@ -24,7 +24,7 @@ export function isOptionalRailId(id: string): boolean {
   return optionalIds.includes(id);
 }
 
-/// A first run shows only Projects and Threads.
+/// A first run shows only Threads and Settings; projects live under Threads.
 export function defaultRailHidden(): string[] {
   return [...optionalIds];
 }

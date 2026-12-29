@@ -1301,8 +1301,9 @@ const OPTIONAL_RAIL_IDS = [
   "openbrowser",
 ];
 
-/// Progressive disclosure: a first run shows only Projects and Threads on the
-/// rail and only Settings in the sidebar footer; the rest wait in Customize.
+/// Progressive disclosure: a first run shows only Threads on the rail (projects
+/// are its groups) and only Settings in the sidebar footer; the rest wait in
+/// Customize.
 async function assertRailProgressiveDisclosure(page: import("playwright").Page) {
   const state = await page.evaluate(() => ({
     rail: Array.from(document.querySelectorAll<HTMLElement>(".app-rail [data-rail]")).map(
@@ -1313,8 +1314,8 @@ async function assertRailProgressiveDisclosure(page: import("playwright").Page) 
     ).map((element) => element.dataset.action ?? ""),
     customize: document.querySelectorAll('[data-action="rail-customize"]').length,
   }));
-  if (state.rail.join(",") !== "projects,threads,settings") {
-    throw new Error(`first run rail showed more than Projects and Threads: ${state.rail.join(",")}`);
+  if (state.rail.join(",") !== "threads,settings") {
+    throw new Error(`first run rail showed more than Threads: ${state.rail.join(",")}`);
   }
   if (state.footer.join(",") !== "footer-settings") {
     throw new Error(`first run sidebar footer showed more than Settings: ${state.footer.join(",")}`);
@@ -6002,34 +6003,79 @@ try {
     { timeout: 15000 },
   );
 
-  // Projects rail item: open the list, filter by project, and toggle closed.
-  await workspace.locator('[data-rail="projects"]').click();
-  await workspace.locator("[data-workspace-list]").waitFor({ timeout: 15000 });
-  if (
-    (await workspace.locator('[data-rail="projects"]').getAttribute("aria-expanded")) !==
-    "true"
-  ) {
-    throw new Error("Projects rail item did not report its expanded panel");
-  }
-  await workspace.locator(`[data-workspace="${projectDir}"]`).click();
-  await workspace
-    .locator("[data-workspace-list]")
+  // One Threads rail destination: projects are the collapsible groups inside
+  // it. Hiding a project removes its threads and scope, persists the choice,
+  // and leaves a collapsed Hiding N projects section at the bottom to restore.
+  const projectSelector = `section[data-project-group="${projectDir}"]`;
+  await selectProjectScope(workspace, projectDir);
+  await workspace.locator(projectSelector).waitFor({ timeout: 15000 });
+  const activeProjectGroup = workspace.locator(projectSelector);
+  const hiddenProjectLabel =
+    (await activeProjectGroup.locator(".sidebar-project__label").textContent()) ?? "";
+  await activeProjectGroup.locator('[data-action="toggle-project-group"]').click();
+  await activeProjectGroup
+    .locator(".thread-row-wrap")
+    .first()
     .waitFor({ state: "detached", timeout: 15000 });
-  const workspaceScope = await currentProjectScope(workspace);
-  if (workspaceScope !== projectDir) {
-    throw new Error(`workspace list did not apply project scope: ${workspaceScope}`);
-  }
-  await workspace.locator('[data-rail="projects"]').click();
-  await workspace.locator("[data-workspace-list]").waitFor({ timeout: 15000 });
-  await workspace.locator('[data-rail="projects"]').click();
+  await activeProjectGroup.locator('[data-action="hide-project"]').click();
   await workspace
-    .locator("[data-workspace-list]")
+    .locator(projectSelector)
     .waitFor({ state: "detached", timeout: 15000 });
+  const scopeAfterHide = await currentProjectScope(workspace);
+  if (scopeAfterHide !== "") {
+    throw new Error(`hiding the scoped project did not reset the scope: ${scopeAfterHide}`);
+  }
+  const hiddenSection = workspace.locator("[data-hidden-projects]");
+  await hiddenSection.waitFor({ timeout: 15000 });
+  if (!(await hiddenSection.textContent())?.includes("Hiding 1 project")) {
+    throw new Error("hidden projects section did not count the hidden project");
+  }
+  const storedHiddenProject = await workspace.evaluate(async (cwd) => {
+    const stored = await chrome.storage.local.get("hiddenProjects");
+    const rows = stored.hiddenProjects as { cwd?: string }[] | undefined;
+    return Array.isArray(rows) && rows.some((entry) => entry.cwd === cwd);
+  }, projectDir);
+  if (!storedHiddenProject) {
+    throw new Error("hidden project did not persist in extension storage");
+  }
+  await openProjectPopover(workspace);
+  await workspace
+    .locator(`[data-project-option="${projectDir}"]`)
+    .waitFor({ state: "detached", timeout: 15000 });
+  await workspace.keyboard.press("Escape");
+  await workspace
+    .locator("[data-project-popover]")
+    .waitFor({ state: "detached", timeout: 15000 });
+  await hiddenSection.locator('[data-action="toggle-hidden-projects"]').click();
+  const hiddenRow = hiddenSection.locator(`[data-hidden-project="${projectDir}"]`);
+  await hiddenRow.waitFor({ timeout: 15000 });
+  if (process.env.BATON_E2E_HIDDEN_PROJECTS_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await assertSidebarFits(workspace);
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_HIDDEN_PROJECTS_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  const showProject = hiddenRow.locator('[data-action="show-project"]');
   if (
-    (await workspace.locator('[data-rail="projects"]').getAttribute("aria-expanded")) !==
-    "false"
+    (await showProject.getAttribute("aria-label")) !==
+    `Show ${hiddenProjectLabel} in the sidebar`
   ) {
-    throw new Error("Projects rail item kept aria-expanded after the panel closed");
+    throw new Error("hidden project Show action does not name the project");
+  }
+  await showProject.click();
+  await workspace.locator(projectSelector).waitFor({ timeout: 15000 });
+  await hiddenSection.waitFor({ state: "detached", timeout: 15000 });
+  if (
+    (await workspace
+      .locator(projectSelector)
+      .locator('[data-action="toggle-project-group"]')
+      .getAttribute("aria-expanded")) !== "true"
+  ) {
+    throw new Error("showing a hidden project did not expand its group");
   }
   await selectProjectScope(workspace, "");
   // Sidebar footer mirrors the T3 utility row: Settings, Tasks, Changes,

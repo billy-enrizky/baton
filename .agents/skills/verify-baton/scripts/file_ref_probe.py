@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from slash_probe import screen_text
 from tui_probe import binary_identity, pump, set_size, wait_for
 
-FILES = ("src/main.rs", "src/parser/mod.rs", "README.md")
+FILES = ("src/main.rs", "src/parser/mod.rs", "README.md", "docs/My File.md")
 
 
 def prepare() -> tuple[str, str, Path]:
@@ -36,7 +36,9 @@ def prepare() -> tuple[str, str, Path]:
         cwd=work,
         check=True,
     )
-    (home / "config.json").write_text("{}\n")
+    (home / "config.json").write_text(
+        '{"defaultModels":{"opencode":"openrouter/moonshotai/kimi-k3"}}\n'
+    )
     return str(home), str(work), root
 
 
@@ -133,6 +135,77 @@ def main() -> int:
         if "loading project files" in address:
             missing.append("an email address started an index load")
         for _ in range(len("mail a@b")):
+            os.write(master, b"\x7f")
+        pump(master, 0.4, transcript)
+
+        os.write(master, b"use @openrouter")
+        pump(master, 1.0, transcript)
+        model_first_word = screen_text(transcript, args.width, args.height)
+        (evidence / "model-first-word.txt").write_text(model_first_word + "\n")
+        for value in [
+            "model:opencode/openrouter/moonshotai/kimi-k3",
+            "opencode model",
+        ]:
+            if value not in model_first_word:
+                missing.append(f"model mention before a space: {value}")
+        os.write(master, b" ")
+        pump(master, 0.8, transcript)
+        model_after_space = screen_text(transcript, args.width, args.height)
+        (evidence / "model-after-space.txt").write_text(model_after_space + "\n")
+        if "model:opencode/openrouter/moonshotai/kimi-k3" not in model_after_space:
+            missing.append("a space closed the active model mention picker")
+        os.write(master, b"kimi")
+        pump(master, 1.0, transcript)
+        model_mentions = screen_text(transcript, args.width, args.height)
+        (evidence / "model-mentions.txt").write_text(model_mentions + "\n")
+        for value in [
+            "model:opencode/openrouter/moonshotai/kimi-k3",
+            "opencode model",
+        ]:
+            if value not in model_mentions:
+                missing.append(f"model mentions: {value}")
+        os.write(master, b"\t")
+        pump(master, 0.6, transcript)
+        model_inserted = screen_text(transcript, args.width, args.height)
+        (evidence / "model-inserted.txt").write_text(model_inserted + "\n")
+        if "use model:opencode/openrouter/moonshotai/kimi-k3 " not in model_inserted:
+            missing.append("model mention did not insert its bare reference")
+        if "@openrouter kimi" in model_inserted:
+            missing.append("model mention insertion left the @ query behind")
+        os.write(master, b"\x1b")
+        pump(master, 0.2, transcript)
+        for _ in range(len("use model:opencode/openrouter/moonshotai/kimi-k3 ")):
+            os.write(master, b"\x7f")
+        pump(master, 0.4, transcript)
+
+        os.write(master, b"meet @ 5pm")
+        pump(master, 0.8, transcript)
+        prose_space = screen_text(transcript, args.width, args.height)
+        (evidence / "space-after-at.txt").write_text(prose_space + "\n")
+        if "opencode model" in prose_space or "project file" in prose_space:
+            missing.append("a space after @ opened the mention picker")
+        for _ in range(len("meet @ 5pm")):
+            os.write(master, b"\x7f")
+        pump(master, 0.4, transcript)
+
+        os.write(master, b"@My File")
+        pump(master, 1.0, transcript)
+        spaced_file = screen_text(transcript, args.width, args.height)
+        (evidence / "spaced-file-mentions.txt").write_text(spaced_file + "\n")
+        for value in ["docs/My File.md", "project file"]:
+            if value not in spaced_file:
+                missing.append(f"spaced file mention: {value}")
+        os.write(master, b"\t")
+        pump(master, 0.6, transcript)
+        spaced_file_inserted = screen_text(transcript, args.width, args.height)
+        (evidence / "spaced-file-inserted.txt").write_text(spaced_file_inserted + "\n")
+        if "@docs/My File.md " not in spaced_file_inserted:
+            missing.append("spaced file mention insertion failed")
+        if "\u2191\u2193 select" in spaced_file_inserted:
+            missing.append("the picker reopened on the accepted spaced file mention")
+        os.write(master, b"\x1b")
+        pump(master, 0.2, transcript)
+        for _ in range(len("@docs/My File.md ")):
             os.write(master, b"\x7f")
         pump(master, 0.4, transcript)
 

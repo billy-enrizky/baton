@@ -462,10 +462,16 @@ struct CommandSuggestion {
     /// Set for a composer token such as an `@` file mention. Accepting the
     /// suggestion replaces that range instead of the whole prompt.
     replace: Option<(usize, usize)>,
+    /// Text kept in front of `insert` when a mention range is replaced. File
+    /// and directory mentions keep `@`; a model reference is written bare as
+    /// `model:<provider>/<model>`.
+    mention_prefix: &'static str,
 }
 
 type SuggestionCacheKey = (
     String,
+    usize,
+    Option<usize>,
     String,
     ProviderId,
     Option<String>,
@@ -2819,6 +2825,7 @@ const FILES_PICKER_SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
 const FILE_REF_LIMIT: usize = crate::files::MAX_FILES;
 const FILE_REF_SUGGESTIONS: usize = 8;
 const FILE_REF_DIRECTORY_SUGGESTIONS: usize = 4;
+const MODEL_REF_SUGGESTIONS: usize = 8;
 const GREP_PICKER_LIMIT: usize = 200;
 const SESSIONS_PICKER_LIMIT: usize = 50;
 const LOCAL_IMPORT_RUNNING_NOTICE: &str = "a local import is already running";
@@ -3214,6 +3221,10 @@ pub struct TuiState {
     thread_image_drafts: std::collections::HashMap<String, Vec<std::path::PathBuf>>,
     thread_file_drafts: std::collections::HashMap<String, Vec<std::path::PathBuf>>,
     input_cursor: usize,
+    /// The char index of the `@` whose mention search stays open across a
+    /// space, matching T3's continued `@` search. Cleared when the token ends
+    /// or a result is accepted.
+    mention_anchor: Option<usize>,
     input_layout: std::cell::RefCell<Vec<InputRow>>,
     suggestion_cache: std::cell::RefCell<Option<(SuggestionCacheKey, Vec<CommandSuggestion>)>>,
     git_pr_scroll_max: std::cell::Cell<usize>,
@@ -3767,6 +3778,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         thread_image_drafts: std::collections::HashMap::new(),
         thread_file_drafts: std::collections::HashMap::new(),
         input_cursor: 0,
+        mention_anchor: None,
         input_layout: std::cell::RefCell::new(Vec::new()),
         suggestion_cache: std::cell::RefCell::new(None),
         git_pr_scroll_max: std::cell::Cell::new(0),
@@ -5179,6 +5191,7 @@ fn handle_paste(state: &mut TuiState, text: &str) {
     state.suggestion_index = 0;
     state.esc_primed = false;
     state.prompt_history_index = None;
+    update_mention_anchor(state);
 }
 
 /// A file manager copies files as one path per line, sometimes quoted. Only a
@@ -10795,6 +10808,8 @@ fn shell_mode_input(input: &str) -> bool {
 fn suggestions_for(state: &TuiState) -> Vec<CommandSuggestion> {
     let key = (
         state.input.clone(),
+        state.input_cursor,
+        state.mention_anchor,
         state.thread.id.clone(),
         state.thread.current_provider,
         state.thread.current_model.clone(),
@@ -10839,10 +10854,62 @@ fn file_reference_token(input: &str, cursor: usize) -> Option<(usize, usize, Str
     if start > 0 && !file_mention_boundary(chars[start - 1]) {
         return None;
     }
-    if chars[start + 1..cursor].iter().any(|ch| ch.is_whitespace()) {
+    let query = &chars[start + 1..cursor];
+    // A space right after `@` is prose (`meet @ 5pm`), and a trailing space
+    // closes the mention after an accepted token. Interior spaces keep it open
+    // so models match by provider and id (`@openrouter kimi`) and a path with
+    // spaces matches by its full name. A tab or newline ends it.
+    if query.first().is_some_and(|ch| ch.is_whitespace())
+        || query.last().is_some_and(|ch| ch.is_whitespace())
+    {
         return None;
     }
-    Some((start, cursor, chars[start + 1..cursor].iter().collect()))
+    if query.iter().any(|ch| matches!(ch, '\n' | '\r' | '\t')) {
+        return None;
+    }
+    Some((start, cursor, query.iter().collect()))
+}
+
+/// The `@` mention the picker follows at the caret. A direct token wins.
+/// Otherwise a trailing space keeps a mention open while the caret stays at
+/// its end, the way T3 continues an active `@` search, so `@openrouter kimi`
+/// never closes the picker between words. A leading space after `@`, a
+/// newline, tab, another `@`, or an edit that moves the caret ends it.
+fn mention_anchor_token(
+    input: &str,
+    cursor: usize,
+    anchor: Option<usize>,
+) -> Option<(usize, usize, String)> {
+    if let Some(token) = file_reference_token(input, cursor) {
+        return Some(token);
+    }
+    let anchor = anchor?;
+    let chars: Vec<char> = input.chars().collect();
+    if cursor > chars.len() || cursor <= anchor || chars.get(anchor).copied() != Some('@') {
+        return None;
+    }
+    if anchor > 0 && !file_mention_boundary(chars[anchor - 1]) {
+        return None;
+    }
+    let query: String = chars[anchor + 1..cursor].iter().collect();
+    if query.chars().next().is_some_and(char::is_whitespace)
+        || query
+            .chars()
+            .any(|ch| matches!(ch, '\n' | '\r' | '\t' | '@'))
+    {
+        return None;
+    }
+    Some((anchor, cursor, query))
+}
+
+fn update_mention_anchor(state: &mut TuiState) {
+    if let Some((start, _, _)) = file_reference_token(&state.input, state.input_cursor) {
+        state.mention_anchor = Some(start);
+        return;
+    }
+    if mention_anchor_token(&state.input, state.input_cursor, state.mention_anchor).is_none() {
+        state.mention_anchor = None;
+    }
 }
 
 fn supported_image_path(path: &str) -> bool {
@@ -10871,7 +10938,9 @@ fn file_reference_suggestions(state: &TuiState) -> Vec<CommandSuggestion> {
     if state.input.starts_with('/') || shell_mode_input(&state.input) {
         return Vec::new();
     }
-    let Some((start, end, query)) = file_reference_token(&state.input, state.input_cursor) else {
+    let Some((start, end, query)) =
+        mention_anchor_token(&state.input, state.input_cursor, state.mention_anchor)
+    else {
         return Vec::new();
     };
     let mut suggestions: Vec<CommandSuggestion> = Vec::new();
@@ -10880,36 +10949,135 @@ fn file_reference_suggestions(state: &TuiState) -> Vec<CommandSuggestion> {
             insert: path,
             description: "absolute file".to_string(),
             replace: Some((start, end)),
+            mention_prefix: "@",
         });
     }
-    if state.file_ref.entries.is_empty() {
-        return suggestions;
+    let spaced = query.chars().any(char::is_whitespace);
+    if !state.file_ref.entries.is_empty() {
+        if !query.trim().is_empty() {
+            for directory in crate::files::directory_candidates(
+                &state.file_ref.entries,
+                &query,
+                FILE_REF_DIRECTORY_SUGGESTIONS,
+            ) {
+                suggestions.push(CommandSuggestion {
+                    insert: directory,
+                    description: "project directory".to_string(),
+                    replace: Some((start, end)),
+                    mention_prefix: "@",
+                });
+            }
+        }
+        let remaining = FILE_REF_SUGGESTIONS.saturating_sub(suggestions.len());
+        // Past a space, fuzzy path search would match most prose, so only a
+        // path that literally holds the typed words stays offered.
+        let ranked: Vec<usize> = if spaced {
+            let folded = crate::search::fold_search_text(query.trim());
+            if folded.is_empty() {
+                Vec::new()
+            } else {
+                state
+                    .file_ref
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, path)| crate::search::fold_search_text(path).contains(&folded))
+                    .map(|(index, _)| index)
+                    .take(remaining)
+                    .collect()
+            }
+        } else {
+            crate::files::ranked_indices(&state.file_ref.entries, &query)
+                .into_iter()
+                .take(remaining)
+                .collect()
+        };
+        suggestions.extend(ranked.into_iter().filter_map(|index| {
+            state
+                .file_ref
+                .entries
+                .get(index)
+                .map(|path| CommandSuggestion {
+                    insert: path.clone(),
+                    description: "project file".to_string(),
+                    replace: Some((start, end)),
+                    mention_prefix: "@",
+                })
+        }));
     }
-    if !query.trim().is_empty() {
-        for directory in crate::files::directory_candidates(
-            &state.file_ref.entries,
-            &query,
-            FILE_REF_DIRECTORY_SUGGESTIONS,
+    suggestions.extend(model_reference_suggestions(state, start, end, &query));
+    suggestions
+}
+
+/// Models the `@` picker can name: each harness catalog, the model that
+/// harness would run for this thread, and the thread's current model.
+fn model_reference_candidates(state: &TuiState) -> Vec<(ProviderId, String)> {
+    let mut candidates = Vec::new();
+    for &provider in ProviderId::all() {
+        let config = thread_provider_config(state, provider);
+        let mut models: Vec<String> = Vec::new();
+        let mut push = |model: &str| {
+            let model = model.trim();
+            if !model.is_empty() && !models.iter().any(|known| known == model) {
+                models.push(model.to_string());
+            }
+        };
+        push(&config.model);
+        if provider == state.thread.current_provider {
+            if let Some(current) = state.thread.current_model.as_deref() {
+                push(current);
+            }
+        }
+        // The live catalog is not on hand while the composer edits, so the
+        // cached listing for this thread's profile fills in the models that
+        // are not in the static catalog.
+        for cached in crate::models::read_cached_catalog_tagged(
+            &state.home,
+            provider,
+            config.profile.as_deref(),
+            config.model_cache_tag(),
         ) {
-            suggestions.push(CommandSuggestion {
-                insert: directory,
-                description: "project directory".to_string(),
-                replace: Some((start, end)),
-            });
+            push(&cached);
+        }
+        for known in crate::models::catalog(provider) {
+            push(known);
+        }
+        for model in models {
+            candidates.push((provider, model));
         }
     }
-    let remaining = FILE_REF_SUGGESTIONS.saturating_sub(suggestions.len());
-    suggestions.extend(
-        crate::files::ranked_indices(&state.file_ref.entries, &query)
-            .into_iter()
-            .take(remaining)
-            .filter_map(|index| state.file_ref.entries.get(index))
-            .map(|path| CommandSuggestion {
-                insert: path.clone(),
-                description: "project file".to_string(),
-                replace: Some((start, end)),
-            }),
-    );
+    candidates
+}
+
+fn model_reference_suggestions(
+    state: &TuiState,
+    start: usize,
+    end: usize,
+    query: &str,
+) -> Vec<CommandSuggestion> {
+    let queries = crate::models::model_mention_queries(query);
+    if queries.is_empty() {
+        return Vec::new();
+    }
+    let mut suggestions = Vec::new();
+    for (provider, model) in model_reference_candidates(state) {
+        if suggestions.len() >= MODEL_REF_SUGGESTIONS {
+            break;
+        }
+        let search_text = crate::models::model_mention_search_text(provider.as_str(), &model);
+        if !queries
+            .iter()
+            .any(|words| crate::models::model_mention_matches_words(&search_text, words))
+        {
+            continue;
+        }
+        suggestions.push(CommandSuggestion {
+            insert: format!("model:{}/{}", provider.as_str(), model),
+            description: format!("{provider} model"),
+            replace: Some((start, end)),
+            mention_prefix: "",
+        });
+    }
     suggestions
 }
 
@@ -10989,7 +11157,11 @@ fn apply_suggestion(state: &mut TuiState, suggestion: &CommandSuggestion) {
     };
     match suggestion.replace {
         Some((start, end)) => {
-            state.replace_input_range(start, end, &format!("@{}{separator}", suggestion.insert))
+            let inserted = format!(
+                "{}{}{separator}",
+                suggestion.mention_prefix, suggestion.insert
+            );
+            state.replace_input_range(start, end, &inserted)
         }
         None => state.set_input(format!("{}{separator}", suggestion.insert)),
     }
@@ -11069,6 +11241,7 @@ fn compute_suggestions(state: &TuiState) -> Vec<CommandSuggestion> {
                 (*description).to_string()
             },
             replace: None,
+            mention_prefix: "",
         })
         .collect()
 }
@@ -11083,6 +11256,7 @@ fn push_suggestion(
         replace: None,
         insert: format!("{command} {value}"),
         description: description.into(),
+        mention_prefix: "",
     });
 }
 
@@ -28258,6 +28432,7 @@ fn handle_composer_key(
     key: KeyEvent,
 ) {
     handle_composer_key_inner(state, store, engine_command_sender, key);
+    update_mention_anchor(state);
     if !shell_mode_input(&state.input) {
         ensure_file_reference_index(state);
     }
@@ -53339,6 +53514,7 @@ impl TuiState {
         self.input = text;
         self.selection = None;
         self.selection_anchor = None;
+        self.mention_anchor = None;
     }
 
     fn replace_input_range(&mut self, start: usize, end: usize, text: &str) {
@@ -53348,6 +53524,7 @@ impl TuiState {
         self.input_cursor = start + text.chars().count();
         self.selection = None;
         self.selection_anchor = None;
+        self.mention_anchor = None;
     }
 
     fn insert_input_char(&mut self, character: char) {
@@ -54012,6 +54189,7 @@ mod tests {
             thread_image_drafts: std::collections::HashMap::new(),
             thread_file_drafts: std::collections::HashMap::new(),
             input_cursor: 0,
+            mention_anchor: None,
             input_layout: std::cell::RefCell::new(Vec::new()),
             suggestion_cache: std::cell::RefCell::new(None),
             git_pr_scroll_max: std::cell::Cell::new(0),
@@ -97117,6 +97295,26 @@ exit 1
     }
 
     #[test]
+    fn file_reference_token_keeps_a_space_separated_mention() {
+        assert_eq!(
+            file_reference_token("email @openrouter kimi", 22),
+            Some((6, 22, "openrouter kimi".to_string()))
+        );
+        assert_eq!(
+            file_reference_token("@docs My File", 13),
+            Some((0, 13, "docs My File".to_string()))
+        );
+        assert_eq!(
+            file_reference_token("@openrouter k", 13),
+            Some((0, 13, "openrouter k".to_string()))
+        );
+        assert_eq!(file_reference_token("meet @ 5pm", 10), None);
+        assert_eq!(file_reference_token("done @src/main.rs ", 18), None);
+        assert_eq!(file_reference_token("@src/ma\nnext", 12), None);
+        assert_eq!(file_reference_token("@src/ma\tnext", 12), None);
+    }
+
+    #[test]
     fn file_reference_suggestions_replace_only_the_mention() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -97149,6 +97347,252 @@ exit 1
         );
         assert_eq!(state.input, "explain @src/parser/mod.rs ");
         assert_eq!(state.input_cursor, state.input.chars().count());
+    }
+
+    #[test]
+    fn model_mentions_match_provider_and_model_words_past_a_space() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"defaultModels":{"opencode":"openrouter/moonshotai/kimi-k3"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.file_ref.root = Some(state.thread.cwd.clone());
+        state.file_ref.entries = vec!["docs/My File.md".to_string(), "src/main.rs".to_string()];
+
+        for query in ["@openrouter kimi", "@moonshotai kimi", "@kimi openrouter"] {
+            state.input = query.to_string();
+            state.input_cursor = state.input.chars().count();
+            let suggestions = suggestions_for(&state);
+            let model = suggestions
+                .iter()
+                .find(|suggestion| {
+                    suggestion.insert == "model:opencode/openrouter/moonshotai/kimi-k3"
+                })
+                .unwrap_or_else(|| {
+                    panic!("{query} must offer the configured model: {suggestions:?}")
+                });
+            assert_eq!(model.description, "opencode model");
+            assert_eq!(model.replace, Some((0, query.chars().count())));
+            assert_eq!(model.mention_prefix, "");
+        }
+
+        state.input = "@My File".to_string();
+        state.input_cursor = state.input.chars().count();
+        let suggestions = suggestions_for(&state);
+        let file = suggestions
+            .iter()
+            .find(|suggestion| suggestion.insert == "docs/My File.md")
+            .expect("a path holding the typed words past a space stays offered");
+        assert_eq!(file.mention_prefix, "@");
+        assert_eq!(file.replace, Some((0, 8)));
+
+        state.input = "@src ma".to_string();
+        state.input_cursor = state.input.chars().count();
+        assert!(
+            suggestions_for(&state)
+                .iter()
+                .all(|suggestion| suggestion.description != "project file"),
+            "fuzzy path search must not keep matching prose past a space"
+        );
+
+        state.input = "@codex gpt".to_string();
+        state.input_cursor = state.input.chars().count();
+        let suggestions = suggestions_for(&state);
+        assert!(suggestions
+            .iter()
+            .any(|suggestion| suggestion.insert == "model:codex/gpt-6.3-astra"));
+        assert!(suggestions.iter().all(|suggestion| {
+            !suggestion.insert.starts_with("model:opencode/")
+                || suggestion.insert.contains("/kimi-")
+        }));
+    }
+
+    #[test]
+    fn accepting_a_model_mention_replaces_it_with_a_bare_reference() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"defaultModels":{"opencode":"openrouter/moonshotai/kimi-k3"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.input = "use @openrouter kimi".to_string();
+        state.input_cursor = state.input.chars().count();
+        let suggestions = suggestions_for(&state);
+        state.suggestion_index = suggestions
+            .iter()
+            .position(|suggestion| {
+                suggestion.insert == "model:opencode/openrouter/moonshotai/kimi-k3"
+            })
+            .expect("the model mention is offered");
+        let (engine_command_sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Tab),
+        );
+        assert_eq!(
+            state.input,
+            "use model:opencode/openrouter/moonshotai/kimi-k3 "
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn mention_anchor_token_keeps_only_a_valid_continued_query() {
+        assert_eq!(
+            mention_anchor_token("@openrouter ", 12, Some(0)),
+            Some((0, 12, "openrouter ".to_string()))
+        );
+        assert_eq!(mention_anchor_token("@openrouter ", 12, None), None);
+        assert_eq!(
+            mention_anchor_token("x @open ", 8, Some(2)).map(|token| token.2),
+            Some("open ".to_string())
+        );
+        assert_eq!(mention_anchor_token("meet @ 5pm", 10, Some(5)), None);
+        assert_eq!(mention_anchor_token("@open\nrouter ", 13, Some(0)), None);
+        assert_eq!(mention_anchor_token("@open\trouter ", 13, Some(0)), None);
+        assert_eq!(mention_anchor_token("@one @two ", 10, Some(0)), None);
+        assert_eq!(
+            mention_anchor_token("mail@host ", 10, Some(4)),
+            None,
+            "an address is not a mention even when it previously anchored"
+        );
+        assert_eq!(
+            mention_anchor_token("@openrouter ", 0, Some(0)),
+            None,
+            "a caret before the @ ends the search"
+        );
+    }
+
+    #[test]
+    fn a_space_keeps_an_active_model_mention_open_for_the_next_word() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"defaultModels":{"opencode":"openrouter/moonshotai/kimi-k3"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.file_ref.root = Some(state.thread.cwd.clone());
+        state.file_ref.entries = vec!["docs/My File.md".to_string()];
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let type_text = |state: &mut TuiState, text: &str| {
+            for ch in text.chars() {
+                handle_key(state, &store, &sender, key(KeyCode::Char(ch)));
+            }
+        };
+        type_text(&mut state, "@openrouter");
+        assert!(suggestions_for(&state)
+            .iter()
+            .any(|suggestion| suggestion.insert == "model:opencode/openrouter/moonshotai/kimi-k3"));
+        type_text(&mut state, " ");
+        let after_space = suggestions_for(&state);
+        assert!(
+            after_space
+                .iter()
+                .any(|suggestion| suggestion.insert
+                    == "model:opencode/openrouter/moonshotai/kimi-k3"),
+            "the picker stays open across the space: {after_space:?}"
+        );
+        assert_eq!(state.mention_anchor, Some(0));
+        type_text(&mut state, "kimi");
+        let narrowed = suggestions_for(&state);
+        let model = narrowed
+            .iter()
+            .find(|suggestion| suggestion.insert == "model:opencode/openrouter/moonshotai/kimi-k3")
+            .expect("the model mention is still offered");
+        assert_eq!(model.replace, Some((0, state.input.chars().count())));
+        state.suggestion_index = narrowed
+            .iter()
+            .position(|suggestion| suggestion.insert == model.insert)
+            .unwrap();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Tab));
+        assert_eq!(state.input, "model:opencode/openrouter/moonshotai/kimi-k3 ");
+        assert_eq!(state.mention_anchor, None);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn accepting_a_spaced_file_mention_does_not_reopen_the_picker() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.file_ref.root = Some(state.thread.cwd.clone());
+        state.file_ref.entries = vec!["docs/My File.md".to_string()];
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        for ch in "@My File".chars() {
+            handle_key(&mut state, &store, &sender, key(KeyCode::Char(ch)));
+        }
+        let suggestions = suggestions_for(&state);
+        state.suggestion_index = suggestions
+            .iter()
+            .position(|suggestion| suggestion.insert == "docs/My File.md")
+            .expect("the spaced file mention is offered");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Tab));
+        assert_eq!(state.input, "@docs/My File.md ");
+        assert_eq!(state.mention_anchor, None);
+        assert!(
+            suggestions_for(&state).is_empty(),
+            "the picker does not reopen on the accepted path: {:?}",
+            suggestions_for(&state)
+        );
+    }
+
+    #[test]
+    fn moving_the_caret_off_a_continued_mention_closes_the_picker() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"defaultModels":{"opencode":"openrouter/moonshotai/kimi-k3"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.file_ref.root = Some(state.thread.cwd.clone());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        for ch in "@openrouter ".chars() {
+            handle_key(&mut state, &store, &sender, key(KeyCode::Char(ch)));
+        }
+        assert!(suggestions_for(&state).iter().any(|suggestion| {
+            suggestion.insert == "model:opencode/openrouter/moonshotai/kimi-k3"
+        }));
+        for _ in 0..state.input.chars().count() {
+            handle_key(&mut state, &store, &sender, key(KeyCode::Left));
+        }
+        assert_eq!(state.input_cursor, 0);
+        assert_eq!(state.mention_anchor, None);
+        assert!(suggestions_for(&state).is_empty());
+    }
+
+    #[test]
+    fn model_mentions_include_the_cached_live_catalog() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        crate::models::write_cached_catalog_for(
+            home.path(),
+            ProviderId::OpenCode,
+            None,
+            &["openrouter/zeta/live-preview-9".to_string()],
+        )
+        .unwrap();
+        state.input = "@zeta live".to_string();
+        state.input_cursor = state.input.chars().count();
+        let suggestions = suggestions_for(&state);
+        assert!(
+            suggestions
+                .iter()
+                .any(|suggestion| suggestion.insert
+                    == "model:opencode/openrouter/zeta/live-preview-9"),
+            "a model only the live catalog reported is offered: {suggestions:?}"
+        );
     }
 
     #[test]
@@ -97360,6 +97804,32 @@ exit 1
         assert!(
             receiver.try_recv().is_err(),
             "Enter on a mention completes it instead of sending the prompt"
+        );
+    }
+
+    #[test]
+    fn enter_on_a_model_mention_completes_instead_of_sending() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.input = "ask @codex gpt".to_string();
+        state.input_cursor = state.input.chars().count();
+        let suggestions = suggestions_for(&state);
+        state.suggestion_index = suggestions
+            .iter()
+            .position(|suggestion| suggestion.insert == "model:codex/gpt-6.3-astra")
+            .expect("a catalog model is offered by harness and model words");
+        let (engine_command_sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert_eq!(state.input, "ask model:codex/gpt-6.3-astra ");
+        assert!(
+            receiver.try_recv().is_err(),
+            "Enter on a model mention completes it instead of sending the prompt"
         );
     }
 

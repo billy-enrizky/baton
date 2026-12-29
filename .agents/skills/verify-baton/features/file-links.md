@@ -3,6 +3,8 @@
 ## Sub-features
 - `/links [query]` opens a picker of the file references a transcript already printed. The rows show `path[:line[:column]]` and the source line context, newest reference first, repeats collapsed, up to 50 rows; the heading shows `links | enter open | N/M | esc close`.
 - The scan reads `path:line[:column]`, `path#Lline`, `path(line[, column])`, `path @ line N`, and quoted `"path", line N[, column N]` / `"path", line N, column N` shapes.
+- R source references link their printed line: `sales.R#72`, `R/sales.R#72` (also inside an `Error in f() (from R/sales.R#72)` frame). A letter, digit, `_`, or `#` directly after the number (`sales.R#4abc`, `sales.R#4#L2`, `sales.R#4é`) is not a line reference and stays unlinked.
+- Erlang stack traces link the frame line: `in function a:foo/1 (src/a.erl, line 12)` and raw tuples `{a,foo,1,[{file,"src/a.hrl"},{line,9}]}`. Prose like `(notes.txt, line 3)` stays unlinked, and the tuple path is not duplicated as a line-less link.
 - An unquoted path whose first folder contains a space is grown left from its second word: `My Docs/a.txt:1:hello`, `rg: My Docs/a.txt:12:needle`, `modified:   My Docs/a.txt:2`, and `ok  My Docs/a.txt:8` all link the whole path. Growth stops at a sibling file (`src/a.ts src/b.ts:2`), a flag (`--flag src/b.ts:4`), a word with a path separator, a file name, or a path name longer than 255 bytes.
 - `ls` shell-quoted names link: `"it's.md"`, `'a!b.md'`, `'a&b.md'`, and the GNU ls escaped apostrophe shape `'it'\''s & co.md'`. A quoted glob (`"src/**/*.ts"`), markup (`"</div>"`), a URL, or a bare word is not a link. A name continued by a `$'...'` chunk is not shortened.
 - `git diff` and `git show` binary lines link the unprefixed repo paths of `Binary files a/old and b/new differ`, including a `/dev/null` side.
@@ -29,7 +31,7 @@ uv run --no-project python .agents/skills/verify-baton/scripts/links_probe.py \
   --evidence-dir local_docs/verification/evidence
 ```
 
-The probe runs a fake Codex app server on an isolated `BATON_HOME` (default provider `codex`) whose turn prints eleven references: the spaced folder, the GNU ls escaped name, a remote `scp` target, the git binary line, the email sentence, four curly-quote shapes (double, single, straight inside curly prose, and curly single inside curly double quotes), and a route-folder path with a parenthesized line and column and with a colon line. It opens `/links`, requires the eleven rows and no remote row, scrolls with `j` to the hidden eleventh row, filters with `/links src` (five matches), opens `/links my docs` and presses Enter after the one second view-transition guard, then requires the `opened My Docs/a.txt:2` notice and a stub `vim` receiving `+2` and the resolved spaced path. It spends no model tokens.
+The probe runs a fake Codex app server on an isolated `BATON_HOME` (default provider `codex`) whose turn prints fifteen references: the spaced folder, the GNU ls escaped name, a remote `scp` target, the git binary line, the email sentence, four curly-quote shapes (double, single, straight inside curly prose, and curly single inside curly double quotes), a route-folder path with a parenthesized line and column and with a colon line, an R traceback and sourced error with glued-letter decoys, and Erlang stack-frame and tuple lines with a prose decoy. It opens `/links`, requires the fifteen rows, the R and Erlang lines, no glued-letter or prose-row, and no remote row, scrolls with `j` to the hidden fifteenth row, filters with `/links src` (seven matches), opens `/links my docs` and presses Enter after the one second view-transition guard, then requires the `opened My Docs/a.txt:2` notice and a stub `vim` receiving `+2` and the resolved spaced path. It spends no model tokens.
 
 The focused parser checks:
 ```sh
@@ -41,6 +43,6 @@ cargo test --locked --lib file_links::tests
 ## Gotchas
 - The open Enter is ignored inside the one second view-transition guard after the picker opens, with `enter ignored while the view changes; release it and press again`. A probe that confirms a row must wait past that window.
 - The screen also shows the transcript above the picker, so a probe must scope row checks to the picker box or the raw printed text will match.
-- The picker shows ten rows at a time; press Down or `j` to reach the rest. The probe scrolls to row 11 before Esc.
+- The picker shows ten rows at a time; press Down or `j` to reach the rest. The probe scrolls to row 15 before Esc.
 - `/links` scans stored messages as well as live tool rows; a long thread keeps its older pages searchable.
 - A path with a space inside the second folder is not grown: growth only reaches the words before the file name, and every candidate costs one host file check.

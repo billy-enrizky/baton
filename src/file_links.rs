@@ -99,6 +99,47 @@ fn quoted_line_tail_regex() -> &'static Regex {
     })
 }
 
+/// R prints a source reference as `path#line`: traceback frames
+/// (`2: g() at a.R#12`), sourced errors (`Error in g() (from a.R#12) : msg`)
+/// and the browser (`debug at a.R#12: expr`). The extension check keeps an
+/// issue number or anchor after another path out, and the caller checks the
+/// character after the number because the regex crate has no lookahead.
+fn r_source_reference_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(r"(?P<path>[A-Za-z0-9_.~@+/-]+\.[Rr])#(?P<line>[0-9]+)")
+            .expect("R source reference regex")
+    })
+}
+
+/// Erlang's shell, escript and EUnit print `in function a:foo/1 (src/a.erl, line 12)`.
+/// The extension check keeps `(notes.txt, line 3)` in prose out of the links.
+fn erlang_stack_frame_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(
+            r"\((?P<path>[A-Za-z0-9_.~@+/-]+\.(?i:erl|hrl|escript)), line (?P<line>[0-9]+)\)",
+        )
+        .expect("Erlang stack frame regex")
+    })
+}
+
+/// Erlang prints a raw stack frame as `{a,foo,1,[{file,"src/a.erl"},{line,12}]}`.
+fn erlang_file_tuple_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(r#"["'](?P<path>[^"'\n]+)["']\},\{line,(?P<line>[0-9]+)\}"#)
+            .expect("Erlang file tuple regex")
+    })
+}
+
+/// The Erlang tuple regex owns the line in `"path"},{line,N}`, so the
+/// shell-quoted rule must not add a second line-less link for the same file.
+fn erlang_line_tail_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| Regex::new(r#"^["']?\},\{line,[0-9]+\}"#).expect("Erlang line tail regex"))
+}
+
 /// Links from the newest text first. A candidate must resolve to an existing
 /// regular file under `cwd`, so a version number or a URL cannot become one.
 pub fn scan<'a>(texts: impl IntoIterator<Item = &'a str>, cwd: &Path) -> Vec<FileLink> {
@@ -734,6 +775,91 @@ fn line_links(line: &str, cwd: &Path) -> Vec<FileLink> {
             }
         }
     }
+    // R prints `path.R#line` in traceback frames, sourced errors, and the
+    // browser. A letter, digit, `_`, or `#` after the number means it was not
+    // a line reference (for example `sales.R#4abc` or `sales.R#4#L2`).
+    for caps in r_source_reference_regex().captures_iter(line) {
+        let Some(matched) = caps.get(0) else {
+            continue;
+        };
+        if line[matched.end()..]
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_alphanumeric() || ch == '_' || ch == '#')
+        {
+            continue;
+        }
+        let Some(path_match) = caps.name("path") else {
+            continue;
+        };
+        let line_number = caps
+            .name("line")
+            .and_then(|m| m.as_str().parse::<u64>().ok());
+        let prefix = &line[..path_match.start()];
+        let mut candidates: Vec<(usize, String)> = Vec::new();
+        if prefix.is_empty() || prefix.ends_with(char::is_whitespace) {
+            if let Some(start) = grow_left_spaced_path(line, path_match.start()) {
+                candidates.push((
+                    start,
+                    format!(
+                        "{}{}",
+                        &line[start..path_match.start()],
+                        path_match.as_str()
+                    ),
+                ));
+            }
+        }
+        if let Some(start) = grow_left_route_folder(line, path_match.start()) {
+            candidates.push((
+                start,
+                format!(
+                    "{}{}",
+                    &line[start..path_match.start()],
+                    path_match.as_str()
+                ),
+            ));
+        }
+        candidates.push((path_match.start(), path_match.as_str().to_string()));
+        for (offset, candidate) in candidates {
+            if blocked(offset) {
+                continue;
+            }
+            if let Some(link) = resolved(&candidate, line_number, None, cwd, line) {
+                links.push(link);
+                break;
+            }
+        }
+    }
+    for caps in erlang_stack_frame_regex().captures_iter(line) {
+        let Some(matched) = caps.get(0) else {
+            continue;
+        };
+        if blocked(matched.start()) {
+            continue;
+        }
+        let path = caps.name("path").map(|m| m.as_str()).unwrap_or("");
+        let line_number = caps
+            .name("line")
+            .and_then(|m| m.as_str().parse::<u64>().ok());
+        if let Some(link) = resolved(path, line_number, None, cwd, line) {
+            links.push(link);
+        }
+    }
+    for caps in erlang_file_tuple_regex().captures_iter(line) {
+        let Some(matched) = caps.get(0) else {
+            continue;
+        };
+        if blocked(matched.start()) {
+            continue;
+        }
+        let path = caps.name("path").map(|m| m.as_str()).unwrap_or("");
+        let line_number = caps
+            .name("line")
+            .and_then(|m| m.as_str().parse::<u64>().ok());
+        if let Some(link) = resolved(path, line_number, None, cwd, line) {
+            links.push(link);
+        }
+    }
     for caps in paren_regex().captures_iter(line) {
         let Some(matched) = caps.get(0) else {
             continue;
@@ -798,7 +924,9 @@ fn line_links(line: &str, cwd: &Path) -> Vec<FileLink> {
         {
             continue;
         }
-        if quoted_line_tail_regex().is_match(&line[span.inner_end..]) {
+        if quoted_line_tail_regex().is_match(&line[span.inner_end..])
+            || erlang_line_tail_regex().is_match(&line[span.inner_end..])
+        {
             continue;
         }
         if !quoted_name_is_path_candidate(&span.text) {
@@ -1333,6 +1461,76 @@ mod tests {
         assert_eq!(links.len(), 3, "{links:?}");
         assert!(
             links.iter().all(|link| link.path == "src/a.rs"),
+            "{links:?}"
+        );
+    }
+
+    #[test]
+    fn r_source_references_link_the_printed_line() {
+        let root = project();
+        std::fs::write(root.path().join("sales.R"), "x\n").unwrap();
+        std::fs::create_dir_all(root.path().join("R")).unwrap();
+        std::fs::write(root.path().join("R/sales.R"), "x\n").unwrap();
+        let links = scan(
+            [
+                "2: check_rows(kept) at sales.R#72",
+                "Error in f() (from R/sales.R#72) : boom",
+                "debug at sales.R#31: expr",
+            ],
+            root.path(),
+        );
+        assert_eq!(links.len(), 3, "{links:?}");
+        for (path, line) in [("sales.R", 72), ("R/sales.R", 72), ("sales.R", 31)] {
+            assert!(
+                links.iter().any(|link| link.path == path
+                    && link.line == Some(line)
+                    && link.column.is_none()),
+                "{path}:{line} {links:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_r_line_glued_to_a_letter_or_hash_is_not_a_line() {
+        let root = project();
+        std::fs::write(root.path().join("sales.R"), "x\n").unwrap();
+        let links = scan(
+            [
+                "see sales.R#4\u{e9}",
+                "see R/sales.R#4\u{e9} and R/sales.R#4abc",
+                "see sales.R#4# and sales.R#4_",
+            ],
+            root.path(),
+        );
+        assert!(links.is_empty(), "{links:?}");
+    }
+
+    #[test]
+    fn erlang_stack_trace_frames_link_the_line() {
+        let root = project();
+        std::fs::write(root.path().join("src/a.erl"), "x\n").unwrap();
+        std::fs::write(root.path().join("src/a.hrl"), "x\n").unwrap();
+        std::fs::write(root.path().join("notes.txt"), "x\n").unwrap();
+        let links = scan(
+            [
+                "in function a:foo/1 (src/a.erl, line 12)",
+                "{a,foo,1,[{file,\"src/a.erl\"},{line,14}]}",
+                "{a,foo,1,[{file,\"src/a.hrl\"},{line,7}]}",
+                "(notes.txt, line 3) in prose",
+            ],
+            root.path(),
+        );
+        assert_eq!(links.len(), 3, "{links:?}");
+        for (path, line) in [("src/a.erl", 12), ("src/a.erl", 14), ("src/a.hrl", 7)] {
+            assert!(
+                links
+                    .iter()
+                    .any(|link| link.path == path && link.line == Some(line)),
+                "{path}:{line} {links:?}"
+            );
+        }
+        assert!(
+            links.iter().all(|link| link.path != "notes.txt"),
             "{links:?}"
         );
     }

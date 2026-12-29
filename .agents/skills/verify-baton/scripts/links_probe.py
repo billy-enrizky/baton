@@ -4,8 +4,9 @@
 A fake Codex prints the Orca file-link shapes a tool would print: an unquoted
 spaced first folder, a GNU ls shell-escaped name, a quoted git binary line, a
 remote scp target that must not link, an email sentence beside a local path,
-curly-quoted paths (also inside curly prose), and a route-folder path with a
-parenthesized or colon line. The probe opens `/links`, scrolls past the first
+curly-quoted paths (also inside curly prose), a route-folder path with a
+parenthesized or colon line, an R traceback `path.R#line` reference, and
+Erlang stack-trace frames. The probe opens `/links`, scrolls past the first
 window, filters it, opens one link in a stub editor, and asserts the picker
 rows and the editor argument.
 
@@ -44,6 +45,13 @@ TRANSCRIPT = "\n".join(
         "open \u201CCan\u2019t open \u2018src/my dir/d.txt\u2019\u201D now",
         "[tsl] ERROR in app/(shop)/[id]/page.tsx(10,5)",
         "check app/(shop)/[id]/page.tsx:12",
+        "see sales.R#4\u00e9",
+        "see R/sales.R#4\u00e9 and R/sales.R#4abc",
+        "2: check_rows(kept) at sales.R#72",
+        "Error in f() (from R/sales.R#72) : boom",
+        "in function a:foo/1 (src/a.erl, line 12)",
+        '{a,foo,1,[{file,"src/a.hrl"},{line,9}]}',
+        "(notes.txt, line 3) in prose",
     ]
 )
 
@@ -124,6 +132,12 @@ def prepare() -> tuple[str, str, str, Path]:
     (repo / "My Docs/a.txt").write_text("".join(f"line {n}\n" for n in range(1, 20)))
     (repo / "src").mkdir()
     (repo / "src/a.rs").write_text("fn main() {}\n")
+    (repo / "src/a.erl").write_text("-module(a).\n")
+    (repo / "src/a.hrl").write_text("-record(a, {}).\n")
+    (repo / "sales.R").write_text("# sales\n")
+    (repo / "R").mkdir()
+    (repo / "R/sales.R").write_text("# sales\n")
+    (repo / "notes.txt").write_text("notes\n")
     (repo / "docs").mkdir()
     (repo / "docs/readme.md").write_text("# readme\n")
     (repo / "assets").mkdir()
@@ -208,10 +222,6 @@ def main() -> int:
         screen = screen_text(transcript, args.width, args.height)
         picker = picker_text(screen)
         screens["all"] = screen
-        checks["spaced folder after label"] = "My Docs/a.txt:2" in picker
-        checks["gnu ls escaped name"] = "it's & co.md" in picker
-        checks["git binary path"] = "assets/logo.png" in picker
-        checks["email sentence local path"] = "src/a.rs:4" in picker
         checks["remote target filtered"] = "docs/readme.md" not in picker
         checks["curly double quoted path"] = "src/my dir/a.txt" in picker
         checks["curly single quoted path"] = "src/my dir/b.txt" in picker
@@ -219,16 +229,28 @@ def main() -> int:
         checks["curly path inside curly prose"] = "src/my dir/d.txt" in picker
         checks["route folder parenthesized line"] = "app/(shop)/[id]/page.tsx:10:5" in picker
         checks["route folder colon line"] = "app/(shop)/[id]/page.tsx:12" in picker
-        checks["eleven links"] = "1/11" in picker
+        checks["r traceback line"] = (
+            "R/sales.R:72" in picker and picker.count("sales.R:72") == 2
+        )
+        checks["erlang stack frame line"] = "src/a.erl:12" in picker
+        checks["erlang tuple line"] = "src/a.hrl:9" in picker
+        checks["r glued letter ignored"] = "sales.R#4" not in picker
+        checks["erlang prose line ignored"] = "notes.txt" not in picker
+        checks["fifteen links"] = "1/15" in picker
         checks["spaced folder line 1 hidden"] = "My Docs/a.txt:1" not in picker
 
-        os.write(master, b"j" * 10)
+        os.write(master, b"j" * 20)
         probe.pump(master, 0.5, transcript)
         screen = screen_text(transcript, args.width, args.height)
         scrolled = picker_text(screen)
         screens["scrolled"] = screen
-        checks["picker scrolls to the last link"] = "11/11" in scrolled
+        checks["picker scrolls to the last link"] = "15/15" in scrolled
         checks["spaced folder line 1"] = "My Docs/a.txt:1" in scrolled
+        checks["spaced folder after label"] = "My Docs/a.txt:2" in scrolled
+        checks["gnu ls escaped name"] = "it's & co.md" in scrolled
+        checks["git binary path"] = "assets/logo.png" in scrolled
+        checks["email sentence local path"] = "src/a.rs:4" in scrolled
+        checks["remote target stays hidden"] = "docs/readme.md" not in scrolled
 
         os.write(master, b"\x1b")
         probe.pump(master, 0.3, transcript)
@@ -240,7 +262,7 @@ def main() -> int:
         screen = screen_text(transcript, args.width, args.height)
         filtered = picker_text(screen)
         screens["filtered"] = screen
-        checks["query keeps match"] = "src/a.rs:4" in filtered and "1/5" in filtered
+        checks["query keeps match"] = "src/a.rs:4" in filtered and "1/7" in filtered
         checks["query drops others"] = "My Docs/a.txt" not in filtered
 
         os.write(master, b"\x1b")

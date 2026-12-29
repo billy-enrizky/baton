@@ -5,15 +5,15 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
 use crate::adapters::{
     emit_tool_started, running_background_tasks, standard_approval_choices, tool_input_json,
     AdapterLifecycle, AdapterState, AdapterTurnGuard, BackgroundOutcome, BackgroundTask,
-    BackgroundTaskKind, BatonAdapter, LineReader, LineWriter, ModelListInput, TransportHalves,
-    TurnEvent, TurnEventSender, TurnStartInput,
+    BackgroundTaskKind, BatonAdapter, LineReader, LineWriter, ModelListInput, RetryKind,
+    TransportHalves, TurnEvent, TurnEventSender, TurnStartInput,
 };
 use crate::config::auth_signature;
 use crate::models::{antigravity_model_family, antigravity_model_level};
@@ -2132,6 +2132,186 @@ fn antigravity_log_reports_full_disk(path: &Path) -> bool {
     window.lines().any(antigravity_disk_full_line)
 }
 
+/// How often a running Antigravity turn reads new `agy` log lines for
+/// silent retries.
+const ANTIGRAVITY_RETRY_LOG_POLL: Duration = Duration::from_millis(500);
+/// The most log bytes one poll reads; a larger burst waits for the next tick.
+const ANTIGRAVITY_RETRY_LOG_CHUNK: u64 = 64 * 1024;
+/// The most retry detail text carried to the TUI.
+const ANTIGRAVITY_RETRY_MESSAGE_CHARS: usize = 280;
+
+fn antigravity_retry_line_regex() -> &'static regex::Regex {
+    static RETRY: OnceLock<regex::Regex> = OnceLock::new();
+    RETRY.get_or_init(|| {
+        regex::Regex::new(
+            r"^[IWE][0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}[ \t]+[0-9]+ machine_generate\.go:[0-9]+\] Run: attempt ([1-9][0-9]{0,5}) failed \((.+)\), retrying in (?:([0-9]+)m)?([0-9]+(?:\.[0-9]+)?)(ms|s)$",
+        )
+        .expect("antigravity retry log regex")
+    })
+}
+
+fn antigravity_retry_status_regex() -> &'static regex::Regex {
+    static STATUS: OnceLock<regex::Regex> = OnceLock::new();
+    STATUS.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)(?:\bHTTP\s+|\bcode\s+|\bstatus\s+|\bError\s+|\()(429|500|502|503|504|529)\b",
+        )
+        .expect("antigravity retry status regex")
+    })
+}
+
+/// Classifies one retry detail the way the provider reports it: a rate limit,
+/// an overloaded server, a dropped connection, or a plain temporary failure.
+fn antigravity_retry_kind(detail: &str) -> RetryKind {
+    let lower = detail.to_ascii_lowercase();
+    let status = antigravity_retry_status_regex()
+        .captures(detail)
+        .and_then(|captures| captures.get(1))
+        .and_then(|value| value.as_str().parse::<u16>().ok());
+    if status == Some(429)
+        || lower.contains("resource_exhausted")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("rate-limit")
+        || lower.contains("too many requests")
+    {
+        return RetryKind::RateLimited;
+    }
+    if matches!(status, Some(503 | 529))
+        || lower.contains("unavailable")
+        || lower.contains("overloaded")
+        || lower.contains("no capacity")
+    {
+        return RetryKind::ServerError;
+    }
+    if lower.contains("connection refused")
+        || lower.contains("unexpected eof")
+        || lower.contains("eof")
+        || lower.contains("broken pipe")
+        || lower.contains("connection reset")
+        || lower.contains("connection closed")
+        || lower.contains("stream idle timeout")
+        || lower.contains("deadline exceeded")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("no such host")
+        || lower.contains("network is unreachable")
+        || lower.contains("tls:")
+        || lower.contains("handshake")
+    {
+        return RetryKind::ConnectionError;
+    }
+    RetryKind::Temporary
+}
+
+/// Parses one `agy` backoff line, e.g. `I1229 22:00:00.123456 123
+/// machine_generate.go:456] Run: attempt 2 failed (HTTP 503 Service
+/// Unavailable), retrying in 2s`. agy retries stream EOFs, idle timeouts, and
+/// 503 or 429 errors without an ACP update, so this line is the only live
+/// signal the turn is retrying.
+fn antigravity_retry_log_line(line: &str) -> Option<(RetryKind, String)> {
+    let captures = antigravity_retry_line_regex().captures(line.trim_end())?;
+    let attempt = captures.get(1)?.as_str();
+    let detail = captures
+        .get(2)?
+        .as_str()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if detail.is_empty() {
+        return None;
+    }
+    let minutes = captures.get(3).map(|value| value.as_str());
+    let seconds = captures.get(4)?.as_str();
+    let unit = captures.get(5)?.as_str();
+    if !seconds.parse::<f64>().is_ok_and(|seconds| seconds > 0.0) {
+        return None;
+    }
+    let delay = match (minutes, unit) {
+        (Some(minutes), _) => format!("{minutes}m {seconds}s"),
+        (None, "ms") => format!("{seconds}ms"),
+        (None, _) => format!("{seconds}s"),
+    };
+    let kind = antigravity_retry_kind(&detail);
+    let message = format!("attempt {attempt}, next try in {delay}: {detail}");
+    let message = message
+        .chars()
+        .take(ANTIGRAVITY_RETRY_MESSAGE_CHARS)
+        .collect();
+    Some((kind, message))
+}
+
+/// Waits for the next retry-log poll tick, or never resolves when the turn is
+/// not watching a log.
+async fn wait_for_retry_log_tick(tick: &mut Option<tokio::time::Interval>) {
+    match tick {
+        Some(tick) => {
+            tick.tick().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Watches `agy`'s per-home log while a turn runs. Only bytes appended after
+/// the turn started are parsed, a shrunken file restarts from zero because
+/// `agy` rewrites it on spawn, and a trailing partial line waits for the next
+/// poll.
+struct AntigravityRetryLog {
+    path: PathBuf,
+    offset: u64,
+    pending: String,
+}
+
+impl AntigravityRetryLog {
+    fn new(path: PathBuf) -> Self {
+        let offset = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+        Self {
+            path,
+            offset,
+            pending: String::new(),
+        }
+    }
+
+    fn poll(&mut self) -> Vec<(RetryKind, String)> {
+        use std::io::{Read, Seek, SeekFrom};
+        let Ok(size) = std::fs::metadata(&self.path).map(|meta| meta.len()) else {
+            return Vec::new();
+        };
+        if size < self.offset {
+            self.offset = 0;
+            self.pending.clear();
+        }
+        if size == self.offset {
+            return Vec::new();
+        }
+        let Ok(mut file) = std::fs::File::open(&self.path) else {
+            return Vec::new();
+        };
+        if file.seek(SeekFrom::Start(self.offset)).is_err() {
+            return Vec::new();
+        }
+        let cap = (size - self.offset).min(ANTIGRAVITY_RETRY_LOG_CHUNK);
+        let mut bytes = Vec::new();
+        if file.take(cap).read_to_end(&mut bytes).is_err() {
+            return Vec::new();
+        }
+        self.offset += bytes.len() as u64;
+        self.pending.push_str(&String::from_utf8_lossy(&bytes));
+        let mut retries = Vec::new();
+        while let Some(newline) = self.pending.find('\n') {
+            let line: String = self.pending.drain(..=newline).collect();
+            let line = line.trim_end_matches(['\r', '\n']);
+            if let Some(retry) = antigravity_retry_log_line(line) {
+                retries.push(retry);
+            }
+        }
+        if self.pending.len() > ANTIGRAVITY_RETRY_LOG_CHUNK as usize {
+            self.pending.clear();
+        }
+        retries
+    }
+}
+
 /// agy forwards a background child's tool calls onto the root session with a
 /// `<child uuid>:<call id>` toolCallId. A child row on the root splits a
 /// streaming reply and clutters the transcript, so it is dropped there.
@@ -3865,6 +4045,11 @@ impl BatonAdapter for AcpAdapter {
             .antigravity_profile
             .as_ref()
             .and_then(|profile| antigravity_session_baseline(profile, &session_id));
+        let mut antigravity_retry_log = if self.builtin == Some(ProviderId::Antigravity) {
+            self.antigravity_log.clone().map(AntigravityRetryLog::new)
+        } else {
+            None
+        };
         let prompt_params = json!({
             "sessionId": session_id,
             "prompt": prompt_content
@@ -3951,6 +4136,15 @@ impl BatonAdapter for AcpAdapter {
         let mut background_tasks = Vec::new();
         let hold_grace = background_hold_grace(self.background_hold_grace);
         let mut background_hold_deadline: Option<tokio::time::Instant> = None;
+        let has_retry_log = antigravity_retry_log.is_some();
+        let mut antigravity_retry_tick = antigravity_retry_log.as_ref().map(|_| {
+            let mut tick = tokio::time::interval(ANTIGRAVITY_RETRY_LOG_POLL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick
+        });
+        if let Some(tick) = antigravity_retry_tick.as_mut() {
+            tick.tick().await;
+        }
         let result: Result<()> = loop {
             tokio::select! {
                 notification = receiver.recv() => {
@@ -4074,6 +4268,13 @@ impl BatonAdapter for AcpAdapter {
                         if finished {
                             silent_recovered = true;
                             break Ok(());
+                        }
+                    }
+                }
+                _ = wait_for_retry_log_tick(&mut antigravity_retry_tick), if has_retry_log => {
+                    if let Some(watch) = antigravity_retry_log.as_mut() {
+                        for (kind, message) in watch.poll() {
+                            let _ = emit.send(TurnEvent::RetryActivity { kind, message });
                         }
                     }
                 }
@@ -4289,16 +4490,16 @@ mod tests {
         acp_usage_limit_reset, antigravity_disk_full_line, antigravity_elicitation_form,
         antigravity_failure_notice, antigravity_log_reports_full_disk, antigravity_model_family,
         antigravity_model_level, antigravity_question_prompts, antigravity_question_response,
-        antigravity_session_loss_notice, approval_decision_or_cancel, approval_summary,
-        client_capabilities, effort_option, elicitation_form_response, handle_session_update,
-        merged_tool_call, merged_tool_update, model_options, permission_choices,
-        pick_permission_option, prompt_content, question_answers_or_cancel,
+        antigravity_retry_log_line, antigravity_session_loss_notice, approval_decision_or_cancel,
+        approval_summary, client_capabilities, effort_option, elicitation_form_response,
+        handle_session_update, merged_tool_call, merged_tool_update, model_options,
+        permission_choices, pick_permission_option, prompt_content, question_answers_or_cancel,
         read_acp_client_text_file, remember_tool_call, retained_prompt_cwd, tool_call_label,
         tool_call_path, update_acp_background, xai_question_prompts, xai_question_response,
-        AcpAdapter, BackgroundTask, EffortOption, HalvesSpawner, OpenPrompt, TurnEvent,
-        ACP_CLIENT_FILE_MAX_BYTES, ACP_TOOL_COMMAND_MAX_CHARS,
+        AcpAdapter, AntigravityRetryLog, BackgroundTask, EffortOption, HalvesSpawner, OpenPrompt,
+        TurnEvent, ACP_CLIENT_FILE_MAX_BYTES, ACP_TOOL_COMMAND_MAX_CHARS,
     };
-    use crate::adapters::BatonAdapter;
+    use crate::adapters::{BatonAdapter, RetryKind};
     use crate::types::{
         ApprovalDecision, NativeSessionRef, PermissionMode, ProviderId, QuestionAnswer,
         QuestionOption, QuestionPrompt,
@@ -6494,6 +6695,94 @@ mod tests {
             acp_usage_limit_reset("quota exceeded; resets at 2027-01-20T00:00:00.123Z", now),
             Some(fractional),
             "fractional seconds keep their timezone"
+        );
+    }
+
+    #[test]
+    fn antigravity_retry_log_lines_classify_limits_overloads_and_connections() {
+        let rate = antigravity_retry_log_line(
+            "I1229 22:00:00.123456 123 machine_generate.go:456] Run: attempt 2 failed (HTTP 429 Too Many Requests), retrying in 3s",
+        )
+        .expect("rate limit line");
+        assert_eq!(rate.0, RetryKind::RateLimited);
+        assert_eq!(
+            rate.1,
+            "attempt 2, next try in 3s: HTTP 429 Too Many Requests"
+        );
+
+        let overload = antigravity_retry_log_line(
+            "E0101 00:00:01.250000 122 machine_generate.go:599] Run: attempt 1 failed (transport error (HTTP 503): No capacity), retrying in 1m2.5s",
+        )
+        .expect("overload line");
+        assert_eq!(overload.0, RetryKind::ServerError);
+        assert_eq!(
+            overload.1,
+            "attempt 1, next try in 1m 2.5s: transport error (HTTP 503): No capacity"
+        );
+
+        let connection = antigravity_retry_log_line(
+            "W1231 23:59:59.500000 122 machine_generate.go:599] Run: attempt 4 failed (stream reading error: unexpected EOF), retrying in 4s",
+        )
+        .expect("connection line");
+        assert_eq!(connection.0, RetryKind::ConnectionError);
+
+        let temporary = antigravity_retry_log_line(
+            "I0101 00:00:02.000000 122 machine_generate.go:600] Run: attempt 1 failed (unexpected failure), retrying in 250ms",
+        )
+        .expect("temporary line");
+        assert_eq!(temporary.0, RetryKind::Temporary);
+        assert_eq!(
+            temporary.1,
+            "attempt 1, next try in 250ms: unexpected failure"
+        );
+
+        assert!(antigravity_retry_log_line(
+            "I1229 22:00:00.123456 123 machine_generate.go:456] Run: completed"
+        )
+        .is_none());
+        assert!(antigravity_retry_log_line("not a log line").is_none());
+        assert!(antigravity_retry_log_line(
+            "I1229 22:00:00.123456 123 machine_generate.go:456] Run: attempt 0 failed (HTTP 503), retrying in 1s"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn antigravity_retry_log_reads_only_new_lines_and_survives_a_rewrite() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("acp-server-baton.log");
+        std::fs::write(&path, "I1229 21:00:00.000000 1 startup.go:1] started\n").unwrap();
+        let mut watch = AntigravityRetryLog::new(path.clone());
+        assert!(watch.poll().is_empty());
+
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"I1229 22:00:00.123456 123 machine_generate.go:456] Run: attempt 1 failed (HTTP 503 Service Unavailable), retrying in 2s")
+            .unwrap();
+        assert!(
+            watch.poll().is_empty(),
+            "a partial line waits for its newline"
+        );
+        file.write_all(b"\n").unwrap();
+        let retries = watch.poll();
+        assert_eq!(retries.len(), 1);
+        assert_eq!(retries[0].0, RetryKind::ServerError);
+        assert!(watch.poll().is_empty());
+
+        std::fs::write(
+            &path,
+            "I1229 22:00:05.123456 124 machine_generate.go:457] Run: attempt 2 failed (HTTP 429 Too Many Requests), retrying in 8s\n",
+        )
+        .unwrap();
+        let rewritten = watch.poll();
+        assert_eq!(rewritten.len(), 1);
+        assert_eq!(rewritten[0].0, RetryKind::RateLimited);
+        assert_eq!(
+            rewritten[0].1,
+            "attempt 2, next try in 8s: HTTP 429 Too Many Requests"
         );
     }
 

@@ -75,19 +75,34 @@ pub fn boolean_from_lines(lines: &[&str], key: &str) -> Option<bool> {
 
 /// Reads a key's scalar from a frontmatter block. The value may be inline,
 /// continue on indented lines, or use a folded (`>`) or literal (`|`) block.
-/// The key must start at column zero.
+/// The key starts at column zero and may be plain or quoted.
 pub fn value_from_lines(lines: &[&str], key: &str) -> Option<String> {
     for (index, line) in lines.iter().enumerate() {
-        let Some(rest) = line
-            .strip_prefix(key)
-            .and_then(|rest| rest.strip_prefix(':'))
-        else {
+        let Some(rest) = key_rest(line, key) else {
             continue;
         };
-        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
-            continue;
-        }
         return parse_value(rest, &lines[index + 1..]);
+    }
+    None
+}
+
+/// The remainder after `key:` at the start of a frontmatter line. The key may
+/// be plain or wrapped in one matching pair of single or double quotes.
+fn key_rest<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    for quote in [None, Some('"'), Some('\'')] {
+        let rest = match quote {
+            None => line.strip_prefix(key),
+            Some(quote) => line
+                .strip_prefix(quote)
+                .and_then(|rest| rest.strip_prefix(key))
+                .and_then(|rest| rest.strip_prefix(quote)),
+        };
+        let Some(rest) = rest.and_then(|rest| rest.strip_prefix(':')) else {
+            continue;
+        };
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            return Some(rest);
+        }
     }
     None
 }
@@ -404,6 +419,68 @@ mod tests {
     }
 
     #[test]
+    fn quoted_frontmatter_keys_are_read() {
+        let double = ["\"description\": \"Ship #1\"", "\"user-invocable\": false"];
+        assert_eq!(
+            value_from_lines(&double, "description").as_deref(),
+            Some("Ship #1")
+        );
+        assert_eq!(boolean_from_lines(&double, "user-invocable"), Some(false));
+
+        let single = [
+            "'description': 'It''s here'",
+            "'disable-model-invocation': true",
+        ];
+        assert_eq!(
+            value_from_lines(&single, "description").as_deref(),
+            Some("It's here")
+        );
+        assert_eq!(
+            boolean_from_lines(&single, "disable-model-invocation"),
+            Some(true)
+        );
+
+        let block = ["\"description\": >", "  First line", "  second line"];
+        assert_eq!(
+            value_from_lines(&block, "description").as_deref(),
+            Some("First line second line")
+        );
+    }
+
+    #[test]
+    fn mismatched_quotes_and_spaced_colons_do_not_match_a_key() {
+        assert_eq!(
+            value_from_lines(&["\"description': value"], "description"),
+            None
+        );
+        assert_eq!(
+            value_from_lines(&["\"description\" : value"], "description"),
+            None
+        );
+        assert_eq!(
+            value_from_lines(&["\"description\" value"], "description"),
+            None
+        );
+        assert_eq!(
+            value_from_lines(&["\"description-extra\": value"], "description"),
+            None
+        );
+        assert_eq!(
+            value_from_lines(&["\"description\":value"], "description"),
+            None
+        );
+        assert_eq!(
+            value_from_lines(&["description:value"], "description"),
+            None
+        );
+        let orca = ["\"name': misquoted", "description: Build docs"];
+        assert_eq!(
+            value_from_lines(&orca, "description").as_deref(),
+            Some("Build docs")
+        );
+    }
+
+    #[test]
     fn an_open_quoted_scalar_keeps_hash_lines_and_blank_breaks() {
         let lines = [
             "description: \"Triages issues like",
@@ -470,6 +547,8 @@ mod tests {
             vec!["description:", "  - item"],
             vec!["description:", "  -"],
             vec!["description:", "  key: value"],
+            vec!["description:", "  \"detail\": text"],
+            vec!["description:", "  'detail': text"],
             vec!["description:", "  # only a comment"],
         ];
         for lines in cases {

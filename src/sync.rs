@@ -6545,6 +6545,26 @@ headers = { "X-Key" = "grok-header" }
     }
 
     #[test]
+    fn quoted_frontmatter_keys_set_skill_flags() {
+        let settings = tempfile::tempdir().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        let path = claude.path().join("quoted");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(
+            path.join("SKILL.md"),
+            "---\nname: quoted\n\"description\": \"Quoted #1\"\n'user-invocable': false\n---\n",
+        )
+        .unwrap();
+        let skills =
+            scan_skill_roots_with_settings(claude.path(), codex.path(), settings.path(), None);
+        let skill = skills.iter().find(|skill| skill.name == "quoted").unwrap();
+        assert_eq!(skill.description.as_deref(), Some("Quoted #1"));
+        assert!(!skill.user_invocable);
+        assert!(skill_hidden_from_user(skill));
+    }
+
+    #[test]
     fn user_invocable_only_override_marks_the_scanned_skill_user_invocation_only() {
         let settings = tempfile::tempdir().unwrap();
         let cwd = tempfile::tempdir().unwrap();

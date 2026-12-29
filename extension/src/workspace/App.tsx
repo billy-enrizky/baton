@@ -8743,6 +8743,10 @@ export function App() {
             >
               {reconnecting ? "Reconnecting..." : "Reconnect"}
             </button>
+            <details className="workspace__status-details" data-recovery-details>
+              <summary>Technical details</summary>
+              <code>{bridge.detail}</code>
+            </details>
           </div>
         ) : null}
       </section>

@@ -198,6 +198,19 @@ export function readyHarness(
   return harnesses.find((harness) => harnessReady(harness, profiles)) ?? null;
 }
 
+/// A stored thread keeps its provider; a first run prefers a ready harness so
+/// the composer opens on a harness that can actually send.
+export function pickInitialHarness(
+  harnesses: Harness[],
+  profiles: ProfileCatalog | null | undefined,
+  storedProvider?: string | null,
+): Harness | undefined {
+  const stored = storedProvider
+    ? harnesses.find((entry) => entry.id === storedProvider)
+    : undefined;
+  return stored ?? readyHarness(harnesses, profiles) ?? harnesses[0];
+}
+
 export function defaultEndpoint(
   options: AuthOptions | null,
   sourceId: string,

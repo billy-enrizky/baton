@@ -8,6 +8,7 @@ import {
   harnessReady,
   isInstallPlan,
   jobTerminal,
+  pickInitialHarness,
   prerequisiteNotice,
   providerLabel,
   readyHarness,
@@ -96,6 +97,20 @@ describe("harness readiness", () => {
     const ready = harness({ id: "codex" });
     expect(readyHarness([missing, ready], null)?.id).toBe("codex");
     expect(readyHarness([missing], null)).toBeNull();
+  });
+
+  test("a first run opens on a ready harness instead of the first entry", () => {
+    const missing = harness({ id: "claude", auth: { ...harness().auth, api_key_present: false } });
+    const ready = harness({ id: "codex" });
+    expect(pickInitialHarness([missing, ready], null)?.id).toBe("codex");
+    expect(pickInitialHarness([missing], null)?.id).toBe("claude");
+  });
+
+  test("a stored thread keeps its provider even when that harness is not ready", () => {
+    const missing = harness({ id: "claude", auth: { ...harness().auth, api_key_present: false } });
+    const ready = harness({ id: "codex" });
+    expect(pickInitialHarness([missing, ready], null, "claude")?.id).toBe("claude");
+    expect(pickInitialHarness([missing, ready], null, "gone")?.id).toBe("codex");
   });
 });
 

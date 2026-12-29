@@ -10944,6 +10944,43 @@ button:active:not(:disabled) {
   list-style: none;
 }
 
+.provider-setup__skeleton {
+  display: block;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--canvas-text) 8%, transparent);
+}
+
+.provider-setup__skeleton--heading {
+  width: 120px;
+  height: 26px;
+}
+
+.provider-setup__skeleton-method {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 34px;
+  padding: 6px 8px;
+}
+
+.provider-setup__skeleton--logos {
+  flex: 0 0 auto;
+  width: 74px;
+  height: 14px;
+}
+
+.provider-setup__skeleton--label {
+  width: min(46%, 200px);
+  height: 13px;
+}
+
+.provider-setup__skeleton--chevron {
+  flex: 0 0 auto;
+  width: 12px;
+  height: 12px;
+  margin-left: auto;
+}
+
 .provider-setup__method {
   display: flex;
   align-items: center;
@@ -11780,4 +11817,115 @@ dialog.thread-delete::backdrop {
   color: var(--muted);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* First-run landing: one centered setup sheet and, once a provider is ready,
+   only the composer beneath it. The tour yields back to the full workspace
+   while its overlay is open so every spotlight has a real target. */
+.workspace__onboarding-brand {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.workspace__onboarding-brand h1 {
+  flex: 0 0 auto;
+  margin: 0;
+  color: var(--canvas-text);
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.workspace__onboarding-brand .workspace__project-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: none;
+}
+
+.workspace__change-project {
+  flex: 0 0 auto;
+  margin-left: auto;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  padding: 4px 6px;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.workspace__change-project:hover,
+.workspace__change-project:focus-visible {
+  background: var(--surface-hover);
+  color: var(--canvas-text);
+}
+
+.workspace-shell[data-choose-project="false"][data-first-run="true"] {
+  grid-template-areas: "main";
+  grid-template-columns: minmax(0, 1fr);
+  max-width: 960px;
+  padding-bottom: 0;
+}
+
+.workspace-shell[data-choose-project="false"][data-first-run="true"] .workspace {
+  width: 100%;
+  max-width: 660px;
+  min-height: 100dvh;
+  margin: 0 auto;
+  padding: 12vh 24px 40px;
+}
+
+.workspace-shell[data-choose-project="false"][data-first-run="true"][data-section="threads"] .workspace {
+  padding-right: 24px;
+}
+
+.workspace-shell[data-choose-project="false"][data-first-run="true"] .workspace__header {
+  position: static;
+  height: auto;
+  min-height: 0;
+  border-bottom: 0;
+  background: transparent;
+  padding: 0;
+}
+
+.onboarding-landing {
+  display: grid;
+  padding-top: 24px;
+}
+
+.workspace-shell[data-first-run="true"] .onboarding-landing {
+  padding-top: 0;
+}
+
+.workspace-shell[data-first-run="true"] .onboarding-landing .provider-setup {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  margin: 28px 0 0;
+  padding: 0;
+}
+
+.workspace-shell[data-first-run="true"] .onboarding-landing .provider-setup__head h2 {
+  font-size: 24px;
+  font-weight: 500;
+  letter-spacing: -0.025em;
+}
+
+.workspace-shell[data-first-run="true"] .onboarding-landing .provider-setup__steps {
+  gap: 12px;
+  margin-top: 4px;
+}
+
+.workspace-shell[data-first-run="true"] .onboarding-landing .provider-setup__method,
+.workspace-shell[data-first-run="true"] .onboarding-landing .provider-setup__skeleton-method {
+  min-height: 38px;
+  padding: 7px 8px;
+}
+
+.workspace-shell[data-first-run="true"] .onboarding-landing .provider-setup__methods {
+  margin-top: 4px;
 }

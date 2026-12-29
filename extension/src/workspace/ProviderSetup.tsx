@@ -64,6 +64,34 @@ function Field({
   );
 }
 
+/// Layout-matched placeholder while the harness catalog loads. It mirrors the
+/// Connect AI heading and method rows so the landing does not flash empty or
+/// jump when the real sheet arrives.
+export function ProviderSetupSkeleton() {
+  return (
+    <div
+      className="provider-setup provider-setup--skeleton"
+      data-provider-setup="loading"
+      role="status"
+      aria-label="Loading providers"
+      aria-busy="true"
+    >
+      <div className="provider-setup__head" aria-hidden="true">
+        <span className="provider-setup__skeleton provider-setup__skeleton--heading" />
+      </div>
+      <div className="provider-setup__methods" aria-hidden="true">
+        {SETUP_METHODS.map((entry) => (
+          <div key={entry.id} className="provider-setup__skeleton-method">
+            <span className="provider-setup__skeleton provider-setup__skeleton--logos" />
+            <span className="provider-setup__skeleton provider-setup__skeleton--label" />
+            <span className="provider-setup__skeleton provider-setup__skeleton--chevron" />
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 /// The guided "Connect AI" sheet. It is shared by onboarding step 2, Settings
 /// accounts, and the composer auth banner, renders inline (never a nested
 /// modal), and only ever names built-in harnesses and allowlisted host RPCs.

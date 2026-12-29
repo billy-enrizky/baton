@@ -142,7 +142,8 @@ import {
 } from "./goalModel";
 import { harnessAuthNotice, type HarnessAuthNotice } from "./auth";
 import { BrandLogo } from "./BrandLogo";
-import { ProviderSetup } from "./ProviderSetup";
+import { ProviderSetup, ProviderSetupSkeleton } from "./ProviderSetup";
+import { harnessReady, pickInitialHarness, readyHarness } from "./providerSetupModel";
 import { HelperSetup } from "./HelperSetup";
 import { SidebarSkeleton } from "./SidebarSkeleton";
 import { helperPollDelay } from "./helperInstall";
@@ -1168,9 +1169,39 @@ export function App() {
   }
 
   const chooseProjectView = !workspaceOpen && !thread && messages.length === 0;
+  const onboardingLanding =
+    !chooseProjectView &&
+    workspaceSection === "threads" &&
+    !thread &&
+    messages.length === 0 &&
+    !providerOnboardingDismissed;
+  const helperVisible =
+    (chooseProjectView || onboardingLanding) && bridge.kind === "unavailable";
+  const firstRunLanding = onboardingLanding && !helperVisible;
+  const selectedHarness = harnesses.find((entry) => entry.id === selected);
+  const firstRunReady =
+    firstRunLanding &&
+    selectedHarness !== undefined &&
+    harnessReady(selectedHarness, profileCatalog);
+  // The setup card names the first ready harness, so keep the selected harness
+  // first to match the harness the composer sends to.
+  const providerSetupHarnesses = selectedHarness
+    ? [
+        selectedHarness,
+        ...harnesses.filter((entry) => entry.id !== selectedHarness.id),
+      ]
+    : harnesses;
+  // The tour spotlights the real workspace, so the simplified shell yields to
+  // the normal one while the overlay is open. Outside the tour, the first
+  // home page shows only the project, the setup sheet, and a ready composer.
+  const minimalShell =
+    chooseProjectView || helperVisible || (firstRunLanding && tourStep === null);
+  const shellPanelOpen =
+    rightPanelOpen && !minimalShell && !firstRunLanding;
   // The transcript scrolls the window, and Settings, Files, and Usage share
   // that document, so follow only while the transcript is on screen.
-  const transcriptVisible = !chooseProjectView && workspaceSection === "threads";
+  const transcriptVisible =
+    !chooseProjectView && !firstRunLanding && workspaceSection === "threads";
   const transcriptVisibleRef = useRef(transcriptVisible);
   useEffect(() => {
     transcriptVisibleRef.current = transcriptVisible;
@@ -1386,7 +1417,6 @@ export function App() {
   const projectScopeLabel = projectScope
     ? projectLabelFor(projectScope)
     : "All projects";
-  const helperVisible = chooseProjectView && bridge.kind === "unavailable";
   const openBrowserState = !openBrowser
     ? "checking"
     : openBrowser.cli.installed &&
@@ -1403,7 +1433,6 @@ export function App() {
   const workspaceTitle = chooseProjectView
     ? "Baton"
     : thread?.title?.trim() || "New thread";
-  const selectedHarness = harnesses.find((entry) => entry.id === selected);
   const activeProviderProfiles = profileCatalog?.providers.find(
     (entry) => entry.id === selected,
   );
@@ -1873,21 +1902,22 @@ export function App() {
             detail: reply?.error ?? reply?.response?.error?.message ?? "no response",
           });
         }
-        const catalog = await request<{ harnesses: Harness[] }>("harnesses");
+        const [catalog, profiles] = await Promise.all([
+          request<{ harnesses: Harness[] }>("harnesses"),
+          request<ProfileCatalog>("profiles", {}).catch((caught) => {
+            if (active) setError(String(caught));
+            return null;
+          }),
+        ]);
         if (!active) return;
         setHarnesses(catalog.harnesses);
-        void request<ProfileCatalog>("profiles", {})
-          .then((profiles) => {
-            if (active) applyProfiles(profiles);
-          })
-          .catch((caught) => {
-            if (active) setError(String(caught));
-          });
+        if (profiles) applyProfiles(profiles);
         const storedThread = stored.thread as Thread | undefined;
-        const initialHarness =
-          (storedThread?.provider
-            ? catalog.harnesses.find((entry) => entry.id === storedThread.provider)
-            : undefined) ?? catalog.harnesses[0];
+        const initialHarness = pickInitialHarness(
+          catalog.harnesses,
+          profiles,
+          storedThread?.provider,
+        );
         if (initialHarness) {
           setSelected(initialHarness.id);
           const initialKey = composerSelectionKey(
@@ -2304,6 +2334,10 @@ export function App() {
   }
 
   function startFirstThread() {
+    if (!firstRunReady) {
+      const ready = readyHarness(harnesses, profileCatalog);
+      if (ready) void switchHarness(ready);
+    }
     dismissProviderOnboarding();
     if (tourDone) {
       focusComposer();
@@ -3594,6 +3628,13 @@ export function App() {
     }
   }
 
+  function resumeLocalSession() {
+    if (firstRunLanding) dismissProviderOnboarding();
+    setSidebarOpen(true);
+    void chrome.storage.local.set({ sidebarOpen: true });
+    void loadSessions();
+  }
+
   async function resumeSession(session: SessionSummary) {
     setResumeBusy(true);
     setError(null);
@@ -4368,6 +4409,17 @@ export function App() {
     }
   }
 
+  function reopenProjectChooser() {
+    setWorkspaceOpen(false);
+    setWorkspaceSection("threads");
+    setProjectInput(cwd.trim() || defaultCwd || "");
+    try {
+      sessionStorage.removeItem("batonWorkspaceOpen");
+    } catch {
+      // Session storage can be unavailable in a restricted extension context.
+    }
+  }
+
   async function chooseProject() {
     const input = projectInput.trim();
     if (!input || projectCreating || !projectChoiceState.canSubmit) return;
@@ -4444,15 +4496,18 @@ export function App() {
 
   function toggleRightPanel() {
     setSurfaceLauncherOpen(false);
-    setRightPanelOpen((current) => {
-      const next = !current;
-      void chrome.storage.local.set({ rightPanelOpen: next });
-      if (next) void chrome.storage.local.set({ rightPanelTab });
-      return next;
-    });
+    if (shellPanelOpen) {
+      setRightPanelOpen(false);
+      void chrome.storage.local.set({ rightPanelOpen: false });
+      return;
+    }
+    if (firstRunLanding) dismissProviderOnboarding();
+    setRightPanelOpen(true);
+    void chrome.storage.local.set({ rightPanelOpen: true, rightPanelTab });
   }
 
   function openRightPanel(tab: RightTab) {
+    if (firstRunLanding) dismissProviderOnboarding();
     setSurfaceLauncherOpen(false);
     setRightPanelTab(tab);
     setRightPanelOpen(true);
@@ -4517,7 +4572,7 @@ export function App() {
   }
 
   function toggleTerminalPanel() {
-    if (rightPanelOpen && rightPanelTab === "terminal") {
+    if (shellPanelOpen && rightPanelTab === "terminal") {
       setRightPanelOpen(false);
       void chrome.storage.local.set({ rightPanelOpen: false });
       return;
@@ -6435,7 +6490,7 @@ export function App() {
       revealWorkspace("threads");
       setFindOpen(true);
     },
-    resume: () => void loadSessions(),
+    resume: () => resumeLocalSession(),
     "next-thread": () => cycleThread(1),
     "previous-thread": () => cycleThread(-1),
     steer: () => void steerRunning(),
@@ -7861,14 +7916,15 @@ export function App() {
     <div
       className="workspace-shell"
       data-choose-project={chooseProjectView ? "true" : "false"}
+      data-first-run={minimalShell && !chooseProjectView ? "true" : "false"}
       data-helper={helperVisible ? "true" : "false"}
       data-openbrowser-state={openBrowserState}
       data-rail-auto-hide={railAutoHide ? "true" : "false"}
       data-section={workspaceSection}
-      data-panel={rightPanelOpen ? "open" : "closed"}
+      data-panel={shellPanelOpen ? "open" : "closed"}
       style={{ "--right-panel-width": `${rightPanelWidth}px` } as CSSProperties}
     >
-      {!chooseProjectView ? (
+      {!minimalShell ? (
         <nav
           className="app-rail"
           aria-label="Workspace sections"
@@ -7971,7 +8027,7 @@ export function App() {
         id="thread-sidebar"
         className="sidebar"
         aria-label="Threads"
-        hidden={!sidebarOpen}
+        hidden={!sidebarOpen || minimalShell}
         style={{ width: sidebarWidth }}
       >
         <div className="sidebar__scroll">
@@ -8030,7 +8086,7 @@ export function App() {
               data-action="resume-session"
               aria-label="Resume local session"
               title="Resume local session"
-              onClick={() => void loadSessions()}
+              onClick={() => resumeLocalSession()}
             >
               <ReaderIcon aria-hidden width={14} height={14} />
               <span className="sidebar__action-label">Resume</span>
@@ -8443,21 +8499,48 @@ export function App() {
       </aside>
       <main className="workspace">
         <header className="workspace__header">
-          <button
-            type="button"
-            className="workspace__toggle"
-            data-action="toggle-sidebar"
-            aria-expanded={sidebarOpen}
-            aria-controls="thread-sidebar"
-            aria-label="Toggle sidebar"
-            title="Toggle sidebar (Ctrl+B)"
-            onClick={toggleSidebar}
-          >
-            <HamburgerMenuIcon aria-hidden width={16} height={16} />
-            <span className="sr-only">Threads</span>
-          </button>
-          {chooseProjectView ? (
-            <h1 title={workspaceTitle}>{workspaceTitle}</h1>
+          {!minimalShell ? (
+            <button
+              type="button"
+              className="workspace__toggle"
+              data-action="toggle-sidebar"
+              aria-expanded={sidebarOpen}
+              aria-controls="thread-sidebar"
+              aria-label="Toggle sidebar"
+              title="Toggle sidebar (Ctrl+B)"
+              onClick={toggleSidebar}
+            >
+              <HamburgerMenuIcon aria-hidden width={16} height={16} />
+              <span className="sr-only">Threads</span>
+            </button>
+          ) : null}
+          {minimalShell ? (
+            <>
+              <div className="workspace__onboarding-brand">
+                <span className="brand-mark" aria-hidden="true">
+                  B
+                </span>
+                <h1 title="Baton">Baton</h1>
+                {!chooseProjectView ? (
+                  <span
+                    className="workspace__project-name"
+                    title={activeCwd || "Workspace"}
+                  >
+                    {projectLabel}
+                  </span>
+                ) : null}
+              </div>
+              {!chooseProjectView && !helperVisible ? (
+                <button
+                  type="button"
+                  className="workspace__change-project"
+                  data-action="change-project"
+                  onClick={reopenProjectChooser}
+                >
+                  Change project
+                </button>
+              ) : null}
+            </>
           ) : (
             <div className="workspace__crumbs">
               <span className="project-mark" aria-hidden="true">
@@ -8475,7 +8558,7 @@ export function App() {
               <h1 title={workspaceTitle}>{workspaceTitle}</h1>
             </div>
           )}
-          {!chooseProjectView ? (
+          {!minimalShell ? (
             <div className="workspace__actions">
               <span className="workspace__version sr-only">v{version}</span>
               <button
@@ -8605,6 +8688,27 @@ export function App() {
             </div>
           ) : null}
         </section>
+      ) : firstRunLanding ? (
+        <section
+          className="onboarding-landing"
+          data-onboarding-landing
+          aria-label="Get started"
+        >
+          {harnesses.length > 0 ? (
+            <ProviderSetup
+              harnesses={providerSetupHarnesses}
+              profiles={profileCatalog}
+              projectName={projectLabel}
+              onConnected={handleProviderConnected}
+              onStartChatting={startFirstThread}
+              onDemo={firstRunReady ? runOrchestrationDemo : undefined}
+              onTour={startTour}
+              onDismiss={dismissProviderOnboarding}
+            />
+          ) : error ? null : (
+            <ProviderSetupSkeleton />
+          )}
+        </section>
       ) : null}
       <section className="workspace__status" aria-live="polite" data-state={bridge.kind}>
         <p>{status}</p>
@@ -8623,7 +8727,7 @@ export function App() {
           </div>
         ) : null}
       </section>
-      {!chooseProjectView && workspaceSection === "threads" && localImport && hasLocalImport ? (
+      {!minimalShell && !firstRunLanding && workspaceSection === "threads" && localImport && hasLocalImport ? (
         <details className="local-import" data-local-details>
           <summary>
             <ChevronRightIcon aria-hidden width={12} height={12} className="disclosure-chevron" />
@@ -8735,7 +8839,7 @@ export function App() {
           {error}
         </p>
       ) : null}
-      {!chooseProjectView ? (
+      {!minimalShell && !firstRunLanding ? (
         <div className="thread-inspector" data-thread-inspector>
           {workspaceSection === "threads" ? (
             <aside
@@ -10859,21 +10963,9 @@ export function App() {
         ) : null}
       </section>
       ) : null}
-      {!chooseProjectView && workspaceSection === "threads" ? (
+      {!minimalShell && !firstRunLanding && workspaceSection === "threads" ? (
       <section className="transcript" aria-labelledby="transcript-heading" aria-live="polite">
         <h2 id="transcript-heading" className="sr-only">Transcript</h2>
-        {!providerOnboardingDismissed && harnesses.length > 0 && !thread && messages.length === 0 ? (
-          <ProviderSetup
-            harnesses={harnesses}
-            profiles={profileCatalog}
-            projectName={projectLabel}
-            onConnected={handleProviderConnected}
-            onStartChatting={startFirstThread}
-            onDemo={runOrchestrationDemo}
-            onTour={startTour}
-            onDismiss={dismissProviderOnboarding}
-          />
-        ) : null}
         {findOpen ? (
           <div className="find-bar" data-find>
             <input
@@ -11037,7 +11129,7 @@ export function App() {
         ) : null}
       </section>
       ) : null}
-      {!chooseProjectView && workspaceSection === "threads" ? (
+      {!minimalShell && !firstRunLanding && workspaceSection === "threads" ? (
         <>
       {handoff ? (
         <section className="handoff" aria-label="Handoff preview" data-handoff>
@@ -11191,7 +11283,7 @@ export function App() {
       ) : null}
         </>
       ) : null}
-      {!chooseProjectView && workspaceSection === "threads" ? (
+      {!minimalShell && !firstRunLanding && workspaceSection === "threads" ? (
         <details className="quick-commands" data-quick-commands>
           <summary>
             <ChevronRightIcon aria-hidden width={12} height={12} className="disclosure-chevron" />
@@ -11262,7 +11354,7 @@ export function App() {
           </div>
         </details>
       ) : null}
-      {chooseProjectView || workspaceSection !== "threads" ? null : (
+      {chooseProjectView || helperVisible || workspaceSection !== "threads" || (minimalShell && !firstRunReady) ? null : (
       <section
         className="composer"
         aria-labelledby="composer-heading"
@@ -11754,6 +11846,7 @@ export function App() {
               {turnNotice}
             </p>
           ) : null}
+          {!firstRunLanding ? (
           <details
             className="session-settings"
             data-session-settings
@@ -11812,11 +11905,13 @@ export function App() {
                 </div>
               </div>
           </details>
+          ) : null}
         </div>
       </section>
       )}
-      {!chooseProjectView &&
-      !rightPanelOpen &&
+      {!minimalShell &&
+      !firstRunLanding &&
+      !shellPanelOpen &&
       (workspaceSection === "activity" ||
         workspaceSection === "changes" ||
         workspaceSection === "files" ||
@@ -11826,7 +11921,7 @@ export function App() {
         </div>
       ) : null}
       </main>
-      {rightPanelOpen ? (
+      {shellPanelOpen ? (
         <aside
           className="right-panel"
           aria-label="Right panel"
@@ -11915,7 +12010,7 @@ export function App() {
           />
         </aside>
       ) : null}
-      {rightPanelOpen && rightPanelSlot
+      {shellPanelOpen && rightPanelSlot
         ? createPortal(
             surfaceLauncherOpen ? (
               <SurfaceLauncher
@@ -11940,7 +12035,7 @@ export function App() {
             rightPanelSlot,
           )
         : null}
-      {selectedSubagent ? (
+      {!minimalShell && !firstRunLanding && selectedSubagent ? (
         <aside className="subagent-sheet" aria-label="Subagent detail" data-subagent-sheet>
           <div className="section-header">
             <h2>{selectedSubagent.name}</h2>
@@ -11962,7 +12057,7 @@ export function App() {
           </ul>
         </aside>
       ) : null}
-      {!chooseProjectView ? (
+      {!minimalShell && !firstRunLanding ? (
       <footer className="status-bar" data-status-bar>
         {usageChip ? (
           <button

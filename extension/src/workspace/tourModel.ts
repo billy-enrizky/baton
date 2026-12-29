@@ -14,31 +14,31 @@ export const TOUR_STEPS: readonly TourStep[] = [
     id: "composer",
     target: "[data-composer-card]",
     title: "Start a thread",
-    body: "Type what you want done. @ mentions files or browser tabs, / shows commands, and $ shows skills.",
+    body: "Type what you want done. @ mentions tabs or files, / shows commands, and $ shows skills.",
   },
   {
     id: "picker",
     target: '[data-action="open-composer-picker"]',
     title: "Pick the harness",
-    body: "Choose the harness, profile, model, and effort for this thread.",
+    body: "Choose the harness, profile, model, and effort. One thread can dispatch parallel subagents.",
   },
   {
     id: "tools",
     target: '[data-rail="files"]',
     title: "Open your tools",
-    body: "Files, terminal, changes, tasks, and browser tabs are one click away.",
+    body: "Files, terminal, changes, and browser tabs stay one click away.",
   },
   {
     id: "project",
     target: '[data-action="toggle-sidebar"]',
     title: "Switch projects",
-    body: "Open the sidebar to change folders or open another project.",
+    body: "Open the sidebar to change folders or start another project.",
   },
   {
     id: "palette",
     target: null,
     title: "Run anything",
-    body: "Press Ctrl+K or Cmd+K to open the command palette.",
+    body: "Press Ctrl+K or Cmd+K to run a command, open a file, or jump to a thread.",
   },
 ];
 

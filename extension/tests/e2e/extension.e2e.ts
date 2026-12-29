@@ -10431,6 +10431,32 @@ try {
   if (!unreachableStatus?.includes("Baton host not reachable")) {
     throw new Error(`host unreachable status is wrong: ${unreachableStatus}`);
   }
+  const recoveryMessage = (
+    await workspace.locator(".workspace__status-recovery .workspace__detail").textContent()
+  )?.trim();
+  if (recoveryMessage !== "Baton Helper is not responding.") {
+    throw new Error(`host recovery copy is wrong: ${recoveryMessage}`);
+  }
+  const recoveryDetails = await workspace.evaluate(() => {
+    const details = document.querySelector<HTMLDetailsElement>(
+      "[data-recovery-details]",
+    );
+    return {
+      open: details?.open ?? null,
+      summary: details?.querySelector("summary")?.textContent?.trim() ?? null,
+      detail: details?.querySelector("code")?.textContent ?? null,
+    };
+  });
+  if (recoveryDetails.open !== false || recoveryDetails.summary !== "Technical details") {
+    throw new Error(
+      `recovery details should start collapsed: ${JSON.stringify(recoveryDetails)}`,
+    );
+  }
+  if (recoveryDetails.detail !== "Error: native host timed out") {
+    throw new Error(
+      `recovery details lost the raw transport error: ${JSON.stringify(recoveryDetails)}`,
+    );
+  }
   // Restore the real transport and click Reconnect in one page task: a
   // background request that lands first would flip the bridge to connected on
   // its own and detach the button before Playwright's click lands.

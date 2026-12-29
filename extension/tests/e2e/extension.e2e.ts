@@ -769,6 +769,38 @@ async function assertComposerContained(page: import("playwright").Page) {
   }
 }
 
+async function readTranscriptAnchorState(
+  page: import("playwright").Page,
+  anchor: { key: string; top: number; scrollY: number },
+) {
+  return page.evaluate((target) => {
+    const rows = Array.from(
+      document.querySelectorAll<HTMLElement>(".transcript > [data-anchor-key]"),
+    );
+    const row = rows.find((entry) => entry.dataset.anchorKey === target.key);
+    const groups = Array.from(
+      document.querySelectorAll<HTMLElement>("[data-tool-group]"),
+    );
+    const active = document.activeElement as HTMLElement | null;
+    return {
+      groups: groups.map((group) =>
+        group.getAttribute("data-tool-group-expanded"),
+      ),
+      rowTop: row?.getBoundingClientRect().top ?? null,
+      anchorTop: target.top,
+      scrollY: window.scrollY,
+      anchorScrollY: target.scrollY,
+      scrollHeight: document.documentElement.scrollHeight,
+      following: document
+        .querySelector("[data-transcript-follow]")
+        ?.getAttribute("data-following"),
+      activeElement: active
+        ? `${active.tagName}${active.getAttribute("name") ? `:${active.getAttribute("name")}` : ""}`
+        : null,
+    };
+  }, anchor);
+}
+
 async function settleTransitions(page: import("playwright").Page) {
   await page.evaluate(() =>
     Promise.all(
@@ -5834,24 +5866,39 @@ try {
     throw new Error(`native scroll anchoring was not disabled: ${JSON.stringify(anchoring)}`);
   }
   await workspace.keyboard.press("Alt+Shift+T");
-  await workspace.waitForFunction(
-    (anchor) => {
-      const rows = Array.from(
-        document.querySelectorAll<HTMLElement>(".transcript > [data-anchor-key]"),
-      );
-      const row = rows.find((entry) => entry.dataset.anchorKey === anchor.key);
-      return (
-        Array.from(document.querySelectorAll("[data-tool-group]")).every(
-          (group) => group.getAttribute("data-tool-group-expanded") === "true",
-        ) &&
-        row !== undefined &&
-        Math.abs(row.getBoundingClientRect().top - anchor.top) <= 1.5 &&
-        window.scrollY > anchor.scrollY + 20
-      );
-    },
-    anchoredRow,
-    { timeout: 5000 },
-  );
+  try {
+    await workspace.waitForFunction(
+      () => {
+        const groups = Array.from(document.querySelectorAll("[data-tool-group]"));
+        return (
+          groups.length > 0 &&
+          groups.every(
+            (group) => group.getAttribute("data-tool-group-expanded") === "true",
+          )
+        );
+      },
+      undefined,
+      { timeout: 5000 },
+    );
+    await workspace.waitForFunction(
+      (anchor) => {
+        const rows = Array.from(
+          document.querySelectorAll<HTMLElement>(".transcript > [data-anchor-key]"),
+        );
+        const row = rows.find((entry) => entry.dataset.anchorKey === anchor.key);
+        return (
+          row !== undefined &&
+          Math.abs(row.getBoundingClientRect().top - anchor.top) <= 1.5 &&
+          window.scrollY > anchor.scrollY + 20
+        );
+      },
+      anchoredRow,
+      { timeout: 5000 },
+    );
+  } catch (error) {
+    const state = await readTranscriptAnchorState(workspace, anchoredRow);
+    throw new Error(`anchor expand failed: ${JSON.stringify(state)} (${String(error)})`);
+  }
   await workspace.keyboard.press("Alt+Shift+T");
   try {
     await workspace.waitForFunction(
@@ -5872,24 +5919,7 @@ try {
       { timeout: 5000 },
     );
   } catch (error) {
-    const state = await workspace.evaluate((anchor) => {
-      const rows = Array.from(
-        document.querySelectorAll<HTMLElement>(".transcript > [data-anchor-key]"),
-      );
-      const row = rows.find((entry) => entry.dataset.anchorKey === anchor.key);
-      return {
-        groups: Array.from(document.querySelectorAll("[data-tool-group]")).map(
-          (group) => group.getAttribute("data-tool-group-expanded"),
-        ),
-        rowTop: row?.getBoundingClientRect().top ?? null,
-        anchorTop: anchor.top,
-        scrollY: window.scrollY,
-        anchorScrollY: anchor.scrollY,
-        following: document
-          .querySelector("[data-transcript-follow]")
-          ?.getAttribute("data-following"),
-      };
-    }, anchoredRow);
+    const state = await readTranscriptAnchorState(workspace, anchoredRow);
     throw new Error(`anchor collapse failed: ${JSON.stringify(state)} (${String(error)})`);
   }
   // Workspace rail, status bar, and thread switcher.

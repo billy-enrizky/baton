@@ -106,6 +106,11 @@ def main() -> int:
         action="store_true",
         help="move the project folder and prove forced CLI cleanup keeps the worktree",
     )
+    modes.add_argument(
+        "--removal-guards",
+        action="store_true",
+        help="keep a same-size edit and a hidden untracked file through unforced cleanup, then clean through the TUI",
+    )
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve())
 
@@ -140,6 +145,11 @@ def main() -> int:
         git("config", "commit.gpgsign", "false")
         (repo / "README.md").write_text("cleanup probe\n")
         teardown = [f"printf cleaned > {marker}"]
+        if args.removal_guards:
+            hidden_once = marker.parent / "hidden-once"
+            teardown.append(
+                f"if [ ! -f {hidden_once} ]; then printf once > {hidden_once}; git config status.showUntrackedFiles no; printf hidden > hidden-untracked.txt; fi"
+            )
         if args.teardown_paused:
             pause_once = marker.parent / "pause-once"
             teardown.append(
@@ -271,9 +281,13 @@ def main() -> int:
             assert initialized.returncode == 0, initialized.stderr
             metrics["submodule_initialized"] = (worktree / "deps/sub/.git").exists()
 
-        def run_clean(cwd: Path) -> dict[str, object]:
+        def run_clean(cwd: Path, force: bool = True) -> dict[str, object]:
+            command = [binary, "worktrees", "--clean"]
+            if force:
+                command.append("--force")
+            command.append("--json")
             result = subprocess.run(
-                [binary, "worktrees", "--clean", "--force", "--json"],
+                command,
                 env=env,
                 cwd=cwd,
                 capture_output=True,
@@ -294,6 +308,78 @@ def main() -> int:
             )
             assert result.returncode == 0, result.stderr[-2000:]
             return json.loads(result.stdout)
+
+        if args.removal_guards:
+            readme = worktree / "README.md"
+            original = readme.read_text()
+            edited = original.replace("cleanup probe", "cleanup PROBE")
+            assert len(edited) == len(original)
+            past = 1577836800
+            os.utime(readme, (past, past))
+            git_at(worktree, "update-index", "--refresh")
+            git_at(worktree, "config", "core.checkStat", "minimal")
+            git_at(worktree, "config", "core.trustctime", "false")
+            # Git compares ctime in whole seconds here, so the edit must land in
+            # a later second than the stat the refresh recorded.
+            time.sleep(1.1)
+            readme.write_text(edited)
+            os.utime(readme, (past, past))
+            metrics["hidden_stat_status"] = git_at(
+                worktree, "status", "--porcelain"
+            ).stdout
+            assert metrics["hidden_stat_status"] == "", metrics["hidden_stat_status"]
+            listed_stat = run_list(repo)
+            metrics["hidden_stat_dirty"] = any(
+                row.get("dirty") for row in listed_stat.get("worktrees", [])
+            )
+            assert metrics["hidden_stat_dirty"] is True, listed_stat
+            started = time.time()
+            refused_stat = run_clean(repo, force=False)
+            metrics["hidden_stat_skip_ms"] = int((time.time() - started) * 1000)
+            stat_reasons = [
+                row.get("reason", "") for row in refused_stat.get("skipped", [])
+            ]
+            metrics["hidden_stat_reasons"] = stat_reasons
+            metrics["hidden_stat_kept"] = readme.read_text() == edited
+            metrics["hidden_stat_teardown_ran"] = marker.exists()
+            assert metrics["hidden_stat_kept"] is True, refused_stat
+            assert any("dirty" in reason for reason in stat_reasons), refused_stat
+            assert metrics["hidden_stat_teardown_ran"] is False, "teardown ran on a dirty checkout"
+            readme.write_text(original)
+            git_at(worktree, "config", "--unset", "core.checkStat", check=False)
+            git_at(worktree, "config", "--unset", "core.trustctime", check=False)
+
+            started = time.time()
+            refused_hidden = run_clean(repo, force=False)
+            metrics["hidden_untracked_skip_ms"] = int((time.time() - started) * 1000)
+            hidden_reasons = [
+                row.get("reason", "") for row in refused_hidden.get("skipped", [])
+            ]
+            metrics["hidden_untracked_reasons"] = hidden_reasons
+            metrics["hidden_untracked_kept"] = (
+                worktree / "hidden-untracked.txt"
+            ).exists()
+            metrics["hidden_untracked_teardown_ran"] = marker.exists()
+            assert metrics["hidden_untracked_kept"] is True, refused_hidden
+            assert any(
+                "git worktree remove failed" in reason for reason in hidden_reasons
+            ), refused_hidden
+            assert metrics["hidden_untracked_teardown_ran"] is True, "teardown did not run"
+            metrics["hidden_untracked_git_status"] = git_at(
+                worktree, "status", "--porcelain"
+            ).stdout
+            assert metrics["hidden_untracked_git_status"] == "", metrics["hidden_untracked_git_status"]
+            listed_hidden = run_list(repo)
+            metrics["hidden_untracked_dirty"] = any(
+                row.get("dirty") for row in listed_hidden.get("worktrees", [])
+            )
+            assert metrics["hidden_untracked_dirty"] is True, listed_hidden
+            (worktree / "hidden-untracked.txt").unlink()
+            git_at(worktree, "config", "status.showUntrackedFiles", "all")
+            (evidence / "hidden-stat.json").write_text(json.dumps(refused_stat, indent=2))
+            (evidence / "hidden-untracked.json").write_text(
+                json.dumps(refused_hidden, indent=2)
+            )
 
         if args.missing_project:
             moved = repo_parent / "repo-moved"

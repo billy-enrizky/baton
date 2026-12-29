@@ -39,4 +39,15 @@ describe("built extension", () => {
     }
     expect(css).not.toMatch(/\.sidebar__skeleton[^}]*gradient/s);
   });
+
+  test("ships the shared spinner ring with a static reduced-motion fallback", () => {
+    const assets = readdirSync(join(dist, "assets"));
+    const stylesheet = assets.find(
+      (name) => name.startsWith("workspace-") && name.endsWith(".css"),
+    );
+    if (!stylesheet) throw new Error("workspace stylesheet is missing");
+    const css = readFileSync(join(dist, "assets", stylesheet), "utf8");
+    expect(css).toMatch(/\.spinner__ring\{[^}]*animation:[^;}]*baton-spin/);
+    expect(css).toMatch(/prefers-reduced-motion:reduce\)[^@]*\.spinner__ring\{[^}]*animation:none/);
+  });
 });

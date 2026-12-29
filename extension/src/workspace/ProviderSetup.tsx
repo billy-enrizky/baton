@@ -9,6 +9,7 @@ import {
 import type { Harness, ProfileCatalog } from "./catalog";
 import { request } from "./catalog";
 import { BrandLogo } from "./BrandLogo";
+import { BusyLabel, LoadingLine, Spinner } from "./Spinner";
 import {
   AWS_REGIONS,
   EMPTY_SETUP_DRAFT,
@@ -77,7 +78,10 @@ export function ProviderSetupSkeleton() {
       aria-busy="true"
     >
       <div className="provider-setup__head" aria-hidden="true">
-        <span className="provider-setup__skeleton provider-setup__skeleton--heading" />
+        <span className="provider-setup__skeleton-heading">
+          <Spinner />
+          <span className="provider-setup__skeleton provider-setup__skeleton--heading" />
+        </span>
       </div>
       <div className="provider-setup__methods" aria-hidden="true">
         {SETUP_METHODS.map((entry) => (
@@ -118,6 +122,8 @@ export function ProviderSetup({
   const [job, setJob] = useState<OnboardingJob | null>(null);
   const [savedForInstall, setSavedForInstall] = useState<string | null>(null);
   const [plan, setPlan] = useState<HarnessInstallPlan | null>(null);
+  const [planLoading, setPlanLoading] = useState(false);
+  const [cancelBusy, setCancelBusy] = useState(false);
   const [customRegion, setCustomRegion] = useState(false);
   const [customAwsProfile, setCustomAwsProfile] = useState(false);
   const mounted = useRef(true);
@@ -164,6 +170,7 @@ export function ProviderSetup({
 
   async function refreshPlan(provider: string): Promise<HarnessInstallPlan | null> {
     const token = ++planToken.current;
+    setPlanLoading(true);
     try {
       const next = await request<HarnessInstallPlan>("harness-install-plan", { provider });
       const valid = isInstallPlan(next) ? next : null;
@@ -173,12 +180,15 @@ export function ProviderSetup({
       // The sign-in button still works when the install plan cannot be read.
       if (mounted.current && token === planToken.current) setPlan(null);
       return null;
+    } finally {
+      if (mounted.current && token === planToken.current) setPlanLoading(false);
     }
   }
 
   function backToMethods() {
     pollToken.current += 1;
     planToken.current += 1;
+    setPlanLoading(false);
     setMethod(null);
     setFeedback(null);
     setStorage(null);
@@ -353,8 +363,9 @@ export function ProviderSetup({
   }
 
   async function cancelSignIn() {
-    if (!job?.job_id) return;
+    if (!job?.job_id || cancelBusy) return;
     pollToken.current += 1;
+    setCancelBusy(true);
     try {
       await request<OnboardingJob>("auth-login-cancel", { job_id: job.job_id });
     } catch (caught) {
@@ -362,6 +373,7 @@ export function ProviderSetup({
     } finally {
       if (mounted.current) {
         setBusyAction(null);
+        setCancelBusy(false);
         setJob(null);
       }
     }
@@ -487,11 +499,15 @@ export function ProviderSetup({
   function renderSubscription() {
     const installed = plan?.installed === true;
     const canInstall = plan !== null && plan.supported && !installed && !missingNotice;
-    const canSignIn = plan === null || (plan.supported && installed);
+    const canSignIn = plan ? plan.supported && installed : !planLoading;
     return (
       <>
         {renderProviderRow(methodInfo?.providers ?? [])}
-        {plan ? (
+        {planLoading ? (
+          <LoadingLine className="provider-setup__note">
+            Checking installation...
+          </LoadingLine>
+        ) : plan ? (
           <p
             className="provider-setup__note"
             data-install-plan={installed ? "installed" : "missing"}
@@ -508,11 +524,14 @@ export function ProviderSetup({
               className="provider-setup__primary"
               data-action="harness-install-start"
               disabled={busy}
+              aria-busy={busyAction === "install" || undefined}
               onClick={() => void startInstall()}
             >
-              {busyAction === "install"
-                ? "Installing..."
-                : `Install ${providerLabel(draft.provider)}`}
+              {busyAction === "install" ? (
+                <BusyLabel>Installing...</BusyLabel>
+              ) : (
+                `Install ${providerLabel(draft.provider)}`
+              )}
             </button>
           ) : null}
           {canSignIn ? (
@@ -521,9 +540,14 @@ export function ProviderSetup({
               className="provider-setup__primary"
               data-action="auth-login-start"
               disabled={busy}
+              aria-busy={busyAction === "login" || undefined}
               onClick={() => void startSignIn()}
             >
-              {busyAction === "login" ? "Signing in..." : "Sign in"}
+              {busyAction === "login" ? (
+                <BusyLabel>Signing in...</BusyLabel>
+              ) : (
+                "Sign in"
+              )}
             </button>
           ) : null}
         </div>
@@ -547,11 +571,14 @@ export function ProviderSetup({
               className="provider-setup__secondary"
               data-action="harness-install-start"
               disabled={busy}
+              aria-busy={busyAction === "install" || undefined}
               onClick={() => void startInstall()}
             >
-              {busyAction === "install"
-                ? "Installing..."
-                : `Install ${providerLabel(draft.provider)}`}
+              {busyAction === "install" ? (
+                <BusyLabel>Installing...</BusyLabel>
+              ) : (
+                `Install ${providerLabel(draft.provider)}`
+              )}
             </button>
           </div>
         ) : null}
@@ -580,7 +607,8 @@ export function ProviderSetup({
             Open sign-in page
           </button>
         ) : null}
-        <p className="provider-setup__note" role="status">
+        <p className="provider-setup__note loading-line" role="status" aria-busy="true">
+          <Spinner />
           {job?.message || (job?.kind === "install" ? "Installing..." : "Waiting for sign-in...")}
         </p>
         {job?.kind === "login" ? (
@@ -589,8 +617,10 @@ export function ProviderSetup({
             className="provider-setup__secondary"
             data-action="auth-login-cancel"
             onClick={() => void cancelSignIn()}
+            disabled={cancelBusy}
+            aria-busy={cancelBusy || undefined}
           >
-            Cancel
+            {cancelBusy ? <BusyLabel>Cancelling...</BusyLabel> : "Cancel"}
           </button>
         ) : null}
       </div>
@@ -793,9 +823,14 @@ export function ProviderSetup({
               className="provider-setup__secondary"
               data-action="gateway-fetch-models"
               disabled={busy || !draft.endpoint.trim()}
+              aria-busy={busyAction === "models" || undefined}
               onClick={() => void fetchModels()}
             >
-              {busyAction === "models" ? "Fetching..." : "Fetch models"}
+              {busyAction === "models" ? (
+                <BusyLabel>Fetching...</BusyLabel>
+              ) : (
+                "Fetch models"
+              )}
             </button>
           </div>
           {models.length > 0 ? (
@@ -975,9 +1010,13 @@ export function ProviderSetup({
       className="provider-setup"
       data-provider-setup={ready && !open ? "ready" : "choose"}
       aria-labelledby="provider-setup-heading"
+      aria-busy={(options === null && !optionsError) || undefined}
     >
       <div className="provider-setup__head">
         <h2 id="provider-setup-heading">Connect AI</h2>
+        {options === null && !optionsError ? (
+          <Spinner label="Checking available accounts" />
+        ) : null}
         {onDismiss ? (
           <button
             type="button"
@@ -1017,6 +1056,7 @@ export function ProviderSetup({
         <form
           className="provider-setup__sheet"
           data-provider-sheet={method}
+          aria-busy={busy || undefined}
           onSubmit={(event) => {
             event.preventDefault();
             void testAndSave();
@@ -1066,11 +1106,14 @@ export function ProviderSetup({
                   className="provider-setup__primary"
                   data-action="harness-install-start"
                   disabled={busy}
+                  aria-busy={busyAction === "install" || undefined}
                   onClick={() => void startInstall()}
                 >
-                  {busyAction === "install"
-                    ? "Installing..."
-                    : `Install ${providerLabel(draft.provider)}`}
+                  {busyAction === "install" ? (
+                    <BusyLabel>Installing...</BusyLabel>
+                  ) : (
+                    `Install ${providerLabel(draft.provider)}`
+                  )}
                 </button>
               ) : (
                 <button
@@ -1078,8 +1121,13 @@ export function ProviderSetup({
                   className="provider-setup__primary"
                   data-action="provider-test-save"
                   disabled={busy}
+                  aria-busy={busyAction === "save" || undefined}
                 >
-                  {busyAction === "save" ? "Testing..." : "Test and save"}
+                  {busyAction === "save" ? (
+                    <BusyLabel>Testing...</BusyLabel>
+                  ) : (
+                    "Test and save"
+                  )}
                 </button>
               )}
             </div>

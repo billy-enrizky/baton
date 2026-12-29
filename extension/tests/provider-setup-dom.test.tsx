@@ -233,6 +233,94 @@ describe("provider setup sheet", () => {
     expect(document.querySelector("[data-provider-feedback='ok']")?.textContent).toContain("Connected.");
   });
 
+  test("shows a spinner while the connection test is in flight", async () => {
+    let resolveTest: ((reply: HostReply) => void) | null = null;
+    const pendingTest = new Promise<HostReply>((resolve) => {
+      resolveTest = resolve;
+    });
+    handler = (command) => {
+      if (command === "auth-options") return { ok: true, result: AUTH_OPTIONS };
+      if (command === "auth-test") return pendingTest;
+      return { ok: true, result: {} };
+    };
+    await renderSetup();
+    await click(document.querySelector("[data-setup-method='api-key']"));
+    await flush();
+    await setValue(document.querySelector<HTMLInputElement>("input[name='providerApiKey']"), "sk-test");
+    await submitForm(document.querySelector("[data-provider-sheet='api-key']"));
+    const sheet = document.querySelector("[data-provider-sheet='api-key']");
+    expect(sheet?.getAttribute("aria-busy")).toBe("true");
+    const busyButton = document.querySelector<HTMLButtonElement>(
+      "[data-action='provider-test-save']",
+    );
+    expect(busyButton?.textContent).toContain("Testing...");
+    expect(busyButton?.getAttribute("aria-busy")).toBe("true");
+    expect(sheet?.querySelector("[data-spinner]")).not.toBeNull();
+    await act(async () => {
+      resolveTest?.({
+        ok: true,
+        result: { ok: false, status_code: 401, message: "The API key was rejected.", hint: "", models: [] },
+      });
+      await pendingTest;
+    });
+    await flush();
+    expect(
+      document.querySelector("[data-provider-sheet='api-key']")?.getAttribute("aria-busy"),
+    ).toBeNull();
+    expect(
+      document
+        .querySelector("[data-action='provider-test-save']")
+        ?.getAttribute("aria-busy"),
+    ).toBeNull();
+  });
+
+  test("shows a spinner on the fetch models button while the gateway answers", async () => {
+    let resolveModels: ((reply: HostReply) => void) | null = null;
+    const pendingModels = new Promise<HostReply>((resolve) => {
+      resolveModels = resolve;
+    });
+    handler = (command) => {
+      if (command === "auth-options") return { ok: true, result: AUTH_OPTIONS };
+      if (command === "gateway-models-fetch") return pendingModels;
+      return { ok: true, result: {} };
+    };
+    await renderSetup();
+    await click(document.querySelector("[data-setup-method='gateway']"));
+    await flush();
+    await setValue(
+      document.querySelector<HTMLInputElement>("input[name='gatewayEndpoint']"),
+      "http://localhost:4000/v1",
+    );
+    await setValue(
+      document.querySelector<HTMLInputElement>("input[name='providerApiKey']"),
+      "gw-key",
+    );
+    const fetchButton = () =>
+      document.querySelector<HTMLButtonElement>(
+        "[data-action='gateway-fetch-models']",
+      );
+    await click(fetchButton());
+    expect(fetchButton()?.textContent).toContain("Fetching...");
+    expect(fetchButton()?.getAttribute("aria-busy")).toBe("true");
+    expect(fetchButton()?.querySelector("[data-spinner]")).not.toBeNull();
+    await act(async () => {
+      resolveModels?.({
+        ok: true,
+        result: {
+          ok: true,
+          status_code: 200,
+          message: "OK",
+          hint: "Found 1 model.",
+          models: ["gpt-a"],
+        },
+      });
+      await pendingModels;
+    });
+    await flush();
+    expect(fetchButton()?.getAttribute("aria-busy")).toBeNull();
+    expect(document.querySelector("select[name='gatewayModel']")).not.toBeNull();
+  });
+
   test("a rejected key shows the plain-English message and hint", async () => {
     handler = (command) => {
       if (command === "auth-options") return { ok: true, result: AUTH_OPTIONS };
@@ -314,6 +402,54 @@ describe("provider setup sheet", () => {
       model: "gpt-b",
     });
     expect(connected).toEqual(["claude"]);
+  });
+
+  test("backing out of a subscription sheet ignores a late install plan", async () => {
+    let resolvePlan: ((reply: HostReply) => void) | null = null;
+    const pendingPlan = new Promise<HostReply>((resolve) => {
+      resolvePlan = resolve;
+    });
+    const plan = {
+      provider: "claude",
+      name: "Claude Code",
+      package_name: "@anthropic-ai/claude-code",
+      description: "Claude Code is installed.",
+      os: "macos",
+      arch: "arm64",
+      supported: true,
+      unsupported_reason: null,
+      installed: true,
+      path: "/usr/local/bin/claude",
+      version: "1.0.0",
+      binary: "claude",
+      install_dir: "/usr/local/bin",
+      source_url: "https://example.test",
+      prerequisites: [],
+      missing_prerequisites: [],
+      steps: [],
+    };
+    handler = (command) => {
+      if (command === "auth-options") return { ok: true, result: AUTH_OPTIONS };
+      if (command === "harness-install-plan") return pendingPlan;
+      return { ok: true, result: {} };
+    };
+    await renderSetup();
+    await click(document.querySelector("[data-setup-method='subscription']"));
+    await flush();
+    const checking = document.querySelector(".provider-setup__note.loading-line");
+    expect(checking?.querySelector("[data-spinner]")).not.toBeNull();
+    expect(checking?.textContent).toContain("Checking installation...");
+    await click(document.querySelector("[data-action='provider-setup-back']"));
+    expect(document.querySelector("[data-provider-sheet]")).toBeNull();
+    expect(document.querySelector(".provider-setup__methods")).not.toBeNull();
+    await act(async () => {
+      resolvePlan?.({ ok: true, result: plan });
+      await pendingPlan;
+    });
+    await flush();
+    expect(document.querySelector("[data-provider-sheet]")).toBeNull();
+    expect(document.querySelector(".provider-setup__methods")).not.toBeNull();
+    expect(document.querySelector(".provider-setup__note.loading-line")).toBeNull();
   });
 
   test("a missing subscription harness installs before sign-in", async () => {

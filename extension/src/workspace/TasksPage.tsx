@@ -7,6 +7,7 @@ import {
   MagnifyingGlassIcon,
 } from "@radix-ui/react-icons";
 import { formatRelativeTime } from "./relativeTime";
+import { BusyLabel, Spinner } from "./Spinner";
 import {
   filterTaskIssues,
   filterTaskPullRequests,
@@ -86,7 +87,10 @@ export function TasksPage({
           </span>
         </div>
         {busy && !report ? (
-          <p className="tasks__empty">Loading issues...</p>
+          <p className="tasks__empty loading-line" role="status" aria-busy="true">
+            <Spinner />
+            Loading issues...
+          </p>
         ) : error ? (
           <p className="tasks__empty" data-tasks-error={source}>
             {error}
@@ -140,9 +144,14 @@ export function TasksPage({
                       data-action="start-task"
                       data-task-key={key}
                       disabled={starting !== null}
+                      aria-busy={starting === key || undefined}
                       onClick={() => onStart(target)}
                     >
-                      {starting === key ? "Starting..." : "Start task"}
+                      {starting === key ? (
+                        <BusyLabel>Starting...</BusyLabel>
+                      ) : (
+                        "Start task"
+                      )}
                     </button>
                   </div>
                 </li>
@@ -247,8 +256,9 @@ export function TasksPage({
             data-action="refresh-tasks"
             onClick={onRefresh}
             disabled={busy}
+            aria-busy={busy || undefined}
           >
-            {busy ? "Refreshing..." : "Refresh"}
+            {busy ? <BusyLabel>Refreshing...</BusyLabel> : "Refresh"}
           </button>
         </div>
       </div>
@@ -355,7 +365,10 @@ export function TasksPage({
               or update the host.
             </p>
           ) : busy && !report ? (
-            <p className="tasks__empty">Loading pull requests...</p>
+            <p className="tasks__empty loading-line" role="status" aria-busy="true">
+              <Spinner />
+              Loading pull requests...
+            </p>
           ) : report?.pull_requests_error ? (
             <p className="tasks__empty" data-tasks-error="pull-requests">
               {report.pull_requests_error}
@@ -409,7 +422,10 @@ export function TasksPage({
               </span>
             </div>
             {busy && !report ? (
-              <p className="tasks__empty">Loading issues...</p>
+              <p className="tasks__empty loading-line" role="status" aria-busy="true">
+                <Spinner />
+                Loading issues...
+              </p>
             ) : report?.linear_error ? (
               <p className="tasks__empty" data-tasks-error="linear">
                 {report.linear_error}
@@ -453,9 +469,14 @@ export function TasksPage({
                           data-action="start-task"
                           data-task-key={key}
                           disabled={starting !== null}
+                          aria-busy={starting === key || undefined}
                           onClick={() => onStart(target)}
                         >
-                          {starting === key ? "Starting..." : "Start task"}
+                          {starting === key ? (
+                            <BusyLabel>Starting...</BusyLabel>
+                          ) : (
+                            "Start task"
+                          )}
                         </button>
                       </div>
                     </li>

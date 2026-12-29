@@ -13,6 +13,7 @@ import {
   permissionOptionsForCeiling,
   type PermissionMode,
 } from "./permissions";
+import { Spinner } from "./Spinner";
 
 const permissionIcons = {
   plan: EyeOpenIcon,
@@ -99,9 +100,10 @@ export function PermissionChip({ mode, ceiling, busy = false, onSelect }: Permis
         aria-expanded={open}
         aria-label={`Permissions: ${current.label}. ${current.description}`}
         disabled={busy}
+        aria-busy={busy || undefined}
         onClick={() => setOpen((value) => !value)}
       >
-        <CurrentIcon aria-hidden width={12} height={12} />
+        {busy ? <Spinner /> : <CurrentIcon aria-hidden width={12} height={12} />}
         <span>{current.label}</span>
         <ChevronDownIcon aria-hidden width={12} height={12} />
       </button>

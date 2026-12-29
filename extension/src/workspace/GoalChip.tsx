@@ -18,8 +18,10 @@ import {
   goalChipLabel,
   goalObjectiveError,
   goalStatusChange,
+  type GoalAction,
   type GoalState,
 } from "./goalModel";
+import { BusyLabel, Spinner } from "./Spinner";
 
 const useIsomorphicLayoutEffect =
   typeof window === "undefined" ? useEffect : useLayoutEffect;
@@ -30,6 +32,7 @@ const VIEWPORT_MARGIN = 12;
 type GoalChipProps = {
   goal: GoalState | null;
   busy?: boolean;
+  busyAction?: GoalAction | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onSet: (objective: string) => void;
@@ -41,6 +44,7 @@ type GoalChipProps = {
 export function GoalChip({
   goal,
   busy = false,
+  busyAction = null,
   open,
   onOpenChange,
   onSet,
@@ -173,6 +177,8 @@ export function GoalChip({
   const label = goalChipLabel(goal);
   const state = goalChipAttribute(goal);
   const statusChange = goal ? goalStatusChange(goal.status) : null;
+  const actionBusy = (action: GoalAction) =>
+    busy && (busyAction === null || busyAction === action);
 
   return (
     <div className="goal-chip" ref={rootRef} data-goal-root>
@@ -186,12 +192,13 @@ export function GoalChip({
         aria-expanded={open}
         aria-label={goal ? `${label}: ${goal.objective}` : "Goal: none set"}
         disabled={busy}
+        aria-busy={busy || undefined}
         onClick={() => {
           restoreFocus.current = false;
           onOpenChange(!open);
         }}
       >
-        <TargetIcon aria-hidden width={12} height={12} />
+        {busy ? <Spinner /> : <TargetIcon aria-hidden width={12} height={12} />}
         <span>{label}</span>
         <ChevronDownIcon aria-hidden width={12} height={12} />
       </button>
@@ -234,8 +241,15 @@ export function GoalChip({
                 className="goal-chip__primary"
                 data-goal-action="set"
                 disabled={busy || objectiveError !== null}
+                aria-busy={actionBusy("set") || undefined}
               >
-                {goal ? "Update goal" : "Set goal"}
+                {actionBusy("set") ? (
+                  <BusyLabel>{goal ? "Updating..." : "Setting..."}</BusyLabel>
+                ) : goal ? (
+                  "Update goal"
+                ) : (
+                  "Set goal"
+                )}
               </button>
             </div>
           </form>
@@ -247,10 +261,17 @@ export function GoalChip({
                   className="goal-chip__action"
                   data-goal-action="resume"
                   disabled={busy}
+                  aria-busy={actionBusy("resume") || undefined}
                   onClick={() => runAction(onResume)}
                 >
-                  <PlayIcon aria-hidden width={12} height={12} />
-                  <span>Resume goal</span>
+                  {actionBusy("resume") ? (
+                    <BusyLabel>Resuming...</BusyLabel>
+                  ) : (
+                    <>
+                      <PlayIcon aria-hidden width={12} height={12} />
+                      <span>Resume goal</span>
+                    </>
+                  )}
                 </button>
               ) : statusChange === "pause" ? (
                 <button
@@ -258,10 +279,17 @@ export function GoalChip({
                   className="goal-chip__action"
                   data-goal-action="pause"
                   disabled={busy}
+                  aria-busy={actionBusy("pause") || undefined}
                   onClick={() => runAction(onPause)}
                 >
-                  <PauseIcon aria-hidden width={12} height={12} />
-                  <span>Pause goal</span>
+                  {actionBusy("pause") ? (
+                    <BusyLabel>Pausing...</BusyLabel>
+                  ) : (
+                    <>
+                      <PauseIcon aria-hidden width={12} height={12} />
+                      <span>Pause goal</span>
+                    </>
+                  )}
                 </button>
               ) : null}
               <button
@@ -269,10 +297,17 @@ export function GoalChip({
                 className="goal-chip__action"
                 data-goal-action="clear"
                 disabled={busy}
+                aria-busy={actionBusy("clear") || undefined}
                 onClick={() => runAction(onClear)}
               >
-                <TrashIcon aria-hidden width={12} height={12} />
-                <span>Clear goal</span>
+                {actionBusy("clear") ? (
+                  <BusyLabel>Clearing...</BusyLabel>
+                ) : (
+                  <>
+                    <TrashIcon aria-hidden width={12} height={12} />
+                    <span>Clear goal</span>
+                  </>
+                )}
               </button>
             </div>
           ) : null}

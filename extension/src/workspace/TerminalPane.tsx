@@ -3,6 +3,7 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { request } from "./catalog";
+import { BusyLabel, Spinner } from "./Spinner";
 
 type PtySnapshot = {
   id: string;
@@ -53,6 +54,7 @@ export function TerminalPane({ cwd, onClose }: { cwd: string; onClose: () => voi
   const matchIndexRef = useRef(0);
   const lastQueryRef = useRef("");
   const [status, setStatus] = useState("opening");
+  const [closing, setClosing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -171,17 +173,23 @@ export function TerminalPane({ cwd, onClose }: { cwd: string; onClose: () => voi
   }, []);
 
   async function close() {
+    if (closing) return;
+    setClosing(true);
     const id = idRef.current;
-    if (id) {
-      try {
-        await request("pty-close", { id });
-      } catch {
-        // The host may already have reaped the child.
+    try {
+      if (id) {
+        try {
+          await request("pty-close", { id });
+        } catch {
+          // The host may already have reaped the child.
+        }
       }
+      await chrome.storage.local.remove("ptyId");
+    } finally {
+      idRef.current = null;
+      setClosing(false);
+      onClose();
     }
-    await chrome.storage.local.remove("ptyId");
-    idRef.current = null;
-    onClose();
   }
 
   function runSearch(direction: "next" | "previous", value = query) {
@@ -228,7 +236,14 @@ export function TerminalPane({ cwd, onClose }: { cwd: string; onClose: () => voi
     >
       <div className="terminal-header">
         <h2>Terminal</h2>
-        <span data-state={status}>{status}</span>
+        <span
+          data-state={status}
+          className={status === "opening" ? "loading-line" : undefined}
+          aria-busy={status === "opening" || undefined}
+        >
+          {status === "opening" ? <Spinner /> : null}
+          {status}
+        </span>
         <button
           type="button"
           data-action="terminal-search"
@@ -236,8 +251,14 @@ export function TerminalPane({ cwd, onClose }: { cwd: string; onClose: () => voi
         >
           Find
         </button>
-        <button type="button" data-action="close-terminal" onClick={() => void close()}>
-          Close terminal
+        <button
+          type="button"
+          data-action="close-terminal"
+          onClick={() => void close()}
+          disabled={closing}
+          aria-busy={closing || undefined}
+        >
+          {closing ? <BusyLabel>Closing...</BusyLabel> : "Close terminal"}
         </button>
       </div>
       {searchOpen ? (

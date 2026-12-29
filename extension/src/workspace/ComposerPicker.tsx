@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { CheckIcon, MagnifyingGlassIcon } from "@radix-ui/react-icons";
 import { BrandLogo } from "./BrandLogo";
+import { Spinner } from "./Spinner";
 import type { Harness, HarnessProfile } from "./catalog";
 import { composerTriggerLabel, filterModelOptions } from "./composer";
 
@@ -10,6 +11,7 @@ type ComposerPickerProps = {
   profiles: HarnessProfile[];
   profile: string;
   profileBusy?: boolean;
+  profilesLoading?: boolean;
   model: string;
   models: string[];
   modelsLoading?: boolean;
@@ -39,6 +41,7 @@ export function ComposerPicker({
   profiles,
   profile,
   profileBusy = false,
+  profilesLoading = false,
   model,
   models,
   modelsLoading = false,
@@ -169,6 +172,7 @@ export function ComposerPicker({
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-label={ariaSummary}
+        aria-busy={modelsLoading || profileBusy || profilesLoading || undefined}
         title={
           effortSupported && efforts.length > 1
             ? "Shift+Up or Shift+Down changes effort"
@@ -176,7 +180,11 @@ export function ComposerPicker({
         }
         onClick={() => setOpen((value) => !value)}
       >
-        <BrandLogo id={harness} size={12} />
+        {modelsLoading || profileBusy || profilesLoading ? (
+          <Spinner />
+        ) : (
+          <BrandLogo id={harness} size={12} />
+        )}
         <span className="composer-picker__trigger-harness">{labels.harness}</span>
         {labels.profile ? (
           <span className="composer-picker__trigger-profile" data-picker-trigger-profile>
@@ -207,7 +215,14 @@ export function ComposerPicker({
             </div>
             <div className="composer-picker__list" role="listbox" aria-label="Harness">
               {harnesses.length === 0 ? (
-                <p className="composer-picker__empty">Loading harnesses...</p>
+                <p
+                  className="composer-picker__empty loading-line"
+                  role="status"
+                  aria-busy="true"
+                >
+                  <Spinner />
+                  Loading harnesses...
+                </p>
               ) : (
                 harnesses.map((entry) => (
                   <button
@@ -239,11 +254,36 @@ export function ComposerPicker({
             <div className="composer-picker__col-head">
               <span>Profile</span>
               {profileBusy ? (
-                <span className="composer-picker__col-meta">Switching...</span>
+                <span
+                  className="composer-picker__col-meta loading-line"
+                  role="status"
+                  aria-busy="true"
+                >
+                  <Spinner />
+                  Switching...
+                </span>
+              ) : profilesLoading ? (
+                <span
+                  className="composer-picker__col-meta loading-line"
+                  role="status"
+                  aria-busy="true"
+                >
+                  <Spinner />
+                  Loading...
+                </span>
               ) : null}
             </div>
             <div className="composer-picker__list" role="listbox" aria-label="Profile">
-              {profiles.length === 0 ? (
+              {profilesLoading && profiles.length === 0 ? (
+                <p
+                  className="composer-picker__empty loading-line"
+                  role="status"
+                  aria-busy="true"
+                >
+                  <Spinner />
+                  Loading profiles...
+                </p>
+              ) : profiles.length === 0 ? (
                 <p className="composer-picker__empty">Default profile</p>
               ) : (
                 profiles.map((entry) => {
@@ -308,7 +348,14 @@ export function ComposerPicker({
               />
             </label>
             {modelsLoading || models.length === 0 ? (
-              <p className="composer-picker__empty">Loading models...</p>
+              <p
+                className="composer-picker__empty loading-line"
+                role="status"
+                aria-busy="true"
+              >
+                <Spinner />
+                Loading models...
+              </p>
             ) : visibleModels.length === 0 ? (
               <p className="composer-picker__empty">No models match this search.</p>
             ) : (

@@ -8,6 +8,7 @@ import {
   TrashIcon,
 } from "@radix-ui/react-icons";
 import { goalCheckCountLabel, goalStatusChange, type GoalBannerModel } from "./goalModel";
+import { Spinner } from "./Spinner";
 
 type GoalBannerProps = {
   model: GoalBannerModel;
@@ -29,9 +30,14 @@ export function GoalBanner({ model, busy = false, onPause, onResume, onClear }: 
       data-goal-banner
       data-goal-state={model.status}
       aria-label="Thread goal"
+      aria-busy={busy || undefined}
     >
       <div className="goal-banner__line">
-        <TargetIcon aria-hidden width={14} height={14} className="goal-banner__icon" />
+        {busy ? (
+          <Spinner className="goal-banner__icon" />
+        ) : (
+          <TargetIcon aria-hidden width={14} height={14} className="goal-banner__icon" />
+        )}
         <p
           className={expanded ? "goal-banner__text goal-banner__text--expanded" : "goal-banner__text"}
         >

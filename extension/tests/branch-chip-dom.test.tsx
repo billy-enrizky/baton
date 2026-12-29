@@ -284,4 +284,46 @@ describe("branch chip DOM", () => {
     ).toBeNull();
     await act(async () => root.unmount());
   });
+  test("shows a spinner while the branch list loads and announces the hint", async () => {
+    const { root, show } = render();
+    await show(
+      <BranchChip
+        branch="main"
+        open
+        list={null}
+        loading
+        error={null}
+        onOpenChange={() => {}}
+        onSearch={() => {}}
+        onSelect={() => {}}
+      />,
+    );
+    const hint = document.querySelector("[data-branch-hint]");
+    expect(hint?.getAttribute("role")).toBe("status");
+    expect(hint?.getAttribute("aria-busy")).toBe("true");
+    expect(hint?.querySelector("[data-spinner]")).not.toBeNull();
+    expect(hint?.textContent).toContain("Loading branches...");
+    await act(async () => root.unmount());
+  });
+
+  test("swaps the trigger icon for a spinner while a branch switch runs", async () => {
+    const { root, show } = render();
+    await show(
+      <BranchChip
+        branch="main"
+        open={false}
+        list={list}
+        busy
+        error={null}
+        onOpenChange={() => {}}
+        onSearch={() => {}}
+        onSelect={() => {}}
+      />,
+    );
+    const trigger = document.querySelector('[data-action="open-branch-menu"]');
+    expect(trigger?.getAttribute("aria-busy")).toBe("true");
+    expect(trigger?.querySelector("[data-spinner]")).not.toBeNull();
+    expect((trigger as HTMLButtonElement | null)?.disabled).toBe(true);
+    await act(async () => root.unmount());
+  });
 });

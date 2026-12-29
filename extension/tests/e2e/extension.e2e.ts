@@ -5391,9 +5391,9 @@ try {
         const spans = last?.querySelectorAll("[data-baton-math]") ?? [];
         const invalid = last?.querySelectorAll('[data-math-typeset="invalid"]') ?? [];
         return (
-          spans.length === 6 &&
+          spans.length === 10 &&
           invalid.length === 1 &&
-          last?.querySelectorAll(".md-math--typeset .katex").length === 5
+          last?.querySelectorAll(".md-math--typeset .katex").length === 9
         );
       },
       undefined,
@@ -5454,8 +5454,8 @@ try {
     };
   });
   if (
-    proseMath.spans !== 6 ||
-    proseMath.typeset !== 5 ||
+    proseMath.spans !== 10 ||
+    proseMath.typeset !== 9 ||
     proseMath.display !== 3 ||
     !proseMath.displayScroll ||
     !proseMath.displayKeyboard
@@ -5463,9 +5463,9 @@ try {
     throw new Error(`prose math did not keep its display wrappers: ${JSON.stringify(proseMath)}`);
   }
   if (
-    proseMath.katex !== 5 ||
-    proseMath.katexHtml !== 5 ||
-    proseMath.mathml !== 5 ||
+    proseMath.katex !== 9 ||
+    proseMath.katexHtml !== 9 ||
+    proseMath.mathml !== 9 ||
     proseMath.msup < 1 ||
     proseMath.mfrac < 2 ||
     proseMath.munderover < 1 ||
@@ -5480,6 +5480,10 @@ try {
     !proseMath.invalidText.includes("\\notacommand{x}") ||
     !proseMath.text.includes("$5 and $10") ||
     !proseMath.text.includes("$HOME,$PATH") ||
+    !proseMath.text.includes("把$name改成$title，再检查“$user”和“$pass”。") ||
+    !proseMath.text.includes("每月100$到200$左右。") ||
+    !proseMath.text.includes("每月$5，公式") ||
+    !proseMath.text.includes("个，速度") ||
     proseMath.mathInCode !== 0 ||
     !proseMath.codeText.includes("$x$")
   ) {

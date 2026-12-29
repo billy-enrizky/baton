@@ -527,6 +527,9 @@ for line in sys.stdin:
                 "\\int_0^1 x^2 \\, dx = \\frac{1}{3}\n"
                 "```\n\n"
                 "It costs $5 and $10. Set $HOME,$PATH before running. Use `$x$` in code.\n\n"
+                "CJK names and prices: 把$name改成$title，再检查“$user”和“$pass”。\n\n"
+                "每月100$到200$左右。\n\n"
+                "CJK formulas: 共$n$个，速度$v$等于$距离/时间$。每月$5，公式$x+1$\n\n"
                 "Invalid: $\\notacommand{x}$."
             )
         if "table sample" in prompt_text:

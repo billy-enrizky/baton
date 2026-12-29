@@ -102,6 +102,8 @@ describe("markdown prose math parsing", () => {
       "Set $HOME,$PATH before running. Use `$x$` in code.",
       "Pay $1,000,$2,000 now.",
       "As shown in \\[1\\] and \\[2, 3\\].",
+      "把$name改成$title，再检查“$user”和“$pass”。変数${name}を${title}に。$user와$pass를 확인",
+      "每月100$到200$左右。",
     ];
     for (const text of prose) {
       expect(mathSources(renderMarkdown(text, sanitize)), text).toEqual([]);
@@ -128,6 +130,11 @@ describe("markdown prose math parsing", () => {
       sanitize,
     );
     expect(mathSources(html)).toEqual([]);
+  });
+
+  test("reads CJK formulas without swallowing adjacent names and prices", () => {
+    const html = renderMarkdown("共$n$个，速度$v$等于$距离/时间$。每月$5，公式$x+1$", sanitize);
+    expect(mathSources(html)).toEqual(["n", "v", "距离/时间", "x+1"]);
   });
 
   test("keeps escaped dollars and TeX escapes inside math", () => {

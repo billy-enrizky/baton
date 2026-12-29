@@ -590,6 +590,8 @@ function isMathDelimiterSpace(character: string | undefined): boolean {
   return character === undefined || /^[ \t\r\n]$/.test(character);
 }
 
+const CJK_TEXT = /[\u2010-\u2027\u2E80-\uD7FF\uF900-\uFFEF]/;
+
 function isDigitCode(code: number): boolean {
   return code >= 48 && code <= 57;
 }
@@ -615,8 +617,7 @@ function rejectsSingleDollarOpen(
     previous !== undefined &&
     isDigitCode(previous.charCodeAt(0)) &&
     next !== undefined &&
-    /\p{P}/u.test(next) &&
-    !"([{_\\".includes(next)
+    (CJK_TEXT.test(next) || (/\p{P}/u.test(next) && !"([{_\\".includes(next)))
   );
 }
 
@@ -635,7 +636,9 @@ function rejectsSingleDollarClose(
     return true;
   }
   return (
-    previous !== undefined && "./(".includes(previous) && (isAsciiLetter(next) || next === "_")
+    previous !== undefined &&
+    ("./(".includes(previous) || CJK_TEXT.test(previous)) &&
+    (isAsciiLetter(next) || next === "_" || next === "{")
   );
 }
 

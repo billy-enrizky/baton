@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import {
+  globalErrorBanner,
   harnessPreviewModel,
   initialHostHealth,
   isHelperMissingError,
@@ -37,6 +38,13 @@ describe("host health helpers", () => {
       "Baton Helper is not responding.",
     );
     expect(transportDetailMessage("no thread matches abc")).toBe("no thread matches abc");
+  });
+
+  it("keeps transport failures out of the page-level error banner", () => {
+    expect(globalErrorBanner("Error: native host timed out")).toBeNull();
+    expect(globalErrorBanner("Error: native host timed out (profiles)")).toBeNull();
+    expect(globalErrorBanner("no thread matches abc")).toBe("no thread matches abc");
+    expect(globalErrorBanner(null)).toBeNull();
   });
 
   it("separates a missing helper manifest from ordinary transport failures", () => {

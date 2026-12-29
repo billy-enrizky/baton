@@ -241,6 +241,7 @@ import {
   type McpSyncHarnessId,
 } from "./skills";
 import {
+  globalErrorBanner,
   harnessPreviewModel,
   initialHostHealth,
   isTransportError,
@@ -9684,9 +9685,9 @@ export function App() {
           ) : null}
         </details>
       ) : null}
-      {error && !helperVisible ? (
+      {globalErrorBanner(error) && !helperVisible ? (
         <p className="workspace__error" role="alert">
-          {transportDetailMessage(error)}
+          {globalErrorBanner(error)}
         </p>
       ) : null}
       {!minimalShell && !firstRunLanding ? (

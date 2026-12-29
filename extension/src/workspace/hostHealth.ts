@@ -171,6 +171,14 @@ export function transportDetailMessage(detail: string): string {
   return isTransportError(detail) ? "Baton Helper is not responding." : detail;
 }
 
+/// The page-level banner reports host command errors only. Transport failures
+/// belong to the status strip, so a timeout that lands after a sibling
+/// request's success cannot leave a stale banner on a connected workspace.
+export function globalErrorBanner(detail: string | null): string | null {
+  if (!detail) return null;
+  return isTransportError(detail) ? null : detail;
+}
+
 /// Immediately picks a non-stale preview model when switching harnesses so the
 /// composer never displays the previous harness's model while the new catalog
 /// is loading.

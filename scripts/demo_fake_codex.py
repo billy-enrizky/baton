@@ -265,7 +265,7 @@ for line in sys.stdin:
                     "params": {"threadId": "demo-thread", "delta": piece},
                 })
                 time.sleep(float(os.environ.get("BATON_DEMO_REASONING_HOLD_SECONDS", "0.4")))
-        if os.environ.get("BATON_DEMO_STREAM"):
+        if os.environ.get("BATON_DEMO_STREAM") and "stream rich sample" not in prompt_text:
             send({
                 "jsonrpc": "2.0",
                 "method": "item/agentMessage/delta",
@@ -283,6 +283,61 @@ for line in sys.stdin:
                 "method": "item/agentMessage/delta",
                 "params": {"threadId": "demo-thread", "delta": "the file"},
             })
+        stream_rich = None
+        if "stream rich sample" in prompt_text:
+            stream_chart = {
+                "type": "bar",
+                "title": "Streaming chart",
+                "categories": ["A", "B"],
+                "series": [
+                    {"name": "One", "values": [1, 2]},
+                    {"name": "Two", "values": [3, 4]},
+                ],
+            }
+            stream_ui = {
+                "title": "Streaming controls",
+                "blocks": [
+                    {"type": "checklist", "title": "Checks", "items": ["Alpha", "Beta"]},
+                    {
+                        "type": "slider",
+                        "title": "Progress",
+                        "min": 0,
+                        "max": 10,
+                        "value": 0,
+                        "labels": [
+                            {"at": 0, "text": "Start"},
+                            {"at": 5, "text": "Middle"},
+                        ],
+                    },
+                ],
+            }
+            prefix = (
+                "Streaming with $E = mc^2$.\n\n"
+                "```chart\n" + json.dumps(stream_chart) + "\n```\n\n"
+                "```ui\n" + json.dumps(stream_ui) + "\n```"
+            )
+            send({
+                "jsonrpc": "2.0",
+                "method": "item/agentMessage/delta",
+                "params": {"threadId": "demo-thread", "delta": prefix},
+            })
+            gate = os.environ.get("BATON_DEMO_STREAM_RICH_GATE")
+            if gate:
+                deadline = time.time() + 30
+                while not os.path.exists(gate) and time.time() < deadline:
+                    time.sleep(0.05)
+            tail = "\n\nStreaming complete."
+            send({
+                "jsonrpc": "2.0",
+                "method": "item/agentMessage/delta",
+                "params": {"threadId": "demo-thread", "delta": tail},
+            })
+            done_gate = os.environ.get("BATON_DEMO_STREAM_RICH_DONE_GATE")
+            if done_gate:
+                deadline = time.time() + 30
+                while not os.path.exists(done_gate) and time.time() < deadline:
+                    time.sleep(0.05)
+            stream_rich = prefix + tail
         send({
             "jsonrpc": "2.0",
             "method": "thread/tokenUsage/updated",
@@ -474,6 +529,34 @@ for line in sys.stdin:
                 "It costs $5 and $10. Set $HOME,$PATH before running. Use `$x$` in code.\n\n"
                 "Invalid: $\\notacommand{x}$."
             )
+        if "table sample" in prompt_text:
+            final_text = (
+                "Tables, tasks, and numbering.\n\n"
+                "| Check | Status | Total |\n"
+                "| :--- | :---: | ---: |\n"
+                "| Unit tests | Passed | 14 |\n"
+                "| `cargo test` | Running | 108 |\n"
+                "| $\\sum_{i=1}^{n} i$ | Done | 42 |\n\n"
+                "| Package | Runtime | Version | Installer | Host | Notes |\n"
+                "| --- | --- | ---: | --- | --- | --- |\n"
+                "| baton.extension.package | chromiummanifestv3extensionruntime | 0.4.406 | batonnativehostregistration | com.baton.host.nativeMessagingHost | Wide tables scroll inside the wrapper instead of widening the transcript |\n\n"
+                "- [ ] Draft the release note\n"
+                "- [x] Update the changelog\n"
+                "  - [ ] Nested follow-up\n\n"
+                "98. Step ninety-eight\n"
+                "99. Step ninety-nine\n"
+                "100. Step one hundred\n"
+                "101. Step one hundred one\n\n"
+                "- Before you start\n"
+                "  1. Install the helper\n"
+                "     - macOS\n"
+                "     - Windows\n"
+                "  2. Connect a provider\n"
+                "     1. Sign in\n"
+                "        1. Open the browser"
+            )
+        if stream_rich is not None:
+            final_text = stream_rich
         if "heading sample" in prompt_text:
             final_text = (
                 "# Release notes\n\n"

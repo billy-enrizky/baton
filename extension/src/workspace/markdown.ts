@@ -123,6 +123,17 @@ const renderer: RendererObject = {
     }
     return `<pre><code>${escapeHtml(source)}</code></pre>\n`;
   },
+  list(token: Tokens.List) {
+    const body = token.items.map((item) => this.listitem(item)).join("");
+    if (!token.ordered) return `<ul>\n${body}</ul>\n`;
+    const start = typeof token.start === "number" ? token.start : 1;
+    const last = start + Math.max(0, token.items.length - 1);
+    const digits = Math.max(String(start).length, String(last).length);
+    const gutter =
+      digits > 1 ? ` data-list-gutter="${Math.min(digits, 9)}"` : "";
+    const startAttribute = start !== 1 ? ` start="${start}"` : "";
+    return `<ol${startAttribute}${gutter}>\n${body}</ol>\n`;
+  },
   listitem(token: Tokens.ListItem) {
     const body = this.parser.parse(token.tokens);
     return `<li${token.task ? ' class="md-task-item"' : ""}>${body}</li>\n`;

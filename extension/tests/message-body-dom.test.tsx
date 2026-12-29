@@ -339,6 +339,81 @@ describe("rich transcript controls", () => {
     await act(async () => root.unmount());
   });
 
+  test("a live chart and ui block keep legend, checklist, and slider state across chunks", async () => {
+    const chart = JSON.stringify({
+      type: "bar",
+      categories: ["A", "B"],
+      series: [
+        { name: "One", values: [1, 2] },
+        { name: "Two", values: [3, 4] },
+      ],
+    });
+    const ui = JSON.stringify({
+      blocks: [
+        { type: "checklist", items: ["Alpha", "Beta"] },
+        {
+          type: "slider",
+          title: "Progress",
+          min: 0,
+          max: 10,
+          value: 0,
+          labels: [
+            { at: 0, text: "Start" },
+            { at: 5, text: "Middle" },
+          ],
+        },
+      ],
+    });
+    const streamed = "```chart\n" + chart + "\n```\n\n```ui\n" + ui + "\n```";
+    const root = createRoot(document.getElementById("root")!);
+    await act(async () => {
+      root.render(<MessageBody text={streamed} role="assistant" live sanitize={sanitize} />);
+    });
+    const legend = document.querySelector<HTMLButtonElement>("[data-chart-legend='0']");
+    const checkbox = document.querySelector<HTMLInputElement>("[data-rich-check]");
+    const slider = document.querySelector<HTMLInputElement>("[data-rich-slider]");
+    const setValue = Object.getOwnPropertyDescriptor(
+      dom.window.HTMLInputElement.prototype,
+      "value",
+    )?.set;
+    await act(async () => {
+      legend?.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+    });
+    await act(async () => {
+      checkbox?.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+    });
+    await act(async () => {
+      setValue?.call(slider, "5");
+      slider?.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+    });
+    expect(legend?.getAttribute("aria-pressed")).toBe("false");
+    expect(document.querySelectorAll("[data-rich-block='chart'] [data-chart-mark]").length).toBe(2);
+    expect(document.querySelector("[data-rich-checklist-count]")?.textContent).toBe("1 of 2 done");
+    expect(document.querySelector("[data-rich-slider-value]")?.textContent).toBe("Middle");
+
+    await act(async () => {
+      root.render(
+        <MessageBody
+          text={streamed + "\n\nA later streamed paragraph."}
+          role="assistant"
+          live
+          sanitize={sanitize}
+        />,
+      );
+    });
+    expect(document.querySelector(".message-body__content")?.textContent).toContain(
+      "A later streamed paragraph.",
+    );
+    expect(document.querySelector<HTMLButtonElement>("[data-chart-legend='0']")?.getAttribute("aria-pressed")).toBe(
+      "false",
+    );
+    expect(document.querySelectorAll("[data-rich-block='chart'] [data-chart-mark]").length).toBe(2);
+    expect(document.querySelector("[data-rich-checklist-count]")?.textContent).toBe("1 of 2 done");
+    expect(document.querySelector<HTMLInputElement>("[data-rich-slider]")?.value).toBe("5");
+    expect(document.querySelector("[data-rich-slider-value]")?.textContent).toBe("Middle");
+    await act(async () => root.unmount());
+  });
+
   test("a display equation expands into the zoomable viewer and closes on Escape", async () => {
     const root = createRoot(document.getElementById("root")!);
     await act(async () => {

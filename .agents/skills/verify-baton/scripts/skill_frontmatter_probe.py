@@ -139,8 +139,10 @@ def main() -> int:
     skills = project / ".claude" / "skills"
     for name, frontmatter in [
         ("hidden", "user-invocable: false # hide"),
+        ("quoted-agent", "'user-invocable': false"),
         ("only", "disable-model-invocation: yes"),
         ("plain", "description: Plain helper"),
+        ("quoted", '"description": "Quoted #1"'),
     ]:
         skill = skills / name / "SKILL.md"
         skill.parent.mkdir(parents=True, exist_ok=True)
@@ -212,18 +214,30 @@ def main() -> int:
         checks["plain skill stays in /skills"] = "plain (claude, project)" in screen
         if not checks["plain skill stays in /skills"]:
             missing.append("the plain skill is missing from the picker")
+        checks["quoted user-invocable key hides the skill from /skills"] = (
+            "quoted-agent (claude, project)" not in screen
+        )
+        if not checks["quoted user-invocable key hides the skill from /skills"]:
+            missing.append("the quoted user-invocable false skill is still listed in the picker")
+        checks["quoted description key shows its description in /skills"] = (
+            "quoted (claude, project)" in screen and "Quoted #1" in screen
+        )
+        if not checks["quoted description key shows its description in /skills"]:
+            missing.append("the quoted description skill is missing its description in the picker")
         (evidence / "screen-skills-picker.txt").write_text(screen + "\n")
 
         os.write(master, b"\x1b")
         pump(master, 0.4, transcript)
-        os.write(master, b"$hidden hidden case\r")
+        os.write(master, b"$hidden $quoted-agent hidden case\r")
         if not wait_for_screen(
             master, "HIDDEN_CASE_DONE", args.timeout, transcript, args.width, args.height
         ):
             raise RuntimeError("the hidden-case turn did not complete")
         pump(master, 0.3, transcript)
         texts = logged_user_texts(log)
-        checks["agent-only skill mention stays literal"] = texts == ["$hidden hidden case"]
+        checks["agent-only skill mention stays literal"] = texts == [
+            "$hidden $quoted-agent hidden case"
+        ]
         if not checks["agent-only skill mention stays literal"]:
             missing.append(f"hidden-case provider prompts were {texts!r}")
         (evidence / "screen-hidden-case.txt").write_text(

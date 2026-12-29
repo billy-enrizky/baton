@@ -116,6 +116,11 @@ def main() -> int:
         action="store_true",
         help="keep an assume-unchanged edit inside an initialized submodule through unforced cleanup, then clean through the TUI",
     )
+    modes.add_argument(
+        "--detached-commit",
+        action="store_true",
+        help="detach the managed worktree with an unheld commit, prove unforced TUI cleanup parks it on a free branch name, and keep the branch it collided with",
+    )
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve())
 
@@ -323,6 +328,37 @@ def main() -> int:
             )
             assert result.returncode == 0, result.stderr[-2000:]
             return json.loads(result.stdout)
+
+        if args.detached_commit:
+            git_at(worktree, "config", "user.email", "probe@example.com")
+            git_at(worktree, "config", "user.name", "probe")
+            git_at(worktree, "config", "commit.gpgsign", "false")
+            git_at(worktree, "checkout", "--detach")
+            (worktree / "detached.txt").write_text("detached commit\n")
+            git_at(worktree, "add", "detached.txt")
+            git_at(worktree, "commit", "-qm", "detached commit")
+            detached_sha = git_at(worktree, "rev-parse", "HEAD").stdout.strip()
+            detached_seed = git_at(repo, "rev-parse", "HEAD").stdout.strip()
+            detached_base = f"detached-{worktree.name}-{detached_sha[:7]}"
+            git_at(repo, "branch", detached_base, detached_seed)
+            metrics["detached_sha"] = detached_sha
+            metrics["detached_seed"] = detached_seed
+            metrics["detached_base_branch"] = detached_base
+            listed_detached = run_list(repo)
+            detached_row = next(
+                row
+                for row in listed_detached.get("worktrees", [])
+                if row.get("path") == str(worktree)
+            )
+            metrics["detached_listed_branch"] = detached_row.get("branch")
+            metrics["detached_listed_merged"] = detached_row.get("merged")
+            metrics["detached_listed_dirty"] = detached_row.get("dirty")
+            assert detached_row.get("branch") is None, detached_row
+            assert detached_row.get("merged") is False, detached_row
+            assert detached_row.get("dirty") is False, detached_row
+            (evidence / "detached-list.json").write_text(
+                json.dumps(listed_detached, indent=2)
+            )
 
         if args.removal_guards:
             readme = worktree / "README.md"
@@ -762,6 +798,25 @@ def main() -> int:
             metrics["worktree_gone"] = not target.exists()
             metrics["teardown_marker"] = marker.exists() and marker.read_text() == "cleaned"
             metrics["max_clean_ms"] = args.max_clean_ms
+        if args.detached_commit:
+            preserved_name = f"{metrics['detached_base_branch']}-2"
+            preserved = git_at(repo, "rev-parse", f"refs/heads/{preserved_name}", check=False)
+            metrics["detached_preserved_branch"] = preserved_name
+            metrics["detached_preserved_ok"] = (
+                preserved.returncode == 0
+                and preserved.stdout.strip() == metrics["detached_sha"]
+            )
+            metrics["detached_original_kept"] = (
+                git_at(repo, "rev-parse", f"refs/heads/{metrics['detached_base_branch']}").stdout.strip()
+                == metrics["detached_seed"]
+            )
+            metrics["detached_notice_seen"] = (
+                "preserved detached commit" in read_screen()
+                and preserved_name in read_screen()
+            )
+            assert metrics["detached_preserved_ok"] is True, preserved.stderr
+            assert metrics["detached_original_kept"] is True
+            assert metrics["detached_notice_seen"] is True, read_screen()
         (evidence / "screen-removed.txt").write_text(read_screen())
         (evidence / "transcript.raw").write_bytes(bytes(transcript))
     finally:
@@ -808,6 +863,17 @@ def main() -> int:
             and (
                 not (args.submodule or args.submodule_hidden_tracked)
                 or metrics.get("submodule_initialized") is True
+            )
+            and (
+                not args.detached_commit
+                or (
+                    metrics.get("detached_listed_branch") is None
+                    and metrics.get("detached_listed_merged") is False
+                    and metrics.get("detached_listed_dirty") is False
+                    and metrics.get("detached_preserved_ok") is True
+                    and metrics.get("detached_original_kept") is True
+                    and metrics.get("detached_notice_seen") is True
+                )
             )
         )
     return 0 if ok else 1

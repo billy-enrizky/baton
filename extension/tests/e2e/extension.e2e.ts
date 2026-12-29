@@ -15,7 +15,7 @@ import {
 } from "node:fs";
 import { extensionIdForDir } from "./extensionId";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 const extensionRoot = join(import.meta.dirname, "..", "..");
 const archive = join(extensionRoot, "baton-extension.zip");
@@ -10440,6 +10440,9 @@ try {
   rmSync(projectDir, { recursive: true, force: true });
   rmSync(bareRemote, { recursive: true, force: true });
   rmSync(batonBinDir, { recursive: true, force: true });
+  rmSync(dirname(followGate), { recursive: true, force: true });
+  rmSync(dirname(streamRichGate), { recursive: true, force: true });
+  rmSync(dirname(streamRichDoneGate), { recursive: true, force: true });
   tabServer.stop(true);
   gatewayServer.stop(true);
 }

@@ -529,8 +529,6 @@ for line in sys.stdin:
                 "It costs $5 and $10. Set $HOME,$PATH before running. Use `$x$` in code.\n\n"
                 "Invalid: $\\notacommand{x}$."
             )
-        if stream_rich is not None:
-            final_text = stream_rich
         if "table sample" in prompt_text:
             final_text = (
                 "Tables, tasks, and numbering.\n\n"
@@ -557,6 +555,8 @@ for line in sys.stdin:
                 "     1. Sign in\n"
                 "        1. Open the browser"
             )
+        if stream_rich is not None:
+            final_text = stream_rich
         if "heading sample" in prompt_text:
             final_text = (
                 "# Release notes\n\n"

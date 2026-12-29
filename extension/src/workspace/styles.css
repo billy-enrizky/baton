@@ -9684,6 +9684,22 @@ button:active:not(:disabled) {
   --list-gutter: 7ch;
 }
 
+.message-body__markdown ol[data-list-gutter="6"] {
+  --list-gutter: 8ch;
+}
+
+.message-body__markdown ol[data-list-gutter="7"] {
+  --list-gutter: 9ch;
+}
+
+.message-body__markdown ol[data-list-gutter="8"] {
+  --list-gutter: 10ch;
+}
+
+.message-body__markdown ol[data-list-gutter="9"] {
+  --list-gutter: 11ch;
+}
+
 .message-body__markdown ol ol {
   list-style-type: lower-alpha;
 }

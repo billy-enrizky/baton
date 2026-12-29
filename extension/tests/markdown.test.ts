@@ -60,6 +60,8 @@ describe("markdown rendering", () => {
     expect(single).not.toContain("data-list-gutter");
     const nineties = renderMarkdown("9. nine\n10. ten", raw);
     expect(nineties).toContain('<ol start="9" data-list-gutter="2">');
+    const huge = renderMarkdown("123456789. one huge index", raw);
+    expect(huge).toContain('data-list-gutter="9"');
   });
 
   test("GFM task items and mixed list nesting keep their structure", () => {

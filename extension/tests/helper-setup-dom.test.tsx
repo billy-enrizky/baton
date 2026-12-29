@@ -120,6 +120,14 @@ describe("helper setup screen", () => {
     }
   });
 
+  test("shows a spinner on the retry button while checking", async () => {
+    await renderHelper({ checking: true });
+    const retry = document.querySelector<HTMLButtonElement>('[data-action="retry-helper"]');
+    expect(retry?.textContent).toContain("Checking...");
+    expect(retry?.getAttribute("aria-busy")).toBe("true");
+    expect(retry?.querySelector("[data-spinner]")).not.toBeNull();
+  });
+
   test("names PowerShell on Windows", async () => {
     const original = Object.getOwnPropertyDescriptor(dom.window.navigator, "userAgent");
     Object.defineProperty(dom.window.navigator, "userAgent", {

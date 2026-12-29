@@ -147,6 +147,7 @@ import { ProviderSetup, ProviderSetupSkeleton } from "./ProviderSetup";
 import { harnessReady, pickInitialHarness, readyHarness } from "./providerSetupModel";
 import { HelperSetup } from "./HelperSetup";
 import { SidebarSkeleton } from "./SidebarSkeleton";
+import { BusyLabel, LoadingLine, Spinner } from "./Spinner";
 import { helperPollDelay } from "./helperInstall";
 import {
   hostUpdateState,
@@ -513,7 +514,7 @@ function TranscriptMessage({
   message: Message;
   workedFor?: string | null;
   onUsePrompt?: (prompt: string) => void;
-  onOpenUrl?: (url: string) => void;
+  onOpenUrl?: (url: string) => unknown;
   onReply?: (message: Message) => void;
 }) {
   if (message.role === "reasoning") {
@@ -546,7 +547,7 @@ function ConversationMessage({
   message: Message;
   workedFor?: string | null;
   onUsePrompt?: (prompt: string) => void;
-  onOpenUrl?: (url: string) => void;
+  onOpenUrl?: (url: string) => unknown;
   onReply?: (message: Message) => void;
 }) {
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed" | "unavailable">(
@@ -812,6 +813,7 @@ export function App() {
   const [modelEfforts, setModelEfforts] = useState<Record<string, string[]>>({});
   const [effort, setEffort] = useState("default");
   const [apiKey, setApiKey] = useState("");
+  const [apiKeyBusy, setApiKeyBusy] = useState(false);
   const [cwd, setCwd] = useState("");
   const [prompt, setPrompt] = useState("");
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
@@ -831,7 +833,7 @@ export function App() {
   const [tasksLoadedCwd, setTasksLoadedCwd] = useState("");
   const [grantCeiling, setGrantCeiling] = useState("default");
   const [permissionBusy, setPermissionBusy] = useState(false);
-  const [goalBusy, setGoalBusy] = useState(false);
+  const [goalAction, setGoalAction] = useState<GoalAction | null>(null);
   const [goalMenuOpen, setGoalMenuOpen] = useState(false);
   const [branchOpen, setBranchOpen] = useState(false);
   const [branchList, setBranchList] = useState<GitBranchList | null>(null);
@@ -845,6 +847,7 @@ export function App() {
   const [sessionSettingsOpen, setSessionSettingsOpen] = useState(false);
   const [thread, setThread] = useState<Thread | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
+  const [transcriptLoading, setTranscriptLoading] = useState(false);
   const [live, setLive] = useState("");
   const [liveReasoning, setLiveReasoning] = useState("");
   const [replyTargets, setReplyTargets] = useState<Record<string, ReplyTarget>>({});
@@ -861,7 +864,7 @@ export function App() {
   const [turnStartedAt, setTurnStartedAt] = useState<string | null>(null);
   const [turnClock, setTurnClock] = useState(() => Date.now());
   const [sending, setSending] = useState(false);
-  const [steerBusy, setSteerBusy] = useState(false);
+  const [steerBusy, setSteerBusy] = useState<"steer" | "interrupt" | null>(null);
   const [turnNotice, setTurnNotice] = useState<string | null>(null);
   const [queue, setQueue] = useState<QueueEntry[]>([]);
   const [retryable, setRetryable] = useState<RetryableTurn[]>([]);
@@ -895,6 +898,7 @@ export function App() {
   const [checkpointDiff, setCheckpointDiff] = useState<CheckpointDiff | null>(null);
   const [reviewNotes, setReviewNotes] = useState<ReviewNote[]>([]);
   const [reviewBusy, setReviewBusy] = useState(false);
+  const [reviewNoteBusyId, setReviewNoteBusyId] = useState<number | null>(null);
   const [reviewNotice, setReviewNotice] = useState<string | null>(null);
   const [changesBusy, setChangesBusy] = useState(false);
   const [checksReport, setChecksReport] = useState<GitChecksReport | null>(null);
@@ -933,6 +937,12 @@ export function App() {
   const [editingQueueId, setEditingQueueId] = useState<number | null>(null);
   const [editingQueueText, setEditingQueueText] = useState("");
   const [queueEditBusy, setQueueEditBusy] = useState(false);
+  const [queueAction, setQueueAction] = useState<string | null>(null);
+  const [retryBusy, setRetryBusy] = useState(false);
+  const [checkpointBusyTurn, setCheckpointBusyTurn] = useState<number | null>(null);
+  const [quickCommandBusy, setQuickCommandBusy] = useState<string | null>(null);
+  const [archiveBusyId, setArchiveBusyId] = useState<string | null>(null);
+  const [openingThreadId, setOpeningThreadId] = useState<string | null>(null);
   const [fileQuery, setFileQuery] = useState("");
   const [fileListing, setFileListing] = useState<FileListing | null>(null);
   const [fileSearch, setFileSearch] = useState<{
@@ -946,7 +956,9 @@ export function App() {
   const [grepQuery, setGrepQuery] = useState("");
   const [grepResults, setGrepResults] = useState<GrepListing["matches"]>([]);
   const [filePreview, setFilePreview] = useState<FilePreview | null>(null);
-  const [filesBusy, setFilesBusy] = useState(false);
+  const [filesAction, setFilesAction] = useState<
+    "list" | "search" | "open" | "grep" | null
+  >(null);
   const filesLoadSeq = useRef(0);
   const [promptCursor, setPromptCursor] = useState(0);
   const [mentionFiles, setMentionFiles] = useState<string[]>([]);
@@ -990,6 +1002,7 @@ export function App() {
   const [scratchCreating, setScratchCreating] = useState(false);
   const [projectPickerBusy, setProjectPickerBusy] = useState(false);
   const [projectList, setProjectList] = useState<ProjectListRow[]>([]);
+  const [projectListLoading, setProjectListLoading] = useState(true);
   const [projectSettings, setProjectSettings] = useState<
     Record<string, ProjectSettings>
   >({});
@@ -1004,6 +1017,7 @@ export function App() {
     effort: "",
   });
   const [launchSaved, setLaunchSaved] = useState(false);
+  const [launchSaving, setLaunchSaving] = useState(false);
   const [gitForm, setGitForm] = useState({
     name: "",
     email: "",
@@ -1011,12 +1025,14 @@ export function App() {
   });
   const gitDirty = useRef(false);
   const [gitState, setGitState] = useState<
-    "idle" | "loading" | "ready" | "unavailable"
+    "idle" | "loading" | "ready" | "saving" | "unavailable"
   >("idle");
   const [gitSaved, setGitSaved] = useState(false);
   const [profileCatalog, setProfileCatalog] = useState<ProfileCatalog | null>(
     null,
   );
+  const [profilesLoading, setProfilesLoading] = useState(true);
+  const profileRefreshSeq = useRef(0);
   const [profileForms, setProfileForms] = useState<Record<string, string>>({});
   const [profileBusy, setProfileBusy] = useState<string | null>(null);
   const [profileMessage, setProfileMessage] = useState<string | null>(null);
@@ -1029,6 +1045,7 @@ export function App() {
     effort: "",
   });
   const [projectSaved, setProjectSaved] = useState(false);
+  const [projectSaving, setProjectSaving] = useState(false);
   const [expandedRun, setExpandedRun] = useState<string | null>(null);
   const [selectedSubagent, setSelectedSubagent] = useState<Subagent | null>(null);
   const subagentRequestSeq = useRef(0);
@@ -1039,6 +1056,7 @@ export function App() {
   const [tabActivity, setTabActivity] = useState<TabActivityEntry[]>([]);
   const [tabsLoaded, setTabsLoaded] = useState(false);
   const [tabsBusy, setTabsBusy] = useState(false);
+  const [browserAction, setBrowserAction] = useState<string | null>(null);
   const [grants, setGrants] = useState<string[]>([]);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [openUrlValue, setOpenUrlValue] = useState("");
@@ -1089,6 +1107,7 @@ export function App() {
   const [skillPublishTarget, setSkillPublishTarget] = useState("");
   const [skillPublishReplace, setSkillPublishReplace] = useState(false);
   const [skillPublishBusy, setSkillPublishBusy] = useState(false);
+  const [skillTargetsLoading, setSkillTargetsLoading] = useState(false);
   const [skillPublishNotice, setSkillPublishNotice] = useState<{
     key: string;
     tone: "ok" | "error";
@@ -1096,7 +1115,7 @@ export function App() {
   } | null>(null);
   const [schedules, setSchedules] = useState<ScheduleRow[]>([]);
   const [schedulesLoaded, setSchedulesLoaded] = useState(false);
-  const [schedulesBusy, setSchedulesBusy] = useState(false);
+  const [scheduleAction, setScheduleAction] = useState<string | null>(null);
   const [scheduleQuery, setScheduleQuery] = useState("");
   const [automationTab, setAutomationTab] = useState<"automations" | "runs">(
     "automations",
@@ -1148,6 +1167,7 @@ export function App() {
   const [paletteFiles, setPaletteFiles] = useState<string[]>([]);
   const [paletteGrep, setPaletteGrep] = useState<GrepMatch[]>([]);
   const [paletteSearching, setPaletteSearching] = useState(false);
+  const goalBusy = goalAction !== null;
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [workspaceOpen, setWorkspaceOpen] = useState(() => {
     try {
@@ -1171,7 +1191,9 @@ export function App() {
   const railMenuRef = useRef<HTMLDivElement>(null);
   const [openBrowser, setOpenBrowser] = useState<OpenBrowserStatus | null>(null);
   const [openBrowserTarget, setOpenBrowserTarget] = useState("claude");
-  const [openBrowserBusy, setOpenBrowserBusy] = useState(false);
+  const [openBrowserBusy, setOpenBrowserBusy] = useState<"cli" | "mcp" | "skills" | null>(
+    null,
+  );
   const [openBrowserMessage, setOpenBrowserMessage] = useState<string | null>(null);
   const [browserError, setBrowserError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -1670,6 +1692,8 @@ export function App() {
     localImport?.settings ?? [],
     skillsQuery,
   );
+  const schedulesBusy = scheduleAction !== null;
+  const filesBusy = filesAction !== null;
   const scheduleStats = scheduleCounts(schedules);
   const visibleSchedules = filterSchedules(schedules, scheduleQuery);
   const scheduleFormError = validateScheduleForm(scheduleForm);
@@ -1796,9 +1820,15 @@ export function App() {
           data-thread-id={entry.id}
           aria-label={`${entry.archived ? "Unsettle" : "Settle"} ${entry.title}`}
           title={entry.archived ? "Move out of Settled" : "Settle thread"}
+          disabled={archiveBusyId !== null}
+          aria-busy={archiveBusyId === entry.id || undefined}
           onClick={() => void setThreadArchived(entry, !entry.archived)}
         >
-          <ArchiveIcon aria-hidden width={13} height={13} />
+          {archiveBusyId === entry.id ? (
+            <Spinner />
+          ) : (
+            <ArchiveIcon aria-hidden width={13} height={13} />
+          )}
         </button>
         <ThreadRowMenu
           title={entry.title}
@@ -1892,6 +1922,7 @@ export function App() {
     let active = true;
     const load = async () => {
       try {
+        setProjectListLoading(true);
         const stored = await chrome.storage.local.get([
           "terminalOpen",
           "sessionSettingsOpen",
@@ -2012,6 +2043,7 @@ export function App() {
         const savedThread = stored.thread as Thread | undefined;
         if (active && savedThread?.id) {
           setThread(savedThread);
+          setTranscriptLoading(true);
           setPolling(true);
           void request<QueuePage>("queue", { thread: savedThread.id })
             .then((page) => {
@@ -2074,6 +2106,7 @@ export function App() {
         if (!active) return;
         setHarnesses(catalog.harnesses);
         if (profiles) applyProfiles(profiles);
+        setProfilesLoading(false);
         const storedThread = stored.thread as Thread | undefined;
         const initialHarness = pickInitialHarness(
           catalog.harnesses,
@@ -2107,10 +2140,13 @@ export function App() {
           });
         void request<{ projects: ProjectListRow[] }>("project-list", { limit: 8 })
           .then((page) => {
-            if (active) setProjectList(page.projects);
+            if (!active) return;
+            setProjectList(page.projects);
+            setProjectListLoading(false);
           })
           .catch(() => {
             // The recent list is optional; the chooser still accepts typed paths.
+            if (active) setProjectListLoading(false);
           });
         void request<OpenBrowserStatus>("openbrowser-status", {})
           .then((status) => {
@@ -2175,7 +2211,11 @@ export function App() {
         const sessions = await hasSessionsPermission();
         if (active) setSessionsGranted(sessions);
       } catch (caught) {
-        if (active) setError(String(caught));
+        if (active) {
+          setError(String(caught));
+          setProfilesLoading(false);
+          setProjectListLoading(false);
+        }
       }
     };
     void load();
@@ -2233,6 +2273,7 @@ export function App() {
           limit: 200,
         });
         if (!active) return;
+        setTranscriptLoading(false);
         const rejection = freshTurnRejection(page.rejection, rejectionSeq.current);
         if (page.rejection && Number.isFinite(page.rejection.seq)) {
           rejectionSeq.current = Math.max(rejectionSeq.current, page.rejection.seq);
@@ -2335,6 +2376,7 @@ export function App() {
         }
       } catch (caught) {
         if (!active) return;
+        setTranscriptLoading(false);
         setError(String(caught));
         setPolling(false);
         return;
@@ -2510,14 +2552,19 @@ export function App() {
   }
 
   async function refreshProfiles() {
+    const seq = ++profileRefreshSeq.current;
+    setProfilesLoading(true);
     try {
       const catalog = await request<ProfileCatalog>("profiles", {
         cwd: cwd || undefined,
       });
+      if (seq !== profileRefreshSeq.current) return null;
       applyProfiles(catalog);
       return catalog;
     } catch {
       return null;
+    } finally {
+      if (seq === profileRefreshSeq.current) setProfilesLoading(false);
     }
   }
 
@@ -2635,6 +2682,7 @@ export function App() {
       if (isCurrentHarness) setModelsLoading(false);
     } finally {
       setProfileBusy(null);
+      if (isCurrentHarness) setModelsLoading(false);
     }
   }
 
@@ -2759,7 +2807,7 @@ export function App() {
   }
 
   async function installOpenBrowser(kind: "cli" | "mcp" | "skills") {
-    setOpenBrowserBusy(true);
+    setOpenBrowserBusy(kind);
     setOpenBrowserMessage(null);
     try {
       const result = await request<OpenBrowserInstallResult>("openbrowser-install", {
@@ -2778,7 +2826,7 @@ export function App() {
     } catch (caught) {
       setOpenBrowserMessage(String(caught));
     } finally {
-      setOpenBrowserBusy(false);
+      setOpenBrowserBusy(null);
     }
   }
 
@@ -2937,12 +2985,15 @@ export function App() {
   }
 
   async function refreshSkillTargets() {
+    setSkillTargetsLoading(true);
     try {
       const page = await request<SkillTargetsPage>("skill-targets", {});
       setSkillTargets(page.targets);
     } catch (caught) {
       setSkillTargets([]);
       setError(String(caught));
+    } finally {
+      setSkillTargetsLoading(false);
     }
   }
 
@@ -3059,7 +3110,7 @@ export function App() {
 
   async function refreshSchedules() {
     if (schedulesBusy) return;
-    setSchedulesBusy(true);
+    setScheduleAction("refresh");
     setError(null);
     try {
       const page = await request<SchedulesPage>("schedule-list", {});
@@ -3069,7 +3120,7 @@ export function App() {
       setError(String(caught));
       setSchedulesLoaded(true);
     } finally {
-      setSchedulesBusy(false);
+      setScheduleAction(null);
     }
   }
 
@@ -3095,6 +3146,8 @@ export function App() {
       return;
     }
     setScheduleRunOpen(row.id);
+    setScheduleAction(`runs:${row.id}`);
+    setError(null);
     try {
       const page = await request<{ runs: ScheduleRun[] }>("schedule-runs", {
         schedule: row.id,
@@ -3103,6 +3156,8 @@ export function App() {
       setScheduleRuns((current) => ({ ...current, [row.id]: page.runs }));
     } catch (caught) {
       setError(String(caught));
+    } finally {
+      setScheduleAction(null);
     }
   }
 
@@ -3143,7 +3198,7 @@ export function App() {
       setScheduleNotice(problem);
       return;
     }
-    setSchedulesBusy(true);
+    setScheduleAction("create");
     setError(null);
     setScheduleNotice(null);
     try {
@@ -3165,12 +3220,12 @@ export function App() {
     } catch (caught) {
       setError(String(caught));
     } finally {
-      setSchedulesBusy(false);
+      setScheduleAction(null);
     }
   }
 
   async function setScheduleEnabled(row: ScheduleRow, enabled: boolean) {
-    setSchedulesBusy(true);
+    setScheduleAction(`toggle:${row.id}`);
     setError(null);
     setScheduleNotice(null);
     try {
@@ -3187,12 +3242,12 @@ export function App() {
     } catch (caught) {
       setError(String(caught));
     } finally {
-      setSchedulesBusy(false);
+      setScheduleAction(null);
     }
   }
 
   async function removeSchedule(row: ScheduleRow) {
-    setSchedulesBusy(true);
+    setScheduleAction(`remove:${row.id}`);
     setError(null);
     setScheduleNotice(null);
     try {
@@ -3203,7 +3258,7 @@ export function App() {
     } catch (caught) {
       setError(String(caught));
     } finally {
-      setSchedulesBusy(false);
+      setScheduleAction(null);
     }
   }
 
@@ -3232,26 +3287,30 @@ export function App() {
     return btoa(binary);
   }
 
-  async function runQuickCommand(command: string) {
+  async function runQuickCommand(entry: { id: string; command: string }) {
+    if (quickCommandBusy !== null) return;
+    setQuickCommandBusy(entry.id);
     setError(null);
-    openTerminalPanel();
-    let id: string | null = null;
-    for (let attempt = 0; attempt < 50; attempt++) {
-      const stored = await chrome.storage.local.get("ptyId");
-      if (typeof stored.ptyId === "string") {
-        id = stored.ptyId;
-        break;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
-    if (!id) {
-      setError("the terminal did not open a PTY");
-      return;
-    }
     try {
-      await request("pty-write", { id, data: encodeBase64(`${command}\n`) });
+      openTerminalPanel();
+      let id: string | null = null;
+      for (let attempt = 0; attempt < 50; attempt++) {
+        const stored = await chrome.storage.local.get("ptyId");
+        if (typeof stored.ptyId === "string") {
+          id = stored.ptyId;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      if (!id) {
+        setError("the terminal did not open a PTY");
+        return;
+      }
+      await request("pty-write", { id, data: encodeBase64(`${entry.command}\n`) });
     } catch (caught) {
       setError(String(caught));
+    } finally {
+      setQuickCommandBusy(null);
     }
   }
 
@@ -3322,13 +3381,13 @@ export function App() {
   }
 
   async function steerRunning() {
-    if (!thread || !prompt.trim() || steerBusy) return;
+    if (!thread || !prompt.trim() || steerBusy !== null) return;
     const pendingReply = replyTarget;
     const scope = replyScope;
     const text = pendingReply
       ? withReplyQuote(prompt, pendingReply, agentLabelFor(selected))
       : prompt;
-    setSteerBusy(true);
+    setSteerBusy("steer");
     setError(null);
     setTurnNotice(null);
     try {
@@ -3369,13 +3428,13 @@ export function App() {
     } catch (caught) {
       setError(String(caught));
     } finally {
-      setSteerBusy(false);
+      setSteerBusy(null);
     }
   }
 
   async function interruptRunning() {
-    if (!thread || steerBusy) return;
-    setSteerBusy(true);
+    if (!thread || steerBusy !== null) return;
+    setSteerBusy("interrupt");
     setError(null);
     setTurnNotice(null);
     try {
@@ -3390,7 +3449,7 @@ export function App() {
     } catch (caught) {
       setError(String(caught));
     } finally {
-      setSteerBusy(false);
+      setSteerBusy(null);
     }
   }
 
@@ -3409,7 +3468,7 @@ export function App() {
     if (!targetKey) return;
     if (!force && filesLoadedKey === targetKey) return;
     const seq = ++filesLoadSeq.current;
-    setFilesBusy(true);
+    setFilesAction("list");
     setFilesError(null);
     try {
       const args: Record<string, unknown> = { query: "", limit: FILE_LIST_LIMIT };
@@ -3425,15 +3484,15 @@ export function App() {
       setFilesLoadedKey(targetKey);
       setFilesError(String(caught));
     } finally {
-      if (filesLoadSeq.current === seq) setFilesBusy(false);
+      if (filesLoadSeq.current === seq) setFilesAction(null);
     }
   }
 
   async function searchFiles() {
     const query = fileQuery.trim();
     const scope = fileScopeArgs();
-    if (!query || !scope) return;
-    setFilesBusy(true);
+    if (!query || !scope || filesAction !== null) return;
+    setFilesAction("search");
     setFilesError(null);
     try {
       const result = await request<FileListing>("files", {
@@ -3445,28 +3504,28 @@ export function App() {
     } catch (caught) {
       setFilesError(String(caught));
     } finally {
-      setFilesBusy(false);
+      setFilesAction(null);
     }
   }
 
   async function openFile(path: string) {
     const scope = fileScopeArgs();
-    if (!scope) return;
-    setFilesBusy(true);
+    if (!scope || filesAction !== null) return;
+    setFilesAction("open");
     setFilesError(null);
     try {
       setFilePreview(await request<FilePreview>("file-read", { ...scope, path }));
     } catch (caught) {
       setFilesError(String(caught));
     } finally {
-      setFilesBusy(false);
+      setFilesAction(null);
     }
   }
 
   async function searchGrep() {
     const scope = fileScopeArgs();
-    if (!scope || !grepQuery.trim()) return;
-    setFilesBusy(true);
+    if (!scope || !grepQuery.trim() || filesAction !== null) return;
+    setFilesAction("grep");
     setFilesError(null);
     try {
       const result = await request<GrepListing>("grep", {
@@ -3478,7 +3537,7 @@ export function App() {
     } catch (caught) {
       setFilesError(String(caught));
     } finally {
-      setFilesBusy(false);
+      setFilesAction(null);
     }
   }
 
@@ -3613,8 +3672,8 @@ export function App() {
   }
 
   async function deleteReviewNote(id: number) {
-    if (!thread) return;
-    setReviewBusy(true);
+    if (!thread || reviewNoteBusyId !== null) return;
+    setReviewNoteBusyId(id);
     setError(null);
     try {
       await request("review-note-delete", { thread: thread.id, ids: [id] });
@@ -3622,7 +3681,7 @@ export function App() {
     } catch (caught) {
       setError(String(caught));
     } finally {
-      setReviewBusy(false);
+      setReviewNoteBusyId(null);
     }
   }
 
@@ -3653,8 +3712,8 @@ export function App() {
   }
 
   async function viewCheckpoint(turn: number) {
-    if (!thread) return;
-    setChangesBusy(true);
+    if (!thread || checkpointBusyTurn !== null) return;
+    setCheckpointBusyTurn(turn);
     setError(null);
     try {
       setCheckpointDiff(
@@ -3666,7 +3725,7 @@ export function App() {
     } catch (caught) {
       setError(String(caught));
     } finally {
-      setChangesBusy(false);
+      setCheckpointBusyTurn(null);
     }
   }
 
@@ -3822,7 +3881,8 @@ export function App() {
   }
 
   async function retryTurn(turn: number) {
-    if (!thread) return;
+    if (!thread || retryBusy) return;
+    setRetryBusy(true);
     setError(null);
     setTurnNotice(null);
     try {
@@ -3838,6 +3898,8 @@ export function App() {
       setTurnNotice(`Retrying turn ${turn}...`);
     } catch (caught) {
       setError(String(caught));
+    } finally {
+      setRetryBusy(false);
     }
   }
 
@@ -3891,7 +3953,8 @@ export function App() {
   }
 
   async function deleteQueued(queueId: number) {
-    if (!thread) return;
+    if (!thread || queueAction !== null) return;
+    setQueueAction(`delete:${queueId}`);
     setError(null);
     try {
       await request("queue-delete", {
@@ -3906,6 +3969,8 @@ export function App() {
       await refreshQueue(thread.id);
     } catch (caught) {
       setError(String(caught));
+    } finally {
+      setQueueAction(null);
     }
   }
 
@@ -4149,7 +4214,8 @@ export function App() {
   }
 
   async function clearQueue() {
-    if (!thread) return;
+    if (!thread || queueAction !== null) return;
+    setQueueAction("clear");
     setError(null);
     try {
       await request("queue-clear", {
@@ -4159,6 +4225,8 @@ export function App() {
       await refreshQueue(thread.id);
     } catch (caught) {
       setError(String(caught));
+    } finally {
+      setQueueAction(null);
     }
   }
 
@@ -4244,6 +4312,8 @@ export function App() {
   }
 
   async function setThreadArchived(entry: ThreadSummary, archived: boolean) {
+    if (archiveBusyId !== null) return;
+    setArchiveBusyId(entry.id);
     setError(null);
     try {
       await request(archived ? "thread-archive" : "thread-unarchive", {
@@ -4254,6 +4324,8 @@ export function App() {
       await refreshThreads();
     } catch (caught) {
       setError(String(caught));
+    } finally {
+      setArchiveBusyId(null);
     }
   }
 
@@ -4450,6 +4522,7 @@ export function App() {
     setDraftPermission("default");
     setAttachments([]);
     setMessages([]);
+    setTranscriptLoading(false);
     setLive("");
     setLiveReasoning("");
     setPrompt(drafts.new ?? "");
@@ -4500,6 +4573,7 @@ export function App() {
   async function saveGitSettings() {
     if (!gitCwd || gitState !== "ready") return;
     setGitSaved(false);
+    setGitState("saving");
     try {
       const saved = await request<GitSettings>("git-settings-set", {
         cwd: gitCwd,
@@ -4513,24 +4587,33 @@ export function App() {
         default_branch: saved.default_branch,
       });
       gitDirty.current = false;
+      setGitState("ready");
       setGitSaved(true);
     } catch (caught) {
+      setGitState("ready");
       setError(String(caught));
     }
   }
 
   async function saveLaunchDefaults() {
+    if (launchSaving) return;
+    setLaunchSaving(true);
     const next = {
       harness: launchForm.harness,
       model: launchForm.model.trim(),
       effort: launchForm.effort.trim(),
     };
     setLaunchDefaults(next);
-    await chrome.storage.local.set({ launchDefaults: next });
-    setLaunchSaved(true);
+    try {
+      await chrome.storage.local.set({ launchDefaults: next });
+      setLaunchSaved(true);
+    } finally {
+      setLaunchSaving(false);
+    }
   }
 
   async function saveProjectSettings() {
+    if (projectSaving) return;
     if (!projectKey) {
       setError("Open a project thread or enter a working directory first");
       return;
@@ -4543,9 +4626,14 @@ export function App() {
         effort: projectForm.effort.trim(),
       },
     };
+    setProjectSaving(true);
     setProjectSettings(next);
-    await chrome.storage.local.set({ projectSettings: next });
-    setProjectSaved(true);
+    try {
+      await chrome.storage.local.set({ projectSettings: next });
+      setProjectSaved(true);
+    } finally {
+      setProjectSaving(false);
+    }
   }
 
   function resolveAuthNotice(_notice: HarnessAuthNotice) {
@@ -5018,6 +5106,7 @@ export function App() {
     // must not append its old tail on top of the cleared transcript.
     setTranscriptGeneration((generation) => generation + 1);
     setMessages([]);
+    setTranscriptLoading(true);
     setLive("");
     setLiveReasoning("");
     setQueue([]);
@@ -5076,6 +5165,8 @@ export function App() {
       openThread(existing, recordHistory);
       return;
     }
+    if (openingThreadId !== null) return;
+    setOpeningThreadId(threadId);
     try {
       const listed = await request<{ threads: ThreadSummary[] }>("threads", { include_archived: true });
       setThreads(listed.threads);
@@ -5087,6 +5178,8 @@ export function App() {
       openThread(summary, recordHistory);
     } catch (caught) {
       setError(String(caught));
+    } finally {
+      setOpeningThreadId(null);
     }
   }
 
@@ -5117,6 +5210,8 @@ export function App() {
   }
 
   async function openImportedThread(threadId: string) {
+    if (openingThreadId !== null) return;
+    setOpeningThreadId(threadId);
     try {
       const listed = await request<{ threads: ThreadSummary[] }>("threads", { include_archived: true });
       setThreads(listed.threads);
@@ -5128,6 +5223,8 @@ export function App() {
       openThread(summary);
     } catch (caught) {
       setError(String(caught));
+    } finally {
+      setOpeningThreadId(null);
     }
   }
 
@@ -5289,7 +5386,8 @@ export function App() {
       setError("Choose or start a thread before changing a goal");
       return false;
     }
-    setGoalBusy(true);
+    if (goalAction !== null) return false;
+    setGoalAction(action);
     setError(null);
     try {
       const result = await request<{
@@ -5339,7 +5437,7 @@ export function App() {
       void refreshThreads();
       return false;
     } finally {
-      setGoalBusy(false);
+      setGoalAction(null);
     }
   }
 
@@ -5554,6 +5652,8 @@ export function App() {
   }
 
   async function openUrlFromMessage(url: string) {
+    if (browserAction !== null) return false;
+    setBrowserAction("message-open-url");
     setBrowserError(null);
     setTurnNotice(null);
     try {
@@ -5561,12 +5661,17 @@ export function App() {
       setLastAction({ id: opened.actionId, kind: "open_url", label: `Opened ${url}` });
       rememberOpenedTab(opened.actionId, "open_url", opened.tabId, url);
       await readTabsNow();
+      return true;
     } catch (caught) {
       setTurnNotice(`Could not open the tab: ${String(caught)}`);
+      return false;
+    } finally {
+      setBrowserAction(null);
     }
   }
 
   async function switchToActivityTab(entry: TabActivityEntry) {
+    setBrowserAction(`activity:${entry.tabId}`);
     setBrowserError(null);
     let info: chrome.tabs.Tab;
     try {
@@ -5574,6 +5679,7 @@ export function App() {
     } catch {
       updateTabActivity((entries) => markTabClosed(entries, entry.tabId));
       setBrowserError("Tab is no longer open");
+      setBrowserAction(null);
       return;
     }
     const tab: TabInfo = {
@@ -5599,6 +5705,8 @@ export function App() {
       await readTabsNow();
     } catch (caught) {
       setBrowserError(String(caught));
+    } finally {
+      setBrowserAction(null);
     }
   }
 
@@ -5630,7 +5738,8 @@ export function App() {
 
   async function searchNow() {
     const query = openUrlValue.trim();
-    if (!query) return;
+    if (!query || browserAction !== null) return;
+    setBrowserAction("search-web");
     setBrowserError(null);
     try {
       const opened = await openSearchAction(query, "Search the web");
@@ -5640,12 +5749,15 @@ export function App() {
       await readTabsNow();
     } catch (caught) {
       setBrowserError(String(caught));
+    } finally {
+      setBrowserAction(null);
     }
   }
 
   async function openUrlNow() {
     const url = openUrlValue.trim();
-    if (!url) return;
+    if (!url || browserAction !== null) return;
+    setBrowserAction("open-url");
     setBrowserError(null);
     try {
       const opened = await openUrlAction(url, "Open URL");
@@ -5655,10 +5767,14 @@ export function App() {
       await readTabsNow();
     } catch (caught) {
       setBrowserError(String(caught));
+    } finally {
+      setBrowserAction(null);
     }
   }
 
   async function newTabNow() {
+    if (browserAction !== null) return;
+    setBrowserAction("new-tab");
     setBrowserError(null);
     try {
       const opened = await newTabAction("New tab");
@@ -5667,10 +5783,29 @@ export function App() {
       await readTabsNow();
     } catch (caught) {
       setBrowserError(String(caught));
+    } finally {
+      setBrowserAction(null);
     }
   }
 
   async function runRowAction(tab: TabInfo, action: string) {
+    if (action === "rename") {
+      setPendingNavigate(null);
+      setPendingRename({ id: tab.id, value: tab.title });
+      return;
+    }
+    if (action === "navigate") {
+      setPendingRename(null);
+      setPendingNavigate({ id: tab.id, value: tab.url });
+      return;
+    }
+    if (action === "close-origin") {
+      const origin = originOf(tab.url);
+      if (origin) setPendingCloseOrigin(origin);
+      return;
+    }
+    if (browserAction !== null) return;
+    setBrowserAction(`${action}:${tab.id}`);
     setBrowserError(null);
     try {
       if (action === "pin") {
@@ -5732,30 +5867,21 @@ export function App() {
           kind: "focus_tab",
           label: `Focused ${tab.title || tab.url}`,
         });
-      } else if (action === "rename") {
-        setPendingNavigate(null);
-        setPendingRename({ id: tab.id, value: tab.title });
-        return;
-      } else if (action === "navigate") {
-        setPendingRename(null);
-        setPendingNavigate({ id: tab.id, value: tab.url });
-        return;
-      } else if (action === "close-origin") {
-        const origin = originOf(tab.url);
-        if (origin) setPendingCloseOrigin(origin);
-        return;
       } else {
         return;
       }
       await readTabsNow();
     } catch (caught) {
       setBrowserError(String(caught));
+    } finally {
+      setBrowserAction(null);
     }
   }
 
   async function closeOriginNow() {
     const origin = pendingCloseOrigin;
     if (!origin) return;
+    setBrowserAction("close-origin");
     setBrowserError(null);
     try {
       const result = await closeTabsMatching(origin, "Close matching tabs");
@@ -5769,10 +5895,13 @@ export function App() {
     } catch (caught) {
       setBrowserError(String(caught));
       setPendingCloseOrigin(null);
+    } finally {
+      setBrowserAction(null);
     }
   }
 
   async function confirmClose(tab: TabInfo) {
+    setBrowserAction(`close:${tab.id}`);
     setBrowserError(null);
     try {
       const closed = await closeTabAction(tab, "Close tab");
@@ -5786,6 +5915,8 @@ export function App() {
     } catch (caught) {
       setBrowserError(String(caught));
       setPendingClose(null);
+    } finally {
+      setBrowserAction(null);
     }
   }
 
@@ -5797,6 +5928,7 @@ export function App() {
       setBrowserError("Enter a tab name");
       return;
     }
+    setBrowserAction(`rename:${tab.id}`);
     setBrowserError(null);
     try {
       const result = await renameTabAction(tab, name, "Rename tab");
@@ -5809,20 +5941,25 @@ export function App() {
       await readTabsNow();
     } catch (caught) {
       setBrowserError(String(caught));
+    } finally {
+      setBrowserAction(null);
     }
   }
 
   async function grantAndRename(tab: TabInfo) {
     const origin = originOf(tab.url);
     if (!origin) return;
+    setBrowserAction(`rename:${tab.id}`);
     setBrowserError(null);
     try {
       await grantOrigin(origin);
       await refreshGrants();
     } catch (caught) {
       setBrowserError(String(caught));
+      setBrowserAction(null);
       return;
     }
+    setBrowserAction(null);
     await confirmRename(tab);
   }
 
@@ -5834,6 +5971,7 @@ export function App() {
       setBrowserError("Enter an http or https URL");
       return;
     }
+    setBrowserAction(`navigate:${tab.id}`);
     setBrowserError(null);
     try {
       const result = await updateTabUrlAction(tab, value, "Update tab URL");
@@ -5846,6 +5984,8 @@ export function App() {
       await readTabsNow();
     } catch (caught) {
       setBrowserError(String(caught));
+    } finally {
+      setBrowserAction(null);
     }
   }
 
@@ -5864,6 +6004,7 @@ export function App() {
       setPendingCloseSelected(false);
       return;
     }
+    setBrowserAction("close-selected");
     setBrowserError(null);
     try {
       const result = await closeTabsAction(targets, "Close selected tabs");
@@ -5878,11 +6019,14 @@ export function App() {
     } catch (caught) {
       setBrowserError(String(caught));
       setPendingCloseSelected(false);
+    } finally {
+      setBrowserAction(null);
     }
   }
 
   async function undoLast() {
     if (!lastAction) return;
+    setBrowserAction("undo");
     setBrowserError(null);
     try {
       await undoTabAction(lastAction.id);
@@ -5890,21 +6034,27 @@ export function App() {
       await readTabsNow();
     } catch (caught) {
       setBrowserError(String(caught));
+    } finally {
+      setBrowserAction(null);
     }
   }
 
   async function enableSessions() {
+    setBrowserAction("enable-sessions");
     setBrowserError(null);
     try {
       setSessionsGranted(await requestSessionsPermission());
     } catch (caught) {
       setBrowserError(String(caught));
+    } finally {
+      setBrowserAction(null);
     }
   }
 
   async function allowAndRead(tab: TabInfo) {
     const origin = originOf(tab.url);
     if (!origin) return;
+    setBrowserAction(`read:${tab.id}`);
     setBrowserError(null);
     try {
       await grantOrigin(origin);
@@ -5912,28 +6062,37 @@ export function App() {
       setSnapshot(await readTab(tab));
     } catch (caught) {
       setBrowserError(String(caught));
+    } finally {
+      setBrowserAction(null);
     }
   }
 
   async function readActivePage() {
+    setBrowserAction("read-active");
     setBrowserError(null);
     try {
       setSnapshot(await readActiveTab());
     } catch (caught) {
       setBrowserError(String(caught));
+    } finally {
+      setBrowserAction(null);
     }
   }
 
   async function readGranted(tab: TabInfo) {
+    setBrowserAction(`read:${tab.id}`);
     setBrowserError(null);
     try {
       setSnapshot(await readTab(tab));
     } catch (caught) {
       setBrowserError(String(caught));
+    } finally {
+      setBrowserAction(null);
     }
   }
 
   async function revoke(origin: string) {
+    setBrowserAction(`revoke:${origin}`);
     setBrowserError(null);
     try {
       await revokeOrigin(origin);
@@ -5941,11 +6100,13 @@ export function App() {
       setBrowserError(String(caught));
     } finally {
       await refreshGrants();
+      setBrowserAction(null);
     }
   }
 
   async function saveApiKey() {
-    if (!selected || !apiKey) return;
+    if (!selected || !apiKey || apiKeyBusy) return;
+    setApiKeyBusy(true);
     setError(null);
     try {
       await request("auth-api-key", { provider: selected, key: apiKey });
@@ -5953,6 +6114,8 @@ export function App() {
       await refreshHarnesses();
     } catch (caught) {
       setError(String(caught));
+    } finally {
+      setApiKeyBusy(false);
     }
   }
 
@@ -7133,7 +7296,7 @@ export function App() {
             </button>
           </div>
           {sideBusy ? (
-            <p className="workspace__detail">Loading messages...</p>
+            <LoadingLine>Loading messages...</LoadingLine>
           ) : sideMessages.length === 0 ? (
             <p className="workspace__detail">No messages.</p>
           ) : (
@@ -7150,7 +7313,7 @@ export function App() {
           data-surface="terminal"
         >
           {terminalOpen ? (
-            <Suspense fallback={<p className="workspace__detail">Loading terminal...</p>}>
+            <Suspense fallback={<LoadingLine>Loading terminal...</LoadingLine>}>
               <TerminalPane
                 cwd={cwd}
                 onClose={() => {
@@ -7189,8 +7352,9 @@ export function App() {
             data-action="refresh-agents"
             onClick={() => void loadSessions(false)}
             disabled={resumeBusy}
+            aria-busy={resumeBusy || undefined}
           >
-            {resumeBusy ? "Scanning..." : "Refresh"}
+            {resumeBusy ? <BusyLabel>Scanning...</BusyLabel> : "Refresh"}
           </button>
         </div>
         <label className="agent-search">
@@ -7238,7 +7402,7 @@ export function App() {
         )}
         <h3>Local sessions</h3>
         {resumeBusy ? (
-          <p className="workspace__detail">Scanning sessions...</p>
+          <LoadingLine>Scanning sessions...</LoadingLine>
         ) : agentSessions.length === 0 ? (
           <p className="workspace__detail">No unimported sessions.</p>
         ) : (
@@ -7302,8 +7466,13 @@ export function App() {
               title="Refresh files"
               onClick={() => void loadFiles(true)}
               disabled={filesBusy}
+              aria-busy={filesAction === "list" || undefined}
             >
-              <ReloadIcon aria-hidden width={14} height={14} />
+              {filesAction === "list" ? (
+                <Spinner />
+              ) : (
+                <ReloadIcon aria-hidden width={14} height={14} />
+              )}
             </button>
           </div>
         </div>
@@ -7336,9 +7505,14 @@ export function App() {
             data-action="file-search"
             onClick={() => void searchFiles()}
             disabled={filesBusy || !fileQuery.trim()}
+            aria-busy={filesAction === "search" || undefined}
             title="Search every project file"
           >
-            Search
+            {filesAction === "search" ? (
+              <BusyLabel>Searching...</BusyLabel>
+            ) : (
+              "Search"
+            )}
           </button>
         </div>
         {fileListing || fileTree.rows.length > 0 ? (
@@ -7359,9 +7533,7 @@ export function App() {
             </button>
           </div>
         ) : filesBusy && !fileListing ? (
-          <p className="files__state" role="status">
-            Loading files...
-          </p>
+          <LoadingLine className="files__state">Loading files...</LoadingLine>
         ) : fileTree.rows.length === 0 ? (
           <p className="files__state" role="status">
             {fileFilterActive ? "No matching files." : "No files in this project."}
@@ -7418,7 +7590,7 @@ export function App() {
           <FileViewer
             key={filePreview.path}
             preview={filePreview}
-            busy={filesBusy}
+            busy={filesAction === "open"}
             onClose={() => setFilePreview(null)}
             onReload={() => void openFile(filePreview.path)}
           />
@@ -7450,8 +7622,13 @@ export function App() {
               data-action="grep-search"
               onClick={() => void searchGrep()}
               disabled={filesBusy || !grepQuery.trim()}
+              aria-busy={filesAction === "grep" || undefined}
             >
-              Search
+              {filesAction === "grep" ? (
+                <BusyLabel>Searching...</BusyLabel>
+              ) : (
+                "Search"
+              )}
             </button>
           </div>
           {grepResults.length > 0 ? (
@@ -7483,10 +7660,14 @@ export function App() {
             data-action="refresh-changes"
             onClick={() => void refreshChanges()}
             disabled={changesBusy}
+            aria-busy={changesBusy || undefined}
           >
-            {changesBusy ? "Refreshing..." : "Refresh"}
+            {changesBusy ? <BusyLabel>Refreshing...</BusyLabel> : "Refresh"}
           </button>
         </div>
+        {!gitWorkflowStatus && gitWorkflowBusy ? (
+          <LoadingLine>Checking repository...</LoadingLine>
+        ) : null}
         {gitWorkflowStatus ? (
           <div className="git-workflow-bar" data-git-workflow-status>
             {gitWorkflowStatus.branch ? (
@@ -7507,10 +7688,13 @@ export function App() {
             >
               {formatGhAuthSummary(gitWorkflowStatus.gh_auth)}
             </span>
+            {gitWorkflowBusy ? <Spinner label="Refreshing repository status" /> : null}
           </div>
         ) : null}
         <h3>Latest diff</h3>
-        {latestDiff?.diff ? (
+        {changesBusy && !latestDiff ? (
+          <LoadingLine>Loading changes...</LoadingLine>
+        ) : latestDiff?.diff ? (
           <>
             <div className="review-bar" data-review-bar>
               <span>
@@ -7522,15 +7706,21 @@ export function App() {
                 data-action="send-review-notes"
                 onClick={() => void sendReviewNotes()}
                 disabled={reviewNotes.length === 0 || reviewBusy}
+                aria-busy={reviewBusy || undefined}
               >
-                Send review notes
+                {reviewBusy ? (
+                  <BusyLabel>Sending...</BusyLabel>
+                ) : (
+                  "Send review notes"
+                )}
               </button>
             </div>
             <DiffView
               diff={latestDiff.diff}
               notes={reviewNotes}
               busy={reviewBusy}
-              onAddNote={(anchor, body) => void addReviewNote(anchor, body)}
+              deletingId={reviewNoteBusyId}
+              onAddNote={(anchor, body) => addReviewNote(anchor, body)}
               onDeleteNote={(id) => void deleteReviewNote(id)}
             />
             {reviewNotice ? (
@@ -7543,7 +7733,7 @@ export function App() {
           <p className="workspace__detail">No diff recorded.</p>
         )}
         <h3>Checkpoints</h3>
-        {checkpoints.length === 0 ? (
+        {changesBusy && !latestDiff ? null : checkpoints.length === 0 ? (
           <p className="workspace__detail">No checkpoints recorded.</p>
         ) : (
           <ul className="grant-list" data-checkpoints>
@@ -7555,8 +7745,14 @@ export function App() {
                   data-action="view-checkpoint"
                   data-turn={checkpoint.turn}
                   onClick={() => void viewCheckpoint(checkpoint.turn)}
+                  disabled={checkpointBusyTurn !== null}
+                  aria-busy={checkpointBusyTurn === checkpoint.turn || undefined}
                 >
-                  View diff
+                  {checkpointBusyTurn === checkpoint.turn ? (
+                    <BusyLabel>Loading...</BusyLabel>
+                  ) : (
+                    "View diff"
+                  )}
                 </button>
               </li>
             ))}
@@ -7609,8 +7805,13 @@ export function App() {
                     data-action="confirm-git-commit"
                     onClick={() => void runGitCommit()}
                     disabled={!canSubmitCommit(commitMessage, commitBusy)}
+                    aria-busy={commitBusy || undefined}
                   >
-                    {commitBusy ? "Committing..." : "Confirm commit"}
+                    {commitBusy ? (
+                      <BusyLabel>Committing...</BusyLabel>
+                    ) : (
+                      "Confirm commit"
+                    )}
                   </button>
                   <button
                     type="button"
@@ -7685,8 +7886,9 @@ export function App() {
                     data-action="confirm-git-push"
                     onClick={() => void runGitPush()}
                     disabled={pushBusy}
+                    aria-busy={pushBusy || undefined}
                   >
-                    {pushBusy ? "Pushing..." : "Confirm push"}
+                    {pushBusy ? <BusyLabel>Pushing...</BusyLabel> : "Confirm push"}
                   </button>
                   <button
                     type="button"
@@ -7747,8 +7949,13 @@ export function App() {
                     data-action="confirm-git-pr"
                     onClick={() => void runGitPrCreate()}
                     disabled={prCreateBusy}
+                    aria-busy={prCreateBusy || undefined}
                   >
-                    {prCreateBusy ? "Creating..." : "Confirm create PR"}
+                    {prCreateBusy ? (
+                      <BusyLabel>Creating...</BusyLabel>
+                    ) : (
+                      "Confirm create PR"
+                    )}
                   </button>
                   <button
                     type="button"
@@ -7802,8 +8009,9 @@ export function App() {
             data-action="refresh-checks"
             onClick={() => void refreshChecks()}
             disabled={checksBusy}
+            aria-busy={checksBusy || undefined}
           >
-            {checksBusy ? "Refreshing..." : "Refresh"}
+            {checksBusy ? <BusyLabel>Refreshing...</BusyLabel> : "Refresh"}
           </button>
         </div>
         {checksReport?.pr ? (
@@ -7895,7 +8103,7 @@ export function App() {
             {checksReport.error}
           </p>
         ) : checksBusy ? (
-          <p className="workspace__detail">Checking pull request status...</p>
+          <LoadingLine>Checking pull request status...</LoadingLine>
         ) : (
           <p className="workspace__detail" data-checks-empty>
             No checks recorded for this branch.
@@ -7959,8 +8167,13 @@ export function App() {
                         data-action="confirm-git-pr-review"
                         onClick={() => void runGitPrReview()}
                         disabled={!canSubmitPrReview(prReviewAction, prReviewBody, prReviewBusy)}
+                        aria-busy={prReviewBusy || undefined}
                       >
-                        {prReviewBusy ? "Submitting..." : "Confirm review"}
+                        {prReviewBusy ? (
+                          <BusyLabel>Submitting...</BusyLabel>
+                        ) : (
+                          "Confirm review"
+                        )}
                       </button>
                       <button
                         type="button"
@@ -8032,8 +8245,13 @@ export function App() {
                         data-action="confirm-git-pr-merge"
                         onClick={() => void runGitPrMerge()}
                         disabled={!canMergePr(checksReport.pr, prMergeBusy)}
+                        aria-busy={prMergeBusy || undefined}
                       >
-                        {prMergeBusy ? "Merging..." : "Confirm merge"}
+                        {prMergeBusy ? (
+                          <BusyLabel>Merging...</BusyLabel>
+                        ) : (
+                          "Confirm merge"
+                        )}
                       </button>
                       <button
                         type="button"
@@ -8080,11 +8298,14 @@ export function App() {
             data-action="refresh-worktrees"
             onClick={() => void refreshWorktrees()}
             disabled={worktreesBusy}
+            aria-busy={worktreesBusy || undefined}
           >
-            {worktreesBusy ? "Refreshing..." : "Refresh"}
+            {worktreesBusy ? <BusyLabel>Refreshing...</BusyLabel> : "Refresh"}
           </button>
         </div>
-        {worktrees.length === 0 ? (
+        {worktreesBusy && worktrees.length === 0 ? (
+          <LoadingLine>Loading worktrees...</LoadingLine>
+        ) : worktrees.length === 0 ? (
           <p className="workspace__detail">No worktrees found.</p>
         ) : (
           <ul className="grant-list" data-worktree-rows>
@@ -8109,11 +8330,14 @@ export function App() {
             data-action="refresh-usage"
             onClick={() => void refreshUsage()}
             disabled={usageBusy}
+            aria-busy={usageBusy || undefined}
           >
-            {usageBusy ? "Refreshing..." : "Refresh"}
+            {usageBusy ? <BusyLabel>Refreshing...</BusyLabel> : "Refresh"}
           </button>
         </div>
-        {!usage || usage.rows.length === 0 ? (
+        {usageBusy && !usage ? (
+          <LoadingLine>Loading usage...</LoadingLine>
+        ) : !usage || usage.rows.length === 0 ? (
           <p className="workspace__detail">No usage recorded.</p>
         ) : (
           <ul className="grant-list" data-usage-rows>
@@ -8158,10 +8382,18 @@ export function App() {
             data-action="refresh-activity"
             onClick={() => void refreshActivity()}
             disabled={activityBusy}
+            aria-busy={activityBusy || undefined}
           >
-            {activityBusy ? "Refreshing..." : "Refresh"}
+            {activityBusy ? <BusyLabel>Refreshing...</BusyLabel> : "Refresh"}
           </button>
         </div>
+        {activityBusy &&
+        subagents.length === 0 &&
+        runs.length === 0 &&
+        auditEvents.length === 0 ? (
+          <LoadingLine>Loading activity...</LoadingLine>
+        ) : (
+          <>
         <h3>Subagents</h3>
         {subagents.length === 0 ? (
           <p className="workspace__detail">No subagents recorded.</p>
@@ -8259,6 +8491,8 @@ export function App() {
               </li>
             ))}
           </ul>
+        )}
+          </>
         )}
       </section>
     </>
@@ -8483,11 +8717,21 @@ export function App() {
             <span>Baton</span>
           </div>
           <span
-            className="environment-pill"
+            className={
+              bridge.kind === "connecting"
+                ? "environment-pill loading-line"
+                : "environment-pill"
+            }
             data-environment={bridge.kind}
             title={status}
+            aria-busy={bridge.kind === "connecting" || undefined}
           >
-            <span className="environment-dot" aria-hidden="true" />{environmentLabel}
+            {bridge.kind === "connecting" ? (
+              <Spinner />
+            ) : (
+              <span className="environment-dot" aria-hidden="true" />
+            )}
+            {environmentLabel}
           </span>
           <div className="sidebar__history" aria-label="History">
             <button
@@ -8551,7 +8795,7 @@ export function App() {
           <section className="resume-panel" aria-label="Resume local session">
             <h3>Resume local session</h3>
             {resumeBusy ? (
-              <p className="sidebar__empty">Loading sessions...</p>
+              <LoadingLine className="sidebar__empty">Loading sessions...</LoadingLine>
             ) : sessions.length === 0 ? (
               <p className="sidebar__empty">No unimported sessions.</p>
             ) : (
@@ -9086,16 +9330,27 @@ export function App() {
                 data-action="pick-project-folder"
                 onClick={() => void pickProjectFolder()}
                 disabled={projectPickerBusy}
+                aria-busy={projectPickerBusy || undefined}
               >
-                {projectPickerBusy ? "Waiting for folder..." : "Select folder"}
+                {projectPickerBusy ? (
+                  <BusyLabel>Waiting for folder...</BusyLabel>
+                ) : (
+                  "Select folder"
+                )}
               </button>
             </div>
             <p
-              className="project-chooser__preview"
+              className={
+                projectChoiceState.state === "checking"
+                  ? "project-chooser__preview loading-line"
+                  : "project-chooser__preview"
+              }
               data-project-preview
               data-state={projectChoiceState.state}
               role="status"
+              aria-busy={projectChoiceState.state === "checking" || undefined}
             >
+              {projectChoiceState.state === "checking" ? <Spinner /> : null}
               {projectChoiceState.message}
             </p>
             <div className="project-chooser__actions">
@@ -9105,20 +9360,34 @@ export function App() {
                 data-action="start-without-folder"
                 onClick={() => void startWithoutFolder()}
                 disabled={scratchCreating || projectCreating}
+                aria-busy={scratchCreating || undefined}
               >
-                {scratchCreating ? "Preparing..." : "Start without a folder"}
+                {scratchCreating ? (
+                  <BusyLabel>Preparing...</BusyLabel>
+                ) : (
+                  "Start without a folder"
+                )}
               </button>
               <button
                 type="submit"
                 className="project-chooser__submit"
                 data-action="choose-project"
                 disabled={!projectChoiceState.canSubmit || projectCreating}
+                aria-busy={projectCreating || undefined}
               >
-                {projectCreating ? "Opening..." : projectChoiceState.actionLabel}
+                {projectCreating ? (
+                  <BusyLabel>Opening...</BusyLabel>
+                ) : (
+                  projectChoiceState.actionLabel
+                )}
               </button>
             </div>
           </form>
-          {projectList.length > 0 ? (
+          {projectListLoading && projectList.length === 0 ? (
+            <LoadingLine className="project-chooser__recent">
+              Loading projects...
+            </LoadingLine>
+          ) : projectList.length > 0 ? (
             <div className="project-chooser__recent">
               <ul>
                 {projectList.map((project) => (
@@ -9163,7 +9432,13 @@ export function App() {
         </section>
       ) : null}
       <section className="workspace__status" aria-live="polite" data-state={bridge.kind}>
-        <p>{status}</p>
+        <p
+          className={bridge.kind === "connecting" ? "loading-line" : undefined}
+          aria-busy={bridge.kind === "connecting" || undefined}
+        >
+          {bridge.kind === "connecting" ? <Spinner /> : null}
+          {status}
+        </p>
         {bridge.kind === "unavailable" && !helperVisible ? (
           <div className="workspace__status-recovery">
             <p className="workspace__detail">{transportDetailMessage(bridge.detail)}</p>
@@ -9173,8 +9448,9 @@ export function App() {
               data-action="reconnect-host"
               disabled={reconnecting}
               onClick={() => void reconnectHost()}
+              aria-busy={reconnecting || undefined}
             >
-              {reconnecting ? "Reconnecting..." : "Reconnect"}
+              {reconnecting ? <BusyLabel>Reconnecting...</BusyLabel> : "Reconnect"}
             </button>
             <details className="workspace__status-details" data-recovery-details>
               <summary>Technical details</summary>
@@ -9211,8 +9487,14 @@ export function App() {
                       type="button"
                       data-imported-thread={imported.id}
                       onClick={() => void openImportedThread(imported.id)}
+                      disabled={openingThreadId !== null}
+                      aria-busy={openingThreadId === imported.id || undefined}
                     >
-                      Open
+                      {openingThreadId === imported.id ? (
+                        <BusyLabel>Opening...</BusyLabel>
+                      ) : (
+                        "Open"
+                      )}
                     </button>
                   </li>
                 ))}
@@ -9383,8 +9665,15 @@ export function App() {
               className="interactions interaction-card"
               aria-labelledby="approvals-heading"
               data-approvals
+              aria-busy={interactionBusy || undefined}
             >
-              <h2 id="approvals-heading">Approval needed</h2>
+              <h2
+                id="approvals-heading"
+                className={interactionBusy ? "loading-line" : undefined}
+              >
+                {interactionBusy ? <Spinner /> : null}
+                Approval needed
+              </h2>
               {approvals.map((approval) => (
                 <article key={approval.request_id} data-approval-id={approval.request_id}>
                   <h3>{approval.kind}</h3>
@@ -9412,8 +9701,15 @@ export function App() {
               className="interactions interaction-card"
               aria-labelledby="questions-heading"
               data-questions
+              aria-busy={interactionBusy || undefined}
             >
-              <h2 id="questions-heading">Question</h2>
+              <h2
+                id="questions-heading"
+                className={interactionBusy ? "loading-line" : undefined}
+              >
+                {interactionBusy ? <Spinner /> : null}
+                Question
+              </h2>
               {questions.map((question) => (
                 <article key={question.request_id} data-question-id={question.request_id}>
                   {question.questions.map((prompt) => (
@@ -9469,8 +9765,13 @@ export function App() {
                       )
                     }
                     onClick={() => void submitAnswers(question)}
+                    aria-busy={interactionBusy || undefined}
                   >
-                    Submit answers
+                    {interactionBusy ? (
+                      <BusyLabel>Submitting...</BusyLabel>
+                    ) : (
+                      "Submit answers"
+                    )}
                   </button>
                 </article>
               ))}
@@ -9496,8 +9797,9 @@ export function App() {
               title="Runs the same idempotent local import used at startup. New sessions and configs are discovered, and secrets never leave the host."
               onClick={() => void refreshLocalImport()}
               disabled={localImportBusy}
+              aria-busy={localImportBusy || undefined}
             >
-              {localImportBusy ? "Scanning..." : "Rescan"}
+              {localImportBusy ? <BusyLabel>Scanning...</BusyLabel> : "Rescan"}
             </button>
           </div>
         </div>
@@ -9521,6 +9823,11 @@ export function App() {
           <div><strong>{localCounts.configuredHarnesses}/{localCounts.harnesses}</strong><span>Harness configs</span></div>
           <div><strong>{localCounts.diagnostics}</strong><span>File issues</span></div>
         </div>
+        {skillTargetsLoading ? (
+          <LoadingLine className="workspace__detail">
+            Loading publish targets...
+          </LoadingLine>
+        ) : null}
         <label className="skills-mcp__search">
           <MagnifyingGlassIcon aria-hidden width={15} height={15} />
           <input
@@ -9542,7 +9849,9 @@ export function App() {
           ) : null}
         </label>
         {!localImport ? (
-          <p className="skills-mcp__empty">Scanning local harness homes...</p>
+          <LoadingLine className="skills-mcp__empty">
+            Scanning local harness homes...
+          </LoadingLine>
         ) : (
           <>
             <div className="skills-mcp__grid">
@@ -9595,20 +9904,26 @@ export function App() {
                               >
                                 <label>
                                   <span>Publish to</span>
-                                  <select
-                                    name="skillPublishTarget"
-                                    value={skillPublishTarget}
-                                    onChange={(event) =>
-                                      setSkillPublishTarget(event.target.value)
-                                    }
-                                    disabled={skillPublishBusy}
-                                  >
-                                    {(skillTargets ?? []).map((target) => (
-                                      <option key={target.id} value={target.id}>
-                                        {skillTargetLabel(target.id)}
-                                      </option>
-                                    ))}
-                                  </select>
+                                  {skillTargetsLoading ? (
+                                    <LoadingLine className="workspace__detail">
+                                      Loading targets...
+                                    </LoadingLine>
+                                  ) : (
+                                    <select
+                                      name="skillPublishTarget"
+                                      value={skillPublishTarget}
+                                      onChange={(event) =>
+                                        setSkillPublishTarget(event.target.value)
+                                      }
+                                      disabled={skillPublishBusy}
+                                    >
+                                      {(skillTargets ?? []).map((target) => (
+                                        <option key={target.id} value={target.id}>
+                                          {skillTargetLabel(target.id)}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  )}
                                 </label>
                                 <label className="skills-mcp__publish-replace">
                                   <input
@@ -9627,10 +9942,13 @@ export function App() {
                                   data-action="confirm-skill-publish"
                                   onClick={() => void publishSkill()}
                                   disabled={skillPublishBusy}
+                                  aria-busy={skillPublishBusy || undefined}
                                 >
-                                  {skillPublishBusy
-                                    ? "Publishing..."
-                                    : "Confirm publish"}
+                                  {skillPublishBusy ? (
+                                    <BusyLabel>Publishing...</BusyLabel>
+                                  ) : (
+                                    "Confirm publish"
+                                  )}
                                 </button>
                                 <button
                                   type="button"
@@ -9754,8 +10072,9 @@ export function App() {
                           data-action="confirm-mcp-sync"
                           onClick={() => void syncMcpServers()}
                           disabled={mcpSyncBusy || mcpSyncTargets.length === 0}
+                          aria-busy={mcpSyncBusy || undefined}
                         >
-                          {mcpSyncBusy ? "Syncing..." : "Confirm sync"}
+                          {mcpSyncBusy ? <BusyLabel>Syncing...</BusyLabel> : "Confirm sync"}
                         </button>
                         <button
                           type="button"
@@ -9839,8 +10158,13 @@ export function App() {
                           data-action="confirm-mcp-restore"
                           onClick={() => void restoreMcpBackups()}
                           disabled={mcpRestoreBusy || mcpRestoreTargets.length === 0}
+                          aria-busy={mcpRestoreBusy || undefined}
                         >
-                          {mcpRestoreBusy ? "Restoring..." : "Confirm restore"}
+                          {mcpRestoreBusy ? (
+                            <BusyLabel>Restoring...</BusyLabel>
+                          ) : (
+                            "Confirm restore"
+                          )}
                         </button>
                         <button
                           type="button"
@@ -9998,8 +10322,13 @@ export function App() {
               data-action="refresh-automations"
               onClick={() => void refreshSchedules()}
               disabled={schedulesBusy}
+              aria-busy={scheduleAction === "refresh" || undefined}
             >
-              {schedulesBusy ? "Refreshing..." : "Refresh"}
+              {scheduleAction === "refresh" ? (
+                <BusyLabel>Refreshing...</BusyLabel>
+              ) : (
+                "Refresh"
+              )}
             </button>
           </div>
         </div>
@@ -10028,8 +10357,13 @@ export function App() {
               setAutomationTab("runs");
               void refreshAllScheduleRuns();
             }}
+            aria-busy={(automationTab === "runs" && allRunsBusy) || undefined}
           >
-            Runs
+            {automationTab === "runs" && allRunsBusy ? (
+              <BusyLabel>Runs</BusyLabel>
+            ) : (
+              "Runs"
+            )}
           </button>
         </div>
         <p className="workspace__detail">
@@ -10188,8 +10522,13 @@ export function App() {
                 data-action="add-schedule"
                 onClick={() => void createSchedule()}
                 disabled={schedulesBusy || Boolean(scheduleFormError)}
+                aria-busy={scheduleAction === "create" || undefined}
               >
-                Add automation
+                {scheduleAction === "create" ? (
+                  <BusyLabel>Adding...</BusyLabel>
+                ) : (
+                  "Add automation"
+                )}
               </button>
             </div>
           </section>
@@ -10226,7 +10565,7 @@ export function App() {
               ) : null}
             </label>
             {!schedulesLoaded || (schedulesBusy && schedules.length === 0) ? (
-              <p className="automations__empty">Loading automations...</p>
+              <LoadingLine className="automations__empty">Loading automations...</LoadingLine>
             ) : visibleSchedules.length === 0 ? (
               <p className="automations__empty">
                 {scheduleStats.total === 0
@@ -10275,31 +10614,55 @@ export function App() {
                         data-action="run-schedule"
                         onClick={() => void triggerSchedule(row)}
                         disabled={scheduleRunning !== null || schedulesBusy}
+                        aria-busy={scheduleRunning === row.id || undefined}
                       >
-                        <PlayIcon aria-hidden width={13} height={13} />
+                        {scheduleRunning === row.id ? (
+                          <Spinner />
+                        ) : (
+                          <PlayIcon aria-hidden width={13} height={13} />
+                        )}
                         {scheduleRunning === row.id ? "Running..." : "Run now"}
                       </button>
                       <button
                         type="button"
                         data-action="toggle-schedule-runs"
                         aria-expanded={scheduleRunOpen === row.id}
+                        aria-busy={scheduleAction === `runs:${row.id}` || undefined}
+                        disabled={schedulesBusy}
                         onClick={() => void toggleScheduleRuns(row)}
                       >
-                        <ClockIcon aria-hidden width={13} height={13} />
-                        {scheduleRunOpen === row.id ? "Hide runs" : "Runs"}
+                        {scheduleAction === `runs:${row.id}` ? (
+                          <Spinner />
+                        ) : (
+                          <ClockIcon aria-hidden width={13} height={13} />
+                        )}
+                        {scheduleAction === `runs:${row.id}`
+                          ? "Loading..."
+                          : scheduleRunOpen === row.id
+                            ? "Hide runs"
+                            : "Runs"}
                       </button>
                       <button
                         type="button"
                         data-action={row.enabled ? "pause-schedule" : "resume-schedule"}
                         onClick={() => void setScheduleEnabled(row, !row.enabled)}
                         disabled={schedulesBusy}
+                        aria-busy={scheduleAction === `toggle:${row.id}` || undefined}
                       >
-                        {row.enabled ? (
-                          <PauseIcon aria-hidden width={13} height={13} />
+                        {scheduleAction === `toggle:${row.id}` ? (
+                          <BusyLabel>
+                            {row.enabled ? "Pausing..." : "Resuming..."}
+                          </BusyLabel>
                         ) : (
-                          <PlayIcon aria-hidden width={13} height={13} />
+                          <>
+                            {row.enabled ? (
+                              <PauseIcon aria-hidden width={13} height={13} />
+                            ) : (
+                              <PlayIcon aria-hidden width={13} height={13} />
+                            )}
+                            {row.enabled ? "Pause" : "Resume"}
+                          </>
                         )}
-                        {row.enabled ? "Pause" : "Resume"}
                       </button>
                       {pendingScheduleDelete === row.id ? (
                         <>
@@ -10308,9 +10671,16 @@ export function App() {
                             data-action="confirm-remove-schedule"
                             onClick={() => void removeSchedule(row)}
                             disabled={schedulesBusy}
+                            aria-busy={scheduleAction === `remove:${row.id}` || undefined}
                           >
-                            <TrashIcon aria-hidden width={13} height={13} />
-                            Confirm remove
+                            {scheduleAction === `remove:${row.id}` ? (
+                              <BusyLabel>Removing...</BusyLabel>
+                            ) : (
+                              <>
+                                <TrashIcon aria-hidden width={13} height={13} />
+                                Confirm remove
+                              </>
+                            )}
                           </button>
                           <button
                             type="button"
@@ -10337,7 +10707,13 @@ export function App() {
                         data-schedule-runs={row.id}
                         aria-label="Recent runs"
                       >
-                        {(scheduleRuns[row.id] ?? []).length === 0 ? (
+                        {scheduleAction === `runs:${row.id}` ? (
+                          <li className="automations__run-empty">
+                            <LoadingLine className="automations__run-empty">
+                              Loading runs...
+                            </LoadingLine>
+                          </li>
+                        ) : (scheduleRuns[row.id] ?? []).length === 0 ? (
                           <li className="automations__run-empty">No runs recorded yet.</li>
                         ) : (
                           (scheduleRuns[row.id] ?? []).map((run) => (
@@ -10379,7 +10755,7 @@ export function App() {
               </span>
             </div>
             {allRunsBusy && !allRunsLoaded ? (
-              <p className="automations__empty">Loading runs...</p>
+              <LoadingLine className="automations__empty">Loading runs...</LoadingLine>
             ) : allScheduleRuns.length === 0 ? (
               <p className="automations__empty">
                 No automation runs yet. Run one now from the Automations tab or
@@ -10522,8 +10898,13 @@ export function App() {
                 data-action="update-helper"
                 onClick={() => void applyHelperUpdate()}
                 disabled={updateBusy}
+                aria-busy={updateBusy || undefined}
               >
-                {updateBusy ? "Updating..." : helperUpdate.actionLabel}
+                {updateBusy ? (
+                  <BusyLabel>Updating...</BusyLabel>
+                ) : (
+                  helperUpdate.actionLabel
+                )}
               </button>
             ) : null}
           </div>
@@ -10628,8 +11009,13 @@ export function App() {
             data-action="pick-default-cwd"
             onClick={() => void pickProjectFolder(setDefaultCwd)}
             disabled={projectPickerBusy}
+            aria-busy={projectPickerBusy || undefined}
           >
-            {projectPickerBusy ? "Waiting for folder..." : "Select folder"}
+            {projectPickerBusy ? (
+              <BusyLabel>Waiting for folder...</BusyLabel>
+            ) : (
+              "Select folder"
+            )}
           </button>
           <button
             type="button"
@@ -10701,8 +11087,10 @@ export function App() {
             type="button"
             data-action="save-launch-defaults"
             onClick={() => void saveLaunchDefaults()}
+            disabled={launchSaving}
+            aria-busy={launchSaving || undefined}
           >
-            Save defaults
+            {launchSaving ? <BusyLabel>Saving...</BusyLabel> : "Save defaults"}
           </button>
           {launchSaved ? (
             <span className="workspace__detail" data-launch-saved>
@@ -10763,15 +11151,20 @@ export function App() {
                   data-action="use-profile"
                   data-provider={provider.id}
                   disabled={profileBusy === provider.id}
+                  aria-busy={profileBusy === provider.id || undefined}
                   onClick={() => void useProfile(provider.id)}
                 >
-                  {profileBusy === provider.id ? "Switching..." : "Use account"}
+                  {profileBusy === provider.id ? (
+                    <BusyLabel>Switching...</BusyLabel>
+                  ) : (
+                    "Use account"
+                  )}
                 </button>
               </div>
             );
           })
         ) : (
-          <p className="workspace__detail">Loading accounts...</p>
+          <LoadingLine>Loading accounts...</LoadingLine>
         )}
         {profileMessage ? (
           <p className="workspace__detail" role="status" data-profile-message>
@@ -10838,8 +11231,10 @@ export function App() {
             type="button"
             data-action="save-project-settings"
             onClick={() => void saveProjectSettings()}
+            disabled={projectSaving}
+            aria-busy={projectSaving || undefined}
           >
-            Save project
+            {projectSaving ? <BusyLabel>Saving...</BusyLabel> : "Save project"}
           </button>
           {projectSaved ? (
             <span className="workspace__detail" data-project-saved>
@@ -10855,7 +11250,9 @@ export function App() {
           Effective values. Save writes this repository's local config; empty
           removes the local override.
         </p>
-        {gitState === "unavailable" ? (
+        {gitState === "loading" ? (
+          <LoadingLine>Loading git settings...</LoadingLine>
+        ) : gitState === "unavailable" ? (
           <p className="workspace__detail">Not a git repository.</p>
         ) : (
           <div className="picker-row" data-git-settings data-git-state={gitState}>
@@ -10914,9 +11311,14 @@ export function App() {
               type="button"
               data-action="save-git-settings"
               disabled={gitState !== "ready"}
+              aria-busy={gitState === "saving" || undefined}
               onClick={() => void saveGitSettings()}
             >
-              Save git settings
+              {gitState === "saving" ? (
+                <BusyLabel>Saving...</BusyLabel>
+              ) : (
+                "Save git settings"
+              )}
             </button>
             {gitSaved ? (
               <span className="workspace__detail" data-git-saved>
@@ -10989,9 +11391,18 @@ export function App() {
                 data-action="install-openbrowser-cli"
                 title="Requires Python 3.12+ and uv, pipx, or pip. Downloads the CLI and Chromium."
                 onClick={() => void installOpenBrowser("cli")}
-                disabled={openBrowserBusy}
+                disabled={openBrowserBusy !== null}
+                aria-busy={openBrowserBusy === "cli" || undefined}
               >
-                {openBrowser.cli.installed ? "Reinstall CLI" : "Install CLI"}
+                {openBrowserBusy === "cli" ? (
+                  <BusyLabel>
+                    {openBrowser.cli.installed ? "Reinstalling..." : "Installing..."}
+                  </BusyLabel>
+                ) : openBrowser.cli.installed ? (
+                  "Reinstall CLI"
+                ) : (
+                  "Install CLI"
+                )}
               </button>
               <label>
                 MCP target
@@ -11009,18 +11420,24 @@ export function App() {
                 data-action="install-openbrowser-mcp"
                 title="Adds uvx openbrowser-ai --mcp to the selected harness config."
                 onClick={() => void installOpenBrowser("mcp")}
-                disabled={openBrowserBusy}
+                disabled={openBrowserBusy !== null}
+                aria-busy={openBrowserBusy === "mcp" || undefined}
               >
-                Add MCP
+                {openBrowserBusy === "mcp" ? <BusyLabel>Adding...</BusyLabel> : "Add MCP"}
               </button>
               <button
                 type="button"
                 data-action="install-openbrowser-skills"
                 title="Runs npx skills add billy-enrizky/openbrowser-ai in the working directory."
                 onClick={() => void installOpenBrowser("skills")}
-                disabled={openBrowserBusy}
+                disabled={openBrowserBusy !== null}
+                aria-busy={openBrowserBusy === "skills" || undefined}
               >
-                Install skills
+                {openBrowserBusy === "skills" ? (
+                  <BusyLabel>Installing...</BusyLabel>
+                ) : (
+                  "Install skills"
+                )}
               </button>
             </div>
             <ul className="grant-list">
@@ -11043,7 +11460,7 @@ export function App() {
             </ul>
           </>
         ) : (
-          <p className="workspace__detail">Checking OpenBrowser...</p>
+          <LoadingLine>Checking OpenBrowser...</LoadingLine>
         )}
         {openBrowserMessage ? (
           <p className="workspace__detail" role="status">
@@ -11057,18 +11474,35 @@ export function App() {
         <div className="section-header">
           <h2 id="tabs-heading">Browser tabs</h2>
           <div className="section-header__actions">
-            <button type="button" data-action="new-tab" onClick={() => void newTabNow()}>
-              New tab
+            <button
+              type="button"
+              data-action="new-tab"
+              onClick={() => void newTabNow()}
+              disabled={browserAction !== null}
+              aria-busy={browserAction === "new-tab" || undefined}
+            >
+              {browserAction === "new-tab" ? <BusyLabel>Opening...</BusyLabel> : "New tab"}
             </button>
             <button
               type="button"
               data-action="read-active-tab"
               onClick={() => void readActivePage()}
+              disabled={browserAction !== null}
+              aria-busy={browserAction === "read-active" || undefined}
             >
-              Read active page
+              {browserAction === "read-active" ? (
+                <BusyLabel>Reading...</BusyLabel>
+              ) : (
+                "Read active page"
+              )}
             </button>
-            <button type="button" data-action="read-tabs" onClick={() => void readTabsNow()}>
-              {tabsBusy ? "Reading..." : "Read tabs"}
+            <button
+              type="button"
+              data-action="read-tabs"
+              onClick={() => void readTabsNow()}
+              aria-busy={tabsBusy || undefined}
+            >
+              {tabsBusy ? <BusyLabel>Reading...</BusyLabel> : "Read tabs"}
             </button>
           </div>
         </div>
@@ -11087,8 +11521,14 @@ export function App() {
                   data-action="revoke-grant"
                   data-origin={origin}
                   onClick={() => void revoke(origin)}
+                  disabled={browserAction !== null}
+                  aria-busy={browserAction === `revoke:${origin}` || undefined}
                 >
-                  Revoke
+                  {browserAction === `revoke:${origin}` ? (
+                    <BusyLabel>Revoking...</BusyLabel>
+                  ) : (
+                    "Revoke"
+                  )}
                 </button>
               </li>
             ))}
@@ -11109,17 +11549,23 @@ export function App() {
             type="button"
             data-action="open-url"
             onClick={() => void openUrlNow()}
-            disabled={!openUrlValue.trim()}
+            disabled={!openUrlValue.trim() || browserAction !== null}
+            aria-busy={browserAction === "open-url" || undefined}
           >
-            Open URL
+            {browserAction === "open-url" ? <BusyLabel>Opening...</BusyLabel> : "Open URL"}
           </button>
           <button
             type="button"
             data-action="search-web"
             onClick={() => void searchNow()}
-            disabled={!openUrlValue.trim()}
+            disabled={!openUrlValue.trim() || browserAction !== null}
+            aria-busy={browserAction === "search-web" || undefined}
           >
-            Search web
+            {browserAction === "search-web" ? (
+              <BusyLabel>Searching...</BusyLabel>
+            ) : (
+              "Search web"
+            )}
           </button>
         </div>
         {lastAction ? (
@@ -11128,18 +11574,34 @@ export function App() {
             {isCloseAction(lastAction.kind) && !sessionsGranted ? (
               <span className="undo-note">Session restore is off. This reopens the URL.</span>
             ) : null}
-            <button type="button" data-action="undo-tab-action" onClick={() => void undoLast()}>
-              {isCloseAction(lastAction.kind) && !sessionsGranted
-                ? "Reopen last closed tab"
-                : "Undo"}
+            <button
+              type="button"
+              data-action="undo-tab-action"
+              onClick={() => void undoLast()}
+              disabled={browserAction !== null}
+              aria-busy={browserAction === "undo" || undefined}
+            >
+              {browserAction === "undo" ? (
+                <BusyLabel>Undoing...</BusyLabel>
+              ) : isCloseAction(lastAction.kind) && !sessionsGranted ? (
+                "Reopen last closed tab"
+              ) : (
+                "Undo"
+              )}
             </button>
             {isCloseAction(lastAction.kind) && !sessionsGranted ? (
               <button
                 type="button"
                 data-action="enable-session-undo"
                 onClick={() => void enableSessions()}
+                disabled={browserAction !== null}
+                aria-busy={browserAction === "enable-sessions" || undefined}
               >
-                Enable full undo
+                {browserAction === "enable-sessions" ? (
+                  <BusyLabel>Enabling...</BusyLabel>
+                ) : (
+                  "Enable full undo"
+                )}
               </button>
             ) : null}
           </div>
@@ -11151,8 +11613,14 @@ export function App() {
               type="button"
               data-action="confirm-close-origin"
               onClick={() => void closeOriginNow()}
+              disabled={browserAction !== null}
+              aria-busy={browserAction === "close-origin" || undefined}
             >
-              Confirm close
+              {browserAction === "close-origin" ? (
+                <BusyLabel>Closing...</BusyLabel>
+              ) : (
+                "Confirm close"
+              )}
             </button>
             <button
               type="button"
@@ -11204,8 +11672,14 @@ export function App() {
               type="button"
               data-action="confirm-close-selected"
               onClick={() => void confirmCloseSelected()}
+              disabled={browserAction !== null}
+              aria-busy={browserAction === "close-selected" || undefined}
             >
-              Confirm close
+              {browserAction === "close-selected" ? (
+                <BusyLabel>Closing...</BusyLabel>
+              ) : (
+                "Confirm close"
+              )}
             </button>
             <button
               type="button"
@@ -11221,8 +11695,20 @@ export function App() {
             {tabs.map((tab) => {
               const origin = originOf(tab.url);
               const granted = origin !== null && grants.includes(origin);
+              const renameBusy = browserAction === `rename:${tab.id}`;
+              const navigateBusy = browserAction === `navigate:${tab.id}`;
+              const readBusy = browserAction === `read:${tab.id}`;
+              const closeBusy = browserAction === `close:${tab.id}`;
+              const focusBusy = browserAction === `focus:${tab.id}`;
+              const rowBusy =
+                browserAction !== null && browserAction.endsWith(`:${tab.id}`);
               return (
-                <li key={tab.id} className="tab-row" data-tab-id={tab.id}>
+                <li
+                  key={tab.id}
+                  className="tab-row"
+                  data-tab-id={tab.id}
+                  aria-busy={rowBusy || undefined}
+                >
                   <input
                     type="checkbox"
                     className="tab-row__select"
@@ -11254,16 +11740,24 @@ export function App() {
                         type="button"
                         data-action="confirm-rename"
                         onClick={() => void confirmRename(tab)}
+                        disabled={renameBusy}
+                        aria-busy={renameBusy || undefined}
                       >
-                        Save
+                        {renameBusy ? <BusyLabel>Saving...</BusyLabel> : "Save"}
                       </button>
                       {origin && !granted ? (
                         <button
                           type="button"
                           data-action="grant-rename-tab"
                           onClick={() => void grantAndRename(tab)}
+                          disabled={renameBusy}
+                          aria-busy={renameBusy || undefined}
                         >
-                          Allow and rename
+                          {renameBusy ? (
+                            <BusyLabel>Allowing...</BusyLabel>
+                          ) : (
+                            "Allow and rename"
+                          )}
                         </button>
                       ) : null}
                       <button
@@ -11297,8 +11791,10 @@ export function App() {
                         type="button"
                         data-action="confirm-navigate"
                         onClick={() => void confirmNavigate(tab)}
+                        disabled={navigateBusy}
+                        aria-busy={navigateBusy || undefined}
                       >
-                        Go
+                        {navigateBusy ? <BusyLabel>Opening...</BusyLabel> : "Go"}
                       </button>
                       <button
                         type="button"
@@ -11316,8 +11812,14 @@ export function App() {
                         data-action="focus-tab"
                         title="Switch to this tab"
                         onClick={() => void runRowAction(tab, "focus")}
+                        disabled={browserAction !== null}
+                        aria-busy={focusBusy || undefined}
                       >
-                        <GlobeIcon aria-hidden width={13} height={13} />
+                        {focusBusy ? (
+                          <Spinner />
+                        ) : (
+                          <GlobeIcon aria-hidden width={13} height={13} />
+                        )}
                         <span>{tab.title || "Untitled"}</span>
                       </button>
                       <span className="tab-origin">{origin ?? "Unsupported page"}</span>
@@ -11327,16 +11829,24 @@ export function App() {
                             type="button"
                             data-action="read-tab"
                             onClick={() => void readGranted(tab)}
+                            disabled={browserAction !== null}
+                            aria-busy={readBusy || undefined}
                           >
-                            Read page
+                            {readBusy ? <BusyLabel>Reading...</BusyLabel> : "Read page"}
                           </button>
                         ) : (
                           <button
                             type="button"
                             data-action="grant-read-tab"
                             onClick={() => void allowAndRead(tab)}
+                            disabled={browserAction !== null}
+                            aria-busy={readBusy || undefined}
                           >
-                            Allow and read
+                            {readBusy ? (
+                              <BusyLabel>Reading...</BusyLabel>
+                            ) : (
+                              "Allow and read"
+                            )}
                           </button>
                         )
                       ) : null}
@@ -11346,8 +11856,10 @@ export function App() {
                             type="button"
                             data-action="confirm-close"
                             onClick={() => void confirmClose(tab)}
+                            disabled={closeBusy}
+                            aria-busy={closeBusy || undefined}
                           >
-                            Confirm close
+                            {closeBusy ? <BusyLabel>Closing...</BusyLabel> : "Confirm close"}
                           </button>
                           <button
                             type="button"
@@ -11366,10 +11878,12 @@ export function App() {
                           Close
                         </button>
                       )}
+                      {rowBusy ? <Spinner label="Working on tab" /> : null}
                       <select
                         data-action="tab-more"
                         aria-label={`Actions for ${tab.title || "tab"}`}
                         defaultValue=""
+                        disabled={browserAction !== null}
                         onChange={(event) => {
                           const action = event.target.value;
                           event.target.value = "";
@@ -11454,6 +11968,11 @@ export function App() {
             </button>
           </div>
         ) : null}
+        {openingThreadId !== null ? (
+          <LoadingLine>Opening thread...</LoadingLine>
+        ) : transcriptLoading && messages.length === 0 && !live && !turnRunning ? (
+          <LoadingLine>Loading messages...</LoadingLine>
+        ) : null}
         {transcriptItems.map((item) => {
           if (item.kind === "tool-group") {
             const expanded =
@@ -11509,7 +12028,7 @@ export function App() {
           >
             <div className="transcript__assistant-head">
               <span className="transcript__worked transcript__worked--live">
-                <span className="live-spinner" aria-hidden="true" />
+                <Spinner />
                 {workingDuration ? `Working for ${workingDuration}` : "Working"}
               </span>
             </div>
@@ -11517,8 +12036,14 @@ export function App() {
             <MessageBody text={live} role="assistant" live />
           </article>
         ) : turnRunning ? (
-          <div className="transcript__working" data-working data-anchor-key="working">
-            <span className="live-dot" aria-hidden="true" />
+          <div
+            className="transcript__working loading-line"
+            data-working
+            data-anchor-key="working"
+            role="status"
+            aria-busy="true"
+          >
+            <Spinner />
             {workingDuration ? `Working for ${workingDuration}` : "Working..."}
           </div>
         ) : null}
@@ -11574,10 +12099,18 @@ export function App() {
                     type="button"
                     className="tab-activity__switch"
                     data-action="switch-activity-tab"
-                    disabled={entry.state === "closed"}
+                    disabled={
+                      entry.state === "closed" ||
+                      browserAction === `activity:${entry.tabId}`
+                    }
+                    aria-busy={browserAction === `activity:${entry.tabId}` || undefined}
                     onClick={() => void switchToActivityTab(entry)}
                   >
-                    Switch
+                    {browserAction === `activity:${entry.tabId}` ? (
+                      <BusyLabel>Switching...</BusyLabel>
+                    ) : (
+                      "Switch"
+                    )}
                   </button>
                 </li>
               ))}
@@ -11638,8 +12171,14 @@ export function App() {
                 type="button"
                 data-action="clear-queue"
                 onClick={() => void clearQueue()}
+                disabled={queueAction !== null}
+                aria-busy={queueAction === "clear" || undefined}
               >
-                Clear queue
+                {queueAction === "clear" ? (
+                  <BusyLabel>Clearing...</BusyLabel>
+                ) : (
+                  "Clear queue"
+                )}
               </button>
             ) : null}
           </div>
@@ -11697,8 +12236,9 @@ export function App() {
                                 )
                               }
                               onClick={() => void saveQueuedEdit(entry)}
+                              aria-busy={queueEditBusy || undefined}
                             >
-                              {queueEditBusy ? "Saving..." : "Save"}
+                              {queueEditBusy ? <BusyLabel>Saving...</BusyLabel> : "Save"}
                             </button>
                             <button
                               type="button"
@@ -11737,8 +12277,14 @@ export function App() {
                             type="button"
                             data-action="delete-queued"
                             onClick={() => void deleteQueued(entry.id)}
+                            disabled={queueAction !== null}
+                            aria-busy={queueAction === `delete:${entry.id}` || undefined}
                           >
-                            Remove
+                            {queueAction === `delete:${entry.id}` ? (
+                              <BusyLabel>Removing...</BusyLabel>
+                            ) : (
+                              "Remove"
+                            )}
                           </button>
                         </div>
                       </>
@@ -11805,9 +12351,15 @@ export function App() {
                     <button
                       type="button"
                       data-action="run-quick-command"
-                      onClick={() => void runQuickCommand(entry.command)}
+                      onClick={() => void runQuickCommand(entry)}
+                      disabled={quickCommandBusy !== null}
+                      aria-busy={quickCommandBusy === entry.id || undefined}
                     >
-                      Run
+                      {quickCommandBusy === entry.id ? (
+                        <BusyLabel>Running...</BusyLabel>
+                      ) : (
+                        "Run"
+                      )}
                     </button>
                     <button
                       type="button"
@@ -11923,8 +12475,14 @@ export function App() {
                 type="button"
                 data-action="retry-turn"
                 onClick={() => void retryTurn(retryFirst.turn)}
+                disabled={retryBusy}
+                aria-busy={retryBusy || undefined}
               >
-                Retry turn {retryFirst.turn}
+                {retryBusy ? (
+                  <BusyLabel>Retrying...</BusyLabel>
+                ) : (
+                  `Retry turn ${retryFirst.turn}`
+                )}
               </button>
             </div>
           ) : null}
@@ -11934,17 +12492,27 @@ export function App() {
                 type="button"
                 data-action="steer"
                 onClick={() => void steerRunning()}
-                disabled={!prompt.trim() || steerBusy}
+                disabled={!prompt.trim() || steerBusy !== null}
+                aria-busy={steerBusy === "steer" || undefined}
               >
-                Steer running turn
+                {steerBusy === "steer" ? (
+                  <BusyLabel>Steering...</BusyLabel>
+                ) : (
+                  "Steer running turn"
+                )}
               </button>
               <button
                 type="button"
                 data-action="interrupt"
                 onClick={() => void interruptRunning()}
-                disabled={steerBusy}
+                disabled={steerBusy !== null}
+                aria-busy={steerBusy === "interrupt" || undefined}
               >
-                Interrupt
+                {steerBusy === "interrupt" ? (
+                  <BusyLabel>Stopping...</BusyLabel>
+                ) : (
+                  "Interrupt"
+                )}
               </button>
             </div>
           ) : null}
@@ -12224,13 +12792,21 @@ export function App() {
                     </li>
                   );
                 })}
-                {mentionOptions.length === 0 ? (
+                {mentionBusy && thread?.id ? (
+                  <li
+                    className="suggestions__empty loading-line"
+                    role="status"
+                    aria-busy="true"
+                  >
+                    <Spinner />
+                    Searching files...
+                  </li>
+                ) : null}
+                {!mentionBusy && mentionOptions.length === 0 ? (
                   <li className="suggestions__empty">
-                    {mentionBusy && thread?.id
-                      ? "Searching files..."
-                      : mentionQuery?.tabsOnly || !thread?.id
-                        ? "No matching tabs"
-                        : "No matching tabs or files"}
+                    {mentionQuery?.tabsOnly || !thread?.id
+                      ? "No matching tabs"
+                      : "No matching tabs or files"}
                   </li>
                 ) : null}
               </ul>
@@ -12270,7 +12846,14 @@ export function App() {
                 ))}
                 {skillMentionOptions.length === 0 ? (
                   <li className="suggestions__empty">
-                    {localImport === null ? "Loading skills..." : "No matching skills"}
+                    {localImport === null ? (
+                      <span className="loading-line">
+                        <Spinner />
+                        Loading skills...
+                      </span>
+                    ) : (
+                      "No matching skills"
+                    )}
                   </li>
                 ) : null}
               </ul>
@@ -12315,8 +12898,13 @@ export function App() {
                   title="Attach a file"
                   onClick={() => attachInputRef.current?.click()}
                   disabled={attachBusy}
+                  aria-busy={attachBusy || undefined}
                 >
-                  <PlusIcon aria-hidden width={16} height={16} />
+                  {attachBusy ? (
+                    <Spinner />
+                  ) : (
+                    <PlusIcon aria-hidden width={16} height={16} />
+                  )}
                 </button>
                 <input
                   ref={attachInputRef}
@@ -12356,6 +12944,7 @@ export function App() {
                   <GoalChip
                     goal={goalState}
                     busy={goalBusy}
+                    busyAction={goalAction}
                     open={goalMenuOpen}
                     onOpenChange={setGoalMenuOpen}
                     onSet={setGoal}
@@ -12373,6 +12962,7 @@ export function App() {
                     profiles={selectedProfiles}
                     profile={activeProfile}
                     profileBusy={profileBusy === selected}
+                    profilesLoading={profilesLoading}
                     model={model}
                     models={models}
                     modelsLoading={modelsLoading}
@@ -12395,11 +12985,16 @@ export function App() {
                   data-send-state={sendControl.state}
                   aria-label={sendControl.label}
                   title={sendControl.label}
+                  aria-busy={
+                    sendControl.state === "sending" ||
+                    sendControl.state === "handoff" ||
+                    undefined
+                  }
                   onClick={() => void send()}
                   disabled={sendControl.disabled}
                 >
                   {sendControl.state === "sending" || sendControl.state === "handoff" ? (
-                    <span className="composer__send-spinner" aria-hidden="true" />
+                    <Spinner />
                   ) : (
                     <ArrowUpIcon aria-hidden width={16} height={16} />
                   )}
@@ -12465,9 +13060,10 @@ export function App() {
                     type="button"
                     data-action="save-api-key"
                     onClick={() => void saveApiKey()}
-                    disabled={!apiKey}
+                    disabled={!apiKey || apiKeyBusy}
+                    aria-busy={apiKeyBusy || undefined}
                   >
-                    Save key
+                    {apiKeyBusy ? <BusyLabel>Saving...</BusyLabel> : "Save key"}
                   </button>
                 </div>
               </div>
@@ -12674,10 +13270,20 @@ export function App() {
               onValueChange={setPaletteQuery}
               placeholder="Search commands, threads, files, and content"
             />
+            {paletteSearching ? (
+              <span
+                className="command-palette__search-state loading-line"
+                role="status"
+                aria-busy="true"
+              >
+                <Spinner />
+                Searching...
+              </span>
+            ) : null}
             <Command.List>
-              <Command.Empty>
-                {paletteSearching ? "Searching..." : "No commands found."}
-              </Command.Empty>
+              {!paletteSearching ? (
+                <Command.Empty>No commands found.</Command.Empty>
+              ) : null}
               {commandGroups.map((entry) => (
                 <Command.Group
                   key={entry.group}

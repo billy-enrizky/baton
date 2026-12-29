@@ -14,6 +14,7 @@ import {
 } from "./branchModel";
 import type { GitBranchList } from "./catalog";
 import { formatRelativeTime } from "./relativeTime";
+import { Spinner } from "./Spinner";
 
 function BranchIcon({ size = 12 }: { size?: number }) {
   return (
@@ -187,7 +188,7 @@ export function BranchChip({
   const hint =
     blockers.blocker ??
     error ??
-    (loading && rows.length === 0 ? "Loading branches..." : null);
+    (loading ? "Loading branches..." : null);
 
   return (
     <div className="branch-chip" ref={rootRef} data-branch-chip>
@@ -201,9 +202,10 @@ export function BranchChip({
         aria-label={`Switch branch: ${shown}`}
         title={blockers.blocker ?? shown}
         disabled={busy}
+        aria-busy={busy || undefined}
         onClick={() => onOpenChange(!open)}
       >
-        <BranchIcon />
+        {busy ? <Spinner /> : <BranchIcon />}
         <span className="branch-chip__label">{shown}</span>
         <ChevronDownIcon aria-hidden width={12} height={12} className="branch-chip__chevron" />
       </button>
@@ -327,11 +329,13 @@ export function BranchChip({
             <p className="branch-chip__empty">No branches match.</p>
           ) : null}
           <p
-            className="branch-chip__hint"
+            className={loading ? "branch-chip__hint loading-line" : "branch-chip__hint"}
             data-branch-hint
             data-branch-error={error ? "true" : undefined}
-            role={error ? "alert" : undefined}
+            role={error ? "alert" : loading ? "status" : undefined}
+            aria-busy={loading || undefined}
           >
+            {loading ? <Spinner /> : null}
             {hint}
           </p>
         </div>

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { helperPlatform, type HelperPlatform } from "./helperInstall";
+import { BusyLabel, Spinner } from "./Spinner";
 
 export type HelperSetupProps = {
   detail: string;
@@ -73,11 +74,15 @@ export function HelperSetup({ detail, checking, onRetry }: HelperSetupProps) {
     }),
   );
   const [copied, setCopied] = useState(false);
+  const [copying, setCopying] = useState(false);
+  const [detectingPlatform, setDetectingPlatform] = useState(true);
 
   useEffect(() => {
     let active = true;
     void detectPlatform().then((next) => {
-      if (active) setPlatform(next);
+      if (!active) return;
+      setPlatform(next);
+      setDetectingPlatform(false);
     });
     return () => {
       active = false;
@@ -105,8 +110,14 @@ export function HelperSetup({ detail, checking, onRetry }: HelperSetupProps) {
     : `curl -fsSL https://raw.githubusercontent.com/billy-enrizky/baton/main/extension/native/install.sh | sh -s -- --extension-id ${extensionId} --baton-bin "$(command -v baton)"`;
 
   async function copyInstallCommand() {
-    const copiedNow = await writeClipboard(installCommand);
-    if (copiedNow) setCopied(true);
+    if (copying) return;
+    setCopying(true);
+    try {
+      const copiedNow = await writeClipboard(installCommand);
+      if (copiedNow) setCopied(true);
+    } finally {
+      setCopying(false);
+    }
   }
 
   return (
@@ -137,8 +148,16 @@ export function HelperSetup({ detail, checking, onRetry }: HelperSetupProps) {
           data-action="copy-helper-command"
           onClick={() => void copyInstallCommand()}
           aria-live="polite"
+          disabled={copying}
+          aria-busy={copying || undefined}
         >
-          {copied ? "Copied" : "Copy install command"}
+          {copying ? (
+            <BusyLabel>Copying...</BusyLabel>
+          ) : copied ? (
+            "Copied"
+          ) : (
+            "Copy install command"
+          )}
         </button>
         {platform.installerAvailable ? (
           <a
@@ -151,14 +170,16 @@ export function HelperSetup({ detail, checking, onRetry }: HelperSetupProps) {
             Download installer
           </a>
         ) : null}
+        {detectingPlatform ? <Spinner label="Detecting this computer" /> : null}
         <button
           type="button"
           className="helper-setup__retry"
           data-action="retry-helper"
           onClick={onRetry}
           disabled={checking}
+          aria-busy={checking || undefined}
         >
-          {checking ? "Checking..." : "Try again"}
+          {checking ? <BusyLabel>Checking...</BusyLabel> : "Try again"}
         </button>
       </div>
       <details className="helper-setup__disclosure" data-helper-terminal>

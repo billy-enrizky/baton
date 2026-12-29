@@ -60,9 +60,13 @@ const tabServer = Bun.serve({
   },
 });
 const tabUrl = `http://127.0.0.1:${tabServer.port}/fixture`;
+let gatewayDelayMs = 0;
 const gatewayServer = Bun.serve({
   port: 0,
-  fetch(request) {
+  async fetch(request) {
+    if (gatewayDelayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, gatewayDelayMs));
+    }
     const url = new URL(request.url);
     if (!url.pathname.endsWith("/models")) {
       return new Response("not found", { status: 404 });
@@ -10853,7 +10857,23 @@ try {
     throw new Error(`gateway 401 did not explain itself: ${gatewayErrorText}`);
   }
   await gatewaySheet.locator('input[name="providerApiKey"]').fill("gw-key-good");
+  gatewayDelayMs = 2000;
   await gatewaySheet.locator('[data-action="gateway-fetch-models"]').click();
+  const fetchModelsButton = gatewaySheet.locator('[data-action="gateway-fetch-models"]');
+  await fetchModelsButton
+    .locator("[data-spinner]")
+    .waitFor({ timeout: 5000 });
+  if ((await fetchModelsButton.getAttribute("aria-busy")) !== "true") {
+    throw new Error("the model fetch button should mark itself busy with a spinner");
+  }
+  if (process.env.BATON_E2E_PROVIDER_LOADING_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({ path: process.env.BATON_E2E_PROVIDER_LOADING_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  gatewayDelayMs = 0;
   const gatewayModelSelect = gatewaySheet.locator('select[name="gatewayModel"]');
   await gatewayModelSelect.waitFor({ timeout: 30000 });
   const gatewayModels = await gatewayModelSelect

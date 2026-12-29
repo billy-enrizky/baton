@@ -17,6 +17,7 @@ import {
 import { renderMarkdown } from "./markdown";
 import { typesetMathInElement } from "./mathTypeset";
 import { sanitizeHtml } from "./sanitize";
+import { Spinner } from "./Spinner";
 
 type FileViewerProps = {
   preview: FilePreview;
@@ -133,9 +134,14 @@ export function FileViewer({ preview, busy = false, onClose, onReload }: FileVie
           aria-label="Reload file"
           title="Reload file"
           disabled={busy}
+          aria-busy={busy || undefined}
           onClick={onReload}
         >
-          <ReloadIcon aria-hidden width={14} height={14} />
+          {busy ? (
+            <Spinner />
+          ) : (
+            <ReloadIcon aria-hidden width={14} height={14} />
+          )}
         </button>
       </div>
       {preview.truncated ? (

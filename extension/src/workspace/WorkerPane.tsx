@@ -7,6 +7,7 @@ import {
   FileIcon,
 } from "@radix-ui/react-icons";
 import { MessageBody } from "./MessageBody";
+import { BusyLabel, Spinner } from "./Spinner";
 import { WorkerGlyph } from "./WorkerGlyph";
 import {
   request,
@@ -350,9 +351,10 @@ export function WorkerPane({
             data-action="worker-keep-open"
             data-worker-keep-open={task.id}
             disabled={keepBusy}
+            aria-busy={keepBusy || undefined}
             onClick={() => void keepWorkerOpen()}
           >
-            {keepBusy ? "Keeping..." : "Keep open"}
+            {keepBusy ? <BusyLabel>Keeping...</BusyLabel> : "Keep open"}
           </button>
         ) : null}
         <span className="sr-only" role="status" data-worker-lifetime-status>
@@ -370,7 +372,10 @@ export function WorkerPane({
         ref={transcriptRef}
       >
         {loading ? (
-          <p className="workspace__detail">Loading messages...</p>
+          <p className="workspace__detail loading-line" role="status" aria-busy="true">
+            <Spinner />
+            Loading messages...
+          </p>
         ) : messages.length === 0 && !live ? (
           result ? null : (
             <p className="workspace__detail">No messages.</p>
@@ -457,8 +462,9 @@ export function WorkerPane({
               aria-label={`Stop ${title}`}
               onClick={() => void stopWorker()}
               disabled={stopBusy}
+              aria-busy={stopBusy || undefined}
             >
-              {stopBusy ? "Stopping..." : "Stop"}
+              {stopBusy ? <BusyLabel>Stopping...</BusyLabel> : "Stop"}
             </button>
           ) : null}
           <button
@@ -468,9 +474,10 @@ export function WorkerPane({
             data-worker-send={task.id}
             data-send-state={control.action}
             disabled={control.disabled}
+            aria-busy={control.busy || undefined}
           >
             {control.busy ? (
-              <span className="composer__send-spinner" aria-hidden="true" />
+              <Spinner />
             ) : (
               <ArrowUpIcon aria-hidden width={14} height={14} />
             )}

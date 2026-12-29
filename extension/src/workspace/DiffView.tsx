@@ -1,16 +1,25 @@
 import { Fragment, useState } from "react";
 import type { ReviewNote } from "./catalog";
 import { anchoredReviewNotes, parseUnifiedDiff, reviewAnchorKey, type ReviewAnchor } from "./diff";
+import { BusyLabel } from "./Spinner";
 
 type DiffViewProps = {
   diff: string;
   notes: ReviewNote[];
   busy?: boolean;
-  onAddNote: (anchor: ReviewAnchor, body: string) => void;
+  deletingId?: number | null;
+  onAddNote: (anchor: ReviewAnchor, body: string) => Promise<void> | void;
   onDeleteNote: (id: number) => void;
 };
 
-export function DiffView({ diff, notes, busy = false, onAddNote, onDeleteNote }: DiffViewProps) {
+export function DiffView({
+  diff,
+  notes,
+  busy = false,
+  deletingId = null,
+  onAddNote,
+  onDeleteNote,
+}: DiffViewProps) {
   const [activeAnchor, setActiveAnchor] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
   const rows = parseUnifiedDiff(diff);
@@ -91,8 +100,14 @@ export function DiffView({ diff, notes, busy = false, onAddNote, onDeleteNote }:
                   data-action="delete-review-note"
                   data-note-id={note.id}
                   onClick={() => onDeleteNote(note.id)}
+                  disabled={deletingId !== null}
+                  aria-busy={deletingId === note.id || undefined}
                 >
-                  Delete
+                  {deletingId === note.id ? (
+                    <BusyLabel>Deleting...</BusyLabel>
+                  ) : (
+                    "Delete"
+                  )}
                 </button>
               </div>
             ))}
@@ -110,18 +125,24 @@ export function DiffView({ diff, notes, busy = false, onAddNote, onDeleteNote }:
                   <button
                     type="button"
                     data-action="save-review-note"
-                    disabled={!draft.trim() || busy}
+                    disabled={!draft.trim() || busy || deletingId !== null}
                     onClick={() => {
-                      onAddNote(anchor, draft.trim());
-                      closeComposer();
+                      const pending = onAddNote(anchor, draft.trim());
+                      if (pending && typeof pending.then === "function") {
+                        void pending.finally(() => closeComposer());
+                      } else {
+                        closeComposer();
+                      }
                     }}
+                    aria-busy={busy || undefined}
                   >
-                    Add note
+                    {busy ? <BusyLabel>Saving...</BusyLabel> : "Add note"}
                   </button>
                   <button
                     type="button"
                     data-action="cancel-review-note"
                     onClick={closeComposer}
+                    disabled={busy}
                   >
                     Cancel
                   </button>
@@ -144,8 +165,14 @@ export function DiffView({ diff, notes, busy = false, onAddNote, onDeleteNote }:
                 data-action="delete-review-note"
                 data-note-id={note.id}
                 onClick={() => onDeleteNote(note.id)}
+                disabled={deletingId !== null}
+                aria-busy={deletingId === note.id || undefined}
               >
-                Delete
+                {deletingId === note.id ? (
+                  <BusyLabel>Deleting...</BusyLabel>
+                ) : (
+                  "Delete"
+                )}
               </button>
             </div>
           ))}

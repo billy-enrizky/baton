@@ -1,5 +1,6 @@
 import { useId, useState } from "react";
 import { CodeIcon, CopyIcon, EyeOpenIcon, ExternalLinkIcon } from "@radix-ui/react-icons";
+import { BusyLabel } from "./Spinner";
 import {
   sliderValueText,
   type UiBlock,
@@ -9,7 +10,7 @@ import {
 
 export type RichUiHandlers = {
   onUsePrompt?: (prompt: string) => void;
-  onOpenUrl?: (url: string) => void;
+  onOpenUrl?: (url: string) => unknown;
 };
 
 function colorVar(index: number): string {
@@ -30,6 +31,7 @@ export function RichUiBlock({
   const [checked, setChecked] = useState<Record<string, boolean>>({});
   const [sliders, setSliders] = useState<Record<number, number>>({});
   const [notice, setNotice] = useState("");
+  const [busyButton, setBusyButton] = useState<string | null>(null);
 
   const updateSlider = (index: number, raw: string) => {
     const next = Number(raw);
@@ -37,28 +39,33 @@ export function RichUiBlock({
     setSliders((current) => (current[index] === next ? current : { ...current, [index]: next }));
   };
 
-  const runButton = async (button: UiButton) => {
-    if (button.action === "prompt") {
-      if (!onUsePrompt) return;
-      onUsePrompt(button.value);
-      setNotice("Added to the composer");
-      return;
-    }
-    if (button.action === "url") {
-      if (!onOpenUrl) return;
-      onOpenUrl(button.value);
-      setNotice("Opened in a new tab");
-      return;
-    }
-    if (!navigator.clipboard) {
-      setNotice("Copy unavailable");
-      return;
-    }
+  const runButton = async (button: UiButton, key: string) => {
+    if (busyButton !== null) return;
+    setBusyButton(key);
+    setNotice("");
     try {
+      if (button.action === "prompt") {
+        if (!onUsePrompt) return;
+        onUsePrompt(button.value);
+        setNotice("Added to the composer");
+        return;
+      }
+      if (button.action === "url") {
+        if (!onOpenUrl) return;
+        const result = await onOpenUrl(button.value);
+        setNotice(result === false ? "Could not open the tab" : "Opened in a new tab");
+        return;
+      }
+      if (!navigator.clipboard) {
+        setNotice("Copy unavailable");
+        return;
+      }
       await navigator.clipboard.writeText(button.value);
       setNotice("Copied");
     } catch {
-      setNotice("Copy failed");
+      setNotice(button.action === "url" ? "Could not open the tab" : "Copy failed");
+    } finally {
+      setBusyButton(null);
     }
   };
 
@@ -215,9 +222,11 @@ export function RichUiBlock({
         {block.title ? <h4 className="rich-ui__title">{block.title}</h4> : null}
         <div className="rich-buttons__row">
           {block.items.map((button, index) => {
+            const key = `${blockIndex}:${index}`;
             const unavailable =
               (button.action === "prompt" && !onUsePrompt) ||
               (button.action === "url" && !onOpenUrl);
+            const busy = busyButton === key;
             return (
               <button
                 key={`${button.label}-${index}`}
@@ -225,15 +234,22 @@ export function RichUiBlock({
                 className="rich-button"
                 data-rich-action={button.action}
                 data-rich-value={button.value}
-                disabled={unavailable}
-                onClick={() => void runButton(button)}
+                disabled={unavailable || busyButton !== null}
+                aria-busy={busy || undefined}
+                onClick={() => void runButton(button, key)}
               >
-                {button.action === "url" ? (
-                  <ExternalLinkIcon aria-hidden width={12} height={12} />
-                ) : button.action === "copy" ? (
-                  <CopyIcon aria-hidden width={12} height={12} />
-                ) : null}
-                <span>{button.label}</span>
+                {busy ? (
+                  <BusyLabel>{button.label}</BusyLabel>
+                ) : (
+                  <>
+                    {button.action === "url" ? (
+                      <ExternalLinkIcon aria-hidden width={12} height={12} />
+                    ) : button.action === "copy" ? (
+                      <CopyIcon aria-hidden width={12} height={12} />
+                    ) : null}
+                    <span>{button.label}</span>
+                  </>
+                )}
               </button>
             );
           })}

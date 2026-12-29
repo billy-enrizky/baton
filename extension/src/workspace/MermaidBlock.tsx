@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { CodeIcon, EnterFullScreenIcon, EyeOpenIcon } from "@radix-ui/react-icons";
 import { DiagramViewer } from "./DiagramViewer";
 import { mermaidEngine, mermaidErrorMessage, type MermaidEngine } from "./mermaidModel";
+import { Spinner } from "./Spinner";
 
 type MermaidStatus = "loading" | "ready" | "error";
 
@@ -156,7 +157,14 @@ export function MermaidBlock({
               }}
             />
             {status === "loading" ? (
-              <p className="mermaid-block__status">Rendering diagram...</p>
+              <p
+                className="mermaid-block__status loading-line"
+                role="status"
+                aria-busy="true"
+              >
+                <Spinner />
+                Rendering diagram...
+              </p>
             ) : null}
             {status === "error" ? (
               <div className="mermaid-block__error" data-mermaid-error="">

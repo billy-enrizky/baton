@@ -27,7 +27,7 @@ type MessageBodyProps = {
   live?: boolean;
   sanitize?: (html: string) => string;
   onUsePrompt?: (prompt: string) => void;
-  onOpenUrl?: (url: string) => void;
+  onOpenUrl?: (url: string) => unknown;
 };
 
 type RenderedSegment =

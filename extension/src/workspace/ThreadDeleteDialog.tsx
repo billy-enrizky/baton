@@ -8,6 +8,7 @@ import {
   type ThreadDeleteBusy,
   type ThreadDeleteTarget,
 } from "./threadDeleteModel";
+import { BusyLabel } from "./Spinner";
 
 type ThreadDeleteDialogProps = {
   target: ThreadDeleteTarget;
@@ -104,8 +105,13 @@ export function ThreadDeleteDialog({
             data-action="confirm-delete-thread"
             onClick={onConfirm}
             disabled={!idle}
+            aria-busy={!idle || undefined}
           >
-            {deleteButtonLabel(busy)}
+            {idle ? (
+              deleteButtonLabel(busy)
+            ) : (
+              <BusyLabel>{deleteButtonLabel(busy)}</BusyLabel>
+            )}
           </button>
         </div>
       </div>

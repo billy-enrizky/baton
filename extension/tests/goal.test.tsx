@@ -507,6 +507,58 @@ describe("goal chip markup", () => {
     expect(paused).toContain("Resume goal");
   });
 
+  test("a running goal action keeps its own spinner and label", () => {
+    const html = renderToStaticMarkup(
+      <GoalChip
+        goal={goalStateFromThread(source())}
+        busy
+        busyAction="pause"
+        open
+        onOpenChange={noop}
+        onSet={noop}
+        onPause={noop}
+        onResume={noop}
+        onClear={noop}
+      />,
+    );
+    expect(html).toContain("Pausing...");
+    expect(html).toContain("Update goal");
+    expect(html).toContain("Clear goal");
+    // Trigger plus the one running action.
+    expect(html.split("data-spinner").length - 1).toBe(2);
+  });
+
+  test("a paused goal shows a resume spinner and a cleared goal shows a clear spinner", () => {
+    const paused = renderToStaticMarkup(
+      <GoalChip
+        goal={goalStateFromThread(source({ goal_paused: true, goal_status: "paused" }))}
+        busy
+        busyAction="resume"
+        open
+        onOpenChange={noop}
+        onSet={noop}
+        onPause={noop}
+        onResume={noop}
+        onClear={noop}
+      />,
+    );
+    expect(paused).toContain("Resuming...");
+    const cleared = renderToStaticMarkup(
+      <GoalChip
+        goal={goalStateFromThread(source())}
+        busy
+        busyAction="clear"
+        open
+        onOpenChange={noop}
+        onSet={noop}
+        onPause={noop}
+        onResume={noop}
+        onClear={noop}
+      />,
+    );
+    expect(cleared).toContain("Clearing...");
+  });
+
   test("a blocked chip resumes, and a completed chip only clears or replaces", () => {
     const blocked = renderToStaticMarkup(
       <GoalChip

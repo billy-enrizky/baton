@@ -121,6 +121,8 @@ describe("native transport timing", () => {
     expect(ping.status).toBe("pending");
     expect(push.status).toBe("pending");
     expect(fake.disconnects()).toBe(0);
+    // Waiting for in-flight work does not resend the probe or duplicate it.
+    expect(fake.sent).toHaveLength(2);
 
     fake.receive({ id: fake.sent[1]?.id, ok: true });
     await flush();
@@ -172,10 +174,15 @@ describe("native transport timing", () => {
     fake.receive({});
 
     const ping = settle(transport.request({ command: "ping" }));
+    expect(fake.sent).toHaveLength(1);
     timers.advance(PING_TIMEOUT_MS);
     await flush();
     expect(ping.status).toBe("pending");
     expect(fake.disconnects()).toBe(0);
+    // The retry sends a second ping instead of only extending the timer.
+    expect(fake.sent).toHaveLength(2);
+    expect(fake.sent[1]?.command).toBe("ping");
+    expect(fake.sent[1]?.id).toBe(fake.sent[0]?.id);
 
     timers.advance(PING_TIMEOUT_MS);
     await flush();
@@ -190,6 +197,58 @@ describe("native transport timing", () => {
     fake.receive({ id: fake.sent.at(-1)?.id, ok: true });
     await flush();
     expect(next.status).toBe("resolved");
+  });
+
+  it("resolves an idle ping from the retried probe answer", async () => {
+    const fake = fakePort();
+    const timers = manualTimers();
+    const transport = createNativeTransport({
+      connect: () => fake.port,
+      schedule: timers.schedule,
+      cancel: timers.cancel,
+    });
+    transport.connectNative();
+    fake.receive({});
+
+    const ping = settle(transport.request({ command: "ping" }));
+    timers.advance(PING_TIMEOUT_MS);
+    await flush();
+    expect(ping.status).toBe("pending");
+    expect(fake.sent).toHaveLength(2);
+
+    fake.receive({ id: fake.sent[1]?.id, ok: true });
+    await flush();
+    expect(ping.status).toBe("resolved");
+    expect(fake.disconnects()).toBe(0);
+  });
+
+  it("does not let later polling extend a ping wait forever", async () => {
+    const fake = fakePort();
+    const timers = manualTimers();
+    const transport = createNativeTransport({
+      connect: () => fake.port,
+      schedule: timers.schedule,
+      cancel: timers.cancel,
+    });
+    transport.connectNative();
+    fake.receive({});
+
+    const ping = settle(transport.request({ command: "ping" }));
+    const poll = settle(transport.request({ command: "orchestration-runs" }));
+    timers.advance(PING_TIMEOUT_MS);
+    await flush();
+    // The poll started after the ping, so it is not part of the wait set.
+    expect(ping.status).toBe("pending");
+    expect(poll.status).toBe("pending");
+
+    const newerPoll = settle(transport.request({ command: "orchestration-runs" }));
+    timers.advance(PING_TIMEOUT_MS);
+    await flush();
+    expect(ping.status).toBe("rejected");
+    expect(String(ping.value)).toBe(`Error: ${NATIVE_HOST_UNAVAILABLE}`);
+    expect(poll.status).toBe("rejected");
+    expect(newerPoll.status).toBe("rejected");
+    expect(fake.disconnects()).toBe(1);
   });
 
   it("gives a cold ping the whole start-up budget", async () => {

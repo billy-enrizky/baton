@@ -75,6 +75,8 @@ type Waiter = {
   reject: (reason: Error) => void;
   timer: unknown;
   pingAttempts: number;
+  message: Record<string, unknown>;
+  pingWaitsFor: Set<number> | null;
 };
 
 export function createNativeTransport(options: NativeTransportOptions) {
@@ -135,12 +137,23 @@ export function createNativeTransport(options: NativeTransportOptions) {
     }
   }
 
-  /// One native port carries every request. While another request is still
-  /// inside its own timeout the host is alive and working, so a readiness
-  /// probe waits for it instead of failing or tearing down in-flight work.
-  function hasPendingWorkBesides(id: number) {
+  /// One native port carries every request. While a request that was already
+  /// pending when the ping was sent is still inside its own timeout, the host
+  /// is alive and working, so the readiness probe waits for it instead of
+  /// failing or tearing down in-flight work. Later requests do not extend the
+  /// wait: an idle ping still settles and unblocks Reconnect on a wedged port.
+  function pendingWorkIds() {
+    const ids = new Set<number>();
     for (const [otherId, other] of pending) {
-      if (otherId !== id && other.command !== "ping") return true;
+      if (other.command !== "ping") ids.add(otherId);
+    }
+    return ids;
+  }
+
+  function waitedWorkIsPending(waiter: Waiter) {
+    if (!waiter.pingWaitsFor) return false;
+    for (const id of waiter.pingWaitsFor) {
+      if (pending.has(id)) return true;
     }
     return false;
   }
@@ -165,16 +178,27 @@ export function createNativeTransport(options: NativeTransportOptions) {
     fail(id, waiter, detail, !portWarmed || waiter.command === "status");
   }
 
+  function resendPing(id: number, waiter: Waiter) {
+    waiter.timer = schedule(() => onTimeout(id), PING_TIMEOUT_MS);
+    try {
+      if (!nativePort) throw new Error(NATIVE_HOST_UNAVAILABLE);
+      nativePort.postMessage(waiter.message);
+    } catch (error) {
+      cancel(waiter.timer);
+      fail(id, waiter, error instanceof Error ? error.message : String(error), true);
+    }
+  }
+
   function onPingTimeout(id: number, waiter: Waiter) {
-    if (hasPendingWorkBesides(id)) {
+    if (waitedWorkIsPending(waiter)) {
       waiter.timer = schedule(() => onTimeout(id), PING_TIMEOUT_MS);
       return;
     }
     // An idle port that has answered before should answer a ping at once;
-    // probe once more before deciding the host is wedged.
+    // probe it again before deciding the host is wedged.
     if (portWarmed && waiter.pingAttempts < PING_RETRY_ATTEMPTS) {
       waiter.pingAttempts += 1;
-      waiter.timer = schedule(() => onTimeout(id), PING_TIMEOUT_MS);
+      resendPing(id, waiter);
       return;
     }
     fail(id, waiter, NATIVE_HOST_UNAVAILABLE, true);
@@ -197,6 +221,8 @@ export function createNativeTransport(options: NativeTransportOptions) {
         reject,
         timer: null,
         pingAttempts: 0,
+        message,
+        pingWaitsFor: command === "ping" ? pendingWorkIds() : null,
       };
       waiter.timer = schedule(() => onTimeout(id), timeoutForCommand(command, portWarmed));
       pending.set(id, waiter);

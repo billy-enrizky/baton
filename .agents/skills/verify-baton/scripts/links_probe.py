@@ -5,10 +5,11 @@ A fake Codex prints the Orca file-link shapes a tool would print: an unquoted
 spaced first folder, a GNU ls shell-escaped name, a quoted git binary line, a
 remote scp target that must not link, an email sentence beside a local path,
 curly-quoted paths (also inside curly prose), a route-folder path with a
-parenthesized or colon line, an R traceback `path.R#line` reference, and
-Erlang stack-trace frames. The probe opens `/links`, scrolls past the first
-window, filters it, opens one link in a stub editor, and asserts the picker
-rows and the editor argument.
+parenthesized or colon line, an R traceback `path.R#line` reference, Erlang
+stack-trace frames, Git stat/numstat/mode/brace-rename lines, Markdown
+destinations, and a cksum decoy. The probe opens `/links`, scrolls past the
+first window, filters it, opens one link in a stub editor, and asserts the
+picker rows and the editor argument.
 
 No model tokens are spent and the real store is never touched.
 """
@@ -52,8 +53,20 @@ TRANSCRIPT = "\n".join(
         "in function a:foo/1 (src/a.erl, line 12)",
         '{a,foo,1,[{file,"src/a.hrl"},{line,9}]}',
         "(notes.txt, line 3) in prose",
+        " package.json               | 3 ++-",
+        "12      3       packages/web/app.ts",
+        " create mode 100644 packages/web/cart.ts",
+        "0       0       src/{a => b}/app.ts",
+        " rename docs/notes.md => guide book.md (100%)",
+        "3915528286 1234 checksums.txt",
+        "[notes](docs/notes.md:7)",
+        "[spaced](<Space Dir/notes.md:4>)",
+        "[page](app/(shop)/[id]/page.tsx:14)",
     ]
 )
+
+EXPECTED_LINKS = 23
+EXPECTED_SRC_MATCHES = 8
 
 FAKE_CODEX = r'''#!/usr/bin/env python3
 import json
@@ -128,6 +141,7 @@ def prepare() -> tuple[str, str, str, Path]:
     home, repo, bin_dir = root / "home", root / "repo", root / "bin"
     for directory in (home, repo, bin_dir):
         directory.mkdir()
+    (repo / ".git").mkdir()
     (repo / "My Docs").mkdir()
     (repo / "My Docs/a.txt").write_text("".join(f"line {n}\n" for n in range(1, 20)))
     (repo / "src").mkdir()
@@ -140,6 +154,17 @@ def prepare() -> tuple[str, str, str, Path]:
     (repo / "notes.txt").write_text("notes\n")
     (repo / "docs").mkdir()
     (repo / "docs/readme.md").write_text("# readme\n")
+    (repo / "docs/notes.md").write_text("# notes\n")
+    (repo / "Space Dir").mkdir()
+    (repo / "Space Dir/notes.md").write_text("# spaced\n")
+    (repo / "package.json").write_text("{}\n")
+    (repo / "packages/web").mkdir(parents=True)
+    (repo / "packages/web/app.ts").write_text("x\n")
+    (repo / "packages/web/cart.ts").write_text("x\n")
+    (repo / "src/b").mkdir(parents=True)
+    (repo / "src/b/app.ts").write_text("x\n")
+    (repo / "guide book.md").write_text("# guide\n")
+    (repo / "checksums.txt").write_text("decoy\n")
     (repo / "assets").mkdir()
     (repo / "assets/logo.png").write_bytes(b"\x89PNG\r\n")
     (repo / "it's & co.md").write_text("# co\n")
@@ -222,29 +247,47 @@ def main() -> int:
         screen = screen_text(transcript, args.width, args.height)
         picker = picker_text(screen)
         screens["all"] = screen
-        checks["remote target filtered"] = "docs/readme.md" not in picker
-        checks["curly double quoted path"] = "src/my dir/a.txt" in picker
-        checks["curly single quoted path"] = "src/my dir/b.txt" in picker
-        checks["straight quote inside curly prose"] = "src/my dir/c.txt" in picker
-        checks["curly path inside curly prose"] = "src/my dir/d.txt" in picker
-        checks["route folder parenthesized line"] = "app/(shop)/[id]/page.tsx:10:5" in picker
-        checks["route folder colon line"] = "app/(shop)/[id]/page.tsx:12" in picker
-        checks["r traceback line"] = (
-            "R/sales.R:72" in picker and picker.count("sales.R:72") == 2
-        )
         checks["erlang stack frame line"] = "src/a.erl:12" in picker
         checks["erlang tuple line"] = "src/a.hrl:9" in picker
-        checks["r glued letter ignored"] = "sales.R#4" not in picker
-        checks["erlang prose line ignored"] = "notes.txt" not in picker
-        checks["fifteen links"] = "1/15" in picker
+        checks["git stat line"] = "package.json" in picker
+        checks["git numstat line"] = "packages/web/app.ts" in picker
+        checks["git mode line"] = "packages/web/cart.ts" in picker
+        checks["git brace rename"] = "src/b/app.ts" in picker
+        checks["git rename summary"] = "guide book.md" in picker
+        checks["markdown destination"] = "docs/notes.md:7" in picker
+        checks["markdown angle destination"] = "Space Dir/notes.md:4" in picker
+        checks["markdown route destination"] = "app/(shop)/[id]/page.tsx:14" in picker
+        checks["twenty-three links"] = f"1/{EXPECTED_LINKS}" in picker
         checks["spaced folder line 1 hidden"] = "My Docs/a.txt:1" not in picker
 
-        os.write(master, b"j" * 20)
+        views = [picker]
+        for _ in range(3):
+            os.write(master, b"j" * 5)
+            probe.pump(master, 0.4, transcript)
+            views.append(picker_text(screen_text(transcript, args.width, args.height)))
+        os.write(master, b"j" * 10)
         probe.pump(master, 0.5, transcript)
         screen = screen_text(transcript, args.width, args.height)
         scrolled = picker_text(screen)
+        views.append(scrolled)
+        combined = "\n".join(views)
         screens["scrolled"] = screen
-        checks["picker scrolls to the last link"] = "15/15" in scrolled
+        checks["curly double quoted path"] = "src/my dir/a.txt" in combined
+        checks["curly single quoted path"] = "src/my dir/b.txt" in combined
+        checks["straight quote inside curly prose"] = "src/my dir/c.txt" in combined
+        checks["curly path inside curly prose"] = "src/my dir/d.txt" in combined
+        checks["route folder parenthesized line"] = (
+            "app/(shop)/[id]/page.tsx:10:5" in combined
+        )
+        checks["route folder colon line"] = "app/(shop)/[id]/page.tsx:12" in combined
+        checks["r traceback line"] = (
+            "R/sales.R:72" in combined and "sales.R:72" in combined
+        )
+        checks["r glued letter ignored"] = "sales.R#4" not in combined
+        checks["erlang prose line ignored"] = "notes.txt" not in combined
+        checks["cksum decoy ignored"] = "checksums.txt" not in combined
+        checks["remote target filtered"] = "docs/readme.md" not in combined
+        checks["picker scrolls to the last link"] = f"{EXPECTED_LINKS}/{EXPECTED_LINKS}" in scrolled
         checks["spaced folder line 1"] = "My Docs/a.txt:1" in scrolled
         checks["spaced folder after label"] = "My Docs/a.txt:2" in scrolled
         checks["gnu ls escaped name"] = "it's & co.md" in scrolled
@@ -262,7 +305,10 @@ def main() -> int:
         screen = screen_text(transcript, args.width, args.height)
         filtered = picker_text(screen)
         screens["filtered"] = screen
-        checks["query keeps match"] = "src/a.rs:4" in filtered and "1/7" in filtered
+        checks["query keeps match"] = (
+            "src/a.rs:4" in filtered and f"1/{EXPECTED_SRC_MATCHES}" in filtered
+        )
+        checks["query ignores cksum decoy"] = "checksums.txt" not in filtered
         checks["query drops others"] = "My Docs/a.txt" not in filtered
 
         os.write(master, b"\x1b")

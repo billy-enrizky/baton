@@ -3,7 +3,7 @@
 //! A terminal cannot click a link, so Baton turns the common `path:line`
 //! shapes a harness prints into a picker a person can open at the exact line.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -18,6 +18,8 @@ pub struct FileLink {
     pub column: Option<u64>,
     /// The trimmed source line, capped so one long line cannot fill the row.
     pub context: String,
+    /// The existing file to open, resolved from the thread directory or the repository root.
+    pub absolute: PathBuf,
 }
 
 const MAX_LINKS: usize = 50;
@@ -48,7 +50,7 @@ fn paren_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
     REGEX.get_or_init(|| {
         Regex::new(
-            r"(?P<path>[A-Za-z0-9_.~@+/-]+\.[A-Za-z0-9_+-]+)\((?P<line>[0-9]+)(?:,[ ]*(?P<column>[0-9]+))?\)",
+            r"(?P<path>[A-Za-z0-9_.~@+/-]+\.[A-Za-z0-9_+-]+)\((?P<line>[0-9]+)(?:-[0-9]+)?(?:,[ ]*(?P<column>[0-9]+)(?:-[0-9]+|,[0-9]+,[0-9]+)?)?\)",
         )
         .expect("parenthesized file link regex")
     })
@@ -141,14 +143,20 @@ fn erlang_line_tail_regex() -> &'static Regex {
 }
 
 /// Links from the newest text first. A candidate must resolve to an existing
-/// regular file under `cwd`, so a version number or a URL cannot become one.
+/// regular file, so a version number or a URL cannot become one. Git paths
+/// resolve from the nearest repository root above `cwd` when one exists.
 pub fn scan<'a>(texts: impl IntoIterator<Item = &'a str>, cwd: &Path) -> Vec<FileLink> {
+    let repo_root = find_repo_root(cwd);
+    let context = LinkContext {
+        cwd,
+        repo_root: &repo_root,
+    };
     let mut seen = HashSet::new();
     let mut links = Vec::new();
     let texts: Vec<&str> = texts.into_iter().collect();
     for text in texts.into_iter().rev() {
         for line in text.lines().rev() {
-            for link in line_links(line, cwd) {
+            for link in line_links(line, &context) {
                 let key = (link.path.clone(), link.line, link.column);
                 if seen.insert(key) {
                     links.push(link);
@@ -160,6 +168,48 @@ pub fn scan<'a>(texts: impl IntoIterator<Item = &'a str>, cwd: &Path) -> Vec<Fil
         }
     }
     links
+}
+
+struct LinkContext<'a> {
+    cwd: &'a Path,
+    repo_root: &'a Path,
+}
+
+impl LinkContext<'_> {
+    fn resolved(
+        &self,
+        raw: &str,
+        line: Option<u64>,
+        column: Option<u64>,
+        source: &str,
+    ) -> Option<FileLink> {
+        resolved_in(raw, line, column, self.cwd, source)
+    }
+
+    fn resolved_in_repo(&self, raw: &str, source: &str) -> Option<FileLink> {
+        resolved_in(raw, None, None, self.repo_root, source).or_else(|| {
+            (self.repo_root != self.cwd)
+                .then(|| resolved_in(raw, None, None, self.cwd, source))
+                .flatten()
+        })
+    }
+}
+
+/// The root Git prints paths relative to: the nearest ancestor of `cwd`
+/// holding a `.git` folder or file (a submodule or linked worktree), else `cwd`.
+fn find_repo_root(cwd: &Path) -> PathBuf {
+    let absolute = if cwd.is_absolute() {
+        cwd.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|current| current.join(cwd))
+            .unwrap_or_else(|_| cwd.to_path_buf())
+    };
+    absolute
+        .ancestors()
+        .find(|ancestor| ancestor.join(".git").exists())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| cwd.to_path_buf())
 }
 
 fn words_with_offsets(text: &str) -> Vec<(usize, &str)> {
@@ -701,9 +751,1495 @@ fn git_binary_files(line: &str) -> Vec<&str> {
         .collect()
 }
 
-fn line_links(line: &str, cwd: &Path) -> Vec<FileLink> {
+// --- Markdown destinations -------------------------------------------------
+
+const MAX_MARKDOWN_DESTINATION_BYTES: usize = 2048;
+const MAX_SAFE_POSITION: u64 = 9_007_199_254_740_991;
+const ESCAPABLE_MARKDOWN_PUNCTUATION: &str = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
+
+fn is_escapable_markdown_punctuation(ch: char) -> bool {
+    ch.is_ascii() && ESCAPABLE_MARKDOWN_PUNCTUATION.contains(ch)
+}
+
+fn is_known_extensionless_filename(name: &str) -> bool {
+    matches!(
+        name,
+        "Makefile"
+            | "makefile"
+            | "GNUmakefile"
+            | "Dockerfile"
+            | "Containerfile"
+            | "Jenkinsfile"
+            | "Snakefile"
+            | "justfile"
+            | "Justfile"
+            | "Rakefile"
+            | "Gemfile"
+            | "Fastfile"
+            | "Appfile"
+            | "Pipfile"
+            | "PKGBUILD"
+            | "APKBUILD"
+            | "Procfile"
+            | "LICENSE"
+            | "README"
+            | "CHANGELOG"
+            | "AUTHORS"
+            | "NOTICE"
+            | "CONTRIBUTING"
+    )
+}
+
+fn windows_relative_root_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(r"^(?:\.{1,2}|~|%\w+(?:\([Xx]86\))?%|\$(?:env:)?[A-Za-z_]\w*)\\")
+            .expect("windows relative root regex")
+    })
+}
+
+/// Orca's Windows absolute shape: a drive root, or two matching separators
+/// (`//server/share`, `\\server\share`). A single leading slash is POSIX.
+fn is_windows_absolute_path_like(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && (bytes[0] == b'/' || bytes[0] == b'\\') {
+        return bytes[1] == bytes[0];
+    }
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+}
+
+fn has_backslash_before_closer_or_hash(text: &str) -> bool {
+    text.as_bytes()
+        .windows(2)
+        .any(|pair| pair[0] == b'\\' && matches!(pair[1], b')' | b']' | b'#'))
+}
+
+fn has_non_escape_backslash(text: &str) -> bool {
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.clone().next() {
+                Some(next) if is_escapable_markdown_punctuation(next) => {
+                    chars.next();
+                }
+                _ => return true,
+            }
+        }
+    }
+    false
+}
+
+/// Windows destinations use `\` as a separator (`C:\me\.config`, `src\.config`),
+/// not as a Markdown escape, except where the escapes are deliberate (`src\#x.md`
+/// reads as an escaped `#` first and keeps the literal backslash reading second).
+fn unescape_markdown_destination(destination: &str) -> String {
+    if is_windows_absolute_path_like(destination)
+        || (!destination.contains('/')
+            && (!has_backslash_before_closer_or_hash(destination)
+                || windows_relative_root_regex().is_match(destination)))
+        || has_non_escape_backslash(destination)
+    {
+        return destination.to_string();
+    }
+    let mut unescaped = String::with_capacity(destination.len());
+    let mut chars = destination.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            let mut lookahead = chars.clone();
+            if let Some(next) = lookahead.next() {
+                if is_escapable_markdown_punctuation(next) {
+                    unescaped.push(next);
+                    chars = lookahead;
+                    continue;
+                }
+            }
+        }
+        unescaped.push(ch);
+    }
+    unescaped
+}
+
+/// The end of the last separator or dot-shaped path mark in a Markdown
+/// destination (Orca's `lastPathMark`), used to keep a folder `#` (`C#/App.cs`)
+/// while dropping a `#fragment` that follows a file name.
+fn last_path_mark(href: &str) -> isize {
+    let chars: Vec<(usize, char)> = href.char_indices().collect();
+    let mut last: isize = -1;
+    for (position, &(index, ch)) in chars.iter().enumerate() {
+        if ch == '/' || ch == '\\' {
+            last = index as isize;
+        } else if ch == '.' {
+            let Some(&(next_index, next)) = chars.get(position + 1) else {
+                continue;
+            };
+            if !next.is_ascii_digit() {
+                last = next_index as isize;
+            } else {
+                let mut cursor = position + 1;
+                while cursor < chars.len() && chars[cursor].1.is_ascii_digit() {
+                    cursor += 1;
+                }
+                if let Some(&(letter_index, letter)) = chars.get(cursor) {
+                    if letter.is_ascii_alphabetic() {
+                        last = letter_index as isize;
+                    }
+                }
+            }
+        } else if !ch.is_ascii_digit()
+            && chars
+                .get(position + 1)
+                .is_some_and(|(_, next)| *next == '.')
+        {
+            last = chars[position + 1].0 as isize;
+        }
+    }
+    last
+}
+
+fn after_last_separator(name: &str) -> &str {
+    match name.rfind(['/', '\\']) {
+        Some(index) => &name[index + 1..],
+        None => name,
+    }
+}
+
+fn strip_colon_location_suffix(name: &str) -> &str {
+    let mut current = name;
+    for _ in 0..2 {
+        let Some(colon) = current.rfind(':') else {
+            break;
+        };
+        let digits = &current[colon + 1..];
+        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            break;
+        }
+        current = &current[..colon];
+    }
+    current
+}
+
+fn has_file_extension(name: &str) -> bool {
+    let Some(dot) = name.rfind('.') else {
+        return false;
+    };
+    let mut extension = name[dot + 1..].chars();
+    match extension.next() {
+        Some(first) if first.is_ascii_alphabetic() => {
+            extension.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        }
+        _ => false,
+    }
+}
+
+fn markdown_fragment_index(href: &str) -> Option<usize> {
+    let last_mark = last_path_mark(href);
+    let mut previous = 0usize;
+    let mut index = href.find('#');
+    while let Some(position) = index {
+        if !((position as isize) < last_mark || position + 1 == href.len()) {
+            break;
+        }
+        let name = strip_colon_location_suffix(after_last_separator(&href[previous..position]));
+        if has_file_extension(name) || is_known_extensionless_filename(name) {
+            break;
+        }
+        previous = position;
+        index = href[position + 1..]
+            .find('#')
+            .map(|offset| position + 1 + offset);
+    }
+    index
+}
+
+fn line_hash_fragment_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(r"^#[Ll]([0-9]+)(?:[Cc]([0-9]+))?(?:-[Ll]?[0-9]+(?:[Cc][0-9]+)?)?$")
+            .expect("line hash fragment regex")
+    })
+}
+
+fn parse_line_hash_fragment(fragment: &str) -> Option<(Option<u64>, Option<u64>)> {
+    let captures = line_hash_fragment_regex().captures(fragment)?;
+    let position = |group: usize| {
+        captures
+            .get(group)
+            .and_then(|matched| matched.as_str().parse::<u64>().ok())
+            .filter(|value| *value > 0 && *value <= MAX_SAFE_POSITION)
+    };
+    Some((position(1), position(2)))
+}
+
+fn path_query_index(text: &str) -> Option<usize> {
+    let start = if text.starts_with("\\\\?\\") { 4 } else { 0 };
+    text[start..].find('?').map(|offset| start + offset)
+}
+
+fn has_url_scheme(text: &str) -> bool {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() => {}
+        _ => return false,
+    }
+    for ch in chars {
+        match ch {
+            ':' => return true,
+            other if other.is_ascii_alphanumeric() || matches!(other, '+' | '.' | '-') => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// `notes.md:12` / `notes.md:12:4`: an extensioned file name and a location,
+/// which is also how a URL scheme would otherwise read the colon.
+fn is_bare_file_link_location(text: &str) -> bool {
+    let Some((name, rest)) = text.split_once(':') else {
+        return false;
+    };
+    if name.is_empty() || name.contains('/') || name.contains('\\') || !has_file_extension(name) {
+        return false;
+    }
+    let is_digits =
+        |value: &str| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
+    let mut segments = rest.split(':');
+    let Some(first) = segments.next() else {
+        return false;
+    };
+    let second = segments.next();
+    if segments.next().is_some() {
+        return false;
+    }
+    is_digits(first) && second.is_none_or(is_digits)
+}
+
+fn split_colon_location(value: &str) -> (&str, Option<u64>, Option<u64>) {
+    let mut path = value;
+    let mut numbers: Vec<Option<u64>> = Vec::new();
+    while numbers.len() < 2 {
+        let Some(colon) = path.rfind(':') else {
+            break;
+        };
+        let digits = &path[colon + 1..];
+        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            break;
+        }
+        if colon == 1
+            && path
+                .as_bytes()
+                .first()
+                .is_some_and(|byte| byte.is_ascii_alphabetic())
+        {
+            break;
+        }
+        numbers.push(
+            digits
+                .parse::<u64>()
+                .ok()
+                .filter(|value| *value > 0 && *value <= MAX_SAFE_POSITION),
+        );
+        path = &path[..colon];
+    }
+    match numbers.len() {
+        0 => (path, None, None),
+        1 => (path, numbers[0], None),
+        _ => (path, numbers[1], numbers[0]),
+    }
+}
+
+fn parse_markdown_target(href: &str) -> Option<(String, Option<u64>, Option<u64>)> {
+    let mut text = href.trim();
+    if text.is_empty() || text.contains("://") || text.starts_with('#') {
+        return None;
+    }
+    if has_url_scheme(text)
+        && !is_windows_absolute_path_like(text)
+        && !is_bare_file_link_location(text)
+    {
+        return None;
+    }
+    if let Some(query) = path_query_index(text) {
+        text = &text[..query];
+    }
+    let mut fragment_line = None;
+    let mut fragment_column = None;
+    if let Some(fragment_index) = markdown_fragment_index(text) {
+        if let Some((line, column)) = parse_line_hash_fragment(&text[fragment_index..]) {
+            fragment_line = line;
+            fragment_column = column;
+        }
+        text = &text[..fragment_index];
+    }
+    let (path, suffix_line, suffix_column) = split_colon_location(text);
+    let path = path.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let line = fragment_line.or(suffix_line);
+    let column = if fragment_line.is_some() || fragment_column.is_some() {
+        fragment_column
+    } else if line.is_some() {
+        suffix_column
+    } else {
+        None
+    };
+    Some((path.to_string(), line, column))
+}
+
+struct MarkdownDestination {
+    start: usize,
+    end: usize,
+    closing_index: usize,
+}
+
+struct MarkdownCandidate {
+    start: usize,
+    readings: Vec<(String, Option<u64>, Option<u64>)>,
+}
+
+struct MarkdownScan {
+    candidates: Vec<MarkdownCandidate>,
+    masked_line: Option<String>,
+}
+
+fn skip_markdown_whitespace(line: &str, mut index: usize, limit: usize) -> usize {
+    while index < limit {
+        let Some(ch) = line[index..].chars().next() else {
+            break;
+        };
+        if !ch.is_whitespace() {
+            break;
+        }
+        index += ch.len_utf8();
+    }
+    index
+}
+
+fn markdown_escape_len(line: &str, index: usize) -> Option<usize> {
+    if !line[index..].starts_with('\\') {
+        return None;
+    }
+    let next = line[index + 1..].chars().next()?;
+    is_escapable_markdown_punctuation(next).then_some(1 + next.len_utf8())
+}
+
+fn find_markdown_closing(line: &str, index: usize, limit: usize) -> Option<usize> {
+    let after = skip_markdown_whitespace(line, index, limit);
+    if line[after..].starts_with(')') {
+        return Some(after);
+    }
+    let quote = line[after..].chars().next()?;
+    if after == index || !matches!(quote, '"' | '\'' | '(') {
+        return None;
+    }
+    let close_quote = if quote == '(' { ')' } else { quote };
+    let mut cursor = after + quote.len_utf8();
+    while cursor < limit {
+        let ch = line[cursor..].chars().next()?;
+        if ch == '\\' {
+            if let Some(length) = markdown_escape_len(line, cursor) {
+                cursor += length;
+                continue;
+            }
+        }
+        if ch == close_quote {
+            let closing = skip_markdown_whitespace(line, cursor + close_quote.len_utf8(), limit);
+            return line[closing..].starts_with(')').then_some(closing);
+        }
+        cursor += ch.len_utf8();
+    }
+    None
+}
+
+/// Windows route folders can appear escaped inside a Markdown destination
+/// (`C:\repo\app\(auth)\page.tsx`). The closing parenthesis belongs to the
+/// folder, not to the Markdown destination.
+fn windows_parenthesized_folder_len(line: &str, open: usize, limit: usize) -> Option<usize> {
+    if open >= limit || !line[open..limit].starts_with('(') {
+        return None;
+    }
+    let mut cursor = open + 1;
+    while cursor < limit {
+        let ch = line[cursor..].chars().next()?;
+        match ch {
+            ')' => {
+                if cursor == open + 1 {
+                    return None;
+                }
+                let after = cursor + 1;
+                let next = line[after..limit].chars().next()?;
+                return matches!(next, '/' | '\\').then_some(after - open);
+            }
+            '(' | '<' | '>' | '/' | '\\' => return None,
+            other if other.is_whitespace() => return None,
+            _ => cursor += ch.len_utf8(),
+        }
+    }
+    None
+}
+
+fn read_markdown_destination(line: &str, open_paren: usize) -> Option<MarkdownDestination> {
+    let limit = line
+        .len()
+        .min(open_paren + MAX_MARKDOWN_DESTINATION_BYTES + 1);
+    let mut start = skip_markdown_whitespace(line, open_paren + 1, limit);
+    let angle = line[start..].starts_with('<');
+    if angle {
+        start += 1;
+    }
+    let windows_root = is_windows_absolute_path_like(&line[start..limit.min(start + 3)]);
+    let mut depth = 0usize;
+    let mut fallback_end: Option<usize> = None;
+    let mut cursor = start;
+    while cursor < limit {
+        let ch = line[cursor..].chars().next()?;
+        if ch == '\\' {
+            if let Some(length) = markdown_escape_len(line, cursor) {
+                if !angle && depth == 0 && windows_root && line[cursor + 1..].starts_with('(') {
+                    if let Some(folder_len) =
+                        windows_parenthesized_folder_len(line, cursor + 1, limit)
+                    {
+                        cursor += 1 + folder_len;
+                        fallback_end.get_or_insert(cursor);
+                        continue;
+                    }
+                }
+                cursor += length;
+                continue;
+            }
+        }
+        if ch == '\n' || ch == '\r' || ch == '<' {
+            break;
+        }
+        if angle {
+            if ch == '>' {
+                let Some(closing) = find_markdown_closing(line, cursor + 1, limit) else {
+                    break;
+                };
+                if cursor > start {
+                    return Some(MarkdownDestination {
+                        start,
+                        end: cursor,
+                        closing_index: closing,
+                    });
+                }
+                break;
+            }
+        } else if depth == 0 && (ch == ')' || ch.is_whitespace()) {
+            let Some(closing) = find_markdown_closing(line, cursor, limit) else {
+                break;
+            };
+            if cursor > start {
+                return Some(MarkdownDestination {
+                    start,
+                    end: cursor,
+                    closing_index: closing,
+                });
+            }
+            break;
+        }
+        if !angle {
+            match ch {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        cursor += ch.len_utf8();
+    }
+    fallback_end.map(|end| MarkdownDestination {
+        start,
+        end,
+        closing_index: end,
+    })
+}
+
+fn mask_ranges(line: &str, ranges: &[(usize, usize)]) -> String {
+    let mut sorted = ranges.to_vec();
+    sorted.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in sorted {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    let mut masked = String::with_capacity(line.len());
+    let mut range_index = 0usize;
+    for (index, ch) in line.char_indices() {
+        while range_index < merged.len() && merged[range_index].1 <= index {
+            range_index += 1;
+        }
+        let inside = merged
+            .get(range_index)
+            .is_some_and(|(start, end)| index >= *start && index < *end);
+        if inside {
+            for _ in 0..ch.len_utf8() {
+                masked.push(' ');
+            }
+        } else {
+            masked.push(ch);
+        }
+    }
+    masked
+}
+
+fn detect_markdown_candidates(line: &str) -> MarkdownScan {
+    let mut candidates = Vec::new();
+    if !line.contains("](") {
+        return MarkdownScan {
+            candidates,
+            masked_line: None,
+        };
+    }
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
+    let mut openings: Vec<(usize, bool)> = Vec::new();
+    let mut masked_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut position = 0usize;
+    while position < chars.len() {
+        let (_, ch) = chars[position];
+        if ch == '\\' {
+            if chars
+                .get(position + 1)
+                .is_some_and(|(_, next)| is_escapable_markdown_punctuation(*next))
+            {
+                position += 2;
+                continue;
+            }
+            position += 1;
+            continue;
+        }
+        if ch == '[' || (ch == '!' && chars.get(position + 1).is_some_and(|(_, c)| *c == '[')) {
+            let is_image = ch == '!';
+            let bracket_position = if is_image { position + 1 } else { position };
+            openings.push((chars[bracket_position].0, is_image));
+            position = bracket_position + 1;
+            continue;
+        }
+        if ch != ']' {
+            position += 1;
+            continue;
+        }
+        let opening = openings.pop();
+        let next_is_paren = chars.get(position + 1).is_some_and(|(_, c)| *c == '(');
+        if !next_is_paren {
+            position += 1;
+            continue;
+        }
+        let Some((opening_start, is_image)) = opening else {
+            position += 1;
+            continue;
+        };
+        let preceded_by_separator = line[..opening_start]
+            .chars()
+            .next_back()
+            .is_some_and(|previous| previous == '\\' || previous == '/');
+        if preceded_by_separator {
+            position += 1;
+            continue;
+        }
+        let open_paren_index = chars[position + 1].0;
+        let Some(destination) = read_markdown_destination(line, open_paren_index) else {
+            position += 1;
+            continue;
+        };
+        let written = &line[destination.start..destination.end];
+        let href = unescape_markdown_destination(written);
+        let mut readings = Vec::new();
+        if let Some(parsed) = parse_markdown_target(&href) {
+            readings.push(parsed);
+        }
+        // `src\#a.md` may be a Windows folder or an escaped `#`; try the
+        // literal reading when the unescaped one names no file.
+        if href != written && !written.contains('/') {
+            if let Some(parsed) = parse_markdown_target(written) {
+                if !readings.contains(&parsed) {
+                    readings.push(parsed);
+                }
+            }
+        }
+        if !readings.is_empty() {
+            candidates.push(MarkdownCandidate {
+                start: opening_start,
+                readings,
+            });
+        }
+        while masked_ranges
+            .last()
+            .is_some_and(|(range_start, _)| *range_start >= opening_start)
+        {
+            masked_ranges.pop();
+        }
+        masked_ranges.push((opening_start, destination.closing_index + 1));
+        position = chars
+            .iter()
+            .position(|(char_index, _)| *char_index > destination.closing_index)
+            .unwrap_or(chars.len());
+        if !is_image {
+            openings.clear();
+        }
+    }
+    let masked_line = (!masked_ranges.is_empty()).then(|| mask_ranges(line, &masked_ranges));
+    MarkdownScan {
+        candidates,
+        masked_line,
+    }
+}
+
+// --- Windows paths ---------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RawPathLink {
+    path: String,
+    line: Option<u64>,
+    column: Option<u64>,
+    start: usize,
+}
+
+fn parse_positive_position(digits: &str) -> Option<Option<u64>> {
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some(
+        digits
+            .parse::<u64>()
+            .ok()
+            .filter(|value| *value > 0 && *value <= MAX_SAFE_POSITION),
+    )
+}
+
+fn is_unicode_mark(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE20..=0xFE2F
+    )
+}
+
+fn is_windows_path_char(ch: char) -> bool {
+    if ch.is_whitespace() {
+        return false;
+    }
+    if ch.is_alphanumeric() || is_unicode_mark(ch) {
+        return true;
+    }
+    matches!(
+        ch,
+        '_' | '.'
+            | '~'
+            | '-'
+            | '/'
+            | '\\'
+            | '%'
+            | '+'
+            | '@'
+            | '('
+            | ')'
+            | '['
+            | ']'
+            | '\u{30FB}'
+            | '\u{FF65}'
+            | '\u{301C}'
+            | '\u{FF5E}'
+    )
+}
+
+fn is_path_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || is_unicode_mark(ch) || matches!(ch, '_' | '.' | '-' | '/' | '\\')
+}
+
+fn parse_paren_location_content(content: &str) -> Option<(Option<u64>, Option<u64>)> {
+    let parse_range = |part: &str| -> Option<Option<u64>> {
+        let mut pieces = part.split('-');
+        let first = pieces.next()?.trim();
+        let start = parse_positive_position(first)?;
+        if let Some(second) = pieces.next() {
+            parse_positive_position(second.trim())?;
+            if pieces.next().is_some() {
+                return None;
+            }
+        }
+        Some(start)
+    };
+    let parts: Vec<&str> = content.split(',').map(str::trim).collect();
+    match parts.as_slice() {
+        [only] => Some((parse_range(only)?, None)),
+        [line, column] => Some((parse_range(line)?, parse_range(column)?)),
+        [line, column, range_line, range_column] => {
+            parse_range(range_line)?;
+            parse_range(range_column)?;
+            Some((parse_range(line)?, parse_range(column)?))
+        }
+        _ => None,
+    }
+}
+
+fn split_trailing_paren_location(raw: &str) -> Option<(&str, Option<u64>, Option<u64>)> {
+    if !raw.ends_with(')') {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let mut depth = 0usize;
+    let mut open = None;
+    let mut index = bytes.len();
+    while index > 0 {
+        index -= 1;
+        match bytes[index] {
+            b')' => depth += 1,
+            b'(' => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+                if depth == 0 {
+                    open = Some(index);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let open = open?;
+    let content = &raw[open + 1..raw.len() - 1];
+    let (line, column) = parse_paren_location_content(content)?;
+    let path = &raw[..open];
+    (!path.is_empty()).then_some((path, line, column))
+}
+
+fn previous_char(text: &str, index: usize) -> Option<char> {
+    text[..index].chars().next_back()
+}
+
+fn unc_segment_len(text: &str) -> Option<usize> {
+    let mut length = 0usize;
+    for (index, ch) in text.char_indices() {
+        if ch.is_alphanumeric() || is_unicode_mark(ch) || matches!(ch, '_' | '.' | '-' | '$') {
+            length = index + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (length > 0).then_some(length)
+}
+
+fn unc_root_len(rest: &str) -> Option<usize> {
+    let separator = rest.chars().next()?;
+    if separator != '\\' && separator != '/' {
+        return None;
+    }
+    let body = &rest[2..];
+    let server_len = unc_segment_len(body)?;
+    let after_server = &body[server_len..];
+    if !after_server.starts_with(separator) {
+        return None;
+    }
+    let share_body = &after_server[1..];
+    let share_len = unc_segment_len(share_body)?;
+    let after_share = &share_body[share_len..];
+    let root_len = 2 + server_len + 1 + share_len;
+    if after_share.starts_with(separator) {
+        Some(root_len + 1)
+    } else if after_share.is_empty() {
+        Some(root_len)
+    } else {
+        None
+    }
+}
+
+fn verbatim_unc_len(after: &str) -> Option<usize> {
+    let body = after.strip_prefix("UNC\\")?;
+    let server_len = unc_segment_len(body)?;
+    let after_server = &body[server_len..];
+    if !after_server.starts_with('\\') {
+        return None;
+    }
+    let share_body = &after_server[1..];
+    let share_len = unc_segment_len(share_body)?;
+    let after_share = &share_body[share_len..];
+    let length = 4 + server_len + 1 + share_len;
+    if after_share.starts_with('\\') {
+        Some(length + 1)
+    } else {
+        None
+    }
+}
+
+/// The length of a Windows path root at `index`, or `None` when the text at
+/// `index` does not start one. Drives require a non-word character before
+/// them so `psql:/a.sql` is not read as drive `l:`.
+fn windows_root_at(line: &str, index: usize) -> Option<usize> {
+    let rest = &line[index..];
+    let previous = previous_char(line, index);
+    if let Some(after) = rest.strip_prefix("\\\\?\\") {
+        if after.len() >= 3
+            && after.as_bytes()[0].is_ascii_alphabetic()
+            && after.as_bytes()[1] == b':'
+            && matches!(after.as_bytes()[2], b'/' | b'\\')
+        {
+            return Some(7);
+        }
+        return verbatim_unc_len(after).map(|length| 4 + length);
+    }
+    if rest.starts_with("\\\\") || rest.starts_with("//") {
+        if previous
+            .is_some_and(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '/' | '\\' | ':'))
+        {
+            return None;
+        }
+        return unc_root_len(rest);
+    }
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+    {
+        if previous.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
+            return None;
+        }
+        return Some(3);
+    }
+    if rest.starts_with(".\\") || rest.starts_with("..\\") || rest.starts_with("~\\") {
+        if previous.is_some_and(is_path_word_char) {
+            return None;
+        }
+        return Some(if rest.starts_with("..\\") { 3 } else { 2 });
+    }
+    if bytes.len() >= 3
+        && matches!(bytes[0], b'C' | b'F' | b'J' | b'Q')
+        && bytes[1] == b'#'
+        && matches!(bytes[2], b'/' | b'\\')
+    {
+        if previous.is_some_and(is_path_word_char) {
+            return None;
+        }
+        return Some(3);
+    }
+    None
+}
+
+fn is_folder_group_content(content: &str) -> bool {
+    !content.is_empty()
+        && content.chars().all(|ch| {
+            !ch.is_whitespace()
+                && (is_windows_path_char(ch) || matches!(ch, '=' | '$' | '#' | '{' | '}'))
+        })
+}
+
+fn match_windows_paren_group(line: &str, open: usize) -> Option<usize> {
+    let mut cursor = open + 1;
+    let mut depth = 1usize;
+    while cursor < line.len() {
+        let ch = line[cursor..].chars().next()?;
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    let content = &line[open + 1..cursor];
+                    if parse_paren_location_content(content).is_some()
+                        || is_folder_group_content(content)
+                    {
+                        return Some(cursor + 1);
+                    }
+                    return None;
+                }
+            }
+            '\n' | '\r' => return None,
+            _ => {}
+        }
+        cursor += ch.len_utf8();
+    }
+    None
+}
+
+fn match_windows_bracket_group(line: &str, open: usize) -> Option<usize> {
+    let mut cursor = open + 1;
+    let mut depth = 1usize;
+    while cursor < line.len() {
+        let ch = line[cursor..].chars().next()?;
+        match ch {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    let content = &line[open + 1..cursor];
+                    let allowed = !content.is_empty()
+                        && content.chars().all(|c| {
+                            c.is_alphanumeric()
+                                || matches!(c, '_' | '-' | '=' | '.' | '$' | '{' | '}' | '[' | ']')
+                        });
+                    return allowed.then_some(cursor + 1);
+                }
+            }
+            other
+                if other.is_alphanumeric()
+                    || matches!(other, '_' | '-' | '=' | '.' | '$' | '{' | '}') => {}
+            _ => return None,
+        }
+        cursor += ch.len_utf8();
+    }
+    None
+}
+
+fn match_windows_brace_group(line: &str, open: usize) -> Option<usize> {
+    let previous = line[..open].chars().next_back();
+    if previous != Some('/') && previous != Some('\\') {
+        return None;
+    }
+    let mut cursor = open + 1;
+    while cursor < line.len() {
+        let ch = line[cursor..].chars().next()?;
+        if ch == '}' {
+            let content = &line[open + 1..cursor];
+            let valid = !content.is_empty()
+                && content
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '$' | '_' | '.'));
+            let next_ok = line[cursor + 1..]
+                .chars()
+                .next()
+                .is_some_and(|c| matches!(c, '/' | '\\' | '.'));
+            return (valid && next_ok).then_some(cursor + 1);
+        }
+        if !(ch.is_alphanumeric() || matches!(ch, '-' | '$' | '_' | '.')) {
+            return None;
+        }
+        cursor += ch.len_utf8();
+    }
+    None
+}
+
+fn scan_windows_path_body(line: &str, start: usize) -> usize {
+    let mut index = start;
+    while index < line.len() {
+        let Some(ch) = line[index..].chars().next() else {
+            break;
+        };
+        match ch {
+            '(' => match match_windows_paren_group(line, index) {
+                Some(end) => index = end,
+                None => break,
+            },
+            '[' => match match_windows_bracket_group(line, index) {
+                Some(end) => index = end,
+                None => break,
+            },
+            '{' => match match_windows_brace_group(line, index) {
+                Some(end) => index = end,
+                None => break,
+            },
+            '#' => {
+                let before = &line[..index];
+                let language = before
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| matches!(c, 'C' | 'F' | 'J' | 'Q'))
+                    && before.as_bytes()[..before.len() - 1]
+                        .last()
+                        .is_some_and(|byte| matches!(byte, b'/' | b'\\'));
+                let separator_after = line[index + 1..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c == '/' || c == '\\');
+                if language && separator_after {
+                    index += 1;
+                } else {
+                    break;
+                }
+            }
+            other if is_windows_path_char(other) => index += other.len_utf8(),
+            _ => break,
+        }
+    }
+    index
+}
+
+fn trim_windows_candidate(raw: &str) -> &str {
+    let mut end = raw.len();
+    while end > 0 {
+        let Some(ch) = raw[..end].chars().next_back() else {
+            break;
+        };
+        let trim = match ch {
+            ',' | ';' | ':' | '"' | '\'' | '.' => true,
+            ')' => {
+                raw[..end].chars().filter(|c| *c == ')').count()
+                    > raw[..end].chars().filter(|c| *c == '(').count()
+            }
+            ']' => {
+                raw[..end].chars().filter(|c| *c == ']').count()
+                    > raw[..end].chars().filter(|c| *c == '[').count()
+            }
+            '}' => {
+                raw[..end].chars().filter(|c| *c == '}').count()
+                    > raw[..end].chars().filter(|c| *c == '{').count()
+            }
+            _ => false,
+        };
+        if !trim {
+            break;
+        }
+        end -= ch.len_utf8();
+    }
+    &raw[..end]
+}
+
+fn line_hash_fragment_at(rest: &str) -> Option<(Option<u64>, Option<u64>, usize)> {
+    let bytes = rest.as_bytes();
+    if bytes.first() != Some(&b'#') {
+        return None;
+    }
+    let mut index = 1;
+    if !matches!(bytes.get(index), Some(b'L' | b'l')) {
+        return None;
+    }
+    index += 1;
+    let digits_start = index;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        index += 1;
+    }
+    if index == digits_start {
+        return None;
+    }
+    let line = parse_positive_position(&rest[digits_start..index]).flatten();
+    let mut column = None;
+    if matches!(bytes.get(index), Some(b'C' | b'c')) {
+        index += 1;
+        let column_start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        if index > column_start {
+            column = parse_positive_position(&rest[column_start..index]).flatten();
+        }
+    }
+    if bytes.get(index) == Some(&b'-') {
+        let mut cursor = index + 1;
+        if matches!(bytes.get(cursor), Some(b'L' | b'l')) {
+            cursor += 1;
+        }
+        let range_start = cursor;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+            cursor += 1;
+        }
+        if cursor > range_start {
+            if matches!(bytes.get(cursor), Some(b'C' | b'c')) {
+                let mut column_cursor = cursor + 1;
+                let column_start = column_cursor;
+                while column_cursor < bytes.len() && bytes[column_cursor].is_ascii_digit() {
+                    column_cursor += 1;
+                }
+                if column_cursor > column_start {
+                    cursor = column_cursor;
+                }
+            }
+            index = cursor;
+        }
+    }
+    if rest[index..]
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_alphanumeric() || ch == '_' || ch == '#')
+    {
+        return None;
+    }
+    Some((line, column, index))
+}
+
+fn colon_location_at(rest: &str) -> Option<(Option<u64>, Option<u64>, usize)> {
+    let bytes = rest.as_bytes();
+    if bytes.first() != Some(&b':') {
+        return None;
+    }
+    let mut index = 1;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        index += 1;
+    }
+    if index == 1 {
+        return None;
+    }
+    let line = parse_positive_position(&rest[1..index]).flatten();
+    let mut column = None;
+    let mut consumed = index;
+    if bytes.get(index) == Some(&b':') {
+        let mut end = index + 1;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        if end > index + 1 {
+            column = parse_positive_position(&rest[index + 1..end]).flatten();
+            consumed = end;
+        }
+    }
+    if rest[consumed..]
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
+    {
+        return None;
+    }
+    Some((line, column, consumed))
+}
+
+fn windows_suffix_at(line: &str, end: usize) -> (Option<u64>, Option<u64>) {
+    let rest = &line[end..];
+    if let Some((line_number, column, _)) = line_hash_fragment_at(rest) {
+        return (line_number, column);
+    }
+    if let Some((line_number, column, _)) = colon_location_at(rest) {
+        return (line_number, column);
+    }
+    (None, None)
+}
+
+/// Local-path scanning can start inside a URL (`https://host/C:\repo\a.cs`).
+/// Skip any Windows candidate that belongs to a URI scheme.
+fn is_inside_uri_scheme(line: &str, start: usize, candidate: &str) -> bool {
+    if candidate.contains("://") {
+        return true;
+    }
+    let follows_scheme_slashes = line[..start].ends_with("://");
+    if !follows_scheme_slashes && !candidate.starts_with("//") {
+        let token_start = line[..start]
+            .char_indices()
+            .rev()
+            .find(|(_, ch)| ch.is_whitespace() || matches!(ch, '(' | '[' | '{' | '<' | '"' | '\''))
+            .map_or(0, |(index, ch)| index + ch.len_utf8());
+        return line[token_start..start].contains("://");
+    }
+    let colon_index = if follows_scheme_slashes {
+        start.saturating_sub(3)
+    } else {
+        start.saturating_sub(1)
+    };
+    if !line[colon_index..].starts_with(':') {
+        return false;
+    }
+    let before_colon = line[..colon_index]
+        .trim_end_matches(|ch: char| ch.is_ascii_digit() || matches!(ch, '+' | '.' | '-'));
+    before_colon
+        .chars()
+        .next_back()
+        .is_some_and(|ch| ch.is_ascii_alphabetic())
+}
+
+fn windows_path_groups(line: &str) -> Vec<Vec<RawPathLink>> {
+    let mut groups = Vec::new();
+    let mut index = 0usize;
+    while index < line.len() {
+        let Some(ch) = line[index..].chars().next() else {
+            break;
+        };
+        let Some(root_len) = windows_root_at(line, index) else {
+            index += ch.len_utf8();
+            continue;
+        };
+        let body_start = index + root_len;
+        let first_end = if body_start < line.len() {
+            scan_windows_path_body(line, body_start)
+        } else {
+            body_start
+        };
+        if first_end == body_start {
+            index += ch.len_utf8();
+            continue;
+        }
+        let first_raw = trim_windows_candidate(&line[index..first_end]);
+        if first_raw.is_empty() || is_inside_uri_scheme(line, index, first_raw) {
+            index = first_end.max(index + ch.len_utf8());
+            continue;
+        }
+        let mut ends = vec![first_end];
+        let mut current_end = first_end;
+        let mut words = 0usize;
+        while words < MAX_SPACED_WORDS && current_end < line.len() {
+            if !line[current_end..].starts_with(' ') {
+                break;
+            }
+            let token_start = current_end + 1;
+            if token_start >= line.len() || windows_root_at(line, token_start).is_some() {
+                break;
+            }
+            let Some(token_first) = line[token_start..].chars().next() else {
+                break;
+            };
+            if token_first == '-'
+                || matches!(
+                    token_first,
+                    ')' | ']' | '}' | '"' | '\'' | '<' | '>' | '|' | ','
+                )
+            {
+                break;
+            }
+            let token_end = scan_windows_path_body(line, token_start);
+            if token_end == token_start || line[token_start..token_end].contains("://") {
+                break;
+            }
+            current_end = token_end;
+            ends.push(current_end);
+            words += 1;
+        }
+        let mut group = Vec::new();
+        for end in ends {
+            let raw = trim_windows_candidate(&line[index..end]);
+            if raw.is_empty() || is_inside_uri_scheme(line, index, raw) {
+                continue;
+            }
+            if let Some((path, line_number, column)) = split_trailing_paren_location(raw) {
+                group.push(RawPathLink {
+                    path: path.to_string(),
+                    line: line_number,
+                    column,
+                    start: index,
+                });
+            } else {
+                let (line_number, column) = windows_suffix_at(line, index + raw.len());
+                group.push(RawPathLink {
+                    path: raw.to_string(),
+                    line: line_number,
+                    column,
+                    start: index,
+                });
+            }
+        }
+        if !group.is_empty() {
+            groups.push(group);
+        }
+        index = first_end.max(index + ch.len_utf8());
+    }
+    groups
+}
+
+// --- Git stat, numstat and summary lines -----------------------------------
+
+fn git_summary_similarity_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| Regex::new(r" \([0-9]+%\)$").expect("git summary similarity regex"))
+}
+
+fn git_numstat_prefix_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(r"^((?:-|[0-9]+)[\t ]+)(?:-|[0-9]+)[\t ]+").expect("git numstat prefix regex")
+    })
+}
+
+fn git_summary_mode_prefix_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(r"^ (?:(?:create|delete) mode [0-9]{6}|mode change [0-9]{6} => [0-9]{6}) ")
+            .expect("git summary mode prefix regex")
+    })
+}
+
+fn git_stat_suffix_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(r"^ \| +(?:[0-9]+(?: [+-]*)?|Bin(?: .*)?)$").expect("git stat suffix regex")
+    })
+}
+
+fn read_git_path_field(line_text: &str) -> Option<(usize, &str)> {
+    let line = line_text.trim_end();
+    if let Some(prefix) = [" rename ", " copy "]
+        .into_iter()
+        .find(|prefix| line.starts_with(prefix))
+    {
+        let similarity = git_summary_similarity_regex().find(line)?;
+        return Some((prefix.len(), &line[prefix.len()..similarity.start()]));
+    }
+    let prefix = git_numstat_prefix_regex()
+        .find(line)
+        .or_else(|| git_summary_mode_prefix_regex().find(line));
+    if let Some(prefix) = prefix {
+        return Some((prefix.end(), &line[prefix.end()..]));
+    }
+    let bar = line.rfind(" | ")?;
+    if line.starts_with(' ') && bar > 1 && git_stat_suffix_regex().is_match(&line[bar..]) {
+        return Some((1, line[1..bar].trim_end()));
+    }
+    None
+}
+
+fn is_untabbed_numstat_row(line_text: &str) -> bool {
+    let Some(captures) = git_numstat_prefix_regex().captures(line_text) else {
+        return false;
+    };
+    let matched = captures.get(0).map_or("", |matched| matched.as_str());
+    let first = captures.get(1).map_or("", |capture| capture.as_str());
+    !matched.contains('\t') && (first.len() % 8 != 0 || matched.len() % 8 != 0)
+}
+
+fn git_path_text(path: &str) -> String {
+    if path.starts_with("~/") || path.starts_with("~\\") {
+        format!("./{path}")
+    } else {
+        path.to_string()
+    }
+}
+
+fn git_single_path_candidates(line_text: &str) -> Vec<String> {
+    if is_untabbed_numstat_row(line_text) {
+        return Vec::new();
+    }
+    let Some((_, field)) = read_git_path_field(line_text) else {
+        return Vec::new();
+    };
+    if field.starts_with(".../") {
+        return Vec::new();
+    }
+    let link = |offset: usize| git_path_text(&field[offset..]);
+    let Some(arrow) = field.find(" => ") else {
+        return vec![link(0)];
+    };
+    if arrow == 0
+        || arrow + 4 == field.len()
+        || git_summary_mode_prefix_regex().is_match(line_text)
+        || field.contains('{')
+        || field.contains('}')
+        || field.contains('"')
+        || Some(arrow) != field.rfind(" => ")
+    {
+        return Vec::new();
+    }
+    let destination = link(arrow + 4);
+    if line_text.starts_with(" rename ") || line_text.starts_with(" copy ") {
+        vec![destination]
+    } else {
+        vec![link(0), destination]
+    }
+}
+
+fn closes_before_boundary(field: &str, close: usize) -> bool {
+    close + 1 == field.len() || field.as_bytes().get(close + 1) == Some(&b'/')
+}
+
+fn rename_braces(field: &str) -> Option<(usize, usize, usize)> {
+    let mut unclosed: Vec<usize> = Vec::new();
+    let mut close_by_open: HashMap<usize, usize> = HashMap::new();
+    let mut closes: Vec<usize> = Vec::new();
+    let mut unopened_closes: Vec<usize> = Vec::new();
+    let mut arrows: Vec<(usize, usize, bool)> = Vec::new();
+    let mut open: Option<usize> = None;
+    let mut index = 0usize;
+    while index < field.len() {
+        let ch = field[index..].chars().next()?;
+        if ch == '{' {
+            unclosed.push(index);
+            if index == 0 || field.as_bytes()[index - 1] == b'/' {
+                open = Some(index);
+            }
+        } else if ch == '}' {
+            closes.push(index);
+            match unclosed.pop() {
+                Some(opened) => {
+                    close_by_open.insert(opened, index);
+                }
+                None => unopened_closes.push(index),
+            }
+        } else if let Some(current_open) = open {
+            if field[index..].starts_with(" => ") {
+                let nested = unclosed.last().copied() != Some(current_open);
+                arrows.push((current_open, index, nested));
+            }
+        }
+        index += ch.len_utf8();
+    }
+    let mut found: Option<(usize, usize, usize)> = None;
+    for &(open, arrow, nested) in &arrows {
+        let mut close = close_by_open
+            .get(&open)
+            .map_or(-1isize, |value| *value as isize);
+        let paired = close != -1 && closes_before_boundary(field, close as usize);
+        if paired && ((close as usize) < arrow || nested) {
+            continue;
+        }
+        if !paired {
+            let candidates = if close != -1 && (close as usize) < arrow {
+                &unopened_closes
+            } else {
+                &closes
+            };
+            match candidates
+                .iter()
+                .copied()
+                .find(|&candidate| candidate > arrow && closes_before_boundary(field, candidate))
+            {
+                Some(candidate) => close = candidate as isize,
+                None => return found,
+            }
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some((open, arrow, close as usize));
+    }
+    found
+}
+
+fn git_brace_rename_candidate(line_text: &str) -> Option<String> {
+    if !line_text.contains(" => ") {
+        return None;
+    }
+    let (_, field) = read_git_path_field(line_text)?;
+    let (open, arrow, close) = rename_braces(field)?;
+    let prefix = &field[..open];
+    if prefix.starts_with(".../") {
+        return None;
+    }
+    let suffix = &field[close + 1..];
+    let new_side = if arrow + 4 <= close {
+        &field[arrow + 4..close]
+    } else {
+        ""
+    };
+    let combined = format!("{prefix}{new_side}{suffix}");
+    let mut collapsed = String::with_capacity(combined.len());
+    let mut previous_slash = false;
+    for ch in combined.chars() {
+        if ch == '/' {
+            if previous_slash {
+                continue;
+            }
+            previous_slash = true;
+        } else {
+            previous_slash = false;
+        }
+        collapsed.push(ch);
+    }
+    let path = collapsed.strip_prefix('/').unwrap_or(&collapsed);
+    if path.is_empty() || path.ends_with('/') {
+        return None;
+    }
+    Some(git_path_text(path))
+}
+
+fn line_links(line: &str, context: &LinkContext<'_>) -> Vec<FileLink> {
     let mut links = Vec::new();
-    let remote = remote_target_ranges(line);
+    // Markdown destinations own their label, destination, and syntax, so the
+    // rest of the scan runs on a copy where each link is blanked out.
+    let markdown = detect_markdown_candidates(line);
+    for candidate in &markdown.candidates {
+        let _ = candidate.start;
+        for (path, line_number, column) in &candidate.readings {
+            if let Some(link) = context.resolved(path, *line_number, *column, line) {
+                links.push(link);
+                break;
+            }
+        }
+    }
+    let scan_line = markdown.masked_line.as_deref().unwrap_or(line);
+    let remote = remote_target_ranges(scan_line);
     let blocked = |start: usize| {
         remote
             .iter()
@@ -712,11 +2248,11 @@ fn line_links(line: &str, cwd: &Path) -> Vec<FileLink> {
     // A compiler can print a path with spaces without quoting it. Try the
     // words before a `line:column` from the left, so the longest suffix that
     // names a real file wins and a leading tool name is dropped.
-    for caps in line_column_regex().captures_iter(line) {
+    for caps in line_column_regex().captures_iter(scan_line) {
         let Some(matched) = caps.get(0) else {
             continue;
         };
-        let prefix = &line[..matched.start()];
+        let prefix = &scan_line[..matched.start()];
         let words = words_with_offsets(prefix);
         if words.len() > MAX_SPACED_WORDS {
             continue;
@@ -733,7 +2269,7 @@ fn line_links(line: &str, cwd: &Path) -> Vec<FileLink> {
             }
             let candidate = join_words(&words[start..]);
             let candidate = candidate.trim_end_matches(':');
-            if let Some(link) = resolved(candidate, line_number, column, cwd, line) {
+            if let Some(link) = context.resolved(candidate, line_number, column, line) {
                 links.push(link);
                 break;
             }
@@ -742,7 +2278,7 @@ fn line_links(line: &str, cwd: &Path) -> Vec<FileLink> {
     // `path.ext:line[:column]` and `path.ext#Lline`. rg and grep print a
     // relative path with an unquoted spaced first folder (`My Docs/a.txt:1:hello`),
     // so grow left across the words that lead to the printed path.
-    for caps in suffix_regex().captures_iter(line) {
+    for caps in suffix_regex().captures_iter(scan_line) {
         let Some(path_match) = caps.name("path") else {
             continue;
         };
@@ -754,22 +2290,28 @@ fn line_links(line: &str, cwd: &Path) -> Vec<FileLink> {
         let column = caps
             .name("column")
             .and_then(|m| m.as_str().parse::<u64>().ok());
-        let prefix = &line[..path_match.start()];
+        let prefix = &scan_line[..path_match.start()];
         let mut candidates: Vec<(usize, String)> = Vec::new();
         if prefix.is_empty() || prefix.ends_with(char::is_whitespace) {
-            if let Some(start) = grow_left_spaced_path(line, path_match.start()) {
-                candidates.push((start, format!("{}{path}", &line[start..path_match.start()])));
+            if let Some(start) = grow_left_spaced_path(scan_line, path_match.start()) {
+                candidates.push((
+                    start,
+                    format!("{}{path}", &scan_line[start..path_match.start()]),
+                ));
             }
         }
-        if let Some(start) = grow_left_route_folder(line, path_match.start()) {
-            candidates.push((start, format!("{}{path}", &line[start..path_match.start()])));
+        if let Some(start) = grow_left_route_folder(scan_line, path_match.start()) {
+            candidates.push((
+                start,
+                format!("{}{path}", &scan_line[start..path_match.start()]),
+            ));
         }
         candidates.push((path_match.start(), path.to_string()));
         for (offset, candidate) in candidates {
             if blocked(offset) {
                 continue;
             }
-            if let Some(link) = resolved(&candidate, line_number, column, cwd, line) {
+            if let Some(link) = context.resolved(&candidate, line_number, column, line) {
                 links.push(link);
                 break;
             }
@@ -778,11 +2320,11 @@ fn line_links(line: &str, cwd: &Path) -> Vec<FileLink> {
     // R prints `path.R#line` in traceback frames, sourced errors, and the
     // browser. A letter, digit, `_`, or `#` after the number means it was not
     // a line reference (for example `sales.R#4abc` or `sales.R#4#L2`).
-    for caps in r_source_reference_regex().captures_iter(line) {
+    for caps in r_source_reference_regex().captures_iter(scan_line) {
         let Some(matched) = caps.get(0) else {
             continue;
         };
-        if line[matched.end()..]
+        if scan_line[matched.end()..]
             .chars()
             .next()
             .is_some_and(|ch| ch.is_alphanumeric() || ch == '_' || ch == '#')
@@ -795,26 +2337,26 @@ fn line_links(line: &str, cwd: &Path) -> Vec<FileLink> {
         let line_number = caps
             .name("line")
             .and_then(|m| m.as_str().parse::<u64>().ok());
-        let prefix = &line[..path_match.start()];
+        let prefix = &scan_line[..path_match.start()];
         let mut candidates: Vec<(usize, String)> = Vec::new();
         if prefix.is_empty() || prefix.ends_with(char::is_whitespace) {
-            if let Some(start) = grow_left_spaced_path(line, path_match.start()) {
+            if let Some(start) = grow_left_spaced_path(scan_line, path_match.start()) {
                 candidates.push((
                     start,
                     format!(
                         "{}{}",
-                        &line[start..path_match.start()],
+                        &scan_line[start..path_match.start()],
                         path_match.as_str()
                     ),
                 ));
             }
         }
-        if let Some(start) = grow_left_route_folder(line, path_match.start()) {
+        if let Some(start) = grow_left_route_folder(scan_line, path_match.start()) {
             candidates.push((
                 start,
                 format!(
                     "{}{}",
-                    &line[start..path_match.start()],
+                    &scan_line[start..path_match.start()],
                     path_match.as_str()
                 ),
             ));
@@ -824,13 +2366,13 @@ fn line_links(line: &str, cwd: &Path) -> Vec<FileLink> {
             if blocked(offset) {
                 continue;
             }
-            if let Some(link) = resolved(&candidate, line_number, None, cwd, line) {
+            if let Some(link) = context.resolved(&candidate, line_number, None, line) {
                 links.push(link);
                 break;
             }
         }
     }
-    for caps in erlang_stack_frame_regex().captures_iter(line) {
+    for caps in erlang_stack_frame_regex().captures_iter(scan_line) {
         let Some(matched) = caps.get(0) else {
             continue;
         };
@@ -841,11 +2383,11 @@ fn line_links(line: &str, cwd: &Path) -> Vec<FileLink> {
         let line_number = caps
             .name("line")
             .and_then(|m| m.as_str().parse::<u64>().ok());
-        if let Some(link) = resolved(path, line_number, None, cwd, line) {
+        if let Some(link) = context.resolved(path, line_number, None, line) {
             links.push(link);
         }
     }
-    for caps in erlang_file_tuple_regex().captures_iter(line) {
+    for caps in erlang_file_tuple_regex().captures_iter(scan_line) {
         let Some(matched) = caps.get(0) else {
             continue;
         };
@@ -856,11 +2398,11 @@ fn line_links(line: &str, cwd: &Path) -> Vec<FileLink> {
         let line_number = caps
             .name("line")
             .and_then(|m| m.as_str().parse::<u64>().ok());
-        if let Some(link) = resolved(path, line_number, None, cwd, line) {
+        if let Some(link) = context.resolved(path, line_number, None, line) {
             links.push(link);
         }
     }
-    for caps in paren_regex().captures_iter(line) {
+    for caps in paren_regex().captures_iter(scan_line) {
         let Some(matched) = caps.get(0) else {
             continue;
         };
@@ -876,26 +2418,26 @@ fn line_links(line: &str, cwd: &Path) -> Vec<FileLink> {
             .name("column")
             .and_then(|m| m.as_str().parse::<u64>().ok());
         let mut candidates: Vec<(usize, String)> = Vec::new();
-        if let Some(start) = grow_left_route_folder(line, path_start) {
-            candidates.push((start, format!("{}{path}", &line[start..path_start])));
+        if let Some(start) = grow_left_route_folder(scan_line, path_start) {
+            candidates.push((start, format!("{}{path}", &scan_line[start..path_start])));
         }
         candidates.push((path_start, path.to_string()));
         for (offset, candidate) in candidates {
             if blocked(offset) {
                 continue;
             }
-            if let Some(link) = resolved(&candidate, line_number, column, cwd, line) {
+            if let Some(link) = context.resolved(&candidate, line_number, column, line) {
                 links.push(link);
                 break;
             }
         }
     }
-    if let Some((path, line_number, column)) = verbatim_candidate(line) {
-        if let Some(link) = resolved(&path, line_number, column, cwd, line) {
+    if let Some((path, line_number, column)) = verbatim_candidate(scan_line) {
+        if let Some(link) = context.resolved(&path, line_number, column, line) {
             links.push(link);
         }
     }
-    for caps in quoted_regex().captures_iter(line) {
+    for caps in quoted_regex().captures_iter(scan_line) {
         let Some(matched) = caps.get(0) else {
             continue;
         };
@@ -910,13 +2452,13 @@ fn line_links(line: &str, cwd: &Path) -> Vec<FileLink> {
             .name("column")
             .or_else(|| caps.name("word_column"))
             .and_then(|m| m.as_str().parse::<u64>().ok());
-        if let Some(link) = resolved(path, line_number, column, cwd, line) {
+        if let Some(link) = context.resolved(path, line_number, column, line) {
             links.push(link);
         }
     }
-    for span in shell_quoted_spans(line)
+    for span in shell_quoted_spans(scan_line)
         .into_iter()
-        .chain(curly_quoted_spans(line))
+        .chain(curly_quoted_spans(scan_line))
     {
         if remote
             .iter()
@@ -924,31 +2466,54 @@ fn line_links(line: &str, cwd: &Path) -> Vec<FileLink> {
         {
             continue;
         }
-        if quoted_line_tail_regex().is_match(&line[span.inner_end..])
-            || erlang_line_tail_regex().is_match(&line[span.inner_end..])
+        if quoted_line_tail_regex().is_match(&scan_line[span.inner_end..])
+            || erlang_line_tail_regex().is_match(&scan_line[span.inner_end..])
         {
             continue;
         }
         if !quoted_name_is_path_candidate(&span.text) {
             continue;
         }
-        if let Some(link) = resolved(&span.text, None, None, cwd, line) {
+        if let Some(link) = context.resolved(&span.text, None, None, line) {
             links.push(link);
         }
     }
-    for path in git_binary_files(line) {
-        if let Some(link) = resolved(path, None, None, cwd, line) {
+    for group in windows_path_groups(scan_line) {
+        for candidate in group {
+            if blocked(candidate.start) {
+                continue;
+            }
+            if let Some(link) =
+                context.resolved(&candidate.path, candidate.line, candidate.column, line)
+            {
+                links.push(link);
+                break;
+            }
+        }
+    }
+    for path in git_binary_files(scan_line) {
+        if let Some(link) = context.resolved_in_repo(path, line) {
+            links.push(link);
+        }
+    }
+    for path in git_single_path_candidates(scan_line) {
+        if let Some(link) = context.resolved_in_repo(&path, line) {
+            links.push(link);
+        }
+    }
+    if let Some(path) = git_brace_rename_candidate(scan_line) {
+        if let Some(link) = context.resolved_in_repo(&path, line) {
             links.push(link);
         }
     }
     links
 }
 
-fn resolved(
+fn resolved_in(
     raw: &str,
     line: Option<u64>,
     column: Option<u64>,
-    cwd: &Path,
+    base: &Path,
     source: &str,
 ) -> Option<FileLink> {
     let path = raw.trim();
@@ -959,17 +2524,19 @@ fn resolved(
     let target = if target.is_absolute() {
         target
     } else {
-        cwd.join(target.strip_prefix("./").unwrap_or(&target))
+        base.join(target.strip_prefix("./").unwrap_or(&target))
     };
     if !target.is_file() {
         return None;
     }
+    let absolute = std::fs::canonicalize(&target).unwrap_or(target);
     let context: String = source.trim().chars().take(MAX_CONTEXT_CHARS).collect();
     Some(FileLink {
         path: path.to_string(),
         line,
         column,
         context,
+        absolute,
     })
 }
 
@@ -1533,5 +3100,426 @@ mod tests {
             links.iter().all(|link| link.path != "notes.txt"),
             "{links:?}"
         );
+    }
+
+    fn windows_candidates(line: &str) -> Vec<(String, Option<u64>, Option<u64>)> {
+        windows_path_groups(line)
+            .into_iter()
+            .flatten()
+            .map(|link| (link.path, link.line, link.column))
+            .collect()
+    }
+
+    #[test]
+    fn plain_windows_drive_paths_keep_compiler_line_and_column_shapes() {
+        let cases: [(&str, &str, Option<u64>, Option<u64>); 11] = [
+            (
+                r"C:\src\Program.cs(12,25): error CS0103: no such name",
+                r"C:\src\Program.cs",
+                Some(12),
+                Some(25),
+            ),
+            (
+                r"C:\My App\src\a.cs(5,2): warning CS0168",
+                r"C:\My App\src\a.cs",
+                Some(5),
+                Some(2),
+            ),
+            (
+                r"C:\src\Program.vb(12,5) : error BC30451: not declared",
+                r"C:\src\Program.vb",
+                Some(12),
+                Some(5),
+            ),
+            (
+                r"C:\src\Program.cs(12-14): warning CS0168: unused",
+                r"C:\src\Program.cs",
+                Some(12),
+                None,
+            ),
+            (
+                r"C:\src\Program.cs(12-14,5): error CS1002",
+                r"C:\src\Program.cs",
+                Some(12),
+                Some(5),
+            ),
+            (
+                r"C:\src\Program.cs(12,5-9): error CS1002",
+                r"C:\src\Program.cs",
+                Some(12),
+                Some(5),
+            ),
+            (
+                r"C:\src\Program.cs(12,5,12,9): error CS0103",
+                r"C:\src\Program.cs",
+                Some(12),
+                Some(5),
+            ),
+            (
+                r"C:\src\Program.cs:12:5",
+                r"C:\src\Program.cs",
+                Some(12),
+                Some(5),
+            ),
+            (
+                r"C:\src\Program.cs#L12",
+                r"C:\src\Program.cs",
+                Some(12),
+                None,
+            ),
+            (
+                r"C:\repo\app\(auth)\page.tsx:3",
+                r"C:\repo\app\(auth)\page.tsx",
+                Some(3),
+                None,
+            ),
+            (r"C:\src\C#\a.cs:3", r"C:\src\C#\a.cs", Some(3), None),
+        ];
+        for (line, path, line_number, column) in cases {
+            let candidates = windows_candidates(line);
+            assert!(
+                candidates
+                    .iter()
+                    .any(|(candidate, candidate_line, candidate_column)| {
+                        candidate == path
+                            && *candidate_line == line_number
+                            && *candidate_column == column
+                    }),
+                "{line}: {candidates:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_unc_relative_and_language_roots_are_paths() {
+        let cases: [(&str, &str, Option<u64>, Option<u64>); 11] = [
+            (
+                r"\\server\share\repo\a.cs:3",
+                r"\\server\share\repo\a.cs",
+                Some(3),
+                None,
+            ),
+            (
+                r"\\wsl$\Ubuntu\home\a.cs:3",
+                r"\\wsl$\Ubuntu\home\a.cs",
+                Some(3),
+                None,
+            ),
+            (
+                r"//server/share/repo/a.cs:3",
+                r"//server/share/repo/a.cs",
+                Some(3),
+                None,
+            ),
+            (
+                r"\\?\C:\repo\src\main.rs:4:5",
+                r"\\?\C:\repo\src\main.rs",
+                Some(4),
+                Some(5),
+            ),
+            (
+                r"\\?\UNC\srv\share\repo\a.rs:2",
+                r"\\?\UNC\srv\share\repo\a.rs",
+                Some(2),
+                None,
+            ),
+            (r".\src\a.cs:12", r".\src\a.cs", Some(12), None),
+            (r"..\src\a.cs:12", r"..\src\a.cs", Some(12), None),
+            (r"~\src\a.cs:12", r"~\src\a.cs", Some(12), None),
+            (r"C#\Main.cs", r"C#\Main.cs", None, None),
+            (r"C#/Program.cs:12", r"C#/Program.cs", Some(12), None),
+            (r"F#/App.fs:4", r"F#/App.fs", Some(4), None),
+        ];
+        for (line, path, line_number, column) in cases {
+            let candidates = windows_candidates(line);
+            assert!(
+                candidates
+                    .iter()
+                    .any(|(candidate, candidate_line, candidate_column)| {
+                        candidate == path
+                            && *candidate_line == line_number
+                            && *candidate_column == column
+                    }),
+                "{line}: {candidates:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_drive_glued_to_a_word_is_not_a_windows_path() {
+        assert!(windows_path_groups(r"psql:/a.sql:12").is_empty());
+    }
+
+    #[test]
+    fn windows_paths_inside_a_uri_scheme_are_not_candidates() {
+        for line in [
+            r"see https://example.com/C:\repo\a.cs",
+            r"fetch file:///C:/repo/a.cs",
+            r"[repo](https://example.com/?dir=C:/repo/a.cs)",
+        ] {
+            assert!(windows_path_groups(line).is_empty(), "{line}");
+        }
+        assert!(!windows_path_groups(r"see https://example.com/a and C:\repo\a.cs").is_empty());
+    }
+
+    #[test]
+    fn a_parenthesized_range_opens_at_its_first_line() {
+        let root = project();
+        let links = scan(
+            [
+                "src/a.rs(12-14): warning",
+                "src/a.rs(13-14,5): error",
+                "src/a.rs(15,5-9): error",
+                "src/a.rs(16,5,16,9): error",
+            ],
+            root.path(),
+        );
+        assert_eq!(links.len(), 4, "{links:?}");
+        for (line, column) in [(12, None), (13, Some(5)), (15, Some(5)), (16, Some(5))] {
+            assert!(
+                links.iter().any(|link| link.path == "src/a.rs"
+                    && link.line == Some(line)
+                    && link.column == column),
+                "{line}:{column:?} {links:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn markdown_destinations_resolve_escaped_and_literal_readings() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("src.config"), "x\n").unwrap();
+        std::fs::write(root.path().join("src#x.md"), "x\n").unwrap();
+        let links = scan(
+            [r"[a](src\.config\#file.md)", r"[b](src\#x.md:12)"],
+            root.path(),
+        );
+        assert_eq!(links.len(), 2, "{links:?}");
+        assert!(links
+            .iter()
+            .any(|link| link.path == "src.config" && link.line.is_none()));
+        assert!(links
+            .iter()
+            .any(|link| link.path == "src#x.md" && link.line == Some(12)));
+    }
+
+    #[test]
+    fn markdown_readings_cover_escaped_windows_and_route_destinations() {
+        let scan = detect_markdown_candidates(r"[a](src\.config\#file.md)");
+        assert_eq!(scan.candidates.len(), 1);
+        assert_eq!(
+            scan.candidates[0].readings,
+            vec![
+                ("src.config".to_string(), None, None),
+                (r"src\.config\#file.md".to_string(), None, None),
+            ]
+        );
+        let scan = detect_markdown_candidates(r"[a](src\#x.md:12)");
+        assert_eq!(
+            scan.candidates[0].readings,
+            vec![
+                ("src#x.md".to_string(), Some(12), None),
+                (r"src\#x.md".to_string(), Some(12), None),
+            ]
+        );
+        let scan = detect_markdown_candidates(r"[page](C:\repo\app\(auth)\page.tsx)");
+        assert_eq!(
+            scan.candidates[0].readings,
+            vec![(r"C:\repo\app\(auth)\page.tsx".to_string(), None, None)]
+        );
+    }
+
+    #[test]
+    fn markdown_labels_do_not_become_separate_links() {
+        let root = project();
+        std::fs::create_dir_all(root.path().join("docs")).unwrap();
+        std::fs::write(root.path().join("docs/notes.md"), "#\n").unwrap();
+        let links = scan(["[src/a.rs:12](docs/notes.md)"], root.path());
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert_eq!(links[0].path, "docs/notes.md");
+    }
+
+    #[test]
+    fn a_markdown_angle_destination_keeps_spaces() {
+        let root = project();
+        std::fs::create_dir_all(root.path().join("My Docs")).unwrap();
+        std::fs::write(root.path().join("My Docs/a.txt"), "x\n").unwrap();
+        let links = scan(["[doc](<My Docs/a.txt:2>)"], root.path());
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert_eq!(links[0].path, "My Docs/a.txt");
+        assert_eq!(links[0].line, Some(2));
+    }
+
+    #[test]
+    fn markdown_url_destinations_are_not_file_links() {
+        let root = project();
+        std::fs::create_dir_all(root.path().join("docs")).unwrap();
+        std::fs::write(root.path().join("docs/notes.md"), "#\n").unwrap();
+        let links = scan(
+            [
+                "[web](https://example.com/src/a.rs)",
+                "[mail](mailto:bob@example.com)",
+                "[doc](docs/notes.md)",
+                "![image](docs/notes.md)",
+            ],
+            root.path(),
+        );
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert_eq!(links[0].path, "docs/notes.md");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_markdown_literal_backslash_reading_resolves_when_it_exists() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join(r"src\#literal.md"), "x\n").unwrap();
+        let links = scan([r"[a](src\#literal.md:9)"], root.path());
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert_eq!(links[0].path, r"src\#literal.md");
+        assert_eq!(links[0].line, Some(9));
+    }
+
+    #[test]
+    fn git_stat_numstat_mode_and_brace_rename_lines_name_repo_paths() {
+        let single = |line: &str| git_single_path_candidates(line);
+        assert_eq!(
+            single(" package.json               | 3 ++-"),
+            vec!["package.json"]
+        );
+        assert_eq!(
+            single(" docs/release plan.md | 12 ++++"),
+            vec!["docs/release plan.md"]
+        );
+        assert_eq!(
+            single("12      3       packages/web/app.ts"),
+            vec!["packages/web/app.ts"]
+        );
+        assert_eq!(
+            single(" create mode 100644 packages/web/cart.ts"),
+            vec!["packages/web/cart.ts"]
+        );
+        assert_eq!(
+            single(" mode change 100644 => 100755 bin/run"),
+            vec!["bin/run"]
+        );
+        assert!(single(" .../components/button.ts | 2 +-").is_empty());
+        assert_eq!(
+            single("12\t3\tpackages/web/app.ts"),
+            vec!["packages/web/app.ts"]
+        );
+        assert!(single("3915528286 1234 package.json").is_empty());
+        assert!(single("12345 3 package.json").is_empty());
+        assert!(single("123 4567 package.json").is_empty());
+        assert_eq!(
+            single("0       0       src/sub/old.ts => dst/new.ts"),
+            vec!["src/sub/old.ts => dst/new.ts", "dst/new.ts"]
+        );
+        assert_eq!(
+            single(" report => final.txt         | 1 +"),
+            vec!["report => final.txt", "final.txt"]
+        );
+        assert_eq!(
+            single(" rename docs/notes.md => guide book.md (100%)"),
+            vec!["guide book.md"]
+        );
+        assert_eq!(
+            single(" ~/old => dst/new.ts  | 0"),
+            vec!["./~/old => dst/new.ts", "dst/new.ts"]
+        );
+        assert_eq!(
+            single(" rename old.md => ~/new.md (100%)"),
+            vec!["./~/new.md"]
+        );
+        assert!(single(" a => b => c.ts | 0").is_empty());
+        assert!(single(" create mode 100644 a => b.ts").is_empty());
+    }
+
+    #[test]
+    fn git_brace_renames_pair_the_right_braces() {
+        let new_path =
+            |field: &str| git_brace_rename_candidate(&format!("0       0       {field}"));
+        assert_eq!(
+            new_path("src/{my file.ts => new file.ts}").as_deref(),
+            Some("src/new file.ts")
+        );
+        assert_eq!(
+            new_path("assets/{img => icons}/logo.png").as_deref(),
+            Some("assets/icons/logo.png")
+        );
+        assert_eq!(
+            new_path("src/{a => b}/app.ts").as_deref(),
+            Some("src/b/app.ts")
+        );
+        assert_eq!(
+            new_path("t/{{{cookiecutter.slug}}/a.py => {{cookiecutter.name}}/b.py}").as_deref(),
+            Some("t/{{cookiecutter.name}}/b.py")
+        );
+        assert_eq!(
+            new_path("pkg/{{a => b}/x.ts => y/z.ts}").as_deref(),
+            Some("pkg/y/z.ts")
+        );
+        assert_eq!(
+            new_path("src/{x.ts => y}.ts}").as_deref(),
+            Some("src/y}.ts")
+        );
+        assert_eq!(new_path("src/{v1}/a.ts => other/b}/c.ts"), None);
+        assert_eq!(new_path("src/{c.ts => a => b.ts}"), None);
+        assert_eq!(
+            git_brace_rename_candidate(" src/{my file.ts => new file.ts}  | 0").as_deref(),
+            Some("src/new file.ts")
+        );
+    }
+
+    #[test]
+    fn git_lines_resolve_from_the_repository_root_above_a_subfolder_cwd() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".git")).unwrap();
+        std::fs::create_dir_all(repo.path().join("sub")).unwrap();
+        std::fs::create_dir_all(repo.path().join("packages/web")).unwrap();
+        std::fs::write(repo.path().join("package.json"), "{}\n").unwrap();
+        std::fs::write(repo.path().join("packages/web/app.ts"), "x\n").unwrap();
+        std::fs::create_dir_all(repo.path().join("src/b")).unwrap();
+        std::fs::write(repo.path().join("src/b/app.ts"), "x\n").unwrap();
+        std::fs::write(repo.path().join("guide book.md"), "#\n").unwrap();
+        let cwd = repo.path().join("sub");
+        let links = scan(
+            [
+                "12      3       packages/web/app.ts",
+                " package.json               | 3 ++-",
+                "0       0       src/{a => b}/app.ts",
+                " rename docs/notes.md => guide book.md (100%)",
+                "Binary files a/assets/logo.png and b/assets/logo.png differ",
+            ],
+            &cwd,
+        );
+        assert_eq!(links.len(), 4, "{links:?}");
+        let paths: Vec<&str> = links.iter().map(|link| link.path.as_str()).collect();
+        for expected in [
+            "packages/web/app.ts",
+            "package.json",
+            "src/b/app.ts",
+            "guide book.md",
+        ] {
+            assert!(paths.contains(&expected), "{expected}: {links:?}");
+        }
+        let app = links
+            .iter()
+            .find(|link| link.path == "packages/web/app.ts")
+            .unwrap();
+        assert_eq!(
+            app.absolute,
+            std::fs::canonicalize(repo.path().join("packages/web/app.ts")).unwrap()
+        );
+        let decoy = scan(["3915528286 1234 package.json"], &cwd);
+        assert!(decoy.is_empty(), "{decoy:?}");
+    }
+
+    #[test]
+    fn a_git_file_marks_a_repository_root() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join(".git"), "gitdir: ../elsewhere\n").unwrap();
+        let nested = root.path().join("a/b");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert_eq!(find_repo_root(&nested), root.path());
     }
 }

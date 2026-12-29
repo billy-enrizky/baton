@@ -25,7 +25,7 @@ The packed e2e thread delete block opens the row menu on a running thread, asser
 
 ## Gotchas
 
-- The dialog copy must not contain `·` or `|`; the e2e fails if a separator appears.
+- The dialog copy must not contain a middle dot or `|`; the e2e fails if a separator appears.
 - Busy states disable Escape and backdrop until the operation finishes.
 - `isThreadGoneError` matches `no thread matches` so a retry of an already-completed delete resolves as success.
 - Confirming while a turn runs must interrupt and wait for settle before deleting; deleting a running thread directly is a bug.

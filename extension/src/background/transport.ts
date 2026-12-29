@@ -1,0 +1,213 @@
+export type NativePortMessage = { id?: number; [key: string]: unknown };
+
+export type NativePort = {
+  onMessage: { addListener: (listener: (message: NativePortMessage) => void) => void };
+  onDisconnect: { addListener: (listener: () => void) => void };
+  postMessage: (message: unknown) => void;
+  disconnect: () => void;
+};
+
+export type NativeTransportOptions = {
+  connect: () => NativePort;
+  disconnectDetail?: () => string;
+  schedule?: (callback: () => void, ms: number) => unknown;
+  cancel?: (handle: unknown) => void;
+};
+
+export const COLD_START_TIMEOUT_MS = 60_000;
+export const PING_TIMEOUT_MS = 5_000;
+export const DEFAULT_TIMEOUT_MS = 15_000;
+export const LONG_TIMEOUT_MS = 120_000;
+export const TASKS_TIMEOUT_MS = 180_000;
+export const GIT_TIMEOUT_MS = 180_000;
+export const PING_RETRY_ATTEMPTS = 1;
+
+/// The native host can wait up to 15s for `baton serve`, spend 5s on its
+/// build-version ping, 10s stopping an outdated host, 15s reconnecting, and
+/// 10s bootstrapping its grant before it reads Chrome's first message. Never
+/// name a timeout as a ping failure: the host reports only plain transport
+/// state.
+export const NATIVE_HOST_UNAVAILABLE = "native host unavailable";
+
+const LONG_COMMANDS = new Set([
+  "local-import",
+  "openbrowser-install",
+  "openbrowser-ensure",
+  "harness-install",
+  "update-check",
+  "update-apply",
+]);
+// Repository hooks (lint-staged, secret scanners) can hold a commit or push
+// well past the ordinary request budget.
+const GIT_MUTATION_COMMANDS = new Set([
+  "git-commit",
+  "git-push",
+  "git-pr-create",
+  "git-pr-review",
+  "git-pr-merge",
+]);
+
+export function timeoutForCommand(command: string, portWarmed: boolean): number {
+  if (command === "tasks-list" || command === "task-start") {
+    return TASKS_TIMEOUT_MS;
+  }
+  if (LONG_COMMANDS.has(command)) {
+    return LONG_TIMEOUT_MS;
+  }
+  if (GIT_MUTATION_COMMANDS.has(command)) {
+    return GIT_TIMEOUT_MS;
+  }
+  // Cold-starting `baton serve`, replacing an outdated host, and bootstrapping
+  // credentials can take up to 55s in native_host.rs; give an unwarmed port
+  // headroom above that, and keep ping crisp once the port has answered.
+  if (!portWarmed) {
+    return COLD_START_TIMEOUT_MS;
+  }
+  if (command === "ping") {
+    return PING_TIMEOUT_MS;
+  }
+  return DEFAULT_TIMEOUT_MS;
+}
+
+type Waiter = {
+  command: string;
+  resolve: (value: unknown) => void;
+  reject: (reason: Error) => void;
+  timer: unknown;
+  pingAttempts: number;
+};
+
+export function createNativeTransport(options: NativeTransportOptions) {
+  const schedule =
+    options.schedule ?? ((callback: () => void, ms: number) => setTimeout(callback, ms));
+  const cancel =
+    options.cancel ??
+    ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
+  const disconnectDetail = options.disconnectDetail ?? (() => "native host disconnected");
+
+  const pending = new Map<number, Waiter>();
+  let nativePort: NativePort | null = null;
+  let portWarmed = false;
+  let lastError: string | null = null;
+  let nextId = 1;
+
+  function resetNativePort(reason: string) {
+    const port = nativePort;
+    nativePort = null;
+    portWarmed = false;
+    lastError = reason;
+    if (port) {
+      try {
+        port.disconnect();
+      } catch {
+        // Already disconnected.
+      }
+    }
+    for (const waiter of pending.values()) {
+      cancel(waiter.timer);
+      waiter.reject(new Error(reason));
+    }
+    pending.clear();
+  }
+
+  function connectNative() {
+    if (nativePort) return;
+    try {
+      const port = options.connect();
+      nativePort = port;
+      portWarmed = false;
+      lastError = null;
+      port.onMessage.addListener((message) => {
+        portWarmed = true;
+        if (typeof message?.id !== "number") return;
+        const waiter = pending.get(message.id);
+        if (!waiter) return;
+        pending.delete(message.id);
+        cancel(waiter.timer);
+        waiter.resolve(message);
+      });
+      port.onDisconnect.addListener(() => {
+        if (nativePort !== port) return;
+        resetNativePort(disconnectDetail());
+      });
+    } catch (error) {
+      lastError = String(error);
+    }
+  }
+
+  /// One native port carries every request. While another request is still
+  /// inside its own timeout the host is alive and working, so a readiness
+  /// probe waits for it instead of failing or tearing down in-flight work.
+  function hasPendingWorkBesides(id: number) {
+    for (const [otherId, other] of pending) {
+      if (otherId !== id && other.command !== "ping") return true;
+    }
+    return false;
+  }
+
+  function fail(id: number, waiter: Waiter, detail: string, reset: boolean) {
+    pending.delete(id);
+    if (reset) resetNativePort(detail);
+    waiter.reject(new Error(detail));
+  }
+
+  function onTimeout(id: number) {
+    const waiter = pending.get(id);
+    if (!waiter) return;
+    if (waiter.command === "ping") {
+      onPingTimeout(id, waiter);
+      return;
+    }
+    const detail = waiter.command
+      ? `native host timed out (${waiter.command})`
+      : "native host timed out";
+    // Tear down a wedged port so the next call respawns the native host.
+    fail(id, waiter, detail, !portWarmed || waiter.command === "status");
+  }
+
+  function onPingTimeout(id: number, waiter: Waiter) {
+    if (hasPendingWorkBesides(id)) {
+      waiter.timer = schedule(() => onTimeout(id), PING_TIMEOUT_MS);
+      return;
+    }
+    // An idle port that has answered before should answer a ping at once;
+    // probe once more before deciding the host is wedged.
+    if (portWarmed && waiter.pingAttempts < PING_RETRY_ATTEMPTS) {
+      waiter.pingAttempts += 1;
+      waiter.timer = schedule(() => onTimeout(id), PING_TIMEOUT_MS);
+      return;
+    }
+    fail(id, waiter, NATIVE_HOST_UNAVAILABLE, true);
+  }
+
+  function request(payload: Record<string, unknown>) {
+    connectNative();
+    if (!nativePort) {
+      return Promise.reject(new Error(lastError ?? NATIVE_HOST_UNAVAILABLE));
+    }
+    // Pages number their own requests, so two workspaces can reuse an id.
+    // The worker owns correlation and must assign a unique id per port.
+    const id = nextId++;
+    const command = typeof payload.command === "string" ? payload.command : "";
+    const message = { ...payload, id };
+    return new Promise((resolve, reject) => {
+      const waiter: Waiter = {
+        command,
+        resolve,
+        reject,
+        timer: null,
+        pingAttempts: 0,
+      };
+      waiter.timer = schedule(() => onTimeout(id), timeoutForCommand(command, portWarmed));
+      pending.set(id, waiter);
+      try {
+        nativePort?.postMessage(message);
+      } catch (error) {
+        cancel(waiter.timer);
+        resetNativePort(error instanceof Error ? error.message : String(error));
+      }
+    });
+  }
+
+  return { connectNative, request };
+}

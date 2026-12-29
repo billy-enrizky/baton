@@ -1,0 +1,268 @@
+import { describe, expect, it } from "bun:test";
+import {
+  COLD_START_TIMEOUT_MS,
+  DEFAULT_TIMEOUT_MS,
+  GIT_TIMEOUT_MS,
+  NATIVE_HOST_UNAVAILABLE,
+  PING_TIMEOUT_MS,
+  createNativeTransport,
+  timeoutForCommand,
+  type NativePort,
+} from "../src/background/transport";
+
+function fakePort() {
+  const messageListeners: ((message: { id?: number; [key: string]: unknown }) => void)[] = [];
+  const disconnectListeners: (() => void)[] = [];
+  const sent: { id?: number; command?: string }[] = [];
+  let disconnects = 0;
+  const port: NativePort = {
+    onMessage: {
+      addListener: (listener) => {
+        messageListeners.push(listener);
+      },
+    },
+    onDisconnect: {
+      addListener: (listener) => {
+        disconnectListeners.push(listener);
+      },
+    },
+    postMessage: (message) => {
+      sent.push(message as { id?: number; command?: string });
+    },
+    disconnect: () => {
+      disconnects += 1;
+    },
+  };
+  return {
+    port,
+    sent,
+    disconnects: () => disconnects,
+    receive(message: { id?: number; [key: string]: unknown }) {
+      for (const listener of messageListeners) listener(message);
+    },
+    drop() {
+      for (const listener of disconnectListeners) listener();
+    },
+  };
+}
+
+function manualTimers() {
+  let now = 0;
+  let next = 1;
+  const timers = new Map<number, { at: number; run: () => void }>();
+  return {
+    schedule(run: () => void, ms: number) {
+      const handle = next++;
+      timers.set(handle, { at: now + ms, run });
+      return handle;
+    },
+    cancel(handle: unknown) {
+      timers.delete(handle as number);
+    },
+    advance(ms: number) {
+      now += ms;
+      const due = [...timers.entries()].sort((a, b) => a[1].at - b[1].at);
+      for (const [handle, timer] of due) {
+        if (!timers.has(handle) || timer.at > now) continue;
+        timers.delete(handle);
+        timer.run();
+      }
+    },
+  };
+}
+
+type Outcome = { status: "pending" | "resolved" | "rejected"; value?: unknown };
+
+function settle(promise: Promise<unknown>): Outcome {
+  const outcome: Outcome = { status: "pending" };
+  promise.then(
+    (value) => {
+      outcome.status = "resolved";
+      outcome.value = value;
+    },
+    (error) => {
+      outcome.status = "rejected";
+      outcome.value = error;
+    },
+  );
+  return outcome;
+}
+
+const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+describe("native transport timing", () => {
+  it("keeps the cold-start budget above the native host start-up worst case", () => {
+    // native_host.rs may wait 15s for `baton serve`, spend 5s on its version
+    // ping, 10s stopping an outdated host, 15s reconnecting, and 10s
+    // bootstrapping its grant before reading Chrome's first line.
+    expect(COLD_START_TIMEOUT_MS).toBeGreaterThan(55_000);
+    expect(timeoutForCommand("status", false)).toBe(COLD_START_TIMEOUT_MS);
+    expect(timeoutForCommand("ping", false)).toBe(COLD_START_TIMEOUT_MS);
+    expect(timeoutForCommand("ping", true)).toBe(PING_TIMEOUT_MS);
+    expect(timeoutForCommand("git-push", true)).toBe(GIT_TIMEOUT_MS);
+    expect(timeoutForCommand("threads", true)).toBe(DEFAULT_TIMEOUT_MS);
+  });
+
+  it("waits on in-flight work instead of failing a ping", async () => {
+    const fake = fakePort();
+    const timers = manualTimers();
+    const transport = createNativeTransport({
+      connect: () => fake.port,
+      schedule: timers.schedule,
+      cancel: timers.cancel,
+    });
+    transport.connectNative();
+    fake.receive({});
+    const push = settle(transport.request({ command: "git-push" }));
+    const ping = settle(transport.request({ command: "ping" }));
+
+    timers.advance(PING_TIMEOUT_MS);
+    await flush();
+    expect(ping.status).toBe("pending");
+    expect(push.status).toBe("pending");
+    expect(fake.disconnects()).toBe(0);
+
+    fake.receive({ id: fake.sent[1]?.id, ok: true });
+    await flush();
+    expect(ping.status).toBe("resolved");
+
+    fake.receive({ id: fake.sent[0]?.id, ok: true });
+    await flush();
+    expect(push.status).toBe("resolved");
+  });
+
+  it("does not let two concurrent pings wait forever", async () => {
+    const fake = fakePort();
+    const timers = manualTimers();
+    const transport = createNativeTransport({
+      connect: () => fake.port,
+      schedule: timers.schedule,
+      cancel: timers.cancel,
+    });
+    transport.connectNative();
+    fake.receive({});
+    const first = settle(transport.request({ command: "ping" }));
+    const second = settle(transport.request({ command: "ping" }));
+
+    timers.advance(PING_TIMEOUT_MS);
+    await flush();
+    expect(first.status).toBe("pending");
+    expect(second.status).toBe("pending");
+
+    timers.advance(PING_TIMEOUT_MS);
+    await flush();
+    expect(first.status).toBe("rejected");
+    expect(second.status).toBe("rejected");
+    expect(String(first.value)).not.toContain("ping timed out");
+  });
+
+  it("retries an idle ping once before reporting plain unavailability", async () => {
+    const fake = fakePort();
+    const timers = manualTimers();
+    let connects = 0;
+    const transport = createNativeTransport({
+      connect: () => {
+        connects += 1;
+        return fake.port;
+      },
+      schedule: timers.schedule,
+      cancel: timers.cancel,
+    });
+    transport.connectNative();
+    fake.receive({});
+
+    const ping = settle(transport.request({ command: "ping" }));
+    timers.advance(PING_TIMEOUT_MS);
+    await flush();
+    expect(ping.status).toBe("pending");
+    expect(fake.disconnects()).toBe(0);
+
+    timers.advance(PING_TIMEOUT_MS);
+    await flush();
+    expect(ping.status).toBe("rejected");
+    expect(String(ping.value)).toBe(`Error: ${NATIVE_HOST_UNAVAILABLE}`);
+    expect(String(ping.value)).not.toContain("ping timed out");
+    expect(fake.disconnects()).toBe(1);
+
+    // The next request respawns the native host.
+    const next = settle(transport.request({ command: "ping" }));
+    expect(connects).toBe(2);
+    fake.receive({ id: fake.sent.at(-1)?.id, ok: true });
+    await flush();
+    expect(next.status).toBe("resolved");
+  });
+
+  it("gives a cold ping the whole start-up budget", async () => {
+    const fake = fakePort();
+    const timers = manualTimers();
+    const transport = createNativeTransport({
+      connect: () => fake.port,
+      schedule: timers.schedule,
+      cancel: timers.cancel,
+    });
+    const ping = settle(transport.request({ command: "ping" }));
+    timers.advance(25_000);
+    await flush();
+    expect(ping.status).toBe("pending");
+    expect(fake.disconnects()).toBe(0);
+
+    timers.advance(COLD_START_TIMEOUT_MS - 25_000);
+    await flush();
+    expect(ping.status).toBe("rejected");
+    expect(String(ping.value)).toBe(`Error: ${NATIVE_HOST_UNAVAILABLE}`);
+    expect(fake.disconnects()).toBe(1);
+  });
+
+  it("keeps the port on a warmed command timeout and resets it for status", async () => {
+    const fake = fakePort();
+    const timers = manualTimers();
+    const transport = createNativeTransport({
+      connect: () => fake.port,
+      schedule: timers.schedule,
+      cancel: timers.cancel,
+    });
+    transport.connectNative();
+    fake.receive({});
+
+    const threads = settle(transport.request({ command: "threads" }));
+    timers.advance(DEFAULT_TIMEOUT_MS);
+    await flush();
+    expect(threads.status).toBe("rejected");
+    expect(String(threads.value)).toBe("Error: native host timed out (threads)");
+    expect(fake.disconnects()).toBe(0);
+
+    const status = settle(transport.request({ command: "status" }));
+    timers.advance(DEFAULT_TIMEOUT_MS);
+    await flush();
+    expect(status.status).toBe("rejected");
+    expect(fake.disconnects()).toBe(1);
+  });
+
+  it("rejects pending work on disconnect and reconnects on the next request", async () => {
+    const fake = fakePort();
+    const timers = manualTimers();
+    let connects = 0;
+    const transport = createNativeTransport({
+      connect: () => {
+        connects += 1;
+        return fake.port;
+      },
+      schedule: timers.schedule,
+      cancel: timers.cancel,
+    });
+    transport.connectNative();
+    fake.receive({});
+    const threads = settle(transport.request({ command: "threads" }));
+
+    fake.drop();
+    await flush();
+    expect(threads.status).toBe("rejected");
+    expect(String(threads.value)).toBe("Error: native host disconnected");
+
+    const next = settle(transport.request({ command: "ping" }));
+    expect(connects).toBe(2);
+    fake.receive({ id: fake.sent.at(-1)?.id, ok: true });
+    await flush();
+    expect(next.status).toBe("resolved");
+  });
+});

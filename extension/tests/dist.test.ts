@@ -15,6 +15,12 @@ describe("built extension", () => {
     expect(html).not.toMatch(/https?:\/\//i);
   });
 
+  test("never reports a native host ping timeout from the worker", () => {
+    const worker = readFileSync(join(dist, "service-worker.js"), "utf8");
+    expect(worker).not.toContain("ping timed out");
+    expect(worker).toContain("connectNative");
+  });
+
   test("keeps status marks static and the sidebar skeleton gradient-free", () => {
     const assets = readdirSync(join(dist, "assets"));
     const stylesheet = assets.find(

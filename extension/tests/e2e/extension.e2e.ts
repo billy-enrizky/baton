@@ -9488,8 +9488,48 @@ try {
   const pushPrSection = workspace.locator("[data-push-pr-section]").first();
   await pushPrSection.locator("summary").click();
   await pushPrSection.locator('select[name="pushRemote"]').selectOption("localpush");
+  // A slow pre-push hook keeps git-push on the host for seconds. A ping sent
+  // through Chrome while the hook runs must still answer at once instead of
+  // waiting behind the push or reporting a ping timeout.
+  const prePushHook = join(projectDir, ".git", "hooks", "pre-push");
+  const prePushStarted = join(projectDir, ".git", "hooks", "pre-push-started");
+  const slowPushHook = process.platform !== "win32";
+  if (slowPushHook) {
+    writeFileSync(prePushHook, `#!/bin/sh\ntouch '${prePushStarted}'\nsleep 6\n`);
+    chmodSync(prePushHook, 0o755);
+  }
   await pushPrSection.locator('[data-action="review-git-push"]').click();
   await pushPrSection.locator('[data-action="confirm-git-push"]').click();
+  if (slowPushHook) {
+    const hookDeadline = Date.now() + 10000;
+    while (!existsSync(prePushStarted) && Date.now() < hookDeadline) Bun.sleepSync(25);
+    const hookStarted = existsSync(prePushStarted);
+    rmSync(prePushHook, { force: true });
+    rmSync(prePushStarted, { force: true });
+    if (!hookStarted) {
+      throw new Error("the pre-push hook did not start before the ping check");
+    }
+    const pingWhilePushing = (await workspace.evaluate(async () => {
+      const started = performance.now();
+      const reply = await chrome.runtime.sendMessage({
+        type: "baton-request",
+        request: { v: 1, kind: "request", id: 99123, command: "ping" },
+      });
+      return {
+        ok: reply?.ok === true && reply?.response?.ok === true,
+        elapsed: Math.round(performance.now() - started),
+        raw: JSON.stringify(reply),
+      };
+    })) as { ok: boolean; elapsed: number; raw: string };
+    if (!pingWhilePushing.ok) {
+      throw new Error(`ping during a running push failed: ${pingWhilePushing.raw}`);
+    }
+    if (pingWhilePushing.elapsed > 2000) {
+      throw new Error(
+        `ping waited ${pingWhilePushing.elapsed}ms behind a running git push`,
+      );
+    }
+  }
   await pushPrSection.locator("[data-push-result]").waitFor({ timeout: GIT_RESULT_TIMEOUT_MS });
   const pushResultText = (
     await pushPrSection.locator("[data-push-result]").textContent()

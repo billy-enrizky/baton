@@ -205,7 +205,7 @@ import {
   skillPublishSummary,
   type McpSyncHarnessId,
 } from "./skills";
-import { harnessPreviewModel } from "./hostHealth";
+import { harnessPreviewModel, transportDetailMessage } from "./hostHealth";
 import { workedForTurn, workingForLabel } from "./turnStatus";
 import {
   canMergePr,
@@ -8733,7 +8733,7 @@ export function App() {
         <p>{status}</p>
         {bridge.kind === "unavailable" && !helperVisible ? (
           <div className="workspace__status-recovery">
-            <p className="workspace__detail">{bridge.detail}</p>
+            <p className="workspace__detail">{transportDetailMessage(bridge.detail)}</p>
             <button
               type="button"
               className="workspace__reconnect"

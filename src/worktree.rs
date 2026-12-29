@@ -151,6 +151,37 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String> {
         .to_string())
 }
 
+/// A minimal Git stat check can miss a same-size edit with a preserved mtime.
+const REMOVAL_STAT_CONFIG: [&str; 4] = [
+    "-c",
+    "core.checkStat=default",
+    "-c",
+    "core.trustctime=true",
+];
+
+fn with_full_stat_config<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut full = Vec::with_capacity(args.len() + REMOVAL_STAT_CONFIG.len());
+    full.extend_from_slice(&REMOVAL_STAT_CONFIG);
+    full.extend_from_slice(args);
+    full
+}
+
+/// Git's own removal check obeys `status.showUntrackedFiles`, so a checkout
+/// configured to hide untracked files would let an unforced removal delete them.
+fn unforced_worktree_remove_args(path: &str) -> Vec<&str> {
+    let mut args = Vec::with_capacity(REMOVAL_STAT_CONFIG.len() + 6);
+    args.extend_from_slice(&REMOVAL_STAT_CONFIG);
+    args.extend_from_slice(&[
+        "-c",
+        "status.showUntrackedFiles=normal",
+        "worktree",
+        "remove",
+        "--",
+        path,
+    ]);
+    args
+}
+
 fn git_with_git_dir(cwd: &Path, git_dir: &Path, args: &[&str]) -> Result<String> {
     let output = Command::new("git")
         .arg("--git-dir")
@@ -770,8 +801,15 @@ fn task_folder_projects(
 }
 
 fn worktree_status(path: &Path) -> Option<(Option<String>, Option<String>, bool)> {
+    let args = with_full_stat_config(&[
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
+    ]);
     let output = Command::new("git")
-        .args(["status", "--porcelain=v2", "--branch"])
+        .args(&args)
         .current_dir(path)
         .output()
         .ok()?;
@@ -1245,7 +1283,7 @@ fn paused_submodule_skip(path: &Path, branch: &Option<String>) -> Option<Worktre
         Err(error) => Some(WorktreeSkip {
             path: path.to_path_buf(),
             branch: branch.clone(),
-            reason: format!("submodule cleanup refused: {error:#}"),
+            reason: format!("worktree cleanup refused: {error:#}"),
         }),
         Ok(None) => None,
     }
@@ -1452,7 +1490,7 @@ pub fn clean_managed_entry_with_hook(
                 cleanup.skipped.push(WorktreeSkip {
                     path: entry.path.clone(),
                     branch: entry.branch.clone(),
-                    reason: format!("submodule cleanup refused: {error:#}"),
+                    reason: format!("worktree cleanup refused: {error:#}"),
                 });
                 return cleanup;
             }
@@ -1476,17 +1514,17 @@ pub fn clean_managed_entry_with_hook(
             cleanup.skipped.push(WorktreeSkip {
                 path: entry.path.clone(),
                 branch: entry.branch.clone(),
-                reason: format!("submodule cleanup refused: {error:#}"),
+                reason: format!("worktree cleanup refused: {error:#}"),
             });
             return cleanup;
         }
     }
     let path_text = entry.path.to_string_lossy().to_string();
-    let mut args = vec!["worktree", "remove"];
-    if force || submodules_need_force {
-        args.push("--force");
-    }
-    args.push(&path_text);
+    let args = if force || submodules_need_force {
+        vec!["worktree", "remove", "--force", "--", &path_text]
+    } else {
+        unforced_worktree_remove_args(&path_text)
+    };
     if let Err(error) = git(&repo_root, &args) {
         cleanup.skipped.push(WorktreeSkip {
             path: entry.path.clone(),
@@ -1555,15 +1593,13 @@ fn submodule_removal_preflight(worktree: &Path) -> Result<bool> {
     if let Some(reason) = paused_submodule_operation_in(worktree, &listing)? {
         bail!("{reason}");
     }
-    let parent_changes = git(
-        worktree,
-        &[
-            "status",
-            "--porcelain",
-            "--untracked-files=all",
-            "--ignore-submodules=none",
-        ],
-    )?;
+    let parent_status = with_full_stat_config(&[
+        "status",
+        "--porcelain",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
+    ]);
+    let parent_changes = git(worktree, &parent_status)?;
     if !parent_changes.is_empty() {
         bail!("worktree has uncommitted or untracked changes");
     }
@@ -1592,16 +1628,14 @@ fn submodule_removal_preflight(worktree: &Path) -> Result<bool> {
         if !checkout.join(".git").exists() {
             bail!("submodule {relative} has no readable checkout");
         }
-        let changes = git(
-            &checkout,
-            &[
-                "status",
-                "--porcelain",
-                "--untracked-files=all",
-                "--ignore-submodules=none",
-            ],
-        )
-        .with_context(|| format!("cannot inspect submodule {relative}"))?;
+        let submodule_status = with_full_stat_config(&[
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ]);
+        let changes = git(&checkout, &submodule_status)
+            .with_context(|| format!("cannot inspect submodule {relative}"))?;
         if !changes.is_empty() {
             bail!("submodule {relative} has uncommitted or untracked changes");
         }
@@ -2463,11 +2497,11 @@ pub fn remove_task_folder(
     for checkout in &plan.checkouts {
         let repo = &checkout.repository;
         let source = Path::new(&repo.source);
-        let mut args = vec!["worktree", "remove"];
-        if checkout.force {
-            args.push("--force");
-        }
-        args.push(&repo.path);
+        let args = if checkout.force {
+            vec!["worktree", "remove", "--force", "--", &repo.path]
+        } else {
+            unforced_worktree_remove_args(&repo.path)
+        };
         if let Err(error) = git(source, &args) {
             return Err(TaskFolderRemovalFailure::new(
                 anyhow::anyhow!("cannot remove {}: {error}", repo.path),
@@ -5086,7 +5120,101 @@ mod tests {
             cleanup.skipped[0].reason.contains("unpushed commit"),
             "{cleanup:?}"
         );
+        assert!(
+            cleanup.skipped[0]
+                .reason
+                .starts_with("worktree cleanup refused:"),
+            "{cleanup:?}"
+        );
         assert!(worktree.path.exists());
+    }
+
+    #[test]
+    fn unforced_cleanup_keeps_a_hook_file_when_status_hides_untracked() {
+        let root = repo();
+        let home = tempfile::tempdir().unwrap();
+        let repo_root = repo_root(root.path()).unwrap();
+        let worktree = create(home.path(), &repo_root, "run-hide", "hidden untracked").unwrap();
+        let hide_untracked = |entry: &ManagedWorktree| -> Result<()> {
+            git(&entry.path, &["config", "status.showUntrackedFiles", "no"])?;
+            std::fs::write(entry.path.join("hook-note.txt"), "keep me\n")?;
+            Ok(())
+        };
+        let entry = list_managed(home.path())
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.run == "run-hide")
+            .unwrap();
+        let cleanup = clean_managed_entry_with_hook(&entry, false, &[], Some(&hide_untracked));
+        assert!(cleanup.removed.is_empty(), "{cleanup:?}");
+        assert_eq!(cleanup.skipped.len(), 1, "{cleanup:?}");
+        assert!(
+            cleanup.skipped[0]
+                .reason
+                .contains("git worktree remove failed"),
+            "{cleanup:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(worktree.path.join("hook-note.txt")).unwrap(),
+            "keep me\n"
+        );
+
+        std::fs::remove_file(worktree.path.join("hook-note.txt")).unwrap();
+        let entry = list_managed(home.path())
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.run == "run-hide")
+            .unwrap();
+        let cleanup = clean_managed_entry(&entry, false, &[]);
+        assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
+        assert!(!worktree.path.exists());
+    }
+
+    #[test]
+    fn cleanup_keeps_a_same_size_edit_hidden_by_minimal_stat_config() {
+        let root = repo();
+        let home = tempfile::tempdir().unwrap();
+        let repo_root = repo_root(root.path()).unwrap();
+        let worktree = create(home.path(), &repo_root, "run-stat", "hidden edit").unwrap();
+        let file = worktree.path.join("notes.txt");
+        let past = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_577_836_800);
+        let past_times = std::fs::FileTimes::new().set_modified(past);
+        std::fs::write(&file, "aaaa\n").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_times(past_times)
+            .unwrap();
+        commit_changes(&worktree.path, "notes").unwrap();
+        git(root.path(), &["config", "core.checkStat", "minimal"]).unwrap();
+        git(root.path(), &["config", "core.trustctime", "false"]).unwrap();
+        // Git compares ctime in whole seconds here, so the edit must land in a
+        // later second than the stat the commit recorded.
+        std::thread::sleep(std::time::Duration::from_millis(1_100));
+        let mut handle = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+        std::io::Write::write_all(&mut handle, b"bbbb\n").unwrap();
+        handle.set_times(past_times).unwrap();
+        drop(handle);
+        assert!(git(&worktree.path, &["status", "--porcelain"])
+            .unwrap()
+            .is_empty());
+
+        let preflight = submodule_removal_preflight(&worktree.path).unwrap_err();
+        assert!(
+            preflight.to_string().contains("uncommitted"),
+            "unexpected preflight error: {preflight:#}"
+        );
+
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        assert!(
+            entry.dirty,
+            "managed status must see the hidden edit: {entry:?}"
+        );
+        let cleanup = clean_managed_entry(&entry, false, &[]);
+        assert!(cleanup.removed.is_empty(), "{cleanup:?}");
+        assert_eq!(cleanup.skipped[0].reason, "dirty", "{cleanup:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "bbbb\n");
     }
 
     #[test]

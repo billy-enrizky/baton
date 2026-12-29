@@ -10,6 +10,7 @@
 - A `creating` marker lets `baton worktrees --clean --force` finish an interrupted removal.
 - `baton worktrees` lists a task folder as one entry with its shared branch and combined dirty/merged state.
 - `baton worktrees --clean` removes a clean, merged task folder atomically; a dirty or unmerged folder needs `--force`.
+- Cleanup keeps a checkout whose untracked files are hidden by `status.showUntrackedFiles=no` and whose same-size edit is hidden by `core.checkStat=minimal` with `core.trustctime=false`; the managed listing marks it dirty, `--clean` skips it with `dirty`, and an unforced removal that still encounters a hidden file refuses with `git worktree remove failed`.
 
 ## How to get to it (user POV)
 Type `/worktree Cross repo --repo ../api --repo ../web`, or run `baton worktrees create "Cross repo" --repo ../api --repo ../web`.

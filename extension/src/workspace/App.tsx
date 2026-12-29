@@ -2418,8 +2418,21 @@ export function App() {
         setProjectQuery("");
       }
     };
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      setProjectPopoverOpen(false);
+      setProjectQuery("");
+      projectPopoverRef.current
+        ?.querySelector<HTMLButtonElement>('[data-action="open-project-scope"]')
+        ?.focus();
+    };
     document.addEventListener("pointerdown", onPointer);
-    return () => document.removeEventListener("pointerdown", onPointer);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointer);
+      document.removeEventListener("keydown", onKeyDown);
+    };
   }, [projectPopoverOpen]);
 
   // The project menu is portaled, so hiding the sidebar has to close it too.
@@ -4214,14 +4227,6 @@ export function App() {
       void chrome.storage.local.set({ sidebarOpen: next });
       return next;
     });
-  }
-
-  function closeProjectPopover() {
-    setProjectPopoverOpen(false);
-    setProjectQuery("");
-    document
-      .querySelector<HTMLButtonElement>('[data-action="open-project-scope"]')
-      ?.focus();
   }
 
   function chooseProjectScope(cwd: string) {
@@ -8585,12 +8590,6 @@ export function App() {
                           }
                         : undefined
                     }
-                    onKeyDown={(event) => {
-                      if (event.key === "Escape") {
-                        event.preventDefault();
-                        closeProjectPopover();
-                      }
-                    }}
                   >
                     <label className="project-popover__search">
                       <MagnifyingGlassIcon aria-hidden width={13} height={13} />

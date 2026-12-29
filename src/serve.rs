@@ -881,6 +881,7 @@ struct PoolState {
     store: Option<Arc<Mutex<BatonStore>>>,
     home: PathBuf,
     engines: BTreeMap<PathBuf, PooledEngine>,
+    stopped: bool,
 }
 
 struct PooledEngine {
@@ -895,6 +896,7 @@ impl EnginePool {
                 store: Some(store),
                 home: home.to_path_buf(),
                 engines: BTreeMap::new(),
+                stopped: false,
             })),
         }
     }
@@ -923,6 +925,7 @@ impl EnginePool {
                 store: None,
                 home,
                 engines,
+                stopped: false,
             })),
         }
     }
@@ -990,6 +993,9 @@ impl EnginePool {
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("engine pool lock poisoned"))?;
+        if state.stopped {
+            anyhow::bail!("engine pool is stopped");
+        }
         if let Some(engine) = state.engines.get(&project) {
             return Ok(engine.link.clone());
         }
@@ -1095,6 +1101,7 @@ impl EnginePool {
             let Ok(mut state) = self.inner.lock() else {
                 return;
             };
+            state.stopped = true;
             std::mem::take(&mut state.engines)
         };
         for (_, engine) in engines {
@@ -9642,11 +9649,14 @@ pub async fn stdio_loop(store: &BatonStore) -> Result<()> {
 
 /// Runs the due-work tick for the host. Schedule rows claim their next run,
 /// and pending limit resumes claim their failed turn before either submits.
+/// A shutdown signal stops new ticks; the caller awaits this task so an
+/// in-flight tick finishes before engines stop.
 pub async fn schedule_loop(
     store: Arc<Mutex<BatonStore>>,
     home: PathBuf,
     pool: EnginePool,
     policy: Option<crate::policy::LoadedPolicy>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     // Serve runs on a current-thread runtime shared with socket clients. A
     // scheduler tick that waits on the store lock on that runtime would freeze
@@ -9668,7 +9678,11 @@ pub async fn schedule_loop(
     }
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
     loop {
-        interval.tick().await;
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => break,
+            _ = interval.tick() => {}
+        }
         let store = store.clone();
         let home = home.clone();
         let pool = pool.clone();
@@ -19665,11 +19679,13 @@ exit 1
             .build()
             .unwrap();
         let pool = EnginePool::new(store.clone(), home.path());
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
         let scheduler = runtime.spawn(schedule_loop(
             store.clone(),
             home.path().to_path_buf(),
             pool,
             None,
+            shutdown,
         ));
         // Let the start-up reclaim and first due-work tick finish while the
         // store is free.
@@ -19740,6 +19756,88 @@ exit 1
         let pong: Value = serde_json::from_str(&reply).unwrap();
         assert_eq!(pong["id"], 15, "{pong}");
         assert_eq!(pong["result"]["pong"], true, "{pong}");
+    }
+
+    #[test]
+    fn a_stopped_pool_refuses_to_start_an_engine() {
+        use std::sync::{Arc, Mutex};
+
+        let (_dir, store) = claimed_store();
+        let store = Arc::new(Mutex::new(store));
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let pool = EnginePool::new(store, home.path());
+        pool.stop_all();
+        let error = pool
+            .engine_for(project.path())
+            .err()
+            .expect("a stopped pool must not start another engine");
+        assert!(error.to_string().contains("stopped"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scheduler_shutdown_waits_for_the_tick_in_flight() {
+        use std::sync::{mpsc, Arc, Mutex};
+
+        let (_dir, store) = claimed_store();
+        let store = Arc::new(Mutex::new(store));
+        let home = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let pool = EnginePool::new(store.clone(), home.path());
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let mut scheduler = runtime.spawn(schedule_loop(
+            store.clone(),
+            home.path().to_path_buf(),
+            pool,
+            None,
+            shutdown,
+        ));
+        // Let the start-up reclaim and first due-work tick finish while the
+        // store is free.
+        runtime.block_on(async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        });
+
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let locker_store = store.clone();
+        let locker = std::thread::spawn(move || {
+            let _guard = locker_store.lock().unwrap();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(6));
+        });
+        locked_rx.recv().unwrap();
+        // Hold the store across the next interval so the tick's blocking work
+        // is active when shutdown starts.
+        runtime.block_on(async {
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        });
+        stop.send(true).unwrap();
+        let joined_while_held = runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_millis(200), &mut scheduler)
+                .await
+                .is_ok()
+        });
+        let _ = release_tx.send(());
+        locker.join().unwrap();
+        let joined_after_release = runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), &mut scheduler)
+                .await
+                .is_ok()
+        });
+
+        assert!(
+            !joined_while_held,
+            "shutdown must wait for the in-flight scheduler tick"
+        );
+        assert!(
+            joined_after_release,
+            "the scheduler must stop once the in-flight tick finishes"
+        );
     }
 
     #[test]

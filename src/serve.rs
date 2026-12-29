@@ -2165,6 +2165,33 @@ fn socket_line_command(line: &str) -> Option<String> {
         .and_then(|value| value["command"].as_str().map(str::to_string))
 }
 
+/// The reply body every `ping` carries, whether it arrives on the host socket
+/// or the native host's stdio loop.
+fn ping_result() -> Value {
+    json!({
+        "pong": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "protocol": PROTOCOL_VERSION,
+        "commit": crate::version::COMMIT,
+    })
+}
+
+/// Answers a `ping` line without the store lock or the socket reader loop.
+/// A long git, task, provider, or import command can hold the store; a
+/// readiness probe has to answer anyway or Chrome tears down a healthy native
+/// messaging port. The envelope checks match `handle_socket_line_with_pty`:
+/// a valid protocol version is enough, so an older client that omits `kind`
+/// still gets a pong.
+fn ping_line_response(line: &str) -> Value {
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return error_response(Value::Null, "malformed_line", "line is not JSON");
+    };
+    if value["v"].as_u64() != Some(PROTOCOL_VERSION) {
+        return error_response(Value::Null, "bad_version", "unsupported protocol version");
+    }
+    response(value["id"].clone(), ping_result())
+}
+
 /// One client connection to the host. Unix streams verify the peer uid;
 /// Windows named pipes rely on the default per-user pipe ACL.
 trait HostClientStream:
@@ -2236,7 +2263,18 @@ where
                 break;
             }
         };
-        if socket_line_command(&line).as_deref() == Some("local-import") {
+        let command = socket_line_command(&line);
+        if command.as_deref() == Some("ping") {
+            // The Chrome native host multiplexes every extension request onto
+            // one connection, and a readiness probe must answer even while a
+            // git, task, provider, or import request holds the store.
+            let text = serde_json::to_vec(&ping_line_response(&line))?;
+            responses
+                .send(text)
+                .map_err(|_| anyhow::anyhow!("socket writer stopped"))?;
+            continue;
+        }
+        if command.as_deref() == Some("local-import") {
             // The Chrome native host multiplexes every extension request onto
             // one connection, and a home directory scan can take seconds, so
             // local-import runs off the loop while the rest of the loop keeps
@@ -2254,7 +2292,7 @@ where
             continue;
         }
         if matches!(
-            socket_line_command(&line).as_deref(),
+            command.as_deref(),
             Some(
                 "harness-install-plan"
                     | "harness-install"
@@ -2282,17 +2320,44 @@ where
             continue;
         }
         if matches!(
-            socket_line_command(&line).as_deref(),
+            command.as_deref(),
             Some(
                 "auth-save"
+                    | "auth-api-key"
                     | "auth-login"
                     | "auth-login-status"
                     | "auth-login-cancel"
                     | "harness-install-status"
+                    | "git-settings"
+                    | "git-settings-set"
+                    | "git-workflow-status"
+                    | "git-branches"
+                    | "git-switch-branch"
+                    | "git-checks"
+                    | "git-commit"
+                    | "git-push"
+                    | "git-pr-create"
+                    | "git-pr-review"
+                    | "git-pr-merge"
+                    | "tasks-list"
+                    | "task-start"
+                    | "openbrowser-status"
+                    | "openbrowser-install"
+                    | "openbrowser-ensure"
+                    | "worktrees"
+                    | "files"
+                    | "grep"
+                    | "checkpoint-diff"
+                    | "session-import"
+                    | "sessions"
+                    | "skill-publish"
+                    | "attach-stage"
             )
         ) {
-            // Credential probes and OS keychain calls can wait on the network
-            // or an unlock prompt, so keep the socket reader responsive.
+            // Credential probes, OS keychain calls, git and gh subprocesses,
+            // browser-tool installs, session scans, and attachment writes can
+            // wait on the network, a hook, or an unlock prompt, so keep the
+            // socket reader (and pings) responsive.
             let store = store.clone();
             let engine = engine.clone();
             let home = home.clone();
@@ -2309,14 +2374,36 @@ where
             });
             continue;
         }
-        let response = {
-            let store = store.lock().unwrap();
-            handle_socket_line_with_pty(&store, &home, &line, engine.as_ref(), &pty)
-        };
-        let text = serde_json::to_vec(&response)?;
-        responses
-            .send(text)
-            .map_err(|_| anyhow::anyhow!("socket writer stopped"))?;
+        // A quick request still needs the store. When a long command holds
+        // it, run the request on a blocking thread so the reader loop keeps
+        // reading and pings still answer at once; a free store answers inline
+        // in arrival order.
+        match store.try_lock() {
+            Ok(store) => {
+                let response =
+                    handle_socket_line_with_pty(&store, &home, &line, engine.as_ref(), &pty);
+                let text = serde_json::to_vec(&response)?;
+                responses
+                    .send(text)
+                    .map_err(|_| anyhow::anyhow!("socket writer stopped"))?;
+            }
+            Err(_) => {
+                let store = store.clone();
+                let engine = engine.clone();
+                let home = home.clone();
+                let pty = pty.clone();
+                let responses = responses.clone();
+                tokio::task::spawn_blocking(move || {
+                    let response = {
+                        let store = store.lock().unwrap();
+                        handle_socket_line_with_pty(&store, &home, &line, engine.as_ref(), &pty)
+                    };
+                    if let Ok(text) = serde_json::to_vec(&response) {
+                        let _ = responses.send(text);
+                    }
+                });
+            }
+        }
     }
     drop(responses);
     let _ = writer.await;
@@ -9527,15 +9614,7 @@ pub fn handle_line(store: &BatonStore, line: &str) -> Option<Value> {
         ));
     };
     let result = match command {
-        "ping" => Some(response(
-            id.clone(),
-            json!({
-                "pong": true,
-                "version": env!("CARGO_PKG_VERSION"),
-                "protocol": PROTOCOL_VERSION,
-                "commit": crate::version::COMMIT,
-            }),
-        )),
+        "ping" => Some(response(id.clone(), ping_result())),
         "claim-info" => match store.get_host_claim() {
             Ok(claim) => Some(response(
                 id.clone(),
@@ -19240,6 +19319,216 @@ exit 1
                 None => std::env::remove_var(name),
             }
         }
+    }
+
+    #[test]
+    fn socket_ping_envelopes_match_the_socket_protocol() {
+        let pong = ping_line_response(r#"{"v":1,"kind":"request","id":11,"command":"ping"}"#);
+        assert_eq!(pong["id"], 11, "{pong}");
+        assert_eq!(pong["result"]["pong"], true, "{pong}");
+        assert_eq!(pong["result"]["protocol"], PROTOCOL_VERSION);
+
+        let bad_version =
+            ping_line_response(r#"{"v":2,"kind":"request","id":12,"command":"ping"}"#);
+        assert_eq!(bad_version["error"]["code"], "bad_version", "{bad_version}");
+        assert_eq!(
+            bad_version["error"]["message"], "unsupported protocol version",
+            "{bad_version}"
+        );
+
+        let legacy = ping_line_response(r#"{"v":1,"id":13,"command":"ping"}"#);
+        assert_eq!(legacy["id"], 13, "{legacy}");
+        assert_eq!(legacy["ok"], true, "{legacy}");
+        assert_eq!(legacy["result"]["pong"], true, "{legacy}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_ping_answers_while_the_store_lock_is_held() {
+        use crate::grants::{mint, GrantRequest, Scope};
+        use std::sync::{mpsc, Arc, Mutex};
+
+        let (_dir, store) = claimed_store();
+        let store = Arc::new(Mutex::new(store));
+        let home = tempfile::tempdir().unwrap();
+        let grant = mint(
+            &store.lock().unwrap(),
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read]),
+        )
+        .unwrap();
+
+        // Hold the store the way a slow git, task, or provider request does,
+        // on its own thread so the guard never crosses an await.
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let locker_store = store.clone();
+        let locker = std::thread::spawn(move || {
+            let _guard = locker_store.lock().unwrap();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (answered, reply) = runtime.block_on(async {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            let (server, client) = tokio::net::UnixStream::pair().unwrap();
+            let task = tokio::spawn(serve_socket_client(
+                store.clone(),
+                server,
+                None,
+                home.path().to_path_buf(),
+                crate::pty_host::PtyRegistry::default(),
+            ));
+            let (read, mut write) = client.into_split();
+            let mut reader = BufReader::new(read);
+            let line = json!({
+                "v": 1,
+                "kind": "request",
+                "id": 7,
+                "command": "ping",
+                "grant_id": grant.summary.grant_id,
+                "secret": grant.secret,
+            })
+            .to_string();
+            write.write_all(line.as_bytes()).await.unwrap();
+            write.write_all(b"\n").await.unwrap();
+            write.flush().await.unwrap();
+            let mut reply = String::new();
+            let answered = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                reader.read_line(&mut reply),
+            )
+            .await
+            .is_ok();
+            if answered {
+                drop(write);
+                tokio::time::timeout(std::time::Duration::from_secs(10), task)
+                    .await
+                    .expect("the socket client ends when the client closes")
+                    .unwrap()
+                    .unwrap();
+            }
+            (answered, reply)
+        });
+        let _ = release_tx.send(());
+        locker.join().unwrap();
+
+        assert!(
+            answered,
+            "a ping must answer while another request holds the store: {reply}"
+        );
+        let ping: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(ping["id"], 7, "{ping}");
+        assert_eq!(ping["ok"], true, "{ping}");
+        assert_eq!(ping["result"]["pong"], true, "{ping}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_ping_overtakes_a_request_waiting_on_a_held_store() {
+        use crate::grants::{mint, GrantRequest, Scope};
+        use std::sync::{mpsc, Arc, Mutex};
+
+        let (_dir, store) = claimed_store();
+        let store = Arc::new(Mutex::new(store));
+        let home = tempfile::tempdir().unwrap();
+        let grant = mint(
+            &store.lock().unwrap(),
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read]),
+        )
+        .unwrap();
+
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let locker_store = store.clone();
+        let locker = std::thread::spawn(move || {
+            let _guard = locker_store.lock().unwrap();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(3)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (first_answered, first_reply, second_reply) = runtime.block_on(async {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            let (server, client) = tokio::net::UnixStream::pair().unwrap();
+            let task = tokio::spawn(serve_socket_client(
+                store.clone(),
+                server,
+                None,
+                home.path().to_path_buf(),
+                crate::pty_host::PtyRegistry::default(),
+            ));
+            let (read, mut write) = client.into_split();
+            let mut reader = BufReader::new(read);
+            let status = json!({
+                "v": 1,
+                "kind": "request",
+                "id": 8,
+                "command": "status",
+                "grant_id": grant.summary.grant_id,
+                "secret": grant.secret,
+            })
+            .to_string();
+            let ping = json!({
+                "v": 1,
+                "kind": "request",
+                "id": 9,
+                "command": "ping",
+            })
+            .to_string();
+            write.write_all(status.as_bytes()).await.unwrap();
+            write.write_all(b"\n").await.unwrap();
+            write.write_all(ping.as_bytes()).await.unwrap();
+            write.write_all(b"\n").await.unwrap();
+            write.flush().await.unwrap();
+
+            let mut first_reply = String::new();
+            let first_answered = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                reader.read_line(&mut first_reply),
+            )
+            .await
+            .is_ok();
+
+            // Let the request that waited on the held store finish.
+            let _ = release_tx.send(());
+            let mut second_reply = String::new();
+            if first_answered {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    reader.read_line(&mut second_reply),
+                )
+                .await;
+            }
+            drop(write);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), task).await;
+            (first_answered, first_reply, second_reply)
+        });
+        let _ = release_tx.send(());
+        locker.join().unwrap();
+
+        assert!(
+            first_answered,
+            "a ping behind a request waiting on the store must answer: {first_reply}"
+        );
+        let pong: Value = serde_json::from_str(&first_reply).unwrap();
+        assert_eq!(pong["id"], 9, "{pong}");
+        assert_eq!(pong["result"]["pong"], true, "{pong}");
+        let status: Value = serde_json::from_str(&second_reply).unwrap();
+        assert_eq!(status["id"], 8, "{status}");
+        assert_eq!(status["ok"], true, "{status}");
     }
 
     #[test]

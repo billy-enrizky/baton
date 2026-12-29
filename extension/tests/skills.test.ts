@@ -10,12 +10,15 @@ import {
   filterHarnessConfigs,
   filterLocalSkills,
   filterMcpServers,
+  filterMentionSkills,
+  isInsertableSkillName,
   mcpRestoreSummary,
   localStateCounts,
   mcpAdoptionSource,
   mcpSyncHarnessLabel,
   mcpSyncSummary,
   skillPublishSummary,
+  skillSourceLabel,
 } from "../src/workspace/skills";
 
 const report: LocalImportReport = {
@@ -36,12 +39,14 @@ const report: LocalImportReport = {
       source: "Codex",
       path: "/home/codex/skills/codex-fixture/SKILL.md",
       description: "Codex search helper",
+      user_invocable: true,
     },
     {
       name: "local-fixture",
       source: "Claude Code",
       path: "/home/claude/skills/local-fixture/SKILL.md",
       description: null,
+      user_invocable: true,
     },
   ],
   settings: [
@@ -249,5 +254,80 @@ describe("skills and MCP surface", () => {
     });
     expect(none.tone).toBe("error");
     expect(none.message).toContain("No harness config was restored");
+  });
+});
+
+describe("composer $ skill picker", () => {
+  test("filters by name, hides unusable skills, and sorts the active harness first", () => {
+    const skills: LocalImportReport["skills"] = [
+      {
+        name: "review",
+        source: "claude",
+        path: "/claude/review/SKILL.md",
+        description: "Reviews code with the other harness",
+        user_invocable: true,
+      },
+      {
+        name: "review-codex",
+        source: "codex",
+        path: "/codex/review-codex/SKILL.md",
+        description: null,
+        user_invocable: true,
+      },
+      {
+        name: "shared",
+        source: "agents",
+        path: "/agents/shared/SKILL.md",
+        description: null,
+      },
+      {
+        name: "agent-only",
+        source: "claude",
+        path: "/claude/agent-only/SKILL.md",
+        description: null,
+        user_invocable: false,
+      },
+      {
+        name: "memories",
+        source: "codex",
+        path: "/codex/memories/SKILL.md",
+        description: null,
+      },
+      {
+        name: "bad name",
+        source: "codex",
+        path: "/codex/bad/SKILL.md",
+        description: null,
+      },
+    ];
+    expect(filterMentionSkills(skills, "", "codex").map((skill) => skill.name)).toEqual([
+      "review-codex",
+      "shared",
+      "review",
+    ]);
+    expect(filterMentionSkills(skills, "rev", "codex").map((skill) => skill.name)).toEqual([
+      "review-codex",
+      "review",
+    ]);
+    expect(filterMentionSkills(skills, "shared", "claude")).toHaveLength(1);
+    expect(filterMentionSkills(skills, "other harness", "codex")).toEqual([]);
+    expect(filterMentionSkills(skills, "agent")).toEqual([]);
+    expect(filterMentionSkills(skills, "mem")).toEqual([]);
+    expect(filterMentionSkills(skills, "bad")).toEqual([]);
+  });
+
+  test("validates insertable skill names and labels sources", () => {
+    for (const name of ["codex-fixture", "a_b:c-2"]) {
+      expect(isInsertableSkillName(name)).toBe(true);
+    }
+    for (const name of ["", "-x", "_x", "1", "memories", "Memories", "bad name", "a.b"]) {
+      expect(isInsertableSkillName(name)).toBe(false);
+    }
+    expect(skillSourceLabel("claude")).toBe("Claude");
+    expect(skillSourceLabel("codex")).toBe("Codex");
+    expect(skillSourceLabel("opencode")).toBe("OpenCode");
+    expect(skillSourceLabel("agents")).toBe("Shared");
+    expect(skillSourceLabel("kiro")).toBe("Kiro");
+    expect(skillSourceLabel("")).toBe("");
   });
 });

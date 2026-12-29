@@ -207,7 +207,9 @@ import { profileOptionLabel, profileSwitchMessage } from "./profiles";
 import { formatRelativeTime } from "./relativeTime";
 import {
   activeFileMention,
+  activeSkillMention,
   applyMention,
+  applySkillMention,
   composerFieldRows,
   composerSelectionKey,
   composerSendState,
@@ -225,6 +227,7 @@ import {
   defaultSkillPublishTarget,
   filterHarnessConfigs,
   filterLocalSkills,
+  filterMentionSkills,
   filterMcpServers,
   localStateCounts,
   mcpAdoptionSource,
@@ -232,6 +235,7 @@ import {
   mcpSyncHarnessChoices,
   mcpSyncSummary,
   skillPublishSummary,
+  skillSourceLabel,
   type McpSyncHarnessId,
 } from "./skills";
 import { harnessPreviewModel, transportDetailMessage } from "./hostHealth";
@@ -950,6 +954,10 @@ export function App() {
   const [mentionBusy, setMentionBusy] = useState(false);
   const [mentionIndex, setMentionIndex] = useState(0);
   const [mentionDismissedAt, setMentionDismissedAt] = useState<number | null>(null);
+  const [skillMentionIndex, setSkillMentionIndex] = useState(0);
+  const [skillMentionDismissedAt, setSkillMentionDismissedAt] = useState<number | null>(
+    null,
+  );
   const [composerDragActive, setComposerDragActive] = useState(false);
   const composerDragDepth = useRef(0);
   const promptRef = useRef<HTMLTextAreaElement | null>(null);
@@ -6655,12 +6663,40 @@ export function App() {
     : [];
   const mentionActiveIndex =
     mentionOptions.length === 0 ? 0 : Math.min(mentionIndex, mentionOptions.length - 1);
+  const rawSkillMention =
+    slashMatches.length === 0 ? activeSkillMention(prompt, promptCursor) : null;
+  const activeSkillMentionToken =
+    rawSkillMention && skillMentionDismissedAt !== rawSkillMention.start
+      ? rawSkillMention
+      : null;
+  const skillMentionOpen = Boolean(activeSkillMentionToken);
+  const skillMentionOptions = activeSkillMentionToken
+    ? filterMentionSkills(
+        localImport?.skills ?? [],
+        activeSkillMentionToken.query,
+        selected,
+      )
+    : [];
+  const skillMentionActiveIndex =
+    skillMentionOptions.length === 0
+      ? 0
+      : Math.min(skillMentionIndex, skillMentionOptions.length - 1);
 
   useEffect(() => {
     if (!rawMention && mentionDismissedAt !== null) {
       setMentionDismissedAt(null);
     }
   }, [rawMention, mentionDismissedAt]);
+
+  useEffect(() => {
+    if (!rawSkillMention && skillMentionDismissedAt !== null) {
+      setSkillMentionDismissedAt(null);
+    }
+  }, [rawSkillMention, skillMentionDismissedAt]);
+
+  useEffect(() => {
+    if (activeSkillMentionToken) setSkillMentionIndex(0);
+  }, [activeSkillMentionToken?.start, activeSkillMentionToken?.query]);
 
   useEffect(() => {
     if (!activeMention) {
@@ -6756,6 +6792,21 @@ export function App() {
       }
     }
     insertMentionValue(tabMentionValue(tab));
+  }
+
+  function insertSkillMention(name: string) {
+    if (!activeSkillMentionToken) return;
+    const next = applySkillMention(prompt, activeSkillMentionToken, name);
+    setPrompt(next.prompt);
+    setPromptCursor(next.cursor);
+    setSkillMentionIndex(0);
+    saveDraft(thread?.id ?? "new", next.prompt);
+    window.requestAnimationFrame(() => {
+      const textarea = promptRef.current;
+      if (!textarea) return;
+      textarea.focus();
+      textarea.setSelectionRange(next.cursor, next.cursor);
+    });
   }
 
   function composerHasDraggedFiles(event: DragEvent<HTMLElement>) {
@@ -11999,6 +12050,7 @@ export function App() {
                       !event.nativeEvent.isComposing &&
                       event.keyCode !== 229 &&
                       !mentionOpen &&
+                      !skillMentionOpen &&
                       slashMatches.length === 0 &&
                       effortSupported
                     ) {
@@ -12046,6 +12098,45 @@ export function App() {
                       setMentionDismissedAt(activeMention.start);
                       return;
                     }
+                    if (skillMentionOpen && skillMentionOptions.length > 0) {
+                      if (event.key === "ArrowDown") {
+                        event.preventDefault();
+                        setSkillMentionIndex(
+                          (index) => (index + 1) % skillMentionOptions.length,
+                        );
+                        return;
+                      }
+                      if (event.key === "ArrowUp") {
+                        event.preventDefault();
+                        setSkillMentionIndex(
+                          (index) =>
+                            (index - 1 + skillMentionOptions.length) %
+                            skillMentionOptions.length,
+                        );
+                        return;
+                      }
+                      if (event.key === "Enter" || event.key === "Tab") {
+                        const target = skillMentionOptions[skillMentionActiveIndex];
+                        if (target) {
+                          event.preventDefault();
+                          insertSkillMention(target.name);
+                          return;
+                        }
+                      }
+                      if (event.key === "Escape" && activeSkillMentionToken) {
+                        event.preventDefault();
+                        setSkillMentionDismissedAt(activeSkillMentionToken.start);
+                        return;
+                      }
+                    } else if (
+                      skillMentionOpen &&
+                      event.key === "Escape" &&
+                      activeSkillMentionToken
+                    ) {
+                      event.preventDefault();
+                      setSkillMentionDismissedAt(activeSkillMentionToken.start);
+                      return;
+                    }
                     if (event.key === "ArrowDown" && slashMatches.length > 0) {
                       event.preventDefault();
                       focusSlashSuggestion(0);
@@ -12058,13 +12149,15 @@ export function App() {
                       setComposerExpanded(false);
                     }
                   }}
-                  aria-expanded={slashMatches.length > 0 || mentionOpen}
+                  aria-expanded={slashMatches.length > 0 || mentionOpen || skillMentionOpen}
                   aria-controls={
                     slashMatches.length > 0
                       ? "slash-suggestions"
                       : mentionOpen
                         ? "mention-suggestions"
-                        : undefined
+                        : skillMentionOpen
+                          ? "skill-suggestions"
+                          : undefined
                   }
                 />
               </div>
@@ -12138,6 +12231,46 @@ export function App() {
                       : mentionQuery?.tabsOnly || !thread?.id
                         ? "No matching tabs"
                         : "No matching tabs or files"}
+                  </li>
+                ) : null}
+              </ul>
+            ) : null}
+            {skillMentionOpen ? (
+              <ul
+                id="skill-suggestions"
+                className="suggestions suggestions--skills"
+                role="listbox"
+                aria-label="Skills"
+                data-skill-suggestions
+              >
+                {skillMentionOptions.map((skill, index) => (
+                  <li
+                    key={`${skill.source}:${skill.name}`}
+                    role="option"
+                    aria-selected={index === skillMentionActiveIndex}
+                  >
+                    <button
+                      type="button"
+                      className="suggestions__mention"
+                      data-action="mention-skill"
+                      data-skill-mention={skill.name}
+                      data-skill-source={skill.source}
+                      data-active={index === skillMentionActiveIndex ? "true" : undefined}
+                      title={skill.description ?? skill.path}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => insertSkillMention(skill.name)}
+                    >
+                      <CubeIcon aria-hidden width={12} height={12} />
+                      <span className="suggestions__mention-title">${skill.name}</span>
+                      <span className="suggestions__mention-origin">
+                        {skillSourceLabel(skill.source)}
+                      </span>
+                    </button>
+                  </li>
+                ))}
+                {skillMentionOptions.length === 0 ? (
+                  <li className="suggestions__empty">
+                    {localImport === null ? "Loading skills..." : "No matching skills"}
                   </li>
                 ) : null}
               </ul>

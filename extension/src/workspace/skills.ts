@@ -19,6 +19,70 @@ export function filterLocalSkills(
   );
 }
 
+const SKILL_SOURCE_LABELS: Record<string, string> = {
+  claude: "Claude",
+  codex: "Codex",
+  opencode: "OpenCode",
+  antigravity: "Antigravity",
+  agents: "Shared",
+};
+
+/// The source label the TUI skill picker shows for a harness root.
+export function skillSourceLabel(source: string): string {
+  const known = SKILL_SOURCE_LABELS[source];
+  if (known) return known;
+  if (!source) return "";
+  return source[0]!.toUpperCase() + source.slice(1);
+}
+
+/// Mirrors `skills::is_safe_skill_name` plus the reserved `memories` name: a
+/// `$name` token that cannot dispatch stays out of the composer picker.
+export function isInsertableSkillName(name: string): boolean {
+  return (
+    /^[A-Za-z0-9][A-Za-z0-9:_-]*$/.test(name) &&
+    /[A-Za-z]/.test(name) &&
+    name.toLowerCase() !== "memories"
+  );
+}
+
+const SKILL_MENTION_LIMIT = 50;
+
+/// Filters the composer `$` picker. Only the skill name matches, the active
+/// harness's skills sort first, then shared and other roots, and Claude
+/// agent-only skills stay out of the list.
+export function filterMentionSkills(
+  skills: LocalImportReport["skills"],
+  query: string,
+  activeHarness = "",
+) {
+  const needle = query.trim().toLowerCase();
+  const matchRank = (name: string) =>
+    !needle ? 0 : name === needle ? 0 : name.startsWith(needle) ? 1 : 2;
+  const sourceRank = (source: string) =>
+    activeHarness && source === activeHarness ? 0 : source === "agents" ? 1 : 2;
+  return skills
+    .filter(
+      (skill) =>
+        skill.user_invocable !== false &&
+        isInsertableSkillName(skill.name) &&
+        (!needle || skill.name.toLowerCase().includes(needle)),
+    )
+    .map((skill, index) => ({ skill, index }))
+    .sort((a, b) => {
+      const aName = a.skill.name.toLowerCase();
+      const bName = b.skill.name.toLowerCase();
+      const nameOrder = aName < bName ? -1 : aName > bName ? 1 : 0;
+      return (
+        matchRank(aName) - matchRank(bName) ||
+        sourceRank(a.skill.source) - sourceRank(b.skill.source) ||
+        nameOrder ||
+        a.index - b.index
+      );
+    })
+    .slice(0, SKILL_MENTION_LIMIT)
+    .map((entry) => entry.skill);
+}
+
 export function filterMcpServers(servers: string[], query: string) {
   const needle = query.trim().toLowerCase();
   if (!needle) return servers;

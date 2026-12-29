@@ -7150,6 +7150,65 @@ try {
   }
   await mentionInput.fill("");
 
+  // Composer $ skill picker lists the active harness's skills first, inserts
+  // $name on Enter, dismisses on Escape, and reaches the host on send.
+  await mentionInput.fill("Use $codex");
+  await workspace.locator("[data-skill-suggestions]").waitFor({ timeout: 15000 });
+  await workspace
+    .locator('[data-skill-mention="codex-fixture"]')
+    .waitFor({ timeout: 15000 });
+  const filteredSkillRows = await workspace
+    .locator("[data-skill-mention]")
+    .evaluateAll((rows) =>
+      rows.map((row) => row.getAttribute("data-skill-mention")),
+    );
+  if (
+    filteredSkillRows.includes("local-fixture") ||
+    !filteredSkillRows.includes("codex-fixture")
+  ) {
+    throw new Error(`skill mention filter is wrong: ${JSON.stringify(filteredSkillRows)}`);
+  }
+  const skillSource = await workspace
+    .locator('[data-skill-mention="codex-fixture"] .suggestions__mention-origin')
+    .textContent();
+  if (skillSource?.trim() !== "Codex") {
+    throw new Error(`skill mention source was ${skillSource}`);
+  }
+  if (process.env.BATON_E2E_SKILL_MENTION_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_SKILL_MENTION_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await mentionInput.press("Enter");
+  await workspace
+    .locator("[data-skill-suggestions]")
+    .waitFor({ state: "detached", timeout: 5000 });
+  const skillPrompt = await mentionInput.inputValue();
+  if (skillPrompt !== "Use $codex-fixture ") {
+    throw new Error(`unexpected skill insertion: ${JSON.stringify(skillPrompt)}`);
+  }
+  await mentionInput.fill("Try $local");
+  await workspace.locator("[data-skill-suggestions]").waitFor({ timeout: 15000 });
+  await mentionInput.press("Escape");
+  await workspace
+    .locator("[data-skill-suggestions]")
+    .waitFor({ state: "detached", timeout: 5000 });
+  if ((await mentionInput.inputValue()) !== "Try $local") {
+    throw new Error("Escape changed the skill mention text");
+  }
+  await mentionInput.fill("");
+  await sendPromptAndWaitForReply(workspace, "Run $codex-fixture", "rewrote the file");
+  const skillUserRow = await workspace
+    .locator('.transcript article[data-role="user"]')
+    .last()
+    .textContent();
+  if (!skillUserRow?.includes("Run $codex-fixture")) {
+    throw new Error(`skill mention did not reach the host: ${skillUserRow}`);
+  }
+
   // Orca/T3 keyboard shortcuts: Ctrl+Shift+E (Files), Ctrl+Shift+G (Changes), Alt+L (right panel).
   await workspace.locator(".workspace__header h1").click();
   await workspace.keyboard.press("Control+Shift+KeyE");

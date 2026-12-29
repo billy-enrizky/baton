@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { filterProjects, projectChoiceView, projectParentPath } from "../src/workspace/projects";
+import {
+  filterProjects,
+  projectChoiceView,
+  projectFolderName,
+  projectInitials,
+  projectParentPath,
+} from "../src/workspace/projects";
 
 const entries = [
   { cwd: "/work/baton", label: "baton", count: 3 },
@@ -78,5 +84,16 @@ describe("project parent path", () => {
       "/Users/billy/Documents",
     );
     expect(projectParentPath("/")).toBe("/");
+  });
+});
+
+describe("project helpers", () => {
+  test("reads the folder name and builds a compact mark", () => {
+    expect(projectFolderName("/Users/billy/Documents/aecon/")).toBe("aecon");
+    expect(projectFolderName("C:\\work\\app")).toBe("app");
+    expect(projectFolderName("")).toBe("");
+    expect(projectInitials("Baton site")).toBe("BS");
+    expect(projectInitials("baton")).toBe("B");
+    expect(projectInitials("  ")).toBe("W");
   });
 });

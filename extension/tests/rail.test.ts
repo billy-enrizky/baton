@@ -10,15 +10,15 @@ import {
 const optional = RAIL_DESTINATIONS.filter((item) => item.optional).map((item) => item.id);
 
 describe("rail preferences", () => {
-  test("a first run shows only Projects and Threads", () => {
+  test("a first run shows only Threads and Settings, with projects inside Threads", () => {
     expect(RAIL_DESTINATIONS.filter((item) => !item.optional).map((item) => item.id)).toEqual([
-      "projects",
       "threads",
     ]);
     expect(defaultRailHidden()).toEqual([...optional]);
     expect(parseRailHidden(undefined)).toEqual([...optional]);
     expect(parseRailHidden("files")).toEqual([...optional]);
     expect(optional).toContain("openbrowser");
+    expect(optional).not.toContain("projects");
     expect(isOptionalRailId("threads")).toBe(false);
     expect(isOptionalRailId("projects")).toBe(false);
     expect(isOptionalRailId("files")).toBe(true);

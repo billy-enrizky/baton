@@ -1360,9 +1360,21 @@ body {
 }
 
 .queue-text {
+  display: grid;
+  gap: 2px;
   flex: 1;
   min-width: 0;
+}
+
+.queue-text__body {
   white-space: pre-wrap;
+}
+
+.queue-edit {
+  display: grid;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
 }
 
 .queue-actions {
@@ -5876,9 +5888,18 @@ details[open] > summary > .disclosure-chevron {
 }
 
 .transcript article[data-role="user"] {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  margin: 12px 0 16px;
+  border: 0;
+  background: transparent;
+  padding: 0;
+}
+
+.transcript article[data-role="user"] .transcript__bubble {
   width: fit-content;
   max-width: min(78%, 640px);
-  margin: 12px 0 16px auto;
   border: 1px solid var(--border);
   border-radius: 16px 16px 4px 16px;
   background: var(--bubble);
@@ -6256,21 +6277,181 @@ details[open] > summary > .disclosure-chevron {
   }
 }
 
-.transcript__message .message-copy {
+.transcript__message-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.transcript__message .message-copy,
+.transcript__message .message-action {
   border: 0;
   border-radius: 6px;
   background: transparent;
   color: var(--muted);
   padding: 3px 6px;
+  font: inherit;
   font-size: 11px;
+  cursor: pointer;
   opacity: 0.55;
 }
 
 .transcript__message:hover .message-copy,
-.transcript__message .message-copy:focus-visible {
+.transcript__message:hover .message-action,
+.transcript__message .message-copy:focus-visible,
+.transcript__message .message-action:focus-visible {
   background: var(--surface-hover);
   color: var(--canvas-text);
   opacity: 1;
+}
+
+.transcript article[data-role="user"] .transcript__message-actions {
+  margin-top: 3px;
+  opacity: 0;
+  transition: opacity var(--motion-fast) var(--ease-standard);
+}
+
+.transcript article[data-role="user"]:hover .transcript__message-actions,
+.transcript article[data-role="user"]:focus-within .transcript__message-actions {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .transcript article[data-role="user"] .transcript__message-actions {
+    transition: none;
+  }
+}
+
+.reply-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+  padding: 2px 2px 8px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.reply-strip__icon {
+  flex: 0 0 auto;
+  color: var(--accent);
+}
+
+.reply-strip__label {
+  flex: 0 0 auto;
+  color: var(--canvas-text);
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+.composer .reply-strip__excerpt {
+  display: inline-flex;
+  align-items: center;
+  align-self: center;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  padding: 2px 4px;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.composer .reply-strip__excerpt:hover,
+.composer .reply-strip__excerpt:focus-visible {
+  background: var(--surface-hover);
+  color: var(--canvas-text);
+}
+
+.reply-strip__excerpt--unavailable {
+  cursor: default;
+  font-style: italic;
+}
+
+.reply-strip__snippet {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reply-strip__unavailable {
+  flex: 0 0 auto;
+  font-style: italic;
+}
+
+.composer .reply-strip__cancel {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  align-self: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  padding: 0;
+  cursor: pointer;
+}
+
+.composer .reply-strip__cancel:hover,
+.composer .reply-strip__cancel:focus-visible {
+  background: var(--surface-hover);
+  color: var(--canvas-text);
+}
+
+.reply-quote {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  margin-bottom: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.reply-quote__icon {
+  flex: 0 0 auto;
+}
+
+.reply-quote__label {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.reply-quote__excerpt {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reply-quote--queue {
+  margin-bottom: 4px;
+}
+
+.transcript [data-reply-landed] {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 4px;
+  border-radius: 12px;
+}
+
+.transcript article[data-role="user"][data-reply-landed] {
+  outline: none;
+}
+
+.transcript article[data-role="user"][data-reply-landed] .transcript__bubble {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 4px;
 }
 
 .transcript .message-body__markdown {

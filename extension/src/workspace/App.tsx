@@ -164,6 +164,14 @@ import {
   toggleRailHidden,
 } from "./rail";
 import { groupThreadsByProject } from "./sidebarGroups";
+import { ReplyQuoteChip, ReplyStrip } from "./ReplyStrip";
+import {
+  replyExcerpt,
+  replyQuoteOf,
+  replyStripLabel,
+  withReplyQuote,
+  type ReplyTarget,
+} from "./replyQuote";
 import { parseHostUsage, usageStatusChip, type HostUsage } from "./usage";
 import { TasksPage } from "./TasksPage";
 import { taskKey, taskStartLabel, type TaskReport, type TaskStart } from "./tasks";
@@ -481,11 +489,13 @@ function TranscriptMessage({
   workedFor,
   onUsePrompt,
   onOpenUrl,
+  onReply,
 }: {
   message: Message;
   workedFor?: string | null;
   onUsePrompt?: (prompt: string) => void;
   onOpenUrl?: (url: string) => void;
+  onReply?: (message: Message) => void;
 }) {
   if (message.role === "reasoning") {
     return (
@@ -502,6 +512,7 @@ function TranscriptMessage({
       workedFor={workedFor}
       onUsePrompt={onUsePrompt}
       onOpenUrl={onOpenUrl}
+      onReply={onReply}
     />
   );
 }
@@ -511,11 +522,13 @@ function ConversationMessage({
   workedFor,
   onUsePrompt,
   onOpenUrl,
+  onReply,
 }: {
   message: Message;
   workedFor?: string | null;
   onUsePrompt?: (prompt: string) => void;
   onOpenUrl?: (url: string) => void;
+  onReply?: (message: Message) => void;
 }) {
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed" | "unavailable">(
     "idle",
@@ -555,16 +568,99 @@ function ConversationMessage({
         : copyState === "unavailable"
           ? "Copy unavailable"
           : "Copy";
-  const copyAccessibleLabel = copyState === "idle" ? "Copy assistant message" : copyLabel;
+  const copyAccessibleLabel =
+    copyState === "idle"
+      ? message.role === "assistant"
+        ? "Copy assistant message"
+        : "Copy message"
+      : copyLabel;
   const isConversational = message.role === "user" || message.role === "assistant";
+  // A sent reply's quote is for the agent; the user sees it as one compact line
+  // and the user's own words fill the bubble.
+  const replyQuote = message.role === "user" ? replyQuoteOf(message.text) : null;
+  const messageText = replyQuote?.rest ?? message.text;
   const tabBody =
     message.role === "user"
-      ? splitTabContexts(message.text)
-      : { text: message.text, tabs: [] as TabContextChip[], blocks: [] as string[] };
+      ? splitTabContexts(messageText)
+      : { text: messageText, tabs: [] as TabContextChip[], blocks: [] as string[] };
   const body =
     message.role === "user"
       ? splitAttachmentMarkers(tabBody.text)
-      : { text: message.text, attachments: [] as PendingAttachment[] };
+      : { text: messageText, attachments: [] as PendingAttachment[] };
+  const copyButton = (
+    <button
+      type="button"
+      className="message-copy"
+      data-action="copy-message"
+      data-message-id={message.id}
+      aria-label={copyAccessibleLabel}
+      aria-live="polite"
+      onMouseDown={(event) => event.preventDefault()}
+      onClick={() => void copy()}
+    >
+      {copyLabel}
+    </button>
+  );
+  const replyButton =
+    onReply && isConversational ? (
+      <button
+        type="button"
+        className="message-action"
+        data-action="reply-message"
+        data-message-id={message.id}
+        aria-label={
+          message.role === "assistant"
+            ? "Reply to assistant message"
+            : "Reply to your message"
+        }
+        onMouseDown={(event) => event.preventDefault()}
+        onClick={() => onReply(message)}
+      >
+        Reply
+      </button>
+    ) : null;
+  const attachments =
+    body.attachments.length > 0 ? (
+      <ul className="transcript__attachments" data-transcript-attachments>
+        {body.attachments.map((attachment) => (
+          <li
+            key={attachment.path}
+            className="transcript__attachment"
+            data-transcript-attachment={attachment.kind}
+            title={attachment.path}
+          >
+            {attachment.kind === "image" ? (
+              <ImageIcon aria-hidden width={12} height={12} />
+            ) : (
+              <FileTextIcon aria-hidden width={12} height={12} />
+            )}
+            <span>{attachment.name}</span>
+          </li>
+        ))}
+      </ul>
+    ) : null;
+  const tabMentions =
+    tabBody.tabs.length > 0 ? (
+      <ul className="transcript__attachments" data-transcript-tabs>
+        {tabBody.tabs.map((tab, index) => (
+          <li
+            key={`${tab.url}-${index}`}
+            className="transcript__attachment transcript__tab-mention"
+            data-transcript-tab
+            data-transcript-tab-unread={tab.hasText ? undefined : "true"}
+            title={tab.url}
+          >
+            <GlobeIcon aria-hidden width={12} height={12} />
+            <span>{tab.title || tab.origin || tab.url}</span>
+            {tab.injectionSignals.length > 0 ? (
+              <span className="transcript__tab-warning" data-transcript-tab-warning>
+                possible injection
+              </span>
+            ) : null}
+          </li>
+        ))}
+      </ul>
+    ) : null;
   return (
     <article
       className={`transcript__message transcript__message--${message.role}`}
@@ -581,17 +677,10 @@ function ConversationMessage({
           ) : (
             <span />
           )}
-          <button
-            type="button"
-            className="message-copy"
-            data-action="copy-message"
-            data-message-id={message.id}
-            aria-label={copyAccessibleLabel}
-            aria-live="polite"
-            onClick={() => void copy()}
-          >
-            {copyLabel}
-          </button>
+          <div className="transcript__message-actions">
+            {copyButton}
+            {replyButton}
+          </div>
         </div>
       ) : null}
       {isConversational ? (
@@ -601,52 +690,36 @@ function ConversationMessage({
           <h3>{roleLabel(message.role)}</h3>
         </div>
       )}
-      <MessageBody
-        text={body.text}
-        role={message.role}
-        onUsePrompt={onUsePrompt}
-        onOpenUrl={onOpenUrl}
-      />
-      {body.attachments.length > 0 ? (
-        <ul className="transcript__attachments" data-transcript-attachments>
-          {body.attachments.map((attachment) => (
-            <li
-              key={attachment.path}
-              className="transcript__attachment"
-              data-transcript-attachment={attachment.kind}
-              title={attachment.path}
-            >
-              {attachment.kind === "image" ? (
-                <ImageIcon aria-hidden width={12} height={12} />
-              ) : (
-                <FileTextIcon aria-hidden width={12} height={12} />
-              )}
-              <span>{attachment.name}</span>
-            </li>
-          ))}
-        </ul>
-      ) : null}
-      {tabBody.tabs.length > 0 ? (
-        <ul className="transcript__attachments" data-transcript-tabs>
-          {tabBody.tabs.map((tab, index) => (
-            <li
-              key={`${tab.url}-${index}`}
-              className="transcript__attachment transcript__tab-mention"
-              data-transcript-tab
-              data-transcript-tab-unread={tab.hasText ? undefined : "true"}
-              title={tab.url}
-            >
-              <GlobeIcon aria-hidden width={12} height={12} />
-              <span>{tab.title || tab.origin || tab.url}</span>
-              {tab.injectionSignals.length > 0 ? (
-                <span className="transcript__tab-warning" data-transcript-tab-warning>
-                  possible injection
-                </span>
-              ) : null}
-            </li>
-          ))}
-        </ul>
-      ) : null}
+      {message.role === "user" ? (
+        <>
+          <div className="transcript__bubble" data-user-bubble>
+            {replyQuote ? <ReplyQuoteChip quote={replyQuote} /> : null}
+            <MessageBody
+              text={body.text}
+              role={message.role}
+              onUsePrompt={onUsePrompt}
+              onOpenUrl={onOpenUrl}
+            />
+            {attachments}
+            {tabMentions}
+          </div>
+          <div className="transcript__message-actions" data-message-actions>
+            {copyButton}
+            {replyButton}
+          </div>
+        </>
+      ) : (
+        <>
+          <MessageBody
+            text={body.text}
+            role={message.role}
+            onUsePrompt={onUsePrompt}
+            onOpenUrl={onOpenUrl}
+          />
+          {attachments}
+          {tabMentions}
+        </>
+      )}
     </article>
   );
 }
@@ -766,6 +839,14 @@ export function App() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [live, setLive] = useState("");
   const [liveReasoning, setLiveReasoning] = useState("");
+  const [replyTargets, setReplyTargets] = useState<Record<string, ReplyTarget>>({});
+  const [replyAnnouncement, setReplyAnnouncement] = useState("");
+  const replyScope = thread?.id ?? "new";
+  const replyTarget = replyTargets[replyScope] ?? null;
+  const replyAvailable =
+    replyTarget !== null &&
+    (!replyTarget.messageId ||
+      messages.some((entry) => String(entry.id) === replyTarget.messageId));
   const [polling, setPolling] = useState(false);
   const [transcriptGeneration, setTranscriptGeneration] = useState(0);
   const [turnRunning, setTurnRunning] = useState(false);
@@ -789,6 +870,7 @@ export function App() {
     payload: string;
     unseen: number;
     prompt: string;
+    reply?: { scope: string; id: string } | null;
   } | null>(null);
   const [handoffBusy, setHandoffBusy] = useState(false);
   const [approvals, setApprovals] = useState<Approval[]>([]);
@@ -1106,6 +1188,16 @@ export function App() {
   const followRef = useRef<FollowState>(INITIAL_FOLLOW);
   const scrollAnchorRef = useRef<ScrollAnchor | null>(null);
   const scrollGuardUntil = useRef(0);
+  const replySeq = useRef(0);
+  const replyAnnounceTimer = useRef<number | null>(null);
+  const replyLandingTimer = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (replyAnnounceTimer.current !== null) window.clearTimeout(replyAnnounceTimer.current);
+      if (replyLandingTimer.current !== null) window.clearTimeout(replyLandingTimer.current);
+    },
+    [],
+  );
 
   function applyFollow(event: FollowEvent) {
     const next = reduceFollow(followRef.current, event);
@@ -3183,7 +3275,11 @@ export function App() {
 
   async function steerRunning() {
     if (!thread || !prompt.trim() || steerBusy) return;
-    const text = prompt;
+    const pendingReply = replyTarget;
+    const scope = replyScope;
+    const text = pendingReply
+      ? withReplyQuote(prompt, pendingReply, agentLabelFor(selected))
+      : prompt;
     setSteerBusy(true);
     setError(null);
     setTurnNotice(null);
@@ -3204,6 +3300,7 @@ export function App() {
       if (result.delivered) {
         setPrompt("");
         setComposerExpanded(false);
+        if (pendingReply) clearReplyTarget(scope, pendingReply.id);
         setTurnNotice("Steer delivered to the running turn.");
       } else if (result.rejected) {
         await request("queue-add", {
@@ -3213,6 +3310,7 @@ export function App() {
         });
         setPrompt("");
         setComposerExpanded(false);
+        if (pendingReply) clearReplyTarget(scope, pendingReply.id);
         await refreshQueue(thread.id);
         setTurnNotice(
           `Steer not delivered (${result.reason ?? "unknown"}); queued for after this turn.`,
@@ -3770,10 +3868,13 @@ export function App() {
     setQueueEditBusy(true);
     setError(null);
     try {
+      const quote = replyQuoteOf(entry.text);
+      const base = quote?.rest ?? entry.text;
+      const saved = withTabContexts(trimmed, splitTabContexts(base).blocks);
       await request<QueueEditResult>("queue-edit", {
         thread: thread.id,
         id: entry.id,
-        text: withTabContexts(trimmed, splitTabContexts(entry.text).blocks),
+        text: quote ? withReplyQuote(saved, quote, agentLabelFor(selected)) : saved,
         idempotency_key: crypto.randomUUID(),
       });
       setEditingQueueId(null);
@@ -5315,6 +5416,86 @@ export function App() {
     });
   }
 
+  function agentLabelFor(providerId?: string | null) {
+    const id = providerId || selected;
+    const name = harnesses.find((entry) => entry.id === id)?.name;
+    return name || id || "Agent";
+  }
+
+  function announceReply(text: string) {
+    setReplyAnnouncement("");
+    if (replyAnnounceTimer.current !== null) window.clearTimeout(replyAnnounceTimer.current);
+    replyAnnounceTimer.current = window.setTimeout(() => {
+      setReplyAnnouncement(text);
+      replyAnnounceTimer.current = null;
+    }, 100);
+  }
+
+  function startReply(message: Message) {
+    replySeq.current += 1;
+    const target: ReplyTarget = {
+      id: `${Date.now().toString(36)}-${replySeq.current}`,
+      messageId: String(message.id),
+      author: message.role === "assistant" ? "agent" : "user",
+      label: message.role === "assistant" ? agentLabelFor(message.provider) : null,
+      excerpt: replyExcerpt(message.text),
+    };
+    setReplyTargets((current) => ({ ...current, [replyScope]: target }));
+    announceReply(replyStripLabel(target));
+    window.requestAnimationFrame(() => {
+      const textarea = promptRef.current;
+      textarea?.focus();
+      textarea?.setSelectionRange(textarea.value.length, textarea.value.length);
+    });
+  }
+
+  function cancelReply() {
+    if (!replyTarget) return;
+    setReplyTargets((current) => {
+      if (!current[replyScope]) return current;
+      const next = { ...current };
+      delete next[replyScope];
+      return next;
+    });
+    announceReply("Reply cancelled");
+  }
+
+  function clearReplyTarget(scope: string, id: string) {
+    setReplyTargets((current) => {
+      if (current[scope]?.id !== id) return current;
+      const next = { ...current };
+      delete next[scope];
+      return next;
+    });
+    setReplyAnnouncement("");
+  }
+
+  function revealReplyTarget(fromKeyboard: boolean) {
+    if (!replyTarget?.messageId) return;
+    const messageId =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(replyTarget.messageId)
+        : replyTarget.messageId;
+    const row = document.querySelector<HTMLElement>(
+      `[data-anchor-key="message:${messageId}"]`,
+    );
+    if (!row) return;
+    const reducedMotion =
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    row.scrollIntoView({ block: "center", behavior: followScrollBehavior(reducedMotion) });
+    row.setAttribute("data-reply-landed", "");
+    if (fromKeyboard) {
+      if (!row.hasAttribute("tabindex")) row.tabIndex = -1;
+      row.focus({ preventScroll: true });
+    }
+    if (replyLandingTimer.current !== null) window.clearTimeout(replyLandingTimer.current);
+    replyLandingTimer.current = window.setTimeout(() => {
+      row.removeAttribute("data-reply-landed");
+      replyLandingTimer.current = null;
+    }, 1500);
+  }
+
   async function openUrlFromMessage(url: string) {
     setBrowserError(null);
     setTurnNotice(null);
@@ -5787,6 +5968,7 @@ export function App() {
     setError(null);
     try {
       await deliver(pending.prompt, skipHandoff);
+      if (pending.reply) clearReplyTarget(pending.reply.scope, pending.reply.id);
     } catch (caught) {
       setError(String(caught));
     } finally {
@@ -5874,7 +6056,11 @@ export function App() {
     }
     try {
       const expanded = await expandTabMentions(withAttachmentMarkers(outboundText, attachments));
-      const outbound = expanded.text;
+      const pendingReply = replyTarget;
+      const scope = replyScope;
+      const outbound = pendingReply
+        ? withReplyQuote(expanded.text, pendingReply, agentLabelFor(selected))
+        : expanded.text;
       const direct = !shouldQueueSubmit({
         turnRunning,
         pendingSubmit: Boolean(thread && pendingSubmit.current?.threadId === thread.id),
@@ -5892,6 +6078,7 @@ export function App() {
               payload: preview.payload ?? "",
               unseen: preview.unseen,
               prompt: outbound,
+              reply: pendingReply ? { scope, id: pendingReply.id } : null,
             });
             if (expanded.omitted > 0) setTurnNotice(tabMentionNotice(expanded.omitted));
             return;
@@ -5901,6 +6088,7 @@ export function App() {
         }
       }
       await deliver(outbound, false);
+      if (pendingReply) clearReplyTarget(scope, pendingReply.id);
       if (expanded.omitted > 0) setTurnNotice(tabMentionNotice(expanded.omitted));
     } catch (caught) {
       setError(String(caught));
@@ -11241,6 +11429,7 @@ export function App() {
                 workedFor={workedForTurn(messages, item.message)}
                 onUsePrompt={usePromptFromMessage}
                 onOpenUrl={(url) => void openUrlFromMessage(url)}
+                onReply={startReply}
               />
             );
           }
@@ -11413,74 +11602,86 @@ export function App() {
             <ul className="grant-list queue-list">
               {queue.map((entry) => {
                 const editing = editingQueueId === entry.id;
+                const quote = replyQuoteOf(entry.text);
+                const queueBody = splitTabContexts(quote?.rest ?? entry.text).text;
                 return (
                   <li key={entry.id} data-queue-id={entry.id}>
                     {editing ? (
-                      <div className="queue-edit-row">
-                        <input
-                          type="text"
-                          className="queue-edit-input"
-                          data-queue-edit-input
-                          aria-label="Edit queued follow-up"
-                          value={editingQueueText}
-                          onChange={(event) => setEditingQueueText(event.target.value)}
-                          onKeyDown={(event) => {
-                            if (event.key === "Enter") {
-                              event.preventDefault();
-                              if (
-                                canSaveQueuedEdit(
+                      <div className="queue-edit">
+                        {quote ? (
+                          <ReplyQuoteChip quote={quote} className="reply-quote--queue" />
+                        ) : null}
+                        <div className="queue-edit-row">
+                          <input
+                            type="text"
+                            className="queue-edit-input"
+                            data-queue-edit-input
+                            aria-label="Edit queued follow-up"
+                            value={editingQueueText}
+                            onChange={(event) => setEditingQueueText(event.target.value)}
+                            onKeyDown={(event) => {
+                              if (event.key === "Enter") {
+                                event.preventDefault();
+                                if (
+                                  canSaveQueuedEdit(
+                                    editingQueueText,
+                                    queueBody,
+                                    queueEditBusy,
+                                  )
+                                ) {
+                                  void saveQueuedEdit(entry);
+                                }
+                              } else if (event.key === "Escape") {
+                                event.preventDefault();
+                                setEditingQueueId(null);
+                                setEditingQueueText("");
+                              }
+                            }}
+                          />
+                          <div className="queue-actions">
+                            <button
+                              type="button"
+                              data-action="save-queued-edit"
+                              disabled={
+                                !canSaveQueuedEdit(
                                   editingQueueText,
-                                  splitTabContexts(entry.text).text,
+                                  queueBody,
                                   queueEditBusy,
                                 )
-                              ) {
-                                void saveQueuedEdit(entry);
                               }
-                            } else if (event.key === "Escape") {
-                              event.preventDefault();
-                              setEditingQueueId(null);
-                              setEditingQueueText("");
-                            }
-                          }}
-                        />
-                        <div className="queue-actions">
-                          <button
-                            type="button"
-                            data-action="save-queued-edit"
-                            disabled={
-                              !canSaveQueuedEdit(
-                                editingQueueText,
-                                splitTabContexts(entry.text).text,
-                                queueEditBusy,
-                              )
-                            }
-                            onClick={() => void saveQueuedEdit(entry)}
-                          >
-                            {queueEditBusy ? "Saving..." : "Save"}
-                          </button>
-                          <button
-                            type="button"
-                            data-action="cancel-queued-edit"
-                            disabled={queueEditBusy}
-                            onClick={() => {
-                              setEditingQueueId(null);
-                              setEditingQueueText("");
-                            }}
-                          >
-                            Cancel
-                          </button>
+                              onClick={() => void saveQueuedEdit(entry)}
+                            >
+                              {queueEditBusy ? "Saving..." : "Save"}
+                            </button>
+                            <button
+                              type="button"
+                              data-action="cancel-queued-edit"
+                              disabled={queueEditBusy}
+                              onClick={() => {
+                                setEditingQueueId(null);
+                                setEditingQueueText("");
+                              }}
+                            >
+                              Cancel
+                            </button>
+                          </div>
                         </div>
                       </div>
                     ) : (
                       <>
-                        <span className="queue-text">{splitTabContexts(entry.text).text}</span>
+                        <div className="queue-text">
+                          {quote ? (
+                            <ReplyQuoteChip quote={quote} className="reply-quote--queue" />
+                          ) : null}
+                          <span className="queue-text__body">{queueBody}</span>
+                        </div>
                         <div className="queue-actions">
                           <button
                             type="button"
                             data-action="edit-queued"
                             onClick={() => {
                               setEditingQueueId(entry.id);
-                              setEditingQueueText(splitTabContexts(entry.text).text);
+                              setEditingQueueText(queueBody);
                             }}
                           >
                             Edit
@@ -11586,6 +11787,9 @@ export function App() {
         onDrop={handleComposerDrop}
       >
         <h2 id="composer-heading">New turn</h2>
+        <span className="sr-only" role="status" aria-live="polite" data-reply-status>
+          {replyAnnouncement}
+        </span>
         <div
           className="transcript__follow"
           data-transcript-follow
@@ -11713,6 +11917,14 @@ export function App() {
                 Drop files to attach
               </p>
             ) : null}
+            {replyTarget ? (
+              <ReplyStrip
+                target={replyTarget}
+                available={replyAvailable}
+                onReveal={revealReplyTarget}
+                onCancel={cancelReply}
+              />
+            ) : null}
             {attachments.length > 0 ? (
               <ul className="composer__attachments" data-attachments aria-label="Attachments">
                 {attachments.map((attachment) => (
@@ -11776,6 +11988,11 @@ export function App() {
                     saveDraft(thread?.id ?? "new", text);
                   }}
                   onKeyDown={(event) => {
+                    if (event.key === "Escape" && replyTarget) {
+                      event.preventDefault();
+                      cancelReply();
+                      return;
+                    }
                     if (
                       event.shiftKey &&
                       (event.key === "ArrowUp" || event.key === "ArrowDown") &&

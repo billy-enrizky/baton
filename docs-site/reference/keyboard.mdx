@@ -118,6 +118,7 @@ The composer and every single-line picker editor resolve these keys from one pla
 | `v` | Anchor a range at the cursor line |
 | `Y` | Copy from the anchor through the cursor and close selection |
 | `o` | Open the first http or https URL on the cursor line |
+| `q` | Quote the selected lines inside one assistant reply |
 | Esc | Close transcript selection |
 | Ctrl+K | Open the command palette (rebind with `/keymap`) |
 | Ctrl+P | Open the model harness picker (rebind with `/keymap`) |
@@ -126,7 +127,7 @@ The composer and every single-line picker editor resolve these keys from one pla
 | Ctrl+N | Start a new thread (rebind with `/keymap`) |
 | Ctrl+B | Open or focus the terminal pane (rebind with `/keymap`) |
 
-The transcript follows the bottom while a turn streams. Scroll up to stop following, and press End to return to the bottom. F7 starts a keyboard selection on the last visible line. Up and Down move one line, PageUp and PageDown move ten, Home and End jump to the oldest and newest line, `v` anchors a range, `y` copies one line, `Y` copies the anchored range, and `o` opens the first http or https URL on the cursor line without closing the selection. The composer hint names the cursor line and anchor while selection is active, and Esc closes it.
+The transcript follows the bottom while a turn streams. Scroll up to stop following, and press End to return to the bottom. F7 starts a keyboard selection on the last visible line. Up and Down move one line, PageUp and PageDown move ten, Home and End jump to the oldest and newest line, `v` anchors a range, `y` copies one line, `Y` copies the anchored range, `o` opens the first http or https URL on the cursor line without closing the selection, and `q` quotes the selected lines inside one assistant reply into the composer with an optional comment editor (Enter saves, Esc keeps the plain quote). A selection that crosses replies is refused. The provider receives `[assistant-quote-N]` plus one `<assistant_citations>` JSON block, and the transcript renders the quote and comment as a colored blockquote while the stored message keeps the link. The composer hint names the cursor line and anchor while selection is active, and Esc closes it.
 
 ## Diff review
 

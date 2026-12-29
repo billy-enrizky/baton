@@ -1181,7 +1181,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 41;
+pub const SCHEMA_VERSION: i64 = 42;
 const SCHEMA_UPGRADE_STEP: &str = concat!(
     "Another Baton release upgraded this store. Check `baton --version`. If it is older, ",
     "upgrade with `brew upgrade billy-enrizky/baton/baton` or ",
@@ -1657,6 +1657,11 @@ CREATE TABLE IF NOT EXISTS turn_auto_continuations (
   created_at TEXT NOT NULL,
   PRIMARY KEY (thread_id, turn)
 );
+CREATE TABLE IF NOT EXISTS schema_seal (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  seal_version INTEGER NOT NULL,
+  schema_version INTEGER NOT NULL
+);
 "#;
 
 /// One schema path for on-disk and in-memory stores. A test store that skips a
@@ -1743,12 +1748,50 @@ SELECT
     schedules.claimed_at,
     schedule_runs.id,
     browser_tab_grants.origin,
-    browser_tab_actions.id
-FROM threads, turns, provider_sessions, deleted_native_sessions, thread_profiles, messages, review_notes, queued_messages, queue_edit_drafts, subagents, prompt_history, memories, recent_files, projects, project_trust, project_terminal_trust, side_chats, checkpoints, native_rewinds, usage, provider_processes, orchestration_runs, orchestration_tasks, plans, provider_rate_limits, idempotent_requests, grants, audit_events, schedules, schedule_runs, host_claim, slash_history, profile_cooldowns, profile_sign_outs, live_replies, browser_tab_grants, browser_tab_actions
+    browser_tab_actions.id,
+    schema_seal.seal_version,
+    schema_seal.schema_version
+FROM threads, turns, provider_sessions, deleted_native_sessions, thread_profiles, messages, review_notes, queued_messages, queue_edit_drafts, subagents, prompt_history, memories, recent_files, projects, project_trust, project_terminal_trust, side_chats, checkpoints, native_rewinds, usage, provider_processes, orchestration_runs, orchestration_tasks, plans, provider_rate_limits, idempotent_requests, grants, audit_events, schedules, schedule_runs, host_claim, slash_history, profile_cooldowns, profile_sign_outs, live_replies, browser_tab_grants, browser_tab_actions, schema_seal
 WHERE 0";
 
 fn schema_is_complete(db: &Connection) -> bool {
     db.prepare(SCHEMA_COMPLETENESS_SQL).is_ok()
+}
+
+/// A sealed store passed the completeness probe at the current schema version
+/// and no DDL has run since. Preparing the completeness query resolves every
+/// table and column name, which costs about as much as the rest of an open;
+/// the seal is one small row and the schema cookie SQLite already keeps in the
+/// database header. Any DDL, from this binary or another, bumps the cookie and
+/// makes the seal stale, so the next open probes again.
+fn schema_is_sealed(db: &Connection) -> bool {
+    let seal = db
+        .query_row(
+            "SELECT seal_version, schema_version FROM schema_seal WHERE singleton = 1",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional();
+    let Ok(Some((seal_version, sealed_schema))) = seal else {
+        return false;
+    };
+    if seal_version != SCHEMA_VERSION {
+        return false;
+    }
+    matches!(
+        db.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0)),
+        Ok(schema_version) if schema_version == sealed_schema
+    )
+}
+
+fn write_schema_seal(db: &Connection) -> Result<()> {
+    let schema_version: i64 = db.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
+    db.execute(
+        "INSERT INTO schema_seal (singleton, seal_version, schema_version) VALUES (1, ?1, ?2)
+         ON CONFLICT(singleton) DO UPDATE SET seal_version = excluded.seal_version, schema_version = excluded.schema_version",
+        params![SCHEMA_VERSION, schema_version],
+    )?;
+    Ok(())
 }
 
 /// The columns the completeness probe names, so a store that fails the probe
@@ -1827,6 +1870,8 @@ const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("schedules", "claimed_at"),
     ("browser_tab_grants", "origin"),
     ("browser_tab_actions", "id"),
+    ("schema_seal", "seal_version"),
+    ("schema_seal", "schema_version"),
 ];
 
 /// Names every required column that is absent. Only called when the fast probe
@@ -1900,10 +1945,15 @@ fn migrate_rate_limits_by_binding(db: &Connection) -> Result<()> {
 
 fn apply_schema(db: &Connection) -> Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version == SCHEMA_VERSION && schema_is_sealed(db) {
+        backfill_pin_order_keys(db)?;
+        return Ok(());
+    }
     if version == SCHEMA_VERSION && schema_is_complete(db) {
         migrate_rate_limits_by_binding(db)?;
         backfill_pin_order_keys(db)?;
         ensure_audit_index(db)?;
+        write_schema_seal(db)?;
         return Ok(());
     }
     if version > SCHEMA_VERSION {
@@ -1985,6 +2035,7 @@ fn apply_schema(db: &Connection) -> Result<()> {
     }
     db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     ensure_audit_index(db)?;
+    write_schema_seal(db)?;
     Ok(())
 }
 
@@ -11105,6 +11156,104 @@ mod tests {
         let store = BatonStore::memory().unwrap();
         assert!(schema_gaps(&store.db).is_empty());
         assert!(schema_is_complete(&store.db));
+    }
+
+    fn read_schema_seal(db: &Connection) -> Option<(i64, i64)> {
+        db.query_row(
+            "SELECT seal_version, schema_version FROM schema_seal WHERE singleton = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .unwrap()
+    }
+
+    fn schema_cookie(db: &Connection) -> i64 {
+        db.query_row("PRAGMA schema_version", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_fresh_store_records_a_schema_seal_for_the_current_cookie() {
+        let store = BatonStore::memory().unwrap();
+        assert!(schema_is_sealed(&store.db));
+        assert_eq!(
+            read_schema_seal(&store.db),
+            Some((SCHEMA_VERSION, schema_cookie(&store.db)))
+        );
+    }
+
+    #[test]
+    fn ddl_after_the_seal_makes_it_stale_and_the_next_open_reseals() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let first_cookie = {
+            let store = BatonStore::open(&path).unwrap();
+            assert!(schema_is_sealed(&store.db));
+            schema_cookie(&store.db)
+        };
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch("CREATE TABLE seal_probe (id INTEGER PRIMARY KEY);")
+                .unwrap();
+        }
+        let store = BatonStore::open(&path).unwrap();
+        let cookie = schema_cookie(&store.db);
+        assert_ne!(cookie, first_cookie, "the probe DDL bumped the cookie");
+        assert!(schema_is_sealed(&store.db));
+        assert_eq!(
+            read_schema_seal(&store.db),
+            Some((SCHEMA_VERSION, cookie)),
+            "the stale seal is replaced with the cookie after the probe"
+        );
+    }
+
+    #[test]
+    fn a_sealed_store_still_repairs_a_dropped_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        {
+            let store = BatonStore::open(&path).unwrap();
+            assert!(schema_is_sealed(&store.db));
+        }
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch("ALTER TABLE turns DROP COLUMN profile;")
+                .unwrap();
+        }
+        let store = BatonStore::open(&path).unwrap();
+        let columns: i64 = store
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('turns') WHERE name = 'profile'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            columns, 1,
+            "the drop bumps the schema cookie, so the stale seal cannot hide it"
+        );
+        assert!(schema_is_sealed(&store.db));
+    }
+
+    #[test]
+    fn a_current_version_store_without_a_seal_runs_the_probe_and_seals() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        {
+            BatonStore::open(&path).unwrap();
+        }
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch("DROP TABLE schema_seal;").unwrap();
+        }
+        let store = BatonStore::open(&path).unwrap();
+        assert!(schema_is_sealed(&store.db));
+        assert_eq!(
+            read_schema_seal(&store.db),
+            Some((SCHEMA_VERSION, schema_cookie(&store.db)))
+        );
     }
 
     #[test]

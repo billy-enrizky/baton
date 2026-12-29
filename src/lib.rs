@@ -7,6 +7,7 @@ pub mod adapters;
 pub mod browser;
 pub mod antigravity_profile;
 pub mod antigravity_usage;
+pub mod assistant_citations;
 pub mod attach;
 pub mod attachments;
 pub mod audit;

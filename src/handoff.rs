@@ -195,11 +195,13 @@ pub fn preview_from_inputs(
         intro,
         inputs.omitted,
     );
-    let payload = wrap_prompt_with_handoff(&handoff, prompt);
+    let expanded_prompt =
+        crate::assistant_citations::expand_assistant_citations_for_provider(prompt);
+    let payload = wrap_prompt_with_handoff(&handoff, &expanded_prompt);
     let payload = crate::skill_dispatch::prompt_for_provider_from_in(
         provider,
         &payload,
-        Some(crate::skill_dispatch::current_message(prompt)),
+        Some(crate::skill_dispatch::current_message(&expanded_prompt)),
         Path::new(&thread.cwd),
     );
     HandoffPreview {
@@ -453,7 +455,8 @@ pub fn git_status_summary(cwd: &Path, max_lines: usize) -> Option<String> {
 }
 
 pub fn derive_title(text: &str) -> String {
-    let first_line = text.trim().lines().next().unwrap_or("");
+    let plain = crate::assistant_citations::assistant_citations_to_plain_text(text);
+    let first_line = plain.trim().lines().next().unwrap_or("");
     let title: String = first_line.chars().take(80).collect();
     let title = title.trim();
     if title.is_empty() {
@@ -941,6 +944,26 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "a matching binding keeps covered turns covered"
+        );
+    }
+
+    #[test]
+    fn derive_title_uses_the_quote_text_not_the_serialized_link() {
+        let citation = crate::assistant_citations::AssistantCitation {
+            environment_id: "local".into(),
+            thread_id: "thread-1".into(),
+            message_id: "message-1".into(),
+            text: "Use $demo in the parser".into(),
+            comment: Some("why?".into()),
+            start: 0,
+            end: 22,
+            prefix: String::new(),
+            suffix: String::new(),
+        };
+        let marker = crate::assistant_citations::serialize_assistant_citation(&citation);
+        assert_eq!(
+            derive_title(&format!("Explain {marker}")),
+            "Explain Use $demo in the parser"
         );
     }
 }

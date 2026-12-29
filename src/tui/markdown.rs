@@ -529,19 +529,59 @@ fn url_mask(chars: &[char]) -> Vec<bool> {
     mask
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum CopyJoin {
+    /// Starts a new block in the rendered text stream.
+    #[default]
+    Block,
+    /// Continues the previous block across a whitespace wrap.
+    Space,
+    /// Continues the previous block across a mid-word wrap.
+    Direct,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CopyLine {
     pub logical: String,
     /// Maps each displayed character index to its source index in `logical`.
     /// `None` means the visual order matches the logical order.
     pub visual_to_logical: Option<Vec<usize>>,
+    /// How this row joins the previous row when reconstructing rendered text.
+    pub join: CopyJoin,
+    /// Leading characters added by layout or block chrome, excluded from the
+    /// rendered text stream.
+    pub prefix: usize,
+    /// Layout chrome, such as a code header or table border, with no text.
+    pub chrome: bool,
+    /// A rendered table row: cell padding runs collapse to one space when
+    /// reconstructing rendered text.
+    pub table: bool,
 }
 
 impl CopyLine {
     pub(super) fn identity(logical: String) -> Self {
+        Self::with_layout(logical, CopyJoin::Block, 0)
+    }
+
+    pub(super) fn with_layout(logical: String, join: CopyJoin, prefix: usize) -> Self {
         Self {
             logical,
             visual_to_logical: None,
+            join,
+            prefix,
+            chrome: false,
+            table: false,
+        }
+    }
+
+    pub(super) fn chrome(logical: String) -> Self {
+        Self {
+            logical,
+            visual_to_logical: None,
+            join: CopyJoin::Block,
+            prefix: 0,
+            chrome: true,
+            table: false,
         }
     }
 
@@ -562,6 +602,10 @@ impl CopyLine {
         Self {
             logical,
             visual_to_logical,
+            join: self.join,
+            prefix: self.prefix + spaces,
+            chrome: self.chrome,
+            table: self.table,
         }
     }
 
@@ -604,6 +648,22 @@ impl RenderedLine {
         Self {
             line,
             copy: CopyLine::identity(logical),
+        }
+    }
+
+    fn chrome(line: Line<'static>) -> Self {
+        let logical = spans_plain_text(&line.spans);
+        Self {
+            line,
+            copy: CopyLine::chrome(logical),
+        }
+    }
+
+    fn with_layout(line: Line<'static>, join: CopyJoin, prefix: usize) -> Self {
+        let logical = spans_plain_text(&line.spans);
+        Self {
+            line,
+            copy: CopyLine::with_layout(logical, join, prefix),
         }
     }
 }
@@ -772,6 +832,8 @@ fn reorder_bidi_row(
     paragraph: &BidiParagraph,
     globals: &[usize],
     original: Line<'static>,
+    join: CopyJoin,
+    copy_prefix: usize,
 ) -> RenderedLine {
     let content_items = content
         .iter()
@@ -782,7 +844,7 @@ fn reorder_bidi_row(
         })
         .collect::<Vec<_>>();
     if content_items.len() != globals.len() {
-        return RenderedLine::identity(original);
+        return RenderedLine::with_layout(original, join, copy_prefix);
     }
     let prefix_text = spans_plain_text(&prefix);
     let prefix_chars = prefix_text.chars().count();
@@ -794,13 +856,20 @@ fn reorder_bidi_row(
     if content_items.is_empty() {
         return RenderedLine {
             line: original,
-            copy: CopyLine::identity(logical),
+            copy: CopyLine {
+                logical,
+                visual_to_logical: None,
+                join,
+                prefix: copy_prefix,
+                chrome: false,
+                table: false,
+            },
         };
     }
     let range_start = globals[0];
     let range_end = globals[globals.len() - 1] + 1;
     if globals.windows(2).any(|pair| pair[0] >= pair[1]) || range_end > paragraph.chars.len() {
-        return RenderedLine::identity(original);
+        return RenderedLine::with_layout(original, join, copy_prefix);
     }
     let (levels, order) = paragraph.context.reorder_line(range_start..range_end);
     let mut lookup = vec![None; range_end - range_start];
@@ -818,7 +887,7 @@ fn reorder_bidi_row(
             continue;
         };
         if seen[local] {
-            return RenderedLine::identity(original);
+            return RenderedLine::with_layout(original, join, copy_prefix);
         }
         seen[local] = true;
         let (character, style) = content_items[local];
@@ -832,7 +901,7 @@ fn reorder_bidi_row(
         visual_map.push(prefix_chars + local);
     }
     if seen.iter().any(|value| !*value) {
-        return RenderedLine::identity(original);
+        return RenderedLine::with_layout(original, join, copy_prefix);
     }
     let visual_content_text = spans_plain_text(&visual_content);
     let visual_to_logical = (visual_content_text != content_text).then_some(visual_map);
@@ -846,6 +915,10 @@ fn reorder_bidi_row(
         copy: CopyLine {
             logical,
             visual_to_logical,
+            join,
+            prefix: copy_prefix,
+            chrome: false,
+            table: false,
         },
     }
 }
@@ -855,6 +928,7 @@ fn wrap_prose(
     width: usize,
     indent: usize,
     bidi: bool,
+    first_row_prefix: usize,
 ) -> Vec<RenderedLine> {
     let paragraph = if bidi
         && spans
@@ -866,29 +940,51 @@ fn wrap_prose(
     } else {
         None
     };
-    let rows = wrap_spans_with_indent(spans, width, indent);
+    let rows = wrap_spans_with_indent_info(spans, width, indent);
     let Some(paragraph) = paragraph else {
-        return rows.into_iter().map(RenderedLine::identity).collect();
+        return rows
+            .into_iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let prefix = if index == 0 { first_row_prefix } else { indent };
+                RenderedLine::with_layout(row.line, row.join, prefix)
+            })
+            .collect();
     };
     let mut cursor = 0usize;
     rows.into_iter()
-        .map(|row| {
-            let original = row.clone();
-            let (prefix, content) = split_at_width(row.spans, indent);
+        .enumerate()
+        .map(|(index, row)| {
+            let original = row.line.clone();
+            let (prefix, content) = split_at_width(row.line.spans, indent);
             let row_chars = content
                 .iter()
                 .flat_map(|span| span.content.chars())
                 .collect::<Vec<_>>();
+            let copy_prefix = if index == 0 { first_row_prefix } else { indent };
             let Some(globals) = locate_row_chars(&paragraph.chars, &row_chars, &mut cursor) else {
-                return RenderedLine::identity(original);
+                return RenderedLine::with_layout(original, row.join, copy_prefix);
             };
-            reorder_bidi_row(prefix, content, &paragraph, &globals, original)
+            reorder_bidi_row(
+                prefix,
+                content,
+                &paragraph,
+                &globals,
+                original,
+                row.join,
+                copy_prefix,
+            )
         })
         .collect()
 }
 
 fn wrap_plain_prose(spans: Vec<Span<'static>>, width: usize, bidi: bool) -> Vec<RenderedLine> {
-    wrap_prose(spans, width, 0, bidi)
+    wrap_prose(spans, width, 0, bidi, 0)
+}
+
+struct WrappedRow {
+    line: Line<'static>,
+    join: CopyJoin,
 }
 
 /// Wraps prose at whitespace boundaries and carries `subsequent_indent`
@@ -899,6 +995,17 @@ pub(super) fn wrap_spans_with_indent(
     width: usize,
     subsequent_indent: usize,
 ) -> Vec<Line<'static>> {
+    wrap_spans_with_indent_info(spans, width, subsequent_indent)
+        .into_iter()
+        .map(|row| row.line)
+        .collect()
+}
+
+fn wrap_spans_with_indent_info(
+    spans: Vec<Span<'static>>,
+    width: usize,
+    subsequent_indent: usize,
+) -> Vec<WrappedRow> {
     let width = width.max(1);
     let indent = subsequent_indent.min(width.saturating_sub(1));
     let (leading, body) = split_leading_whitespace(spans);
@@ -913,7 +1020,8 @@ pub(super) fn wrap_spans_with_indent(
         leading
     };
     let first_limit = width.saturating_sub(leading_width).max(1);
-    let mut rows: Vec<Vec<Word>> = Vec::new();
+    let mut rows: Vec<(Vec<Word>, CopyJoin)> = Vec::new();
+    let mut next_join = CopyJoin::Block;
     let mut current: Vec<Word> = Vec::new();
     let mut current_width = 0usize;
     let mut pending_space: Option<Word> = None;
@@ -932,7 +1040,8 @@ pub(super) fn wrap_spans_with_indent(
             width.saturating_sub(indent)
         };
         if !current.is_empty() && current_width + space_width + word.width > row_limit {
-            rows.push(std::mem::take(&mut current));
+            rows.push((std::mem::take(&mut current), next_join));
+            next_join = CopyJoin::Space;
             current_width = 0;
             pending_space = None;
             row_limit = if rows.is_empty() {
@@ -951,7 +1060,8 @@ pub(super) fn wrap_spans_with_indent(
                 }
                 let (prefix, suffix) = split_word(word, row_limit);
                 current.push(prefix);
-                rows.push(std::mem::take(&mut current));
+                rows.push((std::mem::take(&mut current), next_join));
+                next_join = CopyJoin::Direct;
                 current_width = 0;
                 remaining = suffix;
             }
@@ -965,15 +1075,18 @@ pub(super) fn wrap_spans_with_indent(
         current.push(word);
     }
     if !current.is_empty() {
-        rows.push(current);
+        rows.push((current, next_join));
     }
     if rows.is_empty() {
-        return vec![Line::default()];
+        return vec![WrappedRow {
+            line: Line::default(),
+            join: CopyJoin::Block,
+        }];
     }
     rows.into_iter()
         .enumerate()
-        .map(|(index, words)| {
-            words_to_line(
+        .map(|(index, (words, join))| WrappedRow {
+            line: words_to_line(
                 words,
                 if index == 0 { 0 } else { indent },
                 if index == 0 {
@@ -981,7 +1094,8 @@ pub(super) fn wrap_spans_with_indent(
                 } else {
                     Vec::new()
                 },
-            )
+            ),
+            join,
         })
         .collect()
 }
@@ -1734,7 +1848,7 @@ fn code_header_line(language: Option<&str>, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
-fn code_body_lines(line: &str, language: CodeLanguage, width: usize) -> Vec<Line<'static>> {
+fn code_body_lines(line: &str, language: CodeLanguage, width: usize) -> Vec<RenderedLine> {
     let expanded = line.replace('\t', "    ");
     code_lines_from_spans(highlight_code_line(&expanded, language), width)
 }
@@ -1745,7 +1859,7 @@ fn colored_code_body_lines(
     line: &str,
     width: usize,
     start: SgrStyle,
-) -> (Vec<Line<'static>>, SgrStyle) {
+) -> (Vec<RenderedLine>, SgrStyle) {
     let expanded = line.replace('\t', "    ");
     let base = code_style();
     match sgr_segments(&expanded, start) {
@@ -1766,11 +1880,12 @@ fn colored_code_body_lines(
     }
 }
 
-fn code_lines_from_spans(source: Vec<Span<'static>>, width: usize) -> Vec<Line<'static>> {
+fn code_lines_from_spans(source: Vec<Span<'static>>, width: usize) -> Vec<RenderedLine> {
     let wrapped = wrap_code_spans(source, width.saturating_sub(2).max(1));
     wrapped
         .into_iter()
-        .map(|line| {
+        .enumerate()
+        .map(|(index, line)| {
             let mut used = 2usize;
             let mut spans = vec![Span::styled("  ", code_style())];
             for span in line.spans {
@@ -1780,7 +1895,22 @@ fn code_lines_from_spans(source: Vec<Span<'static>>, width: usize) -> Vec<Line<'
             if used < width {
                 spans.push(Span::styled(" ".repeat(width - used), code_style()));
             }
-            Line::from(spans)
+            let logical = spans_plain_text(&spans);
+            RenderedLine {
+                line: Line::from(spans),
+                copy: CopyLine {
+                    logical,
+                    visual_to_logical: None,
+                    join: if index == 0 {
+                        CopyJoin::Block
+                    } else {
+                        CopyJoin::Direct
+                    },
+                    prefix: 2,
+                    chrome: false,
+                    table: false,
+                },
+            }
         })
         .collect()
 }
@@ -1800,10 +1930,10 @@ fn colored_paragraph_lines(
             for (style, text) in segments {
                 spans.extend(inline_spans(&text, style.apply(base)));
             }
-            (wrap_prose(spans, width, 0, bidi), end)
+            (wrap_prose(spans, width, 0, bidi, 0), end)
         }
         None => (
-            wrap_prose(inline_spans(line, start.apply(base)), width, 0, bidi),
+            wrap_prose(inline_spans(line, start.apply(base)), width, 0, bidi, 0),
             start,
         ),
     }
@@ -1984,6 +2114,7 @@ fn table_row(
                 (*width).max(1),
                 0,
                 bidi,
+                0,
             )
             .into_iter()
             .collect::<Vec<_>>()
@@ -2020,6 +2151,10 @@ fn table_row(
             copy: CopyLine {
                 logical,
                 visual_to_logical,
+                join: CopyJoin::Block,
+                prefix: 0,
+                chrome: false,
+                table: true,
             },
         });
     }
@@ -2064,7 +2199,7 @@ fn render_table_records(
                 Span::styled(": ", Style::default().fg(COLORS.border)),
             ];
             spans.extend(inline_spans(value, Style::default().fg(COLORS.text)));
-            fields.extend(wrap_prose(spans, width, hanging, bidi));
+            fields.extend(wrap_prose(spans, width, hanging, bidi, 0));
         }
         if fields.is_empty() {
             continue;
@@ -2126,7 +2261,7 @@ fn render_table(
         }
         separator.push_str(&"─".repeat(*width));
     }
-    lines.push(RenderedLine::identity(Line::styled(
+    lines.push(RenderedLine::chrome(Line::styled(
         separator,
         Style::default().fg(COLORS.border),
     )));
@@ -2371,7 +2506,7 @@ pub(super) fn render_document_with_bidi(text: &str, width: usize, bidi: bool) ->
             } else {
                 in_code = true;
                 fence_kind = code_language(language);
-                output.push(RenderedLine::identity(code_header_line(language, width)));
+                output.push(RenderedLine::chrome(code_header_line(language, width)));
             }
             index += 1;
             continue;
@@ -2379,14 +2514,10 @@ pub(super) fn render_document_with_bidi(text: &str, width: usize, bidi: bool) ->
         if in_code {
             if source.contains('\u{1b}') || carried != SgrStyle::default() {
                 let (body, end) = colored_code_body_lines(source, width, carried);
-                output.extend(body.into_iter().map(RenderedLine::identity));
+                output.extend(body);
                 carried = end;
             } else {
-                output.extend(
-                    code_body_lines(line, fence_kind, width)
-                        .into_iter()
-                        .map(RenderedLine::identity),
-                );
+                output.extend(code_body_lines(line, fence_kind, width));
             }
             index += 1;
             continue;
@@ -2434,7 +2565,7 @@ pub(super) fn render_document_with_bidi(text: &str, width: usize, bidi: bool) ->
             }
         }
         if horizontal_rule(line) {
-            output.push(RenderedLine::identity(Line::styled(
+            output.push(RenderedLine::chrome(Line::styled(
                 "─".repeat(width),
                 Style::default().fg(COLORS.border),
             )));
@@ -2457,7 +2588,7 @@ pub(super) fn render_document_with_bidi(text: &str, width: usize, bidi: bool) ->
                     .add_modifier(Modifier::ITALIC),
             };
             let spans = inline_spans(content, style);
-            output.extend(wrap_prose(spans, width, 0, bidi));
+            output.extend(wrap_prose(spans, width, 0, bidi, 0));
             carried = advance_sgr(source, carried);
             index += 1;
             continue;
@@ -2465,7 +2596,7 @@ pub(super) fn render_document_with_bidi(text: &str, width: usize, bidi: bool) ->
         if let Some(content) = trimmed.strip_prefix("> ") {
             let mut spans = vec![Span::styled("│ ", Style::default().fg(COLORS.secondary))];
             spans.extend(inline_spans(content, Style::default().fg(COLORS.muted)));
-            output.extend(wrap_prose(spans, width, 2, bidi));
+            output.extend(wrap_prose(spans, width, 2, bidi, 2));
             carried = advance_sgr(source, carried);
             index += 1;
             continue;
@@ -2492,9 +2623,10 @@ pub(super) fn render_document_with_bidi(text: &str, width: usize, bidi: bool) ->
                 ListKind::Todo(true) => Style::default().fg(COLORS.success),
             };
             let prefix_width = prefix.width();
+            let prefix_chars = prefix.chars().count();
             let mut spans = vec![Span::styled(prefix, prefix_style)];
             spans.extend(inline_spans(content, Style::default().fg(COLORS.text)));
-            output.extend(wrap_prose(spans, width, prefix_width, bidi));
+            output.extend(wrap_prose(spans, width, prefix_width, bidi, prefix_chars));
             carried = advance_sgr(source, carried);
             index += 1;
             continue;

@@ -38,7 +38,7 @@ This page takes you from an installed binary to a first answer. You need git and
     New threads start in orchestrate mode, so a planner splits the goal first and the run report shows the tasks as workers start. If you want one harness to answer directly, run `/orchestrate off` before your prompt.
   </Step>
   <Step title="Read the result">
-    The transcript shows reflowed Markdown, level-aware headings, checklists, syntax-highlighted code under a language header, one row per tool call, and a tinted diff whose code keeps its syntax colors when files change. A wide table keeps its aligned columns, inline markup, and full-width characters; a table too narrow for them becomes one labeled record per row. User prompts use a prompt gutter, and an assistant response starts with a provider row with the body inset two columns. A long diff collapses to twelve rows. Press Ctrl+T to expand it.
+    The transcript shows reflowed Markdown, level-aware headings, checklists, syntax-highlighted code under a language header, one row per tool call, and a tinted diff whose code keeps its syntax colors when files change. A wide table keeps its aligned columns, inline markup, and full-width characters; a table too narrow for them becomes one labeled record per row. User prompts use a prompt gutter, and an assistant response starts with a provider row with the body inset two columns. Press F7 and `q` to quote an assistant reply into the composer; the transcript renders the quote and optional comment as a colored blockquote while the provider reads `[assistant-quote-N]` and an `<assistant_citations>` block. A long diff collapses to twelve rows. Press Ctrl+T to expand it.
   </Step>
   <Step title="Review and ship">
     ```text

@@ -20,6 +20,11 @@ use crate::adapters::{
     standard_approval_choices, AdapterLifecycle, BackgroundTask, RetryKind, TurnEvent,
     TurnProfileSnapshot,
 };
+use crate::assistant_citations::{
+    collect_assistant_citations, create_assistant_text_selector,
+    format_assistant_citation_for_composer, serialize_assistant_citation,
+    with_assistant_citation_comment, AssistantCitation, AssistantTextSelector,
+};
 use crate::checkpoints::{
     diff_checkpoint_against_worktree, restore_thread_checkpoint, RestoreConsent,
 };
@@ -1940,6 +1945,12 @@ enum Overlay {
         value: String,
         error: Option<String>,
     },
+    CitationComment {
+        marker_start: usize,
+        marker_end: usize,
+        citation: AssistantCitation,
+        value: String,
+    },
     PlanView {
         scroll: usize,
     },
@@ -2548,6 +2559,22 @@ struct CustomCommand {
     label: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct AssistantQuoteSpan {
+    message_id: i64,
+    /// First rendered line of the assistant reply in the transcript.
+    start: usize,
+    /// One past the last rendered line of the assistant reply.
+    end: usize,
+}
+
+struct StaticTranscript {
+    lines: Vec<Line<'static>>,
+    message_lines: Vec<(i64, usize)>,
+    assistant_spans: Vec<AssistantQuoteSpan>,
+    copy: Vec<markdown::CopyLine>,
+}
+
 /// One thread's rendered banner and stored history. History is append-only in
 /// the product, so its length and last id identify the content without scanning
 /// every message each frame.
@@ -2557,6 +2584,8 @@ struct CachedTranscript {
     lines: Vec<Line<'static>>,
     /// Message id to the first rendered line of that message in `lines`.
     message_lines: Vec<(i64, usize)>,
+    /// Assistant reply line ranges that `F7` can quote.
+    assistant_spans: Vec<AssistantQuoteSpan>,
     copy: std::rc::Rc<Vec<markdown::CopyLine>>,
 }
 
@@ -5329,7 +5358,7 @@ fn enter_transcript_select(state: &mut TuiState) {
     sync_transcript_select_selection(state);
     ensure_transcript_select_visible(state, line);
     state.notice = Some(
-        "transcript select: up and down move, v anchors, y copies the line, Y copies the range, o opens a link, esc closes"
+        "transcript select: up and down move, v anchors, y copies, Y copies the range, o opens a link, q quotes an assistant reply, esc closes"
             .into(),
     );
 }
@@ -5402,6 +5431,268 @@ fn copy_transcript_select(state: &mut TuiState, range: bool) {
             state.notice = Some(format!("cannot copy transcript selection: {error}"));
         }
     }
+}
+
+struct QuoteTarget {
+    message_id: i64,
+    selector: AssistantTextSelector,
+}
+
+struct QuoteStreamRow {
+    /// UTF-16 range in `QuoteStream::text` for each displayed character, when
+    /// the character is part of the rendered text rather than layout chrome.
+    display_offsets: Vec<Option<(usize, usize)>>,
+}
+
+struct QuoteStream {
+    text: String,
+    rows: Vec<QuoteStreamRow>,
+}
+
+/// Rebuilds the rendered prose of one assistant reply the way T3 reads its
+/// rendered DOM: block boundaries become newlines, soft wraps rejoin without a
+/// break, and layout chrome such as code headers and list markers is omitted.
+fn build_quote_stream(rows: &[markdown::CopyLine]) -> QuoteStream {
+    let mut text = String::new();
+    let mut utf16_units = 0usize;
+    let mut stream_rows = Vec::with_capacity(rows.len());
+    for row in rows {
+        let chars = row.logical.chars().collect::<Vec<_>>();
+        let mut display_offsets = vec![None; chars.len()];
+        if row.chrome {
+            stream_rows.push(QuoteStreamRow { display_offsets });
+            continue;
+        }
+        let prefix = row.prefix.min(chars.len());
+        let mut end = chars.len();
+        while end > prefix && chars[end - 1].is_whitespace() {
+            end -= 1;
+        }
+        if end <= prefix {
+            stream_rows.push(QuoteStreamRow { display_offsets });
+            continue;
+        }
+        match row.join {
+            markdown::CopyJoin::Block => {
+                if !text.is_empty() {
+                    text.push('\n');
+                    utf16_units += 1;
+                }
+            }
+            markdown::CopyJoin::Space => {
+                if !text.is_empty() {
+                    text.push(' ');
+                    utf16_units += 1;
+                }
+            }
+            markdown::CopyJoin::Direct => {}
+        }
+        let logical_offsets =
+            append_quote_row_text(&mut text, &mut utf16_units, &chars, prefix, end, row.table);
+        match &row.visual_to_logical {
+            None => display_offsets = logical_offsets,
+            Some(map) => {
+                for (display_index, logical_index) in map.iter().copied().enumerate() {
+                    if display_index >= display_offsets.len() {
+                        break;
+                    }
+                    display_offsets[display_index] =
+                        logical_offsets.get(logical_index).copied().flatten();
+                }
+            }
+        }
+        stream_rows.push(QuoteStreamRow { display_offsets });
+    }
+    QuoteStream {
+        text,
+        rows: stream_rows,
+    }
+}
+
+/// Appends one row's rendered characters and returns the display-index to
+/// UTF-16 range map. A table row collapses its cell padding runs to one space
+/// so a quoted row reads `Name │ Value` without the column alignment spaces.
+fn append_quote_row_text(
+    text: &mut String,
+    utf16_units: &mut usize,
+    chars: &[char],
+    prefix: usize,
+    end: usize,
+    table: bool,
+) -> Vec<Option<(usize, usize)>> {
+    let mut offsets = vec![None; chars.len()];
+    let mut pending_spaces: Vec<usize> = Vec::new();
+    for (index, character) in chars.iter().enumerate().take(end).skip(prefix) {
+        if table && character.is_whitespace() {
+            pending_spaces.push(index);
+            continue;
+        }
+        if !pending_spaces.is_empty() {
+            let needs_space = !text.is_empty() && !text.ends_with('\n') && !text.ends_with(' ');
+            if needs_space {
+                let offset = (*utf16_units, 1usize);
+                text.push(' ');
+                *utf16_units += 1;
+                for space_index in pending_spaces.drain(..) {
+                    offsets[space_index] = Some(offset);
+                }
+            } else {
+                pending_spaces.clear();
+            }
+        }
+        let offset = (*utf16_units, character.len_utf16());
+        offsets[index] = Some(offset);
+        text.push(*character);
+        *utf16_units += character.len_utf16();
+    }
+    offsets
+}
+
+fn quote_target_from_cache(
+    cached: Option<&CachedTranscript>,
+    start: TranscriptPoint,
+    end: TranscriptPoint,
+) -> Result<QuoteTarget, String> {
+    let Some(cached) = cached else {
+        return Err("nothing to quote from the transcript".into());
+    };
+    let (mut start, mut end) = if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    if start.line >= cached.static_len || end.line >= cached.static_len {
+        return Err("select lines inside one assistant reply to quote".into());
+    }
+    let row_ignorable = |line: usize| {
+        cached
+            .copy
+            .get(line)
+            .is_some_and(|copy| copy.chrome || copy.logical.trim().is_empty())
+    };
+    while start.line <= end.line && row_ignorable(start.line) {
+        start.line += 1;
+        start.column = 0;
+    }
+    while start.line <= end.line && row_ignorable(end.line) {
+        if end.line == 0 {
+            break;
+        }
+        end.line -= 1;
+        end.column = cached
+            .copy
+            .get(end.line)
+            .map(|copy| copy.logical.chars().count())
+            .unwrap_or(0);
+    }
+    if start.line > end.line {
+        return Err("select lines inside one assistant reply to quote".into());
+    }
+    let Some(span) = cached.assistant_spans.iter().find(|span| {
+        start.line >= span.start
+            && start.line < span.end
+            && end.line >= span.start
+            && end.line < span.end
+    }) else {
+        return Err("select lines inside one assistant reply to quote".into());
+    };
+    let stream = build_quote_stream(&cached.copy[span.start..span.end]);
+    let mut raw_start: Option<usize> = None;
+    let mut raw_end: Option<usize> = None;
+    for line in start.line..=end.line {
+        let Some(row) = stream.rows.get(line - span.start) else {
+            return Err("select lines inside one assistant reply to quote".into());
+        };
+        let len = row.display_offsets.len();
+        let from = if line == start.line {
+            start.column.min(len)
+        } else {
+            0
+        };
+        let to = if line == end.line {
+            end.column.min(len)
+        } else {
+            len
+        };
+        for offset in row.display_offsets.iter().take(to).skip(from) {
+            let Some((unit_start, unit_len)) = *offset else {
+                continue;
+            };
+            raw_start = Some(
+                raw_start
+                    .map(|existing| existing.min(unit_start))
+                    .unwrap_or(unit_start),
+            );
+            raw_end = Some(
+                raw_end
+                    .map(|existing| existing.max(unit_start + unit_len))
+                    .unwrap_or(unit_start + unit_len),
+            );
+        }
+    }
+    let (Some(raw_start), Some(raw_end)) = (raw_start, raw_end) else {
+        return Err("the selected reply text is empty; select more lines to quote".into());
+    };
+    let Some(selector) = create_assistant_text_selector(&stream.text, raw_start, raw_end) else {
+        return Err("the selected reply text is empty; select more lines to quote".into());
+    };
+    Ok(QuoteTarget {
+        message_id: span.message_id,
+        selector,
+    })
+}
+
+fn quote_transcript_select(state: &mut TuiState) {
+    if state.transcript_select.get().is_none() {
+        return;
+    }
+    sync_transcript_select_selection(state);
+    let Some((start, end)) = state.transcript_selection.get() else {
+        state.notice = Some("nothing selected to quote".into());
+        return;
+    };
+    let target = {
+        let cache = state.transcript_cache.borrow();
+        quote_target_from_cache(cache.current(), start, end)
+    };
+    let target = match target {
+        Ok(target) => target,
+        Err(notice) => {
+            state.notice = Some(notice);
+            return;
+        }
+    };
+    let environment_id =
+        crate::claim::installation_id(&state.home).unwrap_or_else(|| "local".to_string());
+    let citation = AssistantCitation {
+        environment_id,
+        thread_id: state.thread.id.clone(),
+        message_id: target.message_id.to_string(),
+        text: target.selector.text,
+        comment: None,
+        start: target.selector.start as u64,
+        end: target.selector.end as u64,
+        prefix: target.selector.prefix,
+        suffix: target.selector.suffix,
+    };
+    let marker = serialize_assistant_citation(&citation);
+    let insertion = format_assistant_citation_for_composer(&citation, "");
+    let marker_start = state.input_cursor.min(state.input.chars().count());
+    state.input_cursor = marker_start;
+    state.insert_input_str(&insertion);
+    let marker_end = marker_start + marker.chars().count();
+    state.overlay = Overlay::CitationComment {
+        marker_start,
+        marker_end,
+        citation,
+        value: String::new(),
+    };
+    state.transcript_select.set(None);
+    clear_transcript_selection(state);
+    state.notice = Some(
+        "quote inserted into the composer; type an optional comment, enter saves, esc keeps it plain"
+            .into(),
+    );
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5697,6 +5988,7 @@ fn handle_transcript_select_key(state: &mut TuiState, key: KeyEvent) -> bool {
         KeyCode::End if plain => move_transcript_select(state, total.saturating_sub(1)),
         KeyCode::Char('v') if plain => anchor_transcript_select(state),
         KeyCode::Char('o') if plain => open_transcript_select_url(state),
+        KeyCode::Char('q') if plain => quote_transcript_select(state),
         KeyCode::Char('Y') => copy_transcript_select(state, true),
         KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::SHIFT) => {
             copy_transcript_select(state, true);
@@ -6275,7 +6567,11 @@ fn apply_engine_event(
                             .list_queued_messages(&state.thread.id)
                             .unwrap_or_default();
                         let remaining = state.queued_messages.len();
-                        let preview: String = next.chars().take(60).collect();
+                        let preview: String =
+                            crate::assistant_citations::assistant_citations_to_plain_text(&next)
+                                .chars()
+                                .take(60)
+                                .collect();
                         state.notice = Some(format!(
                             "sending queued message ({remaining} remaining): {preview}"
                         ));
@@ -7796,7 +8092,9 @@ fn export_sections(state: &TuiState) -> Vec<String> {
             } else {
                 message.provider.as_deref().unwrap_or("assistant")
             };
-            let text = crate::sanitize::sanitize_for_terminal(&message.text);
+            let plain =
+                crate::assistant_citations::assistant_citations_to_plain_text(&message.text);
+            let text = crate::sanitize::sanitize_for_terminal(&plain);
             format!("[{speaker}]\n{text}")
         })
         .collect();
@@ -9209,7 +9507,10 @@ fn background_queue_advance(
         .len();
     let _ = store.lock().unwrap().record_prompt(&thread.cwd, &next);
     state.clear_plans_for(thread_id);
-    let preview: String = next.chars().take(60).collect();
+    let preview: String = crate::assistant_citations::assistant_citations_to_plain_text(&next)
+        .chars()
+        .take(60)
+        .collect();
     let text = match (&thread.goal, thread.goal_status) {
         (Some(goal), GoalStatus::Active) => {
             format!("{}{next}", crate::skill_dispatch::goal_prefix(goal))
@@ -16530,6 +16831,65 @@ fn handle_key(
                     state.overlay = stay(value, None);
                 }
                 _ => state.overlay = stay(value, error),
+            }
+        }
+        Overlay::CitationComment {
+            marker_start,
+            marker_end,
+            citation,
+            mut value,
+        } => {
+            let stay = |value: String| Overlay::CitationComment {
+                marker_start,
+                marker_end,
+                citation: citation.clone(),
+                value,
+            };
+            match key.code {
+                KeyCode::Esc => {
+                    state.overlay = Overlay::None;
+                    state.notice = Some("quote inserted without a comment".into());
+                }
+                KeyCode::Enter => {
+                    let updated = with_assistant_citation_comment(&citation, &value);
+                    let has_comment = updated.comment.is_some();
+                    let marker = serialize_assistant_citation(&updated);
+                    state.replace_input_range(marker_start, marker_end, &marker);
+                    let mut cursor = marker_start + marker.chars().count();
+                    if state.input.chars().nth(cursor) == Some(' ') {
+                        cursor += 1;
+                    }
+                    let chars = state.input.chars().count();
+                    state.input_cursor = cursor.min(chars);
+                    state.overlay = Overlay::None;
+                    state.notice = Some(
+                        if has_comment {
+                            "quote and comment inserted into the composer"
+                        } else {
+                            "quote inserted without a comment"
+                        }
+                        .into(),
+                    );
+                }
+                KeyCode::Backspace => {
+                    value.pop();
+                    state.overlay = stay(value);
+                }
+                _ if crate::keymap::line_edit_action(&key).is_some() => {
+                    let line_action =
+                        crate::keymap::composer_action(&key).expect("line edit action resolves");
+                    crate::keymap::edit_line(line_action, &mut value);
+                    state.overlay = stay(value);
+                }
+                KeyCode::Char(character)
+                    if is_text_input_key(key)
+                        && value.chars().count()
+                            < crate::assistant_citations::ASSISTANT_CITATION_MAX_COMMENT_LENGTH =>
+                {
+                    value.push(character);
+                    state.overlay = stay(value);
+                }
+                _ => state.overlay = stay(value),
             }
         }
         Overlay::UsageReport {
@@ -34257,6 +34617,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 }
             }
             Overlay::WorktreeRename { .. } => 6,
+            Overlay::CitationComment { .. } => 6,
             Overlay::PlanView { .. } => current_plan(state)
                 .map(|plan| plan_preview_rows(plan) + 4 + usize::from(plan.explanation.is_some()))
                 .unwrap_or(4),
@@ -34942,6 +35303,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::WorktreeRename { value, error, .. } => {
                 draw_worktree_rename(frame, chunks[2], value, error.as_deref())
             }
+            Overlay::CitationComment {
+                citation, value, ..
+            } => draw_citation_comment(frame, chunks[2], citation, value),
             Overlay::SessionsPicker { selected, sessions } => {
                 draw_sessions_picker(frame, chunks[2], sessions, *selected)
             }
@@ -42767,7 +43131,8 @@ fn draw_queue_picker(
         .skip(start)
         .take(visible)
     {
-        let preview: String = message
+        let plain = crate::assistant_citations::assistant_citations_to_plain_text(message);
+        let preview: String = plain
             .lines()
             .next()
             .unwrap_or("")
@@ -44177,6 +44542,50 @@ fn draw_thread_rename(frame: &mut ratatui::Frame, area: Rect, value: &str, error
             Style::default().fg(COLORS.warning),
         ));
     }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_citation_comment(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    citation: &AssistantCitation,
+    value: &str,
+) {
+    let label = citation.label();
+    let shown = crate::sanitize::sanitize_terminal_text(value);
+    let lines = vec![
+        Line::styled(
+            "quote assistant reply | enter insert | esc keep plain",
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Line::from(vec![
+            Span::styled("quote: ", Style::default().fg(COLORS.secondary)),
+            Span::styled(
+                label,
+                Style::default()
+                    .fg(COLORS.muted)
+                    .add_modifier(Modifier::ITALIC),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("comment: ", Style::default().fg(COLORS.secondary)),
+            Span::styled(
+                format!("{shown}█"),
+                Style::default()
+                    .fg(COLORS.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::styled(
+            "optional; ctrl+u clears | enter saves the quote",
+            Style::default().fg(COLORS.muted),
+        ),
+    ];
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -47806,6 +48215,178 @@ fn question_reply_display(text: &str) -> Option<QuestionReplyDisplay> {
     })
 }
 
+fn push_user_plain_segment(
+    all_lines: &mut Vec<Line<'static>>,
+    segment: &str,
+    body_width: usize,
+    first: &mut bool,
+    monochrome: bool,
+) {
+    for raw in segment.lines() {
+        let prefix = if *first { "› " } else { "  " };
+        if let Some((kind, name)) = crate::attachments::attachment_marker(raw) {
+            all_lines.push(Line::from(vec![
+                Span::styled(
+                    prefix,
+                    Style::default()
+                        .fg(COLORS.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("{kind}: {name}"), Style::default().fg(COLORS.text)),
+            ]));
+            *first = false;
+            if kind == "image" {
+                if let Some(path) = crate::attachments::marker_path(raw) {
+                    let cells = body_width.min(26) as u32;
+                    if let Some(preview) = image_preview::preview(&path, cells, monochrome) {
+                        for line in preview.iter() {
+                            let mut spans = vec![Span::raw("  ")];
+                            spans.extend(line.spans.iter().cloned());
+                            all_lines.push(Line::from(spans));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        for wrapped in wrap_transcript_text(raw, body_width) {
+            let prefix = if *first { "› " } else { "  " };
+            all_lines.push(Line::from(vec![
+                Span::styled(
+                    prefix,
+                    Style::default()
+                        .fg(COLORS.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(wrapped, Style::default().fg(COLORS.text)),
+            ]));
+            *first = false;
+        }
+    }
+}
+
+/// Renders a serialized assistant citation in a user message as a readable
+/// blockquote. The stored message and provider input keep the serialized link;
+/// the transcript shows the quote and optional comment with distinct colors.
+fn push_user_citation_block(
+    all_lines: &mut Vec<Line<'static>>,
+    citation: &AssistantCitation,
+    width: usize,
+    first: &mut bool,
+) {
+    let prefix = if *first { "› " } else { "  " };
+    all_lines.push(Line::from(vec![
+        Span::styled(
+            prefix,
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "❝ ",
+            Style::default()
+                .fg(COLORS.secondary)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "Assistant quote",
+            Style::default()
+                .fg(COLORS.secondary)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    *first = false;
+    let quote_style = Style::default()
+        .fg(COLORS.muted)
+        .add_modifier(Modifier::ITALIC);
+    let quote_limit = width.saturating_sub(6).max(1);
+    for raw in crate::sanitize::sanitize_for_terminal(&citation.text).lines() {
+        for wrapped in wrap_plain_line(raw, quote_limit) {
+            all_lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled("│ ", Style::default().fg(COLORS.secondary)),
+                Span::styled(wrapped, quote_style),
+            ]));
+        }
+    }
+    if let Some(comment) = citation.comment.as_deref().map(str::trim) {
+        if !comment.is_empty() {
+            let sanitized = crate::sanitize::sanitize_for_terminal(comment);
+            let comment_limit = width.saturating_sub(16).max(1);
+            let mut comment_first = true;
+            for raw in sanitized.lines() {
+                for wrapped in wrap_plain_line(raw, comment_limit) {
+                    let mut spans = vec![Span::raw("  ")];
+                    if comment_first {
+                        spans.push(Span::styled(
+                            "↳ Comment: ",
+                            Style::default()
+                                .fg(COLORS.accent)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                        comment_first = false;
+                    } else {
+                        spans.push(Span::raw("  "));
+                    }
+                    spans.push(Span::styled(wrapped, Style::default().fg(COLORS.text)));
+                    all_lines.push(Line::from(spans));
+                }
+            }
+        }
+    }
+}
+
+fn render_user_message_lines(
+    all_lines: &mut Vec<Line<'static>>,
+    text: &str,
+    body_width: usize,
+    monochrome: bool,
+) {
+    let sanitized = crate::sanitize::sanitize_for_terminal(text);
+    let citations = collect_assistant_citations(&sanitized);
+    let mut first = true;
+    if citations.is_empty() {
+        push_user_plain_segment(all_lines, &sanitized, body_width, &mut first, monochrome);
+    } else {
+        let mut cursor = 0usize;
+        for span in &citations {
+            let before = &sanitized[cursor..span.byte_start];
+            let before = before.strip_suffix('\n').unwrap_or(before);
+            if !before.is_empty() {
+                push_user_plain_segment(all_lines, before, body_width, &mut first, monochrome);
+            }
+            push_user_citation_block(
+                all_lines,
+                &span.citation,
+                body_width.saturating_add(2),
+                &mut first,
+            );
+            cursor = span.byte_end;
+        }
+        let after = &sanitized[cursor..];
+        let after = after.strip_prefix('\n').unwrap_or(after);
+        let after = if first {
+            after
+        } else {
+            after.strip_prefix(' ').unwrap_or(after)
+        };
+        if !after.is_empty() {
+            push_user_plain_segment(all_lines, after, body_width, &mut first, monochrome);
+        }
+    }
+    if first {
+        all_lines.push(Line::from(vec![
+            Span::styled(
+                "› ",
+                Style::default()
+                    .fg(COLORS.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(String::new(), Style::default().fg(COLORS.text)),
+        ]));
+    }
+}
+
 fn wrap_transcript_text(text: &str, width: usize) -> Vec<String> {
     let text = crate::sanitize::sanitize_for_terminal(text);
     let limit = width.saturating_sub(2).max(1);
@@ -48395,14 +48976,15 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
     let (static_copy, static_len, total, visible, content_start, scroll_offset) = {
         let mut cache = state.transcript_cache.borrow_mut();
         if !cache.activate(&key) {
-            let (lines, message_lines, copy) = state.transcript_static_lines(&banner, width);
-            let copy = std::rc::Rc::new(copy);
-            let static_len = lines.len();
+            let static_transcript = state.transcript_static_lines(&banner, width);
+            let copy = std::rc::Rc::new(static_transcript.copy);
+            let static_len = static_transcript.lines.len();
             cache.replace_current(CachedTranscript {
                 key,
                 static_len,
-                lines,
-                message_lines,
+                lines: static_transcript.lines,
+                message_lines: static_transcript.message_lines,
+                assistant_spans: static_transcript.assistant_spans,
                 copy,
             });
             #[cfg(test)]
@@ -50450,11 +51032,22 @@ fn composer_hint(state: &TuiState) -> Option<String> {
 }
 
 /// Inline tints for composer tokens: a leading slash command, `@` file or
-/// `$` skill tokens, bare links, and backticked code. Class 5 marks the
-/// backticks themselves so the code span reads as one bounded pill.
+/// `$` skill tokens, bare links, backticked code, and serialized assistant
+/// citations. Class 5 marks the backticks themselves so the code span reads
+/// as one bounded pill; class 6 marks one citation link.
 fn composer_token_classes(input: &str) -> Vec<u8> {
     let chars = input.chars().collect::<Vec<_>>();
     let mut classes = vec![0u8; chars.len()];
+    for citation in collect_assistant_citations(input) {
+        let start = input[..citation.byte_start]
+            .chars()
+            .count()
+            .min(chars.len());
+        let end = input[..citation.byte_end].chars().count().min(chars.len());
+        for slot in &mut classes[start..end] {
+            *slot = 6;
+        }
+    }
     let mut index = 0;
     while index < chars.len() {
         if chars[index] == '`' {
@@ -50847,6 +51440,7 @@ fn draw_composer(
                             .add_modifier(Modifier::UNDERLINED),
                         4 => Style::default().fg(COLORS.secondary).bg(COLORS.code_bg),
                         5 => Style::default().fg(COLORS.muted).bg(COLORS.code_bg),
+                        6 => Style::default().fg(COLORS.accent).bg(COLORS.code_bg),
                         _ => Style::default().fg(COLORS.text),
                     }
                 };
@@ -52020,15 +52614,7 @@ impl TuiState {
         chrono::DateTime::parse_from_rfc3339(value).ok()
     }
 
-    fn transcript_static_lines(
-        &self,
-        banner: &[Line<'static>],
-        width: usize,
-    ) -> (
-        Vec<Line<'static>>,
-        Vec<(i64, usize)>,
-        Vec<markdown::CopyLine>,
-    ) {
+    fn transcript_static_lines(&self, banner: &[Line<'static>], width: usize) -> StaticTranscript {
         let wrap = |text: &str| -> Vec<String> { wrap_transcript_text(text, width) };
         let mut all_lines: Vec<Line<'static>> = banner.to_vec();
         let mut rendered_copies: Vec<(usize, std::rc::Rc<markdown::RenderedDocument>)> = Vec::new();
@@ -52039,6 +52625,7 @@ impl TuiState {
             ));
         }
         let mut message_lines: Vec<(i64, usize)> = Vec::new();
+        let mut assistant_spans: Vec<AssistantQuoteSpan> = Vec::new();
         let mut last_assistant_label: Option<String> = None;
         let mut last_assistant_by_turn = std::collections::HashMap::new();
         for message in &self.history {
@@ -52202,65 +52789,12 @@ impl TuiState {
                     }
                     continue;
                 }
-                let sanitized = crate::sanitize::sanitize_for_terminal(&message.text);
-                let mut first = true;
-                for raw in sanitized.lines() {
-                    let prefix = if first { "› " } else { "  " };
-                    if let Some((kind, name)) = crate::attachments::attachment_marker(raw) {
-                        all_lines.push(Line::from(vec![
-                            Span::styled(
-                                prefix,
-                                Style::default()
-                                    .fg(COLORS.accent)
-                                    .add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled(
-                                format!("{kind}: {name}"),
-                                Style::default().fg(COLORS.text),
-                            ),
-                        ]));
-                        first = false;
-                        if kind == "image" {
-                            if let Some(path) = crate::attachments::marker_path(raw) {
-                                let cells = body_width.min(26) as u32;
-                                if let Some(preview) =
-                                    image_preview::preview(&path, cells, self.monochrome)
-                                {
-                                    for line in preview.iter() {
-                                        let mut spans = vec![Span::raw("  ")];
-                                        spans.extend(line.spans.iter().cloned());
-                                        all_lines.push(Line::from(spans));
-                                    }
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    for wrapped in wrap_transcript_text(raw, body_width) {
-                        let prefix = if first { "› " } else { "  " };
-                        all_lines.push(Line::from(vec![
-                            Span::styled(
-                                prefix,
-                                Style::default()
-                                    .fg(COLORS.accent)
-                                    .add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled(wrapped, Style::default().fg(COLORS.text)),
-                        ]));
-                        first = false;
-                    }
-                }
-                if first {
-                    all_lines.push(Line::from(vec![
-                        Span::styled(
-                            "› ",
-                            Style::default()
-                                .fg(COLORS.accent)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(String::new(), Style::default().fg(COLORS.text)),
-                    ]));
-                }
+                render_user_message_lines(
+                    &mut all_lines,
+                    &message.text,
+                    body_width,
+                    self.monochrome,
+                );
                 if message.turn == 0
                     && self
                         .steer_pending
@@ -52287,6 +52821,12 @@ impl TuiState {
                     .render(&sanitized, width.saturating_sub(4).max(1));
                 let start = all_lines.len();
                 all_lines.extend(rendered.lines.iter().cloned().map(indent_assistant_line));
+                let end = all_lines.len();
+                assistant_spans.push(AssistantQuoteSpan {
+                    message_id: message.id,
+                    start,
+                    end,
+                });
                 rendered_copies.push((start, rendered));
                 if last_assistant_by_turn.get(&message.turn) == Some(&message.id) {
                     let started = self
@@ -52319,7 +52859,12 @@ impl TuiState {
                 }
             }
         }
-        (all_lines, message_lines, copy)
+        StaticTranscript {
+            lines: all_lines,
+            message_lines,
+            assistant_spans,
+            copy,
+        }
     }
 
     fn banner_lines(&self) -> Vec<Line<'static>> {
@@ -61313,6 +61858,577 @@ mod tests {
         );
     }
 
+    fn test_assistant_citation(text: &str, comment: Option<&str>) -> AssistantCitation {
+        AssistantCitation {
+            environment_id: "local".to_string(),
+            thread_id: "thread".to_string(),
+            message_id: "7".to_string(),
+            text: text.to_string(),
+            comment: comment.map(str::to_string),
+            start: 4,
+            end: 30,
+            prefix: "before ".to_string(),
+            suffix: " after".to_string(),
+        }
+    }
+
+    #[test]
+    fn assistant_citation_renders_readable_quote_and_comment_in_transcript() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        let citation = test_assistant_citation(
+            "Use `$demo` and <tag> & more\nsecond line",
+            Some("why this matters"),
+        );
+        let marker = serialize_assistant_citation(&citation);
+        let message = format!("Please compare {marker} and explain.");
+        state.history = vec![MessageRow {
+            id: 1,
+            thread_id,
+            turn: 1,
+            role: "user".to_string(),
+            provider: None,
+            model: None,
+            text: message.clone(),
+            created_at: String::new(),
+        }];
+        let transcript = state.transcript_static_lines(&[], 100);
+        let rendered = transcript
+            .lines
+            .iter()
+            .map(line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Please compare"), "{rendered}");
+        assert!(rendered.contains("❝ Assistant quote"), "{rendered}");
+        assert!(
+            rendered.contains("│ Use `$demo` and <tag> & more"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("│ second line"), "{rendered}");
+        assert!(
+            rendered.contains("↳ Comment: why this matters"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("and explain."), "{rendered}");
+        assert!(!rendered.contains("t3-citation://"), "{rendered}");
+        assert_eq!(
+            state.history[0].text, message,
+            "the stored message keeps the serialized citation"
+        );
+        let header = transcript
+            .lines
+            .iter()
+            .find(|line| line_plain_text(line).contains("❝"))
+            .expect("citation header");
+        assert!(header
+            .spans
+            .iter()
+            .any(|span| span.style.fg == Some(COLORS.secondary)));
+        let quote = transcript
+            .lines
+            .iter()
+            .find(|line| line_plain_text(line).contains("│ "))
+            .expect("quote line");
+        assert!(quote
+            .spans
+            .iter()
+            .any(|span| span.style.fg == Some(COLORS.muted)));
+        let comment = transcript
+            .lines
+            .iter()
+            .find(|line| line_plain_text(line).contains("Comment:"))
+            .expect("comment line");
+        assert!(comment
+            .spans
+            .iter()
+            .any(|span| span.style.fg == Some(COLORS.accent)));
+    }
+
+    #[test]
+    fn f7_q_quotes_selected_assistant_lines_and_edits_the_comment() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        state.history = vec![
+            MessageRow {
+                id: 1,
+                thread_id: thread_id.clone(),
+                turn: 1,
+                role: "user".to_string(),
+                provider: None,
+                model: None,
+                text: "tell me".to_string(),
+                created_at: String::new(),
+            },
+            MessageRow {
+                id: 2,
+                thread_id: thread_id.clone(),
+                turn: 1,
+                role: "assistant".to_string(),
+                provider: Some("claude".to_string()),
+                model: Some("default".to_string()),
+                text: "First line with $demo\nSecond line with amp & more".to_string(),
+                created_at: String::new(),
+            },
+        ];
+        let _ = render_state(&state, 100, 30);
+        let (span_start, span_end) = {
+            let cache = state.transcript_cache.borrow();
+            let span = cache
+                .current()
+                .expect("transcript cache")
+                .assistant_spans
+                .first()
+                .expect("assistant span")
+                .clone();
+            (span.start, span.end)
+        };
+        assert!(span_end > span_start);
+        state.transcript_select.set(Some(TranscriptSelect {
+            line: span_start,
+            anchor: Some(span_start),
+        }));
+        sync_transcript_select_selection(&mut state);
+        move_transcript_select(&mut state, span_end - 1);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('q')));
+        assert!(
+            matches!(state.overlay, Overlay::CitationComment { .. }),
+            "expected the citation comment editor"
+        );
+        assert!(state.transcript_select.get().is_none());
+        let citations = collect_assistant_citations(&state.input);
+        assert_eq!(citations.len(), 1, "composer: {}", state.input);
+        let citation = citations[0].citation.clone();
+        assert_eq!(citation.thread_id, thread_id);
+        assert_eq!(citation.message_id, "2");
+        assert!(
+            citation.text.contains("First line with $demo"),
+            "{}",
+            citation.text
+        );
+        assert!(
+            citation.text.contains("Second line with amp & more"),
+            "{}",
+            citation.text
+        );
+        assert!(citation.comment.is_none());
+        for character in "why".chars() {
+            handle_key(&mut state, &store, &sender, key(KeyCode::Char(character)));
+        }
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(state.overlay, Overlay::None));
+        let citations = collect_assistant_citations(&state.input);
+        assert_eq!(citations.len(), 1, "composer: {}", state.input);
+        assert_eq!(citations[0].citation.comment.as_deref(), Some("why"));
+        assert_eq!(citations[0].citation.text, citation.text);
+        assert_eq!(
+            state.history[1].text, "First line with $demo\nSecond line with amp & more",
+            "stored history keeps the original assistant reply"
+        );
+    }
+
+    #[test]
+    fn f7_q_escape_keeps_the_uncommented_quote() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        state.history = vec![MessageRow {
+            id: 2,
+            thread_id,
+            turn: 1,
+            role: "assistant".to_string(),
+            provider: Some("claude".to_string()),
+            model: Some("default".to_string()),
+            text: "Quoted reply line".to_string(),
+            created_at: String::new(),
+        }];
+        let _ = render_state(&state, 100, 30);
+        let span = {
+            let cache = state.transcript_cache.borrow();
+            cache.current().unwrap().assistant_spans[0].clone()
+        };
+        state.transcript_select.set(Some(TranscriptSelect {
+            line: span.start,
+            anchor: None,
+        }));
+        sync_transcript_select_selection(&mut state);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('q')));
+        assert!(matches!(state.overlay, Overlay::CitationComment { .. }));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
+        assert!(matches!(state.overlay, Overlay::None));
+        let citations = collect_assistant_citations(&state.input);
+        assert_eq!(citations.len(), 1, "composer: {}", state.input);
+        assert!(citations[0].citation.comment.is_none());
+        assert!(citations[0].citation.text.contains("Quoted reply line"));
+    }
+
+    #[test]
+    fn f7_q_enter_without_a_comment_reports_the_uncommented_quote() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        state.history = vec![MessageRow {
+            id: 2,
+            thread_id,
+            turn: 1,
+            role: "assistant".to_string(),
+            provider: Some("claude".to_string()),
+            model: Some("default".to_string()),
+            text: "Quoted reply line".to_string(),
+            created_at: String::new(),
+        }];
+        let _ = render_state(&state, 100, 30);
+        let span = {
+            let cache = state.transcript_cache.borrow();
+            cache.current().unwrap().assistant_spans[0].clone()
+        };
+        state.transcript_select.set(Some(TranscriptSelect {
+            line: span.start,
+            anchor: None,
+        }));
+        sync_transcript_select_selection(&mut state);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('q')));
+        assert!(matches!(state.overlay, Overlay::CitationComment { .. }));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(state.overlay, Overlay::None));
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("quote inserted without a comment")
+        );
+        let citations = collect_assistant_citations(&state.input);
+        assert_eq!(citations.len(), 1, "composer: {}", state.input);
+        assert!(citations[0].citation.comment.is_none());
+    }
+
+    #[test]
+    fn f7_q_refuses_a_selection_that_crosses_replies() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        state.history = vec![
+            MessageRow {
+                id: 2,
+                thread_id: thread_id.clone(),
+                turn: 1,
+                role: "assistant".to_string(),
+                provider: Some("claude".to_string()),
+                model: Some("default".to_string()),
+                text: "alpha reply".to_string(),
+                created_at: String::new(),
+            },
+            MessageRow {
+                id: 3,
+                thread_id,
+                turn: 2,
+                role: "assistant".to_string(),
+                provider: Some("claude".to_string()),
+                model: Some("default".to_string()),
+                text: "beta reply".to_string(),
+                created_at: String::new(),
+            },
+        ];
+        let _ = render_state(&state, 100, 30);
+        let spans = {
+            let cache = state.transcript_cache.borrow();
+            cache.current().unwrap().assistant_spans.clone()
+        };
+        assert_eq!(spans.len(), 2);
+        state.transcript_select.set(Some(TranscriptSelect {
+            line: spans[0].start,
+            anchor: Some(spans[0].start),
+        }));
+        sync_transcript_select_selection(&mut state);
+        move_transcript_select(&mut state, spans[1].start);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('q')));
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(state.input.is_empty());
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("inside one assistant reply"),
+            "{:?}",
+            state.notice
+        );
+    }
+
+    #[test]
+    fn f7_q_refuses_a_user_message_line() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        state.history = vec![MessageRow {
+            id: 1,
+            thread_id,
+            turn: 1,
+            role: "user".to_string(),
+            provider: None,
+            model: None,
+            text: "just a user message".to_string(),
+            created_at: String::new(),
+        }];
+        let _ = render_state(&state, 100, 30);
+        let start = {
+            let cache = state.transcript_cache.borrow();
+            cache
+                .current()
+                .unwrap()
+                .message_lines
+                .first()
+                .expect("user message line")
+                .1
+        };
+        state.transcript_select.set(Some(TranscriptSelect {
+            line: start,
+            anchor: None,
+        }));
+        sync_transcript_select_selection(&mut state);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('q')));
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(state.input.is_empty());
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("inside one assistant reply"),
+            "{:?}",
+            state.notice
+        );
+    }
+
+    #[test]
+    fn composer_token_classes_highlight_serialized_citations() {
+        let citation = test_assistant_citation("quoted text", None);
+        let marker = serialize_assistant_citation(&citation);
+        let input = format!("look {marker} now");
+        let classes = composer_token_classes(&input);
+        let start = input.find("[Assistant quote]").expect("marker start");
+        let start_char = input[..start].chars().count();
+        let marker_chars = marker.chars().count();
+        assert!(
+            classes[start_char..start_char + marker_chars]
+                .iter()
+                .all(|class| *class == 6),
+            "{classes:?}"
+        );
+        assert_eq!(classes[0], 0);
+        assert_eq!(classes[input.chars().count() - 1], 0);
+    }
+
+    fn cached_transcript_for(state: &TuiState, width: usize) -> CachedTranscript {
+        let static_transcript = state.transcript_static_lines(&[], width);
+        CachedTranscript {
+            key: TranscriptCacheKey {
+                width,
+                thread_id: String::new(),
+                history_len: 0,
+                last_id: 0,
+                expand_diffs: false,
+                steer_pending: 0,
+                banner: String::new(),
+                older: false,
+            },
+            static_len: static_transcript.lines.len(),
+            lines: static_transcript.lines,
+            message_lines: static_transcript.message_lines,
+            assistant_spans: static_transcript.assistant_spans,
+            copy: std::rc::Rc::new(static_transcript.copy),
+        }
+    }
+
+    fn one_assistant_reply_state(text: &str) -> TuiState {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        state.history = vec![MessageRow {
+            id: 2,
+            thread_id,
+            turn: 1,
+            role: "assistant".to_string(),
+            provider: Some("claude".to_string()),
+            model: Some("default".to_string()),
+            text: text.to_string(),
+            created_at: String::new(),
+        }];
+        state
+    }
+
+    #[test]
+    fn quote_target_joins_soft_wrapped_markdown_into_one_paragraph() {
+        let paragraph =
+            "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron";
+        let state = one_assistant_reply_state(paragraph);
+        let cached = cached_transcript_for(&state, 20);
+        let span = cached.assistant_spans[0].clone();
+        assert!(span.end - span.start > 2, "the paragraph wraps");
+        let target = quote_target_from_cache(
+            Some(&cached),
+            TranscriptPoint {
+                line: span.start,
+                column: 0,
+            },
+            TranscriptPoint {
+                line: span.end - 1,
+                column: usize::MAX,
+            },
+        )
+        .expect("quote target");
+        assert_eq!(target.selector.text, paragraph);
+    }
+
+    #[test]
+    fn quote_target_resolves_repeated_selected_text_by_line() {
+        let state = one_assistant_reply_state("repeat\n\nrepeat");
+        let cached = cached_transcript_for(&state, 30);
+        let span = cached.assistant_spans[0].clone();
+        let second = (span.start..span.end)
+            .rev()
+            .find(|line| cached.copy[*line].logical.contains("repeat"))
+            .expect("second repeat row");
+        let target = quote_target_from_cache(
+            Some(&cached),
+            TranscriptPoint {
+                line: second,
+                column: 0,
+            },
+            TranscriptPoint {
+                line: second,
+                column: usize::MAX,
+            },
+        )
+        .expect("quote target");
+        assert_eq!(target.selector.text, "repeat");
+        assert_eq!(target.selector.start, "repeat ".len());
+    }
+
+    #[test]
+    fn quote_target_omits_code_chrome_and_gutter() {
+        let state = one_assistant_reply_state(
+            "Intro\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n\nOutro",
+        );
+        let cached = cached_transcript_for(&state, 60);
+        let span = cached.assistant_spans[0].clone();
+        let header = (span.start..span.end)
+            .find(|line| cached.copy[*line].chrome)
+            .expect("code header");
+        assert!(cached.copy[header].logical.contains("rust"));
+        let target = quote_target_from_cache(
+            Some(&cached),
+            TranscriptPoint {
+                line: span.start,
+                column: 0,
+            },
+            TranscriptPoint {
+                line: span.end - 1,
+                column: usize::MAX,
+            },
+        )
+        .expect("quote target");
+        assert_eq!(
+            target.selector.text,
+            "Intro\nfn main() {\n    println!(\"hi\");\n}\nOutro"
+        );
+    }
+
+    #[test]
+    fn quote_target_omits_list_markers_and_rejoins_wrapped_items() {
+        let item = "alpha beta gamma delta epsilon zeta eta theta iota kappa";
+        let state = one_assistant_reply_state(&format!("- {item}"));
+        let cached = cached_transcript_for(&state, 20);
+        let span = cached.assistant_spans[0].clone();
+        assert!(span.end - span.start > 2, "the list item wraps");
+        let target = quote_target_from_cache(
+            Some(&cached),
+            TranscriptPoint {
+                line: span.start,
+                column: 0,
+            },
+            TranscriptPoint {
+                line: span.end - 1,
+                column: usize::MAX,
+            },
+        )
+        .expect("quote target");
+        assert_eq!(target.selector.text, item);
+    }
+
+    #[test]
+    fn quote_target_omits_blockquote_markers() {
+        let state = one_assistant_reply_state("> quoted words here");
+        let cached = cached_transcript_for(&state, 40);
+        let span = cached.assistant_spans[0].clone();
+        let target = quote_target_from_cache(
+            Some(&cached),
+            TranscriptPoint {
+                line: span.start,
+                column: 0,
+            },
+            TranscriptPoint {
+                line: span.end - 1,
+                column: usize::MAX,
+            },
+        )
+        .expect("quote target");
+        assert_eq!(target.selector.text, "quoted words here");
+    }
+
+    #[test]
+    fn quote_target_collapses_table_padding_into_a_readable_row() {
+        let state = one_assistant_reply_state("| Name | Value |\n| --- | --- |\n| alpha | beta |");
+        let cached = cached_transcript_for(&state, 60);
+        let span = cached.assistant_spans[0].clone();
+        let target = quote_target_from_cache(
+            Some(&cached),
+            TranscriptPoint {
+                line: span.start,
+                column: 0,
+            },
+            TranscriptPoint {
+                line: span.end - 1,
+                column: usize::MAX,
+            },
+        )
+        .expect("quote target");
+        assert_eq!(target.selector.text, "Name │ Value\nalpha │ beta");
+    }
+
+    #[test]
+    fn quote_target_skips_a_chrome_row_at_the_selection_boundary() {
+        let state = one_assistant_reply_state("```rust\nfn main() {}\n```");
+        let cached = cached_transcript_for(&state, 40);
+        let span = cached.assistant_spans[0].clone();
+        assert!(cached.copy[span.start].chrome, "code header is chrome");
+        let target = quote_target_from_cache(
+            Some(&cached),
+            TranscriptPoint {
+                line: span.start,
+                column: 0,
+            },
+            TranscriptPoint {
+                line: span.start + 1,
+                column: usize::MAX,
+            },
+        )
+        .expect("quote target");
+        assert_eq!(target.selector.text, "fn main() {}");
+    }
+
     #[test]
     fn transcript_url_extracts_the_first_http_or_https_url() {
         assert_eq!(
@@ -63756,8 +64872,9 @@ mod tests {
             text: "**Planning the change**\nRead the parser.".to_string(),
             created_at: String::new(),
         }];
-        let (lines, _, _) = state.transcript_static_lines(&[], 100);
-        let text = lines
+        let static_transcript = state.transcript_static_lines(&[], 100);
+        let text = static_transcript
+            .lines
             .iter()
             .map(line_plain_text)
             .collect::<Vec<_>>()
@@ -65522,6 +66639,34 @@ mod tests {
             "export keeps no terminal escapes: {contents:?}"
         );
         std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn export_sections_render_citations_as_readable_quotes_and_comments() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let citation = test_assistant_citation("quoted reply text", Some("why it matters"));
+        let marker = serialize_assistant_citation(&citation);
+        state.history = vec![MessageRow {
+            id: 1,
+            thread_id: state.thread.id.clone(),
+            turn: 1,
+            role: "user".into(),
+            provider: None,
+            model: None,
+            text: format!("Explain {marker} please"),
+            created_at: String::new(),
+        }];
+        let exported = export_sections(&state).join("\n");
+        assert!(exported.contains("quoted reply text"), "{exported}");
+        assert!(exported.contains("Comment: why it matters"), "{exported}");
+        assert!(!exported.contains("t3-citation://"), "{exported}");
+        assert_eq!(
+            state.history[0].text,
+            format!("Explain {marker} please"),
+            "export does not mutate the stored message"
+        );
     }
 
     #[test]
@@ -73643,7 +74788,7 @@ JSON
 
         state.history = rows;
         state.history_older = older;
-        let (hinted, _, _) = state.transcript_static_lines(&[], 80);
+        let hinted = state.transcript_static_lines(&[], 80).lines;
         assert!(
             hinted
                 .iter()
@@ -73656,7 +74801,7 @@ JSON
         assert_eq!(state.history.first().unwrap().text, "msg-0001");
         assert_eq!(state.history_older, None);
         assert_eq!(state.scroll_offset, usize::MAX);
-        let (full, _, _) = state.transcript_static_lines(&[], 80);
+        let full = state.transcript_static_lines(&[], 80).lines;
         assert!(
             !full
                 .iter()

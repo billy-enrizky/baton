@@ -1389,31 +1389,33 @@ pub async fn run_engine(store: SharedStore, input: EngineInput) -> Result<()> {
                 break;
             }
             EngineCommand::Steer { thread_id, text } => {
+                // A configured agent's claim and steer handle are keyed by its
+                // stored name, not by the built-in fallback the thread row
+                // carries for display.
                 let resolved = {
                     let store = store.lock().unwrap();
                     store.get_thread(&thread_id).ok().flatten().map(|thread| {
                         let model = thread.current_model.clone().unwrap_or_else(|| {
                             crate::models::default_model(thread.current_provider).to_string()
                         });
-                        (thread.current_provider, model, thread.cwd)
+                        (
+                            thread.provider_key,
+                            thread.current_provider,
+                            model,
+                            thread.cwd,
+                        )
                     })
                 };
-                let claim = resolved.as_ref().and_then(|(provider, _, _)| {
-                    provider_claims
-                        .lock()
-                        .unwrap()
-                        .get(&crate::types::ProviderKey::from(*provider))
-                        .cloned()
-                });
-                let handle = resolved.as_ref().and_then(|(provider, _, _)| {
+                let claim = resolved
+                    .as_ref()
+                    .and_then(|(key, _, _, _)| provider_claims.lock().unwrap().get(key).cloned());
+                let handle = resolved.as_ref().and_then(|(key, _, _, _)| {
                     steer_handles
                         .iter()
-                        .find(|(candidate, _)| {
-                            candidate == &crate::types::ProviderKey::from(*provider)
-                        })
+                        .find(|(candidate, _)| candidate == key)
                         .map(|(_, handle)| handle.clone())
                 });
-                let Some((provider, model, thread_cwd)) = resolved else {
+                let Some((provider_key, provider, model, thread_cwd)) = resolved else {
                     let _ = engine_event_sender.send(EngineEvent::SteerRejected {
                         thread_id,
                         text,
@@ -1451,25 +1453,34 @@ pub async fn run_engine(store: SharedStore, input: EngineInput) -> Result<()> {
                 let turn = claim.turn;
                 let sender = engine_event_sender.clone();
                 let store = store.clone();
+                // The provider reads the expanded quote; the echo, stored
+                // message, and a rejection keep the raw citation link.
+                let expanded_steer =
+                    crate::assistant_citations::expand_assistant_citations_for_provider(&text);
                 let steer_text = match skill_dispatch() {
-                    SkillDispatch::Disabled => text.clone(),
-                    SkillDispatch::CurrentMessage => {
+                    SkillDispatch::Disabled => expanded_steer,
+                    SkillDispatch::CurrentMessage if provider_key.builtin().is_some() => {
                         crate::skill_dispatch::prompt_for_provider_from_in(
                             provider,
-                            &text,
+                            &expanded_steer,
                             None,
                             std::path::Path::new(&thread_cwd),
                         )
                     }
-                    SkillDispatch::From(offset) => {
-                        let mentions_from = offset.min(text.len());
+                    SkillDispatch::From(offset) if provider_key.builtin().is_some() => {
+                        let mentions_from =
+                            crate::assistant_citations::expanded_offset_for_raw_prompt(
+                                &text,
+                                offset.min(text.len()),
+                            );
                         crate::skill_dispatch::prompt_for_provider_at(
                             provider,
-                            &text,
+                            &expanded_steer,
                             mentions_from,
                             std::path::Path::new(&thread_cwd),
                         )
                     }
+                    SkillDispatch::CurrentMessage | SkillDispatch::From(_) => expanded_steer,
                 };
                 tokio::spawn(async move {
                     let outcome = handle(SteerRequest {
@@ -1498,7 +1509,7 @@ pub async fn run_engine(store: SharedStore, input: EngineInput) -> Result<()> {
                             thread_id,
                             turn,
                             text,
-                            provider: provider.into(),
+                            provider: provider_key,
                             model: Some(model),
                             drain_id: None,
                         });
@@ -2751,7 +2762,11 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
     // The provider reads `text`; the store, echo, queue, and title read the
     // display form, so a masked follow-up never persists a secret answer.
     let stored_text = display_text.unwrap_or(text);
-    let expanded_prompt = crate::memory::expand_memories(&memories, text);
+    // The provider reads the expanded quote; the store, echo, queue, and title
+    // keep the raw citation link so earlier quotes survive a round trip.
+    let memory_expanded = crate::memory::expand_memories(&memories, text);
+    let expanded_prompt =
+        crate::assistant_citations::expand_assistant_citations_for_provider(&memory_expanded);
     if builtin == Some(ProviderId::Claude) {
         if let Some(command) = claude_builtin_reset(&expanded_prompt) {
             anyhow::bail!(
@@ -2895,14 +2910,11 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                 );
             }
             SkillDispatch::From(offset) => {
-                let mentions_from = if offset > current.len() {
-                    prompt.len()
-                } else {
-                    prompt
-                        .rfind(current)
-                        .map(|base| base + offset)
-                        .unwrap_or(prompt.len())
-                };
+                let mentions_from = expanded_skill_dispatch_offset(&memories, text, offset)
+                    .and_then(|expanded_offset| {
+                        prompt.rfind(current).map(|base| base + expanded_offset)
+                    })
+                    .unwrap_or(prompt.len());
                 prompt = crate::skill_dispatch::prompt_for_provider_at(
                     provider,
                     &prompt,
@@ -3548,6 +3560,30 @@ enum SkillDispatch {
     Disabled,
     CurrentMessage,
     From(usize),
+}
+
+/// Maps a caller's raw byte offset through memory and citation expansion so a
+/// worker's protected role prefix still ends at the same place in the prompt
+/// the provider receives.
+fn expanded_skill_dispatch_offset(
+    memories: &[crate::store::MemoryRow],
+    raw: &str,
+    offset: usize,
+) -> Option<usize> {
+    if offset > raw.len() {
+        return None;
+    }
+    let clamped = offset.min(raw.len());
+    let boundary = (0..=clamped)
+        .rev()
+        .find(|index| raw.is_char_boundary(*index))
+        .unwrap_or(0);
+    let memory_expanded = crate::memory::expand_memories(memories, raw);
+    let memory_prefix = crate::memory::expand_memories(memories, &raw[..boundary]);
+    Some(crate::assistant_citations::expanded_offset_for_raw_prompt(
+        &memory_expanded,
+        memory_prefix.len(),
+    ))
 }
 
 fn skill_dispatch() -> SkillDispatch {
@@ -5323,6 +5359,346 @@ mod tests {
         assert!(messages
             .iter()
             .any(|message| message.role == "user" && message.text == "$review this change"));
+    }
+
+    fn runtime_citation(text: &str, comment: Option<&str>, prose: &str) -> String {
+        let citation = crate::assistant_citations::AssistantCitation {
+            environment_id: "environment-1".into(),
+            thread_id: "thread-1".into(),
+            message_id: "message-1".into(),
+            text: text.into(),
+            comment: comment.map(str::to_string),
+            start: 0,
+            end: text.encode_utf16().count() as u64,
+            prefix: String::new(),
+            suffix: String::new(),
+        };
+        let marker = crate::assistant_citations::serialize_assistant_citation(&citation);
+        format!("{prose}{marker}")
+    }
+
+    #[tokio::test]
+    async fn citations_expand_for_the_harness_but_the_raw_link_is_stored_and_echoed() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let cwd = home.path().to_string_lossy().to_string();
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "citations".into(),
+                cwd,
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        let raw = runtime_citation(
+            "The earlier answer named $review and <tag>.",
+            Some("what did it mean?"),
+            "Explain this: ",
+        );
+        let captured = Arc::new(Mutex::new(None));
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(Box::new(
+            CapturingAdapter {
+                provider: ProviderId::Codex,
+                prompt: captured.clone(),
+                session_id: None,
+            },
+        )
+            as Box<dyn BatonAdapter>))];
+        let adapter_indices =
+            HashMap::from([(crate::types::ProviderKey::from(ProviderId::Codex), 0)]);
+        let provider_claims: ProviderClaims = Arc::new(Mutex::new(HashMap::new()));
+        let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
+        let (engine_sender, engine_receiver) = std::sync::mpsc::channel();
+        let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
+        let result = execute_turn(ExecuteTurn {
+            store: &store,
+            home: home.path(),
+            adapters: &adapters,
+            adapter_indices: &adapter_indices,
+            provider_claims: &provider_claims,
+            cancel_receiver,
+            thread_id: &thread.id,
+            text: &raw,
+            display_text: None,
+            permission_mode: PermissionMode::Default,
+            skip_handoff: false,
+            handoff_declined: false,
+            expected_provider: None,
+            drain_queued: false,
+            engine_event_sender: &engine_sender,
+            turn_event_sender: &turn_sender,
+            drain_id: None,
+        })
+        .await;
+        assert!(result.is_ok());
+        let prompt = captured.lock().unwrap().clone().expect("prompt captured");
+        assert!(
+            prompt.contains("Explain this: [assistant-quote-1]"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("<assistant_citations>"), "{prompt}");
+        assert!(prompt.contains("\\u003ctag\\u003e"), "{prompt}");
+        assert!(!prompt.contains("t3-citation://"), "{prompt}");
+        let messages = store.lock().unwrap().list_messages(&thread.id).unwrap();
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.role == "user" && message.text == raw),
+            "the transcript keeps the raw citation link"
+        );
+        let echo = engine_receiver
+            .try_iter()
+            .find_map(|event| match event {
+                EngineEvent::UserEcho { text, .. } => Some(text),
+                _ => None,
+            })
+            .expect("user echo");
+        assert_eq!(echo, raw);
+    }
+
+    #[tokio::test]
+    async fn a_quoted_skill_mention_does_not_dispatch_while_a_comment_mention_does() {
+        struct RestoreEnv(Option<std::ffi::OsString>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var("CLAUDE_CONFIG_DIR", value),
+                    None => std::env::remove_var("CLAUDE_CONFIG_DIR"),
+                }
+            }
+        }
+
+        let claude_root = tempfile::tempdir().unwrap();
+        let skill_dir = claude_root.path().join("skills").join("review");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(skill_dir.join("SKILL.md"), "---\nname: review\n---\n").unwrap();
+        let _restore = RestoreEnv(std::env::var_os("CLAUDE_CONFIG_DIR"));
+        std::env::set_var("CLAUDE_CONFIG_DIR", claude_root.path());
+
+        async fn captured_claude_turn(
+            store: &SharedStore,
+            home: &std::path::Path,
+            thread_id: &str,
+            text: &str,
+        ) -> String {
+            let captured = Arc::new(Mutex::new(None));
+            let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(Box::new(
+                CapturingAdapter {
+                    provider: ProviderId::Claude,
+                    prompt: captured.clone(),
+                    session_id: None,
+                },
+            )
+                as Box<dyn BatonAdapter>))];
+            let adapter_indices =
+                HashMap::from([(crate::types::ProviderKey::from(ProviderId::Claude), 0)]);
+            let provider_claims: ProviderClaims = Arc::new(Mutex::new(HashMap::new()));
+            let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
+            let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
+            let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
+            let result = execute_turn(ExecuteTurn {
+                store,
+                home,
+                adapters: &adapters,
+                adapter_indices: &adapter_indices,
+                provider_claims: &provider_claims,
+                cancel_receiver,
+                thread_id,
+                text,
+                display_text: None,
+                permission_mode: PermissionMode::Default,
+                skip_handoff: false,
+                handoff_declined: false,
+                expected_provider: None,
+                drain_queued: false,
+                engine_event_sender: &engine_sender,
+                turn_event_sender: &turn_sender,
+                drain_id: None,
+            })
+            .await;
+            assert!(result.is_ok(), "{result:?}");
+            let prompt = captured.lock().unwrap().clone().expect("prompt captured");
+            prompt
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let store: SharedStore = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let cwd = home.path().to_string_lossy().to_string();
+        let new_thread = |title: &str| {
+            store
+                .lock()
+                .unwrap()
+                .create_thread(NewThread {
+                    title: title.into(),
+                    cwd: cwd.clone(),
+                    provider_key: None,
+                    current_provider: ProviderId::Claude,
+                    current_model: Some("m".into()),
+                })
+                .unwrap()
+        };
+
+        let quoted_thread = new_thread("quoted");
+        let quoted_raw = runtime_citation(
+            "The earlier reply asked you to run $review on it.",
+            None,
+            "What did it mean? ",
+        );
+        let quoted_prompt =
+            captured_claude_turn(&store, home.path(), &quoted_thread.id, &quoted_raw).await;
+        assert!(!quoted_prompt.starts_with("/review"), "{quoted_prompt}");
+        assert!(
+            quoted_prompt.contains("<assistant_citations>"),
+            "{quoted_prompt}"
+        );
+        assert!(
+            quoted_prompt.contains("run $review on it"),
+            "{quoted_prompt}"
+        );
+
+        let commented_thread = new_thread("commented");
+        let commented_raw = runtime_citation(
+            "The earlier reply asked you to run $review on it.",
+            Some("then run $review for me"),
+            "What did it mean? ",
+        );
+        let commented_prompt =
+            captured_claude_turn(&store, home.path(), &commented_thread.id, &commented_raw).await;
+        assert!(
+            commented_prompt.starts_with("/review "),
+            "{commented_prompt}"
+        );
+        assert!(
+            commented_prompt.contains("then run $review for me"),
+            "{commented_prompt}"
+        );
+        let expanded =
+            crate::assistant_citations::expand_assistant_citations_for_provider(&commented_raw);
+        let block_start = expanded
+            .find("\n\n<assistant_citations>")
+            .expect("expanded prompt carries the citation block");
+        assert!(
+            commented_prompt.ends_with(&expanded[block_start..]),
+            "the citation JSON stays intact: {commented_prompt}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_steer_citation_expands_for_the_harness_and_the_raw_link_stays_in_the_transcript() {
+        let observed = Arc::new(Mutex::new(Vec::<SteerRequest>::new()));
+        let observed_handle = observed.clone();
+        let steer: SteerHandle = Arc::new(move |request: SteerRequest| {
+            let observed_handle = observed_handle.clone();
+            Box::pin(async move {
+                observed_handle.lock().unwrap().push(request);
+                SteerOutcome::Delivered
+            })
+        });
+        let (store, thread, release, command_sender, event_receiver, engine, mut started) =
+            steer_test_engine(steer).await;
+        command_sender
+            .send(EngineCommand::Submit {
+                display_text: None,
+                thread_id: thread.id.clone(),
+                text: "hello".into(),
+                permission_mode: PermissionMode::Default,
+                skip_handoff: false,
+                handoff_declined: false,
+                expected_provider: None,
+                retry: false,
+                drain_queued: false,
+                drain_id: None,
+            })
+            .unwrap();
+        assert_eq!(next_started(&mut started).await, thread.id);
+
+        let raw = runtime_citation("The reply said $review.", Some("why?"), "Explain: ");
+        command_sender
+            .send(EngineCommand::Steer {
+                thread_id: thread.id.clone(),
+                text: raw.clone(),
+            })
+            .unwrap();
+        wait_engine_event(
+            &event_receiver,
+            |event| matches!(event, EngineEvent::SteerDelivered { text, .. } if text == &raw),
+        )
+        .await;
+        wait_engine_event(
+            &event_receiver,
+            |event| matches!(event, EngineEvent::UserEcho { text, .. } if text == &raw),
+        )
+        .await;
+        {
+            let requests = observed.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            let delivered = &requests[0].text;
+            assert!(
+                delivered.contains("[assistant-quote-1]"),
+                "the harness receives the marker: {delivered}"
+            );
+            assert!(
+                delivered.contains("<assistant_citations>"),
+                "the harness receives the citation block: {delivered}"
+            );
+            assert!(
+                !delivered.contains("t3-citation://"),
+                "the harness never sees the raw link: {delivered}"
+            );
+        }
+        let messages = store.lock().unwrap().list_messages(&thread.id).unwrap();
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.role == "user" && message.text == raw),
+            "the transcript keeps the raw citation link"
+        );
+
+        release.notify_one();
+        wait_engine_event(&event_receiver, |event| {
+            matches!(event, EngineEvent::TurnFinished { thread_id, ok: true, .. } if thread_id == &thread.id)
+        })
+        .await;
+        // A rejected steer returns the raw link so the TUI can queue or resend it.
+        command_sender
+            .send(EngineCommand::Steer {
+                thread_id: thread.id.clone(),
+                text: raw.clone(),
+            })
+            .unwrap();
+        wait_engine_event(
+            &event_receiver,
+            |event| matches!(event, EngineEvent::SteerRejected { text, .. } if text == &raw),
+        )
+        .await;
+        assert_eq!(observed.lock().unwrap().len(), 1);
+        command_sender.send(EngineCommand::Quit).unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), engine).await;
+    }
+
+    #[test]
+    fn a_worker_dispatch_offset_maps_through_memory_and_citation_expansion() {
+        let memories = Vec::new();
+        let marker = runtime_citation("The earlier reply said $review.", None, "");
+        let task = format!("first {marker} then run $review please");
+        let preamble = "worker preamble\n\nrole contract";
+        let raw = format!("{preamble}\n\n{task}");
+        let offset = raw.len() - task.len();
+        let expanded_offset =
+            expanded_skill_dispatch_offset(&memories, &raw, offset).expect("mapped offset");
+        let expanded = crate::assistant_citations::expand_assistant_citations_for_provider(&raw);
+        assert!(
+            expanded[expanded_offset..].starts_with("first [assistant-quote-1] then run $review"),
+            "{}",
+            &expanded[expanded_offset..]
+        );
+        assert_eq!(
+            expanded_skill_dispatch_offset(&memories, &raw, raw.len() + 1),
+            None
+        );
     }
 
     #[tokio::test]
@@ -7686,6 +8062,75 @@ mod tests {
         )
         .await;
 
+        command_sender.send(EngineCommand::Quit).unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), engine).await;
+    }
+
+    #[tokio::test]
+    async fn a_configured_agent_steer_reports_the_harness_cannot_steer() {
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let key = crate::types::ProviderKey::parse("nosteer").expect("configured agent key");
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "t".into(),
+                cwd: "/tmp".into(),
+                provider_key: Some(key.clone()),
+                current_provider: ProviderId::Claude,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        let (started_sender, mut started) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let adapters = vec![gate_shared_key(key, &started_sender, &release)];
+        let (command_sender, command_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (event_sender, event_receiver) = std::sync::mpsc::channel();
+        let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
+        let engine = tokio::spawn(run_engine(
+            store.clone(),
+            EngineInput {
+                home: std::path::PathBuf::from("/tmp"),
+                adapters,
+                interrupt_handles: Vec::new(),
+                steer_handles: Vec::new(),
+                command_receiver,
+                engine_event_sender: event_sender,
+                turn_event_sender: turn_sender,
+            },
+        ));
+        command_sender
+            .send(EngineCommand::Submit {
+                display_text: None,
+                thread_id: thread.id.clone(),
+                text: "hello".into(),
+                permission_mode: PermissionMode::Default,
+                skip_handoff: false,
+                handoff_declined: false,
+                expected_provider: None,
+                retry: false,
+                drain_queued: false,
+                drain_id: None,
+            })
+            .unwrap();
+        assert_eq!(next_started(&mut started).await, thread.id);
+
+        command_sender
+            .send(EngineCommand::Steer {
+                thread_id: thread.id.clone(),
+                text: "try this".into(),
+            })
+            .unwrap();
+        wait_engine_event(&event_receiver, |event| {
+            matches!(
+                event,
+                EngineEvent::SteerRejected { reason, .. }
+                    if reason == "this harness does not support steering"
+            )
+        })
+        .await;
+
+        release.notify_one();
         command_sender.send(EngineCommand::Quit).unwrap();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), engine).await;
     }

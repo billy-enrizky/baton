@@ -13,9 +13,13 @@ pub struct DispatchSkill {
 
 #[derive(Debug)]
 struct Mention {
+    /// Byte offset in the prompt. A mention from a citation comment carries the
+    /// start of its citation block so it orders after the prose before it.
     start: usize,
     end: usize,
     name: String,
+    from_comment: bool,
+    ordinal: usize,
 }
 
 /// Byte ranges of the prompt lines that carry a Markdown blockquote marker:
@@ -42,21 +46,35 @@ fn blockquote_line(line: &str) -> bool {
     spaces <= 3 && line.as_bytes().get(spaces) == Some(&b'>')
 }
 
-fn known_mentions(prompt: &str, known: &[DispatchSkill]) -> Vec<Mention> {
-    let characters = prompt.char_indices().collect::<Vec<_>>();
-    let blockquoted = blockquote_line_ranges(prompt);
+fn mentions_in_text(
+    text: &str,
+    known: &[DispatchSkill],
+    skip: &[(usize, usize)],
+) -> Vec<(usize, usize, String)> {
+    let characters = text.char_indices().collect::<Vec<_>>();
+    let blockquoted = blockquote_line_ranges(text);
     let mut blockquote_index = 0usize;
+    let mut skip_index = 0usize;
     let mut mentions = Vec::new();
-    for (index, (byte, character)) in characters.iter().enumerate() {
-        if *character != '$' {
+    for (index, &(byte, character)) in characters.iter().enumerate() {
+        if character != '$' {
             continue;
         }
-        while blockquote_index < blockquoted.len() && blockquoted[blockquote_index].1 <= *byte {
+        while skip_index < skip.len() && skip[skip_index].1 <= byte {
+            skip_index += 1;
+        }
+        if skip
+            .get(skip_index)
+            .is_some_and(|&(start, end)| byte >= start && byte < end)
+        {
+            continue;
+        }
+        while blockquote_index < blockquoted.len() && blockquoted[blockquote_index].1 <= byte {
             blockquote_index += 1;
         }
         if blockquoted
             .get(blockquote_index)
-            .is_some_and(|&(start, end)| *byte >= start && *byte < end)
+            .is_some_and(|&(start, end)| byte >= start && byte < end)
         {
             continue;
         }
@@ -64,45 +82,115 @@ fn known_mentions(prompt: &str, known: &[DispatchSkill]) -> Vec<Mention> {
             continue;
         }
         let name_start = index + 1;
-        let Some((_, first)) = characters.get(name_start) else {
+        let Some(&(_, first)) = characters.get(name_start) else {
             continue;
         };
         if !first.is_ascii_alphanumeric() {
             continue;
         }
         let mut name_end = name_start + 1;
-        while let Some((_, character)) = characters.get(name_end) {
+        while let Some(&(_, character)) = characters.get(name_end) {
             if character.is_ascii_alphanumeric() || matches!(character, ':' | '_' | '-') {
                 name_end += 1;
             } else {
                 break;
             }
         }
-        if let Some((_, next)) = characters.get(name_end) {
+        if let Some(&(_, next)) = characters.get(name_end) {
             if !next.is_whitespace() {
                 continue;
             }
         }
         let name_end_byte = characters
             .get(name_end)
-            .map(|(byte, _)| *byte)
-            .unwrap_or(prompt.len());
-        let name = &prompt[characters[name_start].0..name_end_byte];
+            .map(|&(byte, _)| byte)
+            .unwrap_or(text.len());
+        let name = &text[characters[name_start].0..name_end_byte];
         if !name
             .chars()
             .any(|character| character.is_ascii_alphabetic())
         {
             continue;
         }
-        if known.iter().any(|known| known.name == name) {
-            mentions.push(Mention {
-                start: characters[index].0,
-                end: name_end_byte,
-                name: name.to_string(),
-            });
+        if known.iter().any(|skill| skill.name == name) {
+            mentions.push((byte, name_end_byte, name.to_string()));
         }
     }
     mentions
+}
+
+fn known_mentions(prompt: &str, known: &[DispatchSkill]) -> Vec<Mention> {
+    let blocks = crate::assistant_citations::collect_expanded_citation_blocks(prompt);
+    let ranges = blocks
+        .iter()
+        .map(|block| (block.start, block.end))
+        .collect::<Vec<_>>();
+    let mut mentions = mentions_in_text(prompt, known, &ranges)
+        .into_iter()
+        .map(|(start, end, name)| Mention {
+            start,
+            end,
+            name,
+            from_comment: false,
+            ordinal: 0,
+        })
+        .collect::<Vec<_>>();
+    // Quoted assistant text is reference material and never dispatches a
+    // skill. A comment is the user's own words, so it can.
+    let mut ordinal = 0usize;
+    for block in &blocks {
+        for citation in &block.citations {
+            let Some(comment) = citation.comment.as_deref() else {
+                continue;
+            };
+            for (_, _, name) in mentions_in_text(comment, known, &[]) {
+                mentions.push(Mention {
+                    start: block.start,
+                    end: block.end,
+                    name,
+                    from_comment: true,
+                    ordinal,
+                });
+                ordinal += 1;
+            }
+        }
+    }
+    mentions.sort_by_key(|mention| (mention.start, mention.from_comment, mention.ordinal));
+    mentions
+}
+
+fn annotated_arguments(
+    prompt: &str,
+    mentions: &[Mention],
+    known: &[DispatchSkill],
+    annotated: &mut Vec<String>,
+    limit: usize,
+) -> String {
+    let mut output = String::with_capacity(limit);
+    let mut cursor = 0usize;
+    for mention in mentions {
+        if mention.from_comment {
+            continue;
+        }
+        output.push_str(&prompt[cursor..mention.start]);
+        match known.iter().find(|skill| skill.name == mention.name) {
+            Some(skill)
+                if skill.user_invocation_only
+                    && !annotated.iter().any(|name| name == &mention.name) =>
+            {
+                annotated.push(mention.name.clone());
+                output.push_str(&format!(
+                    "/{} [The user invoked this skill. Follow the instructions at: {}]",
+                    skill.name,
+                    skill.path.display()
+                ));
+            }
+            _ => output.push_str(&prompt[mention.start..mention.end]),
+        }
+        cursor = mention.end;
+    }
+    output.push_str(&prompt[cursor..limit.min(prompt.len())]);
+    output
 }
 
 pub fn rewrite_claude_prompt(prompt: &str, known: &[DispatchSkill]) -> String {
@@ -121,32 +209,36 @@ pub fn rewrite_claude_prompt_from(
     let Some(last) = mentions.last() else {
         return prompt.to_string();
     };
+    let mut annotated = vec![last.name.clone()];
     // Claude expands only the trailing skill natively. An earlier mention of a
     // `disable-model-invocation` skill or a `user-invocable-only` override is
     // refused by Claude's Skill tool, so name the instructions file directly
     // once, the way T3's `planClaudeSkillDispatch` does.
-    let mut before = String::with_capacity(last.start);
-    let mut cursor = 0usize;
-    let mut annotated = vec![last.name.as_str()];
-    for mention in &mentions[..mentions.len() - 1] {
-        let skill = known.iter().find(|skill| skill.name == mention.name);
-        before.push_str(&prompt[cursor..mention.start]);
-        match skill {
-            Some(skill)
-                if skill.user_invocation_only && !annotated.contains(&mention.name.as_str()) =>
-            {
-                annotated.push(mention.name.as_str());
-                before.push_str(&format!(
-                    "/{} [The user invoked this skill. Follow the instructions at: {}]",
-                    skill.name,
-                    skill.path.display()
-                ));
-            }
-            _ => before.push_str(&prompt[mention.start..mention.end]),
-        }
-        cursor = mention.end;
+    if last.from_comment {
+        // The citations block is JSON the model reads as reference data, so
+        // nothing is spliced out of it: the slash command goes first and the
+        // expanded prompt, block included, follows intact.
+        let arguments = annotated_arguments(
+            prompt,
+            &mentions[..mentions.len() - 1],
+            known,
+            &mut annotated,
+            prompt.len(),
+        );
+        let arguments = arguments.trim();
+        return if arguments.is_empty() {
+            format!("/{}", last.name)
+        } else {
+            format!("/{} {arguments}", last.name)
+        };
     }
-    before.push_str(&prompt[cursor..last.start]);
+    let before = annotated_arguments(
+        prompt,
+        &mentions[..mentions.len() - 1],
+        known,
+        &mut annotated,
+        last.start,
+    );
     let ends_with_newline = prompt[..last.start].ends_with('\n');
     let before = before.trim_end();
     let after = prompt[last.end..].trim_start();
@@ -435,6 +527,128 @@ mod tests {
         let current_start = prompt.find(current_message(&prompt)).unwrap();
         assert_eq!(
             rewrite_claude_prompt_from(&prompt, &named(&["review"]), current_start),
+            prompt
+        );
+    }
+
+    fn cited_prompt(text: &str, comment: Option<&str>, prose: &str) -> String {
+        let citation = crate::assistant_citations::AssistantCitation {
+            environment_id: "environment-1".into(),
+            thread_id: "thread-1".into(),
+            message_id: "message-1".into(),
+            text: text.into(),
+            comment: comment.map(str::to_string),
+            start: 0,
+            end: text.encode_utf16().count() as u64,
+            prefix: String::new(),
+            suffix: String::new(),
+        };
+        let marker = crate::assistant_citations::serialize_assistant_citation(&citation);
+        crate::assistant_citations::expand_assistant_citations_for_provider(&format!(
+            "{prose}{marker}"
+        ))
+    }
+
+    #[test]
+    fn a_skill_named_only_in_quoted_assistant_text_does_not_dispatch() {
+        let known = named(&["review"]);
+        let expanded = cited_prompt("Please run $review on this reply.", None, "What happened? ");
+        assert!(
+            expanded.contains("Please run $review on this reply."),
+            "{expanded}"
+        );
+        assert_eq!(rewrite_claude_prompt(&expanded, &known), expanded);
+    }
+
+    #[test]
+    fn a_skill_named_in_a_citation_comment_dispatches_and_keeps_the_block_intact() {
+        let known = named(&["review"]);
+        let expanded = cited_prompt(
+            "Please run $review on this reply.",
+            Some("then run $review for me"),
+            "What happened? ",
+        );
+        let rewritten = rewrite_claude_prompt(&expanded, &known);
+        assert!(rewritten.starts_with("/review "), "{rewritten}");
+        assert!(rewritten.contains("then run $review for me"), "{rewritten}");
+        let block_start = expanded
+            .find("\n\n<assistant_citations>")
+            .expect("expanded prompt carries the citation block");
+        assert!(
+            rewritten.ends_with(&expanded[block_start..]),
+            "the citation JSON stays byte-identical: {rewritten}"
+        );
+        assert_eq!(
+            crate::assistant_citations::collect_expanded_citation_blocks(&rewritten).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_prose_mention_still_dispatches_next_to_a_citation() {
+        let known = named(&["review"]);
+        let expanded = cited_prompt("Assistant said $review.", None, "Please $review this. ");
+        let rewritten = rewrite_claude_prompt(&expanded, &known);
+        assert!(rewritten.starts_with("/review "), "{rewritten}");
+        assert!(rewritten.contains("Assistant said $review."), "{rewritten}");
+        assert_eq!(
+            crate::assistant_citations::collect_expanded_citation_blocks(&rewritten).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_comment_mention_wins_over_an_earlier_prose_mention() {
+        let known = named(&["alpha", "beta"]);
+        let expanded = cited_prompt("quoted $alpha", Some("run $beta now"), "do $alpha ");
+        let rewritten = rewrite_claude_prompt(&expanded, &known);
+        assert!(rewritten.starts_with("/beta "), "{rewritten}");
+        assert!(
+            rewritten.contains("do $alpha [assistant-quote-1]"),
+            "{rewritten}"
+        );
+    }
+
+    #[test]
+    fn a_blockquoted_skill_in_a_comment_stays_literal() {
+        let known = named(&["review"]);
+        let expanded = cited_prompt("quoted text", Some("> $review was quoted"), "hello ");
+        assert_eq!(rewrite_claude_prompt(&expanded, &known), expanded);
+    }
+
+    #[test]
+    fn a_comment_target_annotates_earlier_user_only_prose_mentions() {
+        let known = vec![
+            DispatchSkill {
+                name: "alpha".to_string(),
+                path: std::path::PathBuf::from("/skills/alpha/SKILL.md"),
+                user_invocation_only: true,
+            },
+            DispatchSkill {
+                name: "beta".to_string(),
+                path: std::path::PathBuf::from("/skills/beta/SKILL.md"),
+                user_invocation_only: false,
+            },
+        ];
+        let expanded = cited_prompt("quoted $alpha", Some("$beta please"), "first $alpha then ");
+        let rewritten = rewrite_claude_prompt(&expanded, &known);
+        assert!(rewritten.starts_with("/beta "), "{rewritten}");
+        assert!(
+            rewritten.contains(
+                "/alpha [The user invoked this skill. Follow the instructions at: /skills/alpha/SKILL.md]"
+            ),
+            "{rewritten}"
+        );
+    }
+
+    #[test]
+    fn a_comment_mention_inside_handoff_history_stays_literal() {
+        let known = named(&["review"]);
+        let history = cited_prompt("quoted", Some("$review"), "history ");
+        let prompt = format!("{history}\n\ncurrent message");
+        let current_start = prompt.find("current message").unwrap();
+        assert_eq!(
+            rewrite_claude_prompt_from(&prompt, &known, current_start),
             prompt
         );
     }

@@ -4346,9 +4346,24 @@ mod tests {
             .unwrap()
             .contains("redirect"));
 
+        // Keep the listener bound while the probe runs. Dropping it first
+        // lets another test bind the same ephemeral port and answer the
+        // request with its own mock response. Accept once and close without
+        // a reply so the probe sees an unreachable endpoint without a port
+        // race.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        drop(listener);
+        let unreachable_server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if let Ok((stream, _)) = listener.accept() {
+                    drop(stream);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
         let unreachable = auth_test(
             home.path(),
             json!(2),
@@ -4359,6 +4374,7 @@ mod tests {
                 "endpoint": format!("http://{address}/v1"),
             }}),
         );
+        unreachable_server.join().unwrap();
         assert_eq!(unreachable["result"]["ok"], false, "{unreachable}");
         assert!(unreachable["result"]["status_code"].is_null());
         assert!(

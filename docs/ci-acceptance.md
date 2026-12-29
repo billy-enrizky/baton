@@ -1,3 +1,11 @@
+## 2026-12-29 prose scan in the trusted self-test
+
+Docs-only PR 2431 skipped the Rust test jobs, so a literal middle dot in the new `extension-thread-delete.md` feature file passed PR checks and failed main push CI 52462982688 (`Test (lib-1)`, `tui::tests::repository_prose_avoids_the_middot_and_dashes`). PR 2432 fixed the line (`7a3cf2ca1`). `ci/prose-guard.sh` now scans the same files as that Rust test and runs inside `ci/selftest.sh`, which the Selection guard runs from the trusted base on every pull request, including docs-only ones.
+
+On the pre-fix file from `bb585b5ef`, `bash ci/prose-guard.sh` reports `.agents/skills/verify-baton/features/extension-thread-delete.md:28` and exits 1. Locally the scan takes 77 ms on the repository. PR 2433 CI run `52464719996` passed all 12 jobs (Changes 6s, Selection guard 19s, Check 61s, Build 52s, Windows cross-check 59s, lib-1 69s, lib-2 77s, lib-3 83s, lib-4 96s, integration-1 62s, integration-2 67s, Verify 3s); docs-only run `52462724848` before it had Selection guard 24s, so the scan stayed inside noise. Main push CI `52465061603` passed every job and its Selection guard log carries `ci selftest passed`.
+
+Cost: one PR run and one main run; no new secret, account, or spend.
+
 ## 2026-12-21 the core/TUI crate split lost on the CI runner
 
 PR 2061 split the library into `baton-core` (library name `baton`) and `baton-tui`, kept the same 2,883 tests, and passed every local gate and the PR run. The 18-core host measured `cargo test --lib --no-run` at 46.91s fused against 31.67s for core, but the 4-vCPU runner inverted the result. Run 50811381559 (full suite) finished at 132s created to verify (`createdAt` 13:29:22Z, Verify 13:31:34Z) against 89 to 91s before. `lib-tui` took 118s: an 84.9s cold-cache build over 264 dependency units and 17.8s for 1,168 tests. Core `lib-1` built in 33.6s and ran 429 tests in 6.3s, about 4.6s better than the 38.2s focused fused build in PR 2053. The TUI job must compile `baton-core` before `baton-tui`, so its build floor is above the fused 34 to 43s build. The PR was closed without merging; the code and test-count proof remain in the closed PR, and the rejected-experiments list carries the decision. The runner spend decision and the setup/Check trim remain the honest levers for the 60s p50.

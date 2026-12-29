@@ -122,6 +122,11 @@ export function reduceHostHealth(
         transportFailures: 0,
       };
     case "transport-ok": {
+      // A healthy request must not allocate a new state: every successful
+      // poll would otherwise re-render the whole workspace.
+      if (state.bridge.kind === "connected" && state.transportFailures === 0) {
+        return state;
+      }
       if (state.bridge.kind === "connecting") return state;
       if (state.bridge.kind === "unavailable" && state.bridge.helperMissing) {
         return state;
@@ -130,7 +135,9 @@ export function reduceHostHealth(
     }
     case "transport-failed": {
       if (state.bridge.kind !== "connected") {
-        return { ...state, transportFailures: 0 };
+        return state.transportFailures === 0
+          ? state
+          : { ...state, transportFailures: 0 };
       }
       if (isHostDisconnectError(action.detail)) {
         return {

@@ -112,6 +112,25 @@ describe("host health helpers", () => {
     expect(state.bridge.kind).toBe("unavailable");
   });
 
+  it("keeps the host state object stable while already healthy", () => {
+    const connected = reduceHostHealth(initialHostHealth, { type: "boot-connected" });
+    expect(reduceHostHealth(connected, { type: "transport-ok" })).toBe(connected);
+    const failedOnce = reduceHostHealth(connected, {
+      type: "transport-failed",
+      detail: "Error: native host timed out (profiles)",
+    });
+    expect(failedOnce.transportFailures).toBe(1);
+    const recovered = reduceHostHealth(failedOnce, { type: "transport-ok" });
+    expect(recovered.transportFailures).toBe(0);
+    expect(recovered.bridge.kind).toBe("connected");
+    expect(reduceHostHealth(recovered, { type: "transport-ok" })).toBe(recovered);
+    const helperMissing = reduceHostHealth(initialHostHealth, {
+      type: "boot-failed",
+      detail: "Specified native messaging host not found.",
+    });
+    expect(reduceHostHealth(helperMissing, { type: "transport-ok" })).toBe(helperMissing);
+  });
+
   it("bounds boot retries and stops as soon as the manifest is missing", () => {
     expect(shouldRetryBootProbe("Specified native messaging host not found.", 0)).toBe(false);
     expect(shouldRetryBootProbe("Error: native host timed out (status)", 0)).toBe(false);

@@ -3797,8 +3797,15 @@ fn main_result(started: Instant) -> Result<()> {
             Ok(())
         }
         cli::Commands::Open { path, print } => {
-            let (path, line) = files::split_line_target(&path);
-            let target = files::resolve_project_file(&cwd, Path::new(&path))?;
+            let literal = path.trim();
+            let (path, line, target) = match files::resolve_project_file(&cwd, Path::new(literal)) {
+                Ok(target) => (literal.to_string(), None, target),
+                Err(_) => {
+                    let (path, line) = files::split_line_target(&path);
+                    let target = files::resolve_project_file(&cwd, Path::new(&path))?;
+                    (path, line, target)
+                }
+            };
             let root = std::fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
             if let Ok(relative) = target.strip_prefix(&root) {
                 let project = files::recent_project_key(&root.to_string_lossy());

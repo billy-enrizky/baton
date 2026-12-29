@@ -203,50 +203,247 @@ fn editor_program_name(program: &str) -> String {
     name
 }
 
-/// Split a trailing `:<line>`, `:<line>:<column>`, or either form with one trailing
-/// colon from a quick-open path. Compilers print `path:line:column: message`, so a
-/// pasted location keeps its line when the selection includes the colon. A literal
-/// colon is escaped as `\:`.
+/// Split a quick-open location suffix from a path: `path:line`, `path:line:col`,
+/// `path(line,col)`, `path#L12` (with an optional column or range), and
+/// `path:line-endLine` ranges, allowing one trailing colon. A range opens at its
+/// first line, and a zero column keeps the line. A literal colon is escaped as `\:`.
 pub fn split_line_target(query: &str) -> (String, Option<u64>) {
-    let query = query.trim();
-    let candidate = query.strip_suffix(':').unwrap_or(query);
-    if let Some((path, line)) = split_line_and_column(candidate) {
-        return (path, Some(line));
+    let trimmed = query.trim();
+    match parse_line_target(trimmed) {
+        Some(parsed) => (unescape_line_path(parsed.path), Some(parsed.line)),
+        None => (unescape_line_path(trimmed), None),
     }
-    (query.replace("\\:", ":"), None)
 }
 
-fn split_line_and_column(text: &str) -> Option<(String, u64)> {
-    let (path, digits) = text.rsplit_once(':')?;
+/// If the query names a listed file, either exactly or with a tool-location suffix
+/// that still ranks a listed file holding the mark, keep the query whole instead of
+/// splitting the suffix as a line target.
+pub fn prefer_listed_line_target(query: &str, entries: &[String]) -> (String, Option<u64>) {
+    let trimmed = query.trim();
+    let Some(parsed) = parse_line_target(trimmed) else {
+        return (unescape_line_path(trimmed), None);
+    };
+    let unescaped = unescape_line_path(trimmed);
+    let matches = |candidate: &str| {
+        entries.iter().any(|entry| entry == candidate)
+            || parsed.mark.is_some_and(|mark| {
+                entries
+                    .iter()
+                    .any(|entry| entry.contains(mark) && path_matches_query(entry, candidate))
+            })
+    };
+    if matches(trimmed) {
+        (trimmed.to_string(), None)
+    } else if matches(&unescaped) {
+        (unescaped, None)
+    } else {
+        (unescape_line_path(parsed.path), Some(parsed.line))
+    }
+}
+
+struct ParsedLineTarget<'a> {
+    path: &'a str,
+    line: u64,
+    /// The delimiter of a tool-location shape: `,` for `path(3,5)`, `#` for `path#L12`,
+    /// and `:` for a `path:12-20` range. Plain `path:line` shapes carry none.
+    mark: Option<char>,
+}
+
+fn parse_line_target(query: &str) -> Option<ParsedLineTarget<'_>> {
+    let trimmed = query.trim();
+    let candidate = trimmed.strip_suffix(':').unwrap_or(trimmed);
+    // Tool shapes come first: `path:12:5-18:10` also ends in `:10`.
+    let parsed = parse_tool_location(candidate).or_else(|| parse_plain_location(candidate))?;
+    let path = parsed.path.trim();
+    // An escaped trailing colon (`notes\::12`) is part of a POSIX filename;
+    // only an unescaped trailing colon (`notes::12`) is ambiguous.
+    if path.is_empty() || (path.ends_with(':') && !path.ends_with("\\:")) {
+        return None;
+    }
+    // `C:12` may name a drive, but `a#L12` and `a(3,5)` can only name a file.
+    let is_drive = trimmed.as_bytes().get(1) == Some(&b':')
+        && trimmed
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+        && path.chars().count() == 1;
+    if is_drive {
+        return None;
+    }
+    Some(ParsedLineTarget {
+        path,
+        line: parsed.line,
+        mark: parsed.mark,
+    })
+}
+
+fn parse_tool_location(text: &str) -> Option<ParsedLineTarget<'_>> {
+    parse_paren_location(text)
+        .or_else(|| parse_hash_location(text))
+        .or_else(|| parse_range_location(text))
+}
+
+fn parse_paren_location(text: &str) -> Option<ParsedLineTarget<'_>> {
+    let body = text.strip_suffix(')')?;
+    let open = body.rfind('(')?;
+    let (line_digits, column_digits) = body[open + 1..].split_once(',')?;
+    if !all_ascii_digits(column_digits) {
+        return None;
+    }
+    let line = parse_positive_position(line_digits)?;
+    Some(ParsedLineTarget {
+        path: &body[..open],
+        line,
+        mark: Some(','),
+    })
+}
+
+fn parse_hash_location(text: &str) -> Option<ParsedLineTarget<'_>> {
+    let (path, fragment) = text.rsplit_once('#')?;
+    let line = parse_line_hash_fragment(fragment)?;
+    Some(ParsedLineTarget {
+        path,
+        line,
+        mark: Some('#'),
+    })
+}
+
+fn parse_line_hash_fragment(fragment: &str) -> Option<u64> {
+    let rest = fragment
+        .strip_prefix('L')
+        .or_else(|| fragment.strip_prefix('l'))?;
+    let line_end = rest
+        .find(|character: char| !character.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if line_end == 0 {
+        return None;
+    }
+    let line_digits = &rest[..line_end];
+    let mut tail = &rest[line_end..];
+    if let Some(after_column) = strip_c_marker(tail) {
+        let digits = leading_digits_len(after_column);
+        if digits == 0 {
+            return None;
+        }
+        tail = &after_column[digits..];
+    }
+    if let Some(after_dash) = tail.strip_prefix('-') {
+        let after_dash = after_dash
+            .strip_prefix('L')
+            .or_else(|| after_dash.strip_prefix('l'))
+            .unwrap_or(after_dash);
+        let digits = leading_digits_len(after_dash);
+        if digits == 0 {
+            return None;
+        }
+        tail = &after_dash[digits..];
+        if let Some(after_column) = strip_c_marker(tail) {
+            let digits = leading_digits_len(after_column);
+            if digits == 0 {
+                return None;
+            }
+            tail = &after_column[digits..];
+        }
+    }
+    if !tail.is_empty() {
+        return None;
+    }
+    parse_positive_position(line_digits)
+}
+
+fn parse_range_location(text: &str) -> Option<ParsedLineTarget<'_>> {
+    for (index, _) in text.match_indices(':') {
+        if index > 0 && text.as_bytes()[index - 1] == b'\\' {
+            continue;
+        }
+        let path = &text[..index];
+        if path.ends_with('\\') {
+            continue;
+        }
+        if let Some(line) = parse_colon_range(&text[index + 1..]) {
+            return Some(ParsedLineTarget {
+                path,
+                line,
+                mark: Some(':'),
+            });
+        }
+    }
+    None
+}
+
+fn parse_colon_range(suffix: &str) -> Option<u64> {
+    let (start, end) = suffix.split_once('-')?;
+    let (line_digits, column_digits) = match start.split_once(':') {
+        Some((line, column)) => (line, Some(column)),
+        None => (start, None),
+    };
+    if column_digits.is_some_and(|column| !all_ascii_digits(column)) {
+        return None;
+    }
+    let end_ok = match end.split_once(':') {
+        Some((line, column)) => all_ascii_digits(line) && all_ascii_digits(column),
+        None => all_ascii_digits(end),
+    };
+    if !end_ok {
+        return None;
+    }
+    parse_positive_position(line_digits)
+}
+
+fn parse_plain_location(text: &str) -> Option<ParsedLineTarget<'_>> {
+    let (path, tail) = text.rsplit_once(':')?;
     if path.ends_with('\\') {
         return None;
     }
-    let digits = digits.trim();
-    if path.trim().is_empty()
-        || digits.is_empty()
-        || !digits.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return None;
-    }
-    let number: u64 = digits.parse().ok()?;
-    if number == 0 {
+    let tail = tail.trim();
+    if !all_ascii_digits(tail) {
         return None;
     }
     if let Some((prefix, line_digits)) = path.rsplit_once(':') {
         let line_digits = line_digits.trim();
-        if !prefix.ends_with('\\')
-            && !prefix.trim().is_empty()
-            && !line_digits.is_empty()
-            && line_digits.bytes().all(|byte| byte.is_ascii_digit())
-        {
-            if let Ok(line) = line_digits.parse::<u64>() {
-                if line > 0 {
-                    return Some((prefix.trim().replace("\\:", ":"), line));
-                }
-            }
+        if !prefix.ends_with('\\') && all_ascii_digits(line_digits) {
+            // A `path:line:col` shape with a zero line is not a location, even if the
+            // column digits would parse. A zero column leaves the line intact.
+            let line = parse_positive_position(line_digits)?;
+            return Some(ParsedLineTarget {
+                path: prefix,
+                line,
+                mark: None,
+            });
         }
     }
-    Some((path.trim().replace("\\:", ":"), number))
+    let line = parse_positive_position(tail)?;
+    Some(ParsedLineTarget {
+        path,
+        line,
+        mark: None,
+    })
+}
+
+fn all_ascii_digits(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn leading_digits_len(value: &str) -> usize {
+    value
+        .find(|character: char| !character.is_ascii_digit())
+        .unwrap_or(value.len())
+}
+
+fn strip_c_marker(tail: &str) -> Option<&str> {
+    tail.strip_prefix('C').or_else(|| tail.strip_prefix('c'))
+}
+
+fn parse_positive_position(digits: &str) -> Option<u64> {
+    if !all_ascii_digits(digits) {
+        return None;
+    }
+    let position: u64 = digits.parse().ok()?;
+    (position > 0).then_some(position)
+}
+
+fn unescape_line_path(path: &str) -> String {
+    path.replace("\\:", ":")
 }
 
 pub fn split_command_line(input: &str) -> Result<Vec<String>> {
@@ -1153,6 +1350,139 @@ mod tests {
             ("src/app.py::".into(), None)
         );
         assert_eq!(split_line_target("app\\:12:5:"), ("app:12".into(), Some(5)));
+    }
+
+    #[test]
+    fn tool_location_shapes_split_like_quick_open() {
+        assert_eq!(
+            split_line_target("src/app.ts(3,5)"),
+            ("src/app.ts".into(), Some(3))
+        );
+        assert_eq!(
+            split_line_target("src/app.ts(3,5):"),
+            ("src/app.ts".into(), Some(3))
+        );
+        assert_eq!(
+            split_line_target("src/app.ts(0,5)"),
+            ("src/app.ts(0,5)".into(), None)
+        );
+        assert_eq!(
+            split_line_target("src/app.py#L12"),
+            ("src/app.py".into(), Some(12))
+        );
+        assert_eq!(
+            split_line_target("src/app.py#L10-L20"),
+            ("src/app.py".into(), Some(10))
+        );
+        assert_eq!(
+            split_line_target("src/app.py#L10C5"),
+            ("src/app.py".into(), Some(10))
+        );
+        assert_eq!(
+            split_line_target("src/app.py#L10C5-L20C2"),
+            ("src/app.py".into(), Some(10))
+        );
+        assert_eq!(
+            split_line_target("src/app.py#l10c5-l20c2:"),
+            ("src/app.py".into(), Some(10))
+        );
+        assert_eq!(
+            split_line_target("src/app.py#L10-20"),
+            ("src/app.py".into(), Some(10))
+        );
+        assert_eq!(
+            split_line_target("src/app.py#L0"),
+            ("src/app.py#L0".into(), None)
+        );
+        assert_eq!(
+            split_line_target("src/app.py#L12.md"),
+            ("src/app.py#L12.md".into(), None)
+        );
+        assert_eq!(
+            split_line_target("src/app.py:12-20"),
+            ("src/app.py".into(), Some(12))
+        );
+        assert_eq!(
+            split_line_target("src/app.py:12-20:"),
+            ("src/app.py".into(), Some(12))
+        );
+        assert_eq!(
+            split_line_target("src/app.py:12:5-18:10"),
+            ("src/app.py".into(), Some(12))
+        );
+        assert_eq!(
+            split_line_target("src/app.py:12:5-18:10:"),
+            ("src/app.py".into(), Some(12))
+        );
+        assert_eq!(
+            split_line_target("src/app.py:0-20"),
+            ("src/app.py:0-20".into(), None)
+        );
+        assert_eq!(split_line_target("mod.py:1:0"), ("mod.py".into(), Some(1)));
+        assert_eq!(split_line_target("mod.py(1,0)"), ("mod.py".into(), Some(1)));
+        assert_eq!(split_line_target("a#L12"), ("a".into(), Some(12)));
+        assert_eq!(split_line_target("a(3,5)"), ("a".into(), Some(3)));
+        assert_eq!(split_line_target("C:12"), ("C:12".into(), None));
+        assert_eq!(split_line_target("C:12:5"), ("C:12:5".into(), None));
+        assert_eq!(split_line_target("C:12-20"), ("C:12-20".into(), None));
+        assert_eq!(
+            split_line_target("src/app.py::12"),
+            ("src/app.py::12".into(), None)
+        );
+        assert_eq!(
+            split_line_target("notes\\:12#L3"),
+            ("notes:12".into(), Some(3))
+        );
+        assert_eq!(
+            split_line_target("notes\\::12"),
+            ("notes:".into(), Some(12))
+        );
+        assert_eq!(
+            split_line_target("notes\\:12-30"),
+            ("notes:12-30".into(), None)
+        );
+    }
+
+    #[test]
+    fn listed_files_keep_location_shaped_names() {
+        let entries = vec![
+            "notes#L12".to_string(),
+            "foo(3,5).md".to_string(),
+            "notes.txt".to_string(),
+            "src/foo.rs".to_string(),
+        ];
+        assert_eq!(
+            prefer_listed_line_target("notes#L12", &entries),
+            ("notes#L12".to_string(), None)
+        );
+        assert_eq!(
+            prefer_listed_line_target("foo(3,5)", &entries),
+            ("foo(3,5)".to_string(), None)
+        );
+        assert_eq!(
+            prefer_listed_line_target("notes:12", &["notes:12".to_string(), "notes".to_string()]),
+            ("notes:12".to_string(), None)
+        );
+        assert_eq!(
+            prefer_listed_line_target("notes\\:12#L3", &["notes:12#L3".to_string()]),
+            ("notes:12#L3".to_string(), None)
+        );
+        assert_eq!(
+            prefer_listed_line_target("notes#L12", &["notes.txt".to_string()]),
+            ("notes".to_string(), Some(12))
+        );
+        assert_eq!(
+            prefer_listed_line_target("notes:12", &["notes.txt".to_string()]),
+            ("notes".to_string(), Some(12))
+        );
+        assert_eq!(
+            prefer_listed_line_target("src/foo.rs:7", &entries),
+            ("src/foo.rs".to_string(), Some(7))
+        );
+        assert_eq!(
+            prefer_listed_line_target("notes", &entries),
+            ("notes".to_string(), None)
+        );
     }
 
     #[test]

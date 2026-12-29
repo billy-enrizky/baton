@@ -55,13 +55,47 @@ impl Preview {
 }
 
 pub fn load(root: &Path, raw: &str, max_bytes: u64, max_lines: usize) -> Result<Preview> {
-    let (raw_path, requested_line) = crate::files::split_line_target(raw);
     let root = root
         .canonicalize()
         .with_context(|| format!("cannot resolve project root {}", root.display()))?;
-    let target = crate::files::resolve_project_file(&root, Path::new(&raw_path))?;
+    let literal = raw.trim();
+    let (requested_line, target) =
+        match crate::files::resolve_project_file(&root, Path::new(literal)) {
+            Ok(target) => (None, target),
+            Err(_) => {
+                let (raw_path, requested_line) = crate::files::split_line_target(raw);
+                let target = crate::files::resolve_project_file(&root, Path::new(&raw_path))?;
+                (requested_line, target)
+            }
+        };
+    read(&root, target, requested_line, max_bytes, max_lines)
+}
+
+/// Load a listed project file by its literal path with an optional line target, so a
+/// filename holding a location mark (`notes:12`) is never reparsed on reload.
+pub fn load_at(
+    root: &Path,
+    literal: &str,
+    requested_line: Option<u64>,
+    max_bytes: u64,
+    max_lines: usize,
+) -> Result<Preview> {
+    let root = root
+        .canonicalize()
+        .with_context(|| format!("cannot resolve project root {}", root.display()))?;
+    let target = crate::files::resolve_project_file(&root, Path::new(literal.trim()))?;
+    read(&root, target, requested_line, max_bytes, max_lines)
+}
+
+fn read(
+    root: &Path,
+    target: std::path::PathBuf,
+    requested_line: Option<u64>,
+    max_bytes: u64,
+    max_lines: usize,
+) -> Result<Preview> {
     let display = target
-        .strip_prefix(&root)
+        .strip_prefix(root)
         .unwrap_or(&target)
         .to_string_lossy()
         .to_string();
@@ -162,6 +196,42 @@ mod tests {
             numbered[1].spans[0].style.fg,
             Some(super::super::COLORS.accent)
         );
+    }
+
+    #[test]
+    fn a_listed_file_holding_a_location_suffix_opens_literally() {
+        let root = project();
+        std::fs::write(root.path().join("notes"), "wrong\nfile\n").unwrap();
+        std::fs::write(root.path().join("notes#L12"), "literal\nsecond\n").unwrap();
+        let preview = load(root.path(), "notes#L12", MAX_PREVIEW_BYTES, 10).unwrap();
+        assert_eq!(preview.display, "notes#L12");
+        assert_eq!(preview.line, None);
+        assert_eq!(preview.lines, vec!["literal", "second"]);
+
+        let at_line = load(root.path(), "notes#L12:2", MAX_PREVIEW_BYTES, 10).unwrap();
+        assert_eq!(at_line.display, "notes#L12");
+        assert_eq!(at_line.line, Some(2));
+        assert_eq!(at_line.lines[1], "second");
+
+        let split = load(root.path(), "notes:2", MAX_PREVIEW_BYTES, 10).unwrap();
+        assert_eq!(split.display, "notes");
+        assert_eq!(split.line, Some(2));
+        assert_eq!(split.lines[1], "file");
+    }
+
+    #[test]
+    fn reloading_a_listed_file_keeps_its_literal_name() {
+        let root = project();
+        std::fs::write(root.path().join("notes"), "wrong\nfile\nline3\n").unwrap();
+        std::fs::write(root.path().join("notes:12"), "literal\nsecond\n").unwrap();
+        let opened = load(root.path(), "notes:12", MAX_PREVIEW_BYTES, 10).unwrap();
+        assert_eq!(opened.display, "notes:12");
+        assert_eq!(opened.line, None);
+        let reloaded =
+            load_at(root.path(), &opened.display, Some(2), MAX_PREVIEW_BYTES, 10).unwrap();
+        assert_eq!(reloaded.display, "notes:12");
+        assert_eq!(reloaded.lines, vec!["literal", "second"]);
+        assert_eq!(reloaded.line, Some(2));
     }
 
     #[test]

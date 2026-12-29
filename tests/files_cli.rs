@@ -227,6 +227,62 @@ fn open_print_passes_line_targets_to_common_editors() {
 
 #[cfg(unix)]
 #[test]
+fn open_print_prefers_a_listed_file_and_parses_tool_locations() {
+    let project = init_project();
+    let home = tempfile::tempdir().unwrap();
+    let binary = env!("CARGO_BIN_EXE_baton");
+    let notes = project.path().join("notes#L12");
+    std::fs::write(&notes, "literal\n").unwrap();
+    let notes = notes.canonicalize().unwrap();
+    let parser = project.path().join("src/parser.rs").canonicalize().unwrap();
+
+    for (input, expected) in [
+        (
+            "src/parser.rs#L12",
+            format!("vim -f +12 {}\n", parser.display()),
+        ),
+        (
+            "src/parser.rs(3,5)",
+            format!("vim -f +3 {}\n", parser.display()),
+        ),
+        (
+            "src/parser.rs:12-20",
+            format!("vim -f +12 {}\n", parser.display()),
+        ),
+        (
+            "src/parser.rs:12:5-18:10",
+            format!("vim -f +12 {}\n", parser.display()),
+        ),
+        ("notes#L12", format!("vim -f '{}'\n", notes.display())),
+    ] {
+        let output = Command::new(binary)
+            .args([
+                "-C",
+                project.path().to_str().unwrap(),
+                "open",
+                input,
+                "--print",
+            ])
+            .env("BATON_HOME", home.path())
+            .env("VISUAL", "vim -f")
+            .env_remove("EDITOR")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{input}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            expected,
+            "{input}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn open_runs_a_known_editor_with_the_line_argument() {
     use std::os::unix::fs::PermissionsExt;
 

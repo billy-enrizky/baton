@@ -908,6 +908,7 @@ fn main_result(started: Instant) -> Result<()> {
                 handoff_declined: skip_handoff,
                 expected_provider: requested_agent.clone(),
                 retry: false,
+                automatic: false,
                 drain_queued: false,
                 drain_id: None,
             });

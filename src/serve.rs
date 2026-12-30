@@ -721,6 +721,30 @@ impl EngineLink {
         permission_mode: crate::types::PermissionMode,
         skip_handoff: bool,
     ) -> bool {
+        self.submit_command(thread_id, text, permission_mode, skip_handoff, false, false)
+    }
+
+    /// Submits a turn started by the scheduler or an automatic resume. It is
+    /// never a human prompt, so the turn never asks for a predicted next
+    /// prompt.
+    pub fn submit_automatic(
+        &self,
+        thread_id: &str,
+        text: &str,
+        permission_mode: crate::types::PermissionMode,
+    ) -> bool {
+        self.submit_command(thread_id, text, permission_mode, false, false, true)
+    }
+
+    fn submit_command(
+        &self,
+        thread_id: &str,
+        text: &str,
+        permission_mode: crate::types::PermissionMode,
+        skip_handoff: bool,
+        retry: bool,
+        automatic: bool,
+    ) -> bool {
         self.clear_live(thread_id);
         self.clear_turn_rejection(thread_id);
         self.sender
@@ -732,7 +756,8 @@ impl EngineLink {
                 skip_handoff,
                 handoff_declined: skip_handoff,
                 expected_provider: None,
-                retry: false,
+                retry,
+                automatic,
                 drain_queued: false,
                 drain_id: None,
             })
@@ -761,6 +786,7 @@ impl EngineLink {
                 handoff_declined: false,
                 expected_provider: Some(expected_provider),
                 retry: true,
+                automatic: false,
                 drain_queued: false,
                 drain_id: None,
             })
@@ -848,6 +874,7 @@ impl EngineLink {
                 handoff_declined: false,
                 expected_provider: None,
                 retry: false,
+                automatic: false,
                 drain_queued: true,
                 drain_id: Some(drain_id),
             })
@@ -3721,7 +3748,7 @@ fn handle_socket_line_with_pty(
             }
         };
         let text = goal_prefixed_text(&thread, &row.prompt);
-        let accepted = link.submit(&thread.id, &text, thread.permission_mode);
+        let accepted = link.submit_automatic(&thread.id, &text, thread.permission_mode);
         let _ = store.clear_live_reply(&thread.id);
         if !accepted {
             return error_response(id, "conflict", "the engine refused the turn");
@@ -10153,7 +10180,7 @@ fn fire_due_resumes_at(
                 continue;
             }
         };
-        let accepted = link.submit(&thread.id, &row.prompt, thread.permission_mode);
+        let accepted = link.submit_automatic(&thread.id, &row.prompt, thread.permission_mode);
         let _ = store.lock().unwrap().clear_live_reply(&thread.id);
         if !accepted {
             eprintln!("baton: limit resume {short} was refused by the engine");
@@ -10345,7 +10372,7 @@ fn fire_due_schedules_at(
             }
         };
         let text = goal_prefixed_text(&thread, &row.prompt);
-        let accepted = link.submit(&thread.id, &text, thread.permission_mode);
+        let accepted = link.submit_automatic(&thread.id, &text, thread.permission_mode);
         let _ = store.lock().unwrap().clear_live_reply(&thread.id);
         if !accepted {
             release_schedule_claim(store, &row, &next);
@@ -10520,10 +10547,14 @@ mod tests {
         fire_due_schedules(&store, home.path(), &pool).unwrap();
         match receiver.try_recv() {
             Ok(crate::runtime::EngineCommand::Submit {
-                thread_id, text, ..
+                thread_id,
+                text,
+                automatic,
+                ..
             }) => {
                 assert_eq!(thread_id, thread.id);
                 assert_eq!(text, "run it");
+                assert!(automatic, "a schedule run is never a human prompt");
             }
             other => panic!("expected a schedule submit, got {:?}", other.is_ok()),
         }
@@ -10921,10 +10952,14 @@ mod tests {
         fire_due_resumes(&store, home.path(), &pool).unwrap();
         match receiver.try_recv() {
             Ok(crate::runtime::EngineCommand::Submit {
-                thread_id, text, ..
+                thread_id,
+                text,
+                automatic,
+                ..
             }) => {
                 assert_eq!(thread_id, thread.id);
                 assert_eq!(text, "continue me");
+                assert!(automatic, "a limit resume is never a human prompt");
             }
             other => panic!("expected a resume submit, got {:?}", other.is_ok()),
         }
@@ -13618,6 +13653,7 @@ for line in sys.stdin:
                 handoff_declined: false,
                 expected_provider: None,
                 retry: false,
+                automatic: false,
                 drain_queued: false,
                 drain_id: None,
             })
@@ -13991,10 +14027,14 @@ exit 1
         );
         match receiver.try_recv() {
             Ok(crate::runtime::EngineCommand::Submit {
-                thread_id, text, ..
+                thread_id,
+                text,
+                automatic,
+                ..
             }) => {
                 assert_eq!(thread_id, thread.id);
                 assert_eq!(text, "check the tests");
+                assert!(automatic, "a manual schedule trigger is not a human prompt");
             }
             other => panic!("expected a manual schedule submit, got {:?}", other.is_ok()),
         }
@@ -19048,6 +19088,7 @@ exit 1
             crate::runtime::EngineCommand::Submit {
                 text,
                 retry,
+                automatic: false,
                 skip_handoff,
                 expected_provider,
                 ..

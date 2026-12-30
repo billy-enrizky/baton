@@ -302,6 +302,9 @@ pub enum EngineCommand {
         handoff_declined: bool,
         expected_provider: Option<crate::types::ProviderKey>,
         retry: bool,
+        /// Submitted by the scheduler or an automatic resume rather than a
+        /// person. Background turns never ask for a predicted next prompt.
+        automatic: bool,
         drain_queued: bool,
         /// Host-assigned identity for a queued drain, echoed on `UserEcho`
         /// and `TurnRejected` so the host correlates the drain it sent by
@@ -1851,6 +1854,7 @@ pub async fn run_engine(store: SharedStore, input: EngineInput) -> Result<()> {
                 handoff_declined,
                 expected_provider,
                 retry,
+                automatic,
                 drain_queued,
                 drain_id,
             } => {
@@ -1941,6 +1945,7 @@ pub async fn run_engine(store: SharedStore, input: EngineInput) -> Result<()> {
                     handoff_declined,
                     expected_provider,
                     retry,
+                    automatic,
                     drain_queued,
                     drain_id,
                     engine_event_sender: engine_event_sender.clone(),
@@ -2031,6 +2036,7 @@ struct TurnRun {
     handoff_declined: bool,
     expected_provider: Option<crate::types::ProviderKey>,
     retry: bool,
+    automatic: bool,
     drain_queued: bool,
     drain_id: Option<u64>,
     engine_event_sender: std::sync::mpsc::Sender<EngineEvent>,
@@ -2055,6 +2061,7 @@ async fn run_turn(run: TurnRun) {
         handoff_declined,
         expected_provider,
         retry,
+        automatic,
         drain_queued,
         drain_id,
         engine_event_sender,
@@ -2091,6 +2098,7 @@ async fn run_turn(run: TurnRun) {
         skip_handoff,
         handoff_declined,
         expected_provider,
+        allow_prompt_suggestions: !retry && !automatic,
         drain_queued,
         drain_id,
         engine_event_sender: &engine_event_sender,
@@ -2533,6 +2541,7 @@ struct ExecuteTurn<'a> {
     skip_handoff: bool,
     handoff_declined: bool,
     expected_provider: Option<crate::types::ProviderKey>,
+    allow_prompt_suggestions: bool,
     drain_queued: bool,
     drain_id: Option<u64>,
     engine_event_sender: &'a std::sync::mpsc::Sender<EngineEvent>,
@@ -2613,6 +2622,7 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
         mut skip_handoff,
         handoff_declined,
         expected_provider,
+        allow_prompt_suggestions,
         drain_queued,
         drain_id,
         engine_event_sender,
@@ -2943,9 +2953,10 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
         }
     }
 
-    // A delegated worker has no one typing, so it never pays for a predicted
-    // next prompt.
-    let prompt_suggestions = crate::config::prompt_suggestions(home)
+    // A delegated worker, a retry, a scheduled run, or an automatic resume
+    // has no one typing, so it never pays for a predicted next prompt.
+    let prompt_suggestions = allow_prompt_suggestions
+        && crate::config::prompt_suggestions(home)
         && store
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -4014,6 +4025,7 @@ mod tests {
                 handoff_declined: false,
                 expected_provider: None,
                 retry: false,
+                automatic: false,
                 drain_queued: false,
                 drain_id: None,
             })
@@ -4864,6 +4876,7 @@ mod tests {
             skip_handoff: false,
             handoff_declined: false,
             expected_provider: None,
+            allow_prompt_suggestions: true,
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
@@ -4946,6 +4959,7 @@ mod tests {
             skip_handoff: false,
             handoff_declined: false,
             expected_provider: None,
+            allow_prompt_suggestions: true,
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
@@ -5169,6 +5183,7 @@ mod tests {
             skip_handoff: false,
             handoff_declined: false,
             expected_provider: None,
+            allow_prompt_suggestions: true,
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
@@ -5233,6 +5248,7 @@ mod tests {
             skip_handoff: false,
             handoff_declined: false,
             expected_provider: None,
+            allow_prompt_suggestions: true,
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
@@ -5299,6 +5315,7 @@ mod tests {
             skip_handoff: false,
             handoff_declined: false,
             expected_provider: None,
+            allow_prompt_suggestions: true,
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
@@ -5390,6 +5407,7 @@ mod tests {
             skip_handoff: false,
             handoff_declined: false,
             expected_provider: None,
+            allow_prompt_suggestions: true,
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
@@ -5473,6 +5491,7 @@ mod tests {
             skip_handoff: false,
             handoff_declined: false,
             expected_provider: None,
+            allow_prompt_suggestions: true,
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
@@ -5559,6 +5578,7 @@ mod tests {
                 skip_handoff: false,
                 handoff_declined: false,
                 expected_provider: None,
+                allow_prompt_suggestions: true,
                 drain_queued: false,
                 engine_event_sender: &engine_sender,
                 turn_event_sender: &turn_sender,
@@ -5655,6 +5675,7 @@ mod tests {
                 handoff_declined: false,
                 expected_provider: None,
                 retry: false,
+                automatic: false,
                 drain_queued: false,
                 drain_id: None,
             })
@@ -5848,6 +5869,7 @@ mod tests {
             skip_handoff: false,
             handoff_declined: false,
             expected_provider: None,
+            allow_prompt_suggestions: true,
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
@@ -5929,6 +5951,7 @@ mod tests {
             skip_handoff: false,
             handoff_declined: false,
             expected_provider: None,
+            allow_prompt_suggestions: true,
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
@@ -6035,6 +6058,7 @@ mod tests {
             skip_handoff: false,
             handoff_declined: false,
             expected_provider: None,
+            allow_prompt_suggestions: true,
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
@@ -6339,6 +6363,7 @@ mod tests {
             skip_handoff: true,
             handoff_declined: false,
             expected_provider: None,
+            allow_prompt_suggestions: true,
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
@@ -6449,6 +6474,7 @@ mod tests {
             skip_handoff,
             handoff_declined,
             expected_provider: None,
+            allow_prompt_suggestions: true,
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
@@ -7064,6 +7090,7 @@ mod tests {
             skip_handoff: false,
             handoff_declined: false,
             expected_provider: None,
+            allow_prompt_suggestions: true,
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
@@ -7302,6 +7329,7 @@ mod tests {
             skip_handoff: true,
             handoff_declined: false,
             expected_provider: None,
+            allow_prompt_suggestions: true,
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
@@ -7365,6 +7393,7 @@ mod tests {
             skip_handoff: true,
             handoff_declined: false,
             expected_provider: None,
+            allow_prompt_suggestions: true,
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
@@ -7498,6 +7527,7 @@ mod tests {
             skip_handoff: true,
             handoff_declined: false,
             expected_provider: None,
+            allow_prompt_suggestions: true,
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
@@ -7576,6 +7606,7 @@ mod tests {
             skip_handoff: true,
             handoff_declined: false,
             expected_provider: None,
+            allow_prompt_suggestions: true,
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
@@ -7664,6 +7695,7 @@ mod tests {
             skip_handoff: false,
             handoff_declined: false,
             expected_provider: None,
+            allow_prompt_suggestions: true,
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
@@ -7761,6 +7793,7 @@ mod tests {
             skip_handoff: false,
             handoff_declined: false,
             expected_provider: None,
+            allow_prompt_suggestions: true,
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
@@ -8056,6 +8089,7 @@ mod tests {
                 handoff_declined: false,
                 expected_provider: None,
                 retry: false,
+                automatic: false,
                 drain_queued: false,
                 drain_id: None,
             })
@@ -8155,6 +8189,7 @@ mod tests {
                 handoff_declined: false,
                 expected_provider: None,
                 retry: false,
+                automatic: false,
                 drain_queued: false,
                 drain_id: None,
             })
@@ -8197,6 +8232,7 @@ mod tests {
                 handoff_declined: false,
                 expected_provider: None,
                 retry: false,
+                automatic: false,
                 drain_queued: false,
                 drain_id: None,
             })
@@ -8297,6 +8333,7 @@ mod tests {
                 handoff_declined: false,
                 expected_provider: None,
                 retry: false,
+                automatic: false,
                 drain_queued: false,
                 drain_id: None,
             })
@@ -8427,6 +8464,7 @@ mod tests {
             handoff_declined: false,
             expected_provider: None,
             retry: false,
+            automatic: false,
             drain_queued: false,
             drain_id: None,
         };
@@ -8532,6 +8570,7 @@ mod tests {
                 handoff_declined: false,
                 expected_provider: None,
                 retry: false,
+                automatic: false,
                 drain_queued: false,
                 drain_id: None,
             })
@@ -8644,6 +8683,7 @@ mod tests {
                 handoff_declined: false,
                 expected_provider: Some(key.clone()),
                 retry: false,
+                automatic: false,
                 drain_queued: false,
                 drain_id: None,
             })
@@ -8722,6 +8762,7 @@ mod tests {
                 handoff_declined: false,
                 expected_provider: None,
                 retry: false,
+                automatic: false,
                 drain_queued: false,
                 drain_id: None,
             })
@@ -8738,6 +8779,7 @@ mod tests {
                 handoff_declined: false,
                 expected_provider: None,
                 retry: false,
+                automatic: false,
                 drain_queued: false,
                 drain_id: None,
             })
@@ -8870,6 +8912,7 @@ mod tests {
                 handoff_declined: false,
                 expected_provider: None,
                 retry: false,
+                automatic: false,
                 drain_queued: false,
                 drain_id: None,
             })
@@ -8885,6 +8928,7 @@ mod tests {
                 handoff_declined: false,
                 expected_provider: None,
                 retry: false,
+                automatic: false,
                 drain_queued: false,
                 drain_id: None,
             })
@@ -8999,6 +9043,7 @@ mod tests {
                 handoff_declined: false,
                 expected_provider: None,
                 retry: false,
+                automatic: false,
                 drain_queued: false,
                 drain_id: None,
             })
@@ -9312,6 +9357,7 @@ mod tests {
                     handoff_declined: false,
                     expected_provider: None,
                     retry: false,
+                    automatic: false,
                     drain_queued: false,
                     drain_id: None,
                 })
@@ -10440,6 +10486,7 @@ mod tests {
                     handoff_declined: false,
                     expected_provider: None,
                     retry: false,
+                    automatic: false,
                     drain_queued: false,
                     drain_id: None,
                 })
@@ -10510,6 +10557,7 @@ mod tests {
                 handoff_declined: false,
                 expected_provider: Some(crate::types::ProviderKey::from(ProviderId::Claude)),
                 retry: true,
+                automatic: false,
                 drain_queued: false,
                 drain_id: None,
             })
@@ -10590,6 +10638,7 @@ mod tests {
             handoff_declined: false,
             expected_provider: None,
             retry,
+            automatic: false,
             drain_queued: false,
             drain_id: None,
         };
@@ -10695,6 +10744,7 @@ mod tests {
                     handoff_declined: false,
                     expected_provider: None,
                     retry: false,
+                    automatic: false,
                     drain_queued: false,
                     drain_id: None,
                 })
@@ -10776,6 +10826,7 @@ mod tests {
                 handoff_declined: false,
                 expected_provider: None,
                 retry: false,
+                automatic: false,
                 drain_queued: false,
                 drain_id: None,
             })
@@ -10862,6 +10913,7 @@ mod tests {
                 handoff_declined: false,
                 expected_provider: None,
                 retry: false,
+                automatic: false,
                 drain_queued: true,
                 drain_id: None,
             })
@@ -11016,6 +11068,7 @@ mod tests {
                 skip_handoff: false,
                 handoff_declined: false,
                 expected_provider: None,
+                allow_prompt_suggestions: true,
                 drain_queued: false,
                 engine_event_sender: &engine_sender,
                 turn_event_sender: &turn_sender,
@@ -11163,6 +11216,7 @@ mod tests {
             skip_handoff: false,
             handoff_declined: false,
             expected_provider: None,
+            allow_prompt_suggestions: true,
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: turn_sender,
@@ -11340,6 +11394,41 @@ mod tests {
         }
     }
 
+    struct SuggestionGateAdapter {
+        started: tokio::sync::mpsc::UnboundedSender<bool>,
+    }
+
+    #[async_trait::async_trait]
+    impl BatonAdapter for SuggestionGateAdapter {
+        fn id(&self) -> crate::types::ProviderKey {
+            ProviderId::Codex.into()
+        }
+
+        fn interrupt_handle(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+
+        async fn start_turn(
+            &mut self,
+            input: TurnStartInput,
+            _session: Option<crate::types::NativeSessionRef>,
+            emit: TurnEventSender,
+        ) -> Result<()> {
+            let _ = self.started.send(input.prompt_suggestions);
+            let _ = emit.send(TurnEvent::TurnCompleted {
+                final_text: "answer".into(),
+                usage: None,
+                native_session_id: None,
+                rollout_path: None,
+            });
+            Ok(())
+        }
+
+        async fn dispose(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
     #[tokio::test]
     async fn a_late_prompt_suggestion_reaches_the_tui_redacted() {
         let home = tempfile::tempdir().unwrap();
@@ -11391,6 +11480,83 @@ mod tests {
             Some("use [redacted] next"),
             "a late suggestion reaches the TUI with the turn's secrets redacted"
         );
+    }
+
+    #[tokio::test]
+    async fn retries_and_automatic_turns_never_request_prompt_suggestions() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"promptSuggestions":true}"#,
+        )
+        .unwrap();
+        let store: SharedStore = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "t".into(),
+                cwd: "/work".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        let (command_sender, command_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (event_sender, event_receiver) = std::sync::mpsc::channel();
+        let (started_sender, mut started_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(Box::new(
+            SuggestionGateAdapter {
+                started: started_sender,
+            },
+        )
+            as Box<dyn BatonAdapter>))];
+        let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
+        let engine = tokio::spawn(run_engine(
+            store.clone(),
+            EngineInput {
+                home: home.path().to_path_buf(),
+                adapters,
+                interrupt_handles: Vec::new(),
+                steer_handles: Vec::new(),
+                command_receiver,
+                engine_event_sender: event_sender,
+                turn_event_sender: turn_sender,
+            },
+        ));
+        for (label, retry, automatic, expected) in [
+            ("human", false, false, true),
+            ("retry", true, false, false),
+            ("automatic", false, true, false),
+        ] {
+            command_sender
+                .send(EngineCommand::Submit {
+                    display_text: None,
+                    thread_id: thread.id.clone(),
+                    text: label.into(),
+                    permission_mode: PermissionMode::Default,
+                    skip_handoff: true,
+                    handoff_declined: false,
+                    expected_provider: None,
+                    retry,
+                    automatic,
+                    drain_queued: false,
+                    drain_id: None,
+                })
+                .unwrap();
+            wait_engine_event(&event_receiver, |event| {
+                matches!(event, EngineEvent::TurnFinished { ok: true, .. })
+            })
+            .await;
+            let seen =
+                tokio::time::timeout(std::time::Duration::from_secs(3), started_receiver.recv())
+                    .await
+                    .expect("adapter turn starts")
+                    .expect("adapter start channel");
+            assert_eq!(seen, expected, "{label} turn");
+        }
+        command_sender.send(EngineCommand::Quit).unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), engine).await;
     }
 
     #[test]
@@ -11785,6 +11951,7 @@ mod tests {
             skip_handoff: false,
             handoff_declined: false,
             expected_provider: None,
+            allow_prompt_suggestions: true,
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,

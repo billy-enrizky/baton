@@ -9563,6 +9563,7 @@ fn background_queue_advance(
         handoff_declined: false,
         expected_provider: None,
         retry: false,
+        automatic: false,
         drain_queued: false,
         drain_id: None,
     });
@@ -28786,6 +28787,7 @@ fn dispatch_submit(
         handoff_declined: options.handoff_declined,
         expected_provider: options.expected_provider,
         retry: options.retry,
+        automatic: false,
         drain_queued: options.drain_queued,
         drain_id: None,
     });
@@ -29384,6 +29386,7 @@ fn fire_due_limit_resume(
             handoff_declined: false,
             expected_provider: Some(pending.provider.clone()),
             retry: true,
+            automatic: false,
             drain_queued: false,
             drain_id: None,
         });
@@ -30897,6 +30900,7 @@ fn handle_command(
                     handoff_declined: false,
                     expected_provider: None,
                     retry: false,
+                    automatic: false,
                     drain_queued: false,
                     drain_id: None,
                 });
@@ -50074,6 +50078,7 @@ fn submit_question_follow_up(
         handoff_declined: false,
         expected_provider: None,
         retry: false,
+        automatic: false,
         drain_queued: false,
         drain_id: None,
     });
@@ -55409,6 +55414,7 @@ mod tests {
                 skip_handoff,
                 expected_provider,
                 retry,
+                automatic: false,
                 ..
             } => {
                 assert_eq!(submitted_thread, thread_id);
@@ -55513,6 +55519,7 @@ mod tests {
                 skip_handoff,
                 expected_provider,
                 retry,
+                automatic: false,
                 ..
             } => {
                 assert_eq!(submitted_thread, thread_id);
@@ -56294,6 +56301,7 @@ mod tests {
         let Ok(EngineCommand::Submit {
             text,
             retry,
+            automatic: false,
             skip_handoff,
             ..
         }) = engine_command_receiver.try_recv()
@@ -56344,6 +56352,7 @@ mod tests {
         );
         let Ok(EngineCommand::Submit {
             retry,
+            automatic: false,
             skip_handoff,
             handoff_declined,
             ..
@@ -74523,6 +74532,7 @@ JSON
             EngineCommand::Submit {
                 text,
                 retry,
+                automatic: false,
                 expected_provider,
                 skip_handoff,
                 ..
@@ -74794,6 +74804,7 @@ JSON
             EngineCommand::Submit {
                 text,
                 retry,
+                automatic: false,
                 expected_provider,
                 skip_handoff,
                 ..
@@ -74915,6 +74926,7 @@ JSON
                 text,
                 expected_provider,
                 retry,
+                automatic: false,
                 skip_handoff,
                 ..
             } => {

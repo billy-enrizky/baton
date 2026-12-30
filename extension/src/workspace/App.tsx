@@ -1361,6 +1361,7 @@ export function App() {
     !thread &&
     messages.length === 0 &&
     !providerOnboardingDismissed;
+  const hostBootPending = !hostHealth.booted && bridge.kind === "connecting";
   const helperVisible =
     (chooseProjectView || onboardingLanding) &&
     bridge.kind === "unavailable" &&
@@ -8708,6 +8709,7 @@ export function App() {
     <div
       className="workspace-shell"
       data-choose-project={chooseProjectView ? "true" : "false"}
+      data-boot-pending={hostBootPending ? "true" : "false"}
       data-first-run={minimalShell && !chooseProjectView ? "true" : "false"}
       data-helper={helperVisible ? "true" : "false"}
       data-openbrowser-state={openBrowserState}
@@ -9405,7 +9407,7 @@ export function App() {
             </div>
           ) : null}
         </header>
-      {helperVisible ? (
+      {hostBootPending ? null : helperVisible ? (
         <HelperSetup
           detail={bridge.kind === "unavailable" ? bridge.detail : ""}
           checking={helperChecking}

@@ -53,8 +53,18 @@ describe("host health helpers", () => {
       "Error: A listener indicated an asynchronous response by returning true, but the message channel closed before a response was received";
     expect(isTransportError(suspendError)).toBe(true);
     expect(isWorkerSuspendError(suspendError)).toBe(true);
+    expect(
+      isWorkerSuspendError(
+        "Error: The message port closed before a response was received.",
+      ),
+    ).toBe(true);
     expect(isWorkerSuspendError("Error: native host timed out")).toBe(false);
     expect(isHostDisconnectError(suspendError)).toBe(false);
+    expect(
+      isHostDisconnectError(
+        "Error: The message port closed before a response was received.",
+      ),
+    ).toBe(false);
     const connected = reduceHostHealth(initialHostHealth, { type: "boot-connected" });
     const afterSuspend = reduceHostHealth(connected, {
       type: "transport-failed",
@@ -77,10 +87,12 @@ describe("host health helpers", () => {
   });
 
   it("keeps the workspace stable on one timeout and only flips after a confirmed disconnect", () => {
+    expect(initialHostHealth.booted).toBe(false);
     let state = reduceHostHealth(initialHostHealth, {
       type: "boot-failed",
       detail: "Specified native messaging host not found.",
     });
+    expect(state.booted).toBe(true);
     expect(state.bridge).toEqual({
       kind: "unavailable",
       detail: "Specified native messaging host not found.",
@@ -128,6 +140,7 @@ describe("host health helpers", () => {
     }
     state = reduceHostHealth(state, { type: "reconnect-start" });
     expect(state.bridge.kind).toBe("connecting");
+    expect(state.booted).toBe(true);
 
     // The transport has already reset its port when it reports the host as
     // unavailable, so that counts as a disconnect rather than a slow command.
@@ -141,6 +154,7 @@ describe("host health helpers", () => {
 
   it("keeps the host state object stable while already healthy", () => {
     const connected = reduceHostHealth(initialHostHealth, { type: "boot-connected" });
+    expect(connected.booted).toBe(true);
     expect(reduceHostHealth(connected, { type: "transport-ok" })).toBe(connected);
     const failedOnce = reduceHostHealth(connected, {
       type: "transport-failed",
@@ -163,6 +177,12 @@ describe("host health helpers", () => {
     expect(shouldRetryBootProbe("Error: native host timed out (status)", 0)).toBe(false);
     expect(shouldRetryBootProbe("native host unavailable", 0)).toBe(false);
     expect(shouldRetryBootProbe("native host disconnected", 0)).toBe(true);
+    expect(
+      shouldRetryBootProbe(
+        "Error: The message port closed before a response was received.",
+        0,
+      ),
+    ).toBe(true);
     expect(shouldRetryBootProbe("native host disconnected", 10)).toBe(true);
     expect(shouldRetryBootProbe("native host disconnected", 11)).toBe(false);
   });

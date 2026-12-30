@@ -12,6 +12,10 @@ export type BridgeState =
 export type HostHealthState = {
   bridge: BridgeState;
   transportFailures: number;
+  /// False until the first boot status probe settles. It distinguishes the
+  /// initial connecting frame from a later Reconnect so the chooser does not
+  /// flash before the helper manifest check answers.
+  booted: boolean;
 };
 
 export type HostHealthAction =
@@ -26,6 +30,7 @@ export type HostHealthAction =
 export const initialHostHealth: HostHealthState = {
   bridge: { kind: "connecting" },
   transportFailures: 0,
+  booted: false,
 };
 
 const TRANSPORT_ERROR_PATTERNS = [
@@ -45,11 +50,12 @@ const TRANSPORT_ERROR_PATTERNS = [
 ];
 
 /// Chrome suspends an MV3 service worker mid-request and rejects that message
-/// with "message channel closed before a response was received". The next
-/// message wakes a fresh worker, so this is a worker restart, not a host
-/// disconnect, and it must never flip the workspace to unreachable.
+/// with a closed message port or channel. The next message wakes a fresh
+/// worker, so this is a worker restart, not a host disconnect, and it must
+/// never flip the workspace to unreachable.
 const WORKER_SUSPEND_PATTERNS = [
   "message channel closed before a response was received",
+  "message port closed before a response was received",
   "a listener indicated an asynchronous response by returning true",
 ];
 
@@ -57,7 +63,6 @@ const DISCONNECT_ERROR_PATTERNS = [
   "native host disconnected",
   "native host unavailable",
   "native host has exited",
-  "message port closed",
   "receiving end does not exist",
   "could not establish connection",
   "extension context invalidated",
@@ -120,21 +125,27 @@ export function reduceHostHealth(
 ): HostHealthState {
   switch (action.type) {
     case "reconnect-start":
-      return { bridge: { kind: "connecting" }, transportFailures: 0 };
+      return {
+        ...state,
+        bridge: { kind: "connecting" },
+        transportFailures: 0,
+      };
     case "boot-connected":
     case "helper-probe-succeeded":
-      return { bridge: { kind: "connected" }, transportFailures: 0 };
+      return { bridge: { kind: "connected" }, transportFailures: 0, booted: true };
     case "boot-failed": {
       const helperMissing = isHelperMissingError(action.detail);
       return {
         bridge: { kind: "unavailable", detail: action.detail, helperMissing },
         transportFailures: 0,
+        booted: true,
       };
     }
     case "reconnect-failed":
       return {
         bridge: { kind: "unavailable", detail: action.detail, helperMissing: false },
         transportFailures: 0,
+        booted: state.booted,
       };
     case "transport-ok": {
       // A healthy request must not allocate a new state: every successful
@@ -146,7 +157,11 @@ export function reduceHostHealth(
       if (state.bridge.kind === "unavailable" && state.bridge.helperMissing) {
         return state;
       }
-      return { bridge: { kind: "connected" }, transportFailures: 0 };
+      return {
+        bridge: { kind: "connected" },
+        transportFailures: 0,
+        booted: state.booted,
+      };
     }
     case "transport-failed": {
       if (state.bridge.kind !== "connected") {
@@ -163,11 +178,12 @@ export function reduceHostHealth(
             helperMissing: false,
           },
           transportFailures: 0,
+          booted: state.booted,
         };
       }
       const transportFailures = state.transportFailures + 1;
       if (transportFailures < TRANSPORT_FAILURE_THRESHOLD) {
-        return { bridge: state.bridge, transportFailures };
+        return { ...state, transportFailures };
       }
       return {
         bridge: {
@@ -176,6 +192,7 @@ export function reduceHostHealth(
           helperMissing: false,
         },
         transportFailures: 0,
+        booted: state.booted,
       };
     }
   }

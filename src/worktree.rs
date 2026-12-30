@@ -1045,6 +1045,68 @@ pub fn create(
     create_at(baton_home, repo_root, run_id, title, &base_ref)
 }
 
+/// Creates a named branch worktree for a project. The branch name is checked
+/// with git before `worktree add` so free-form dialog input can never become a
+/// git option or a path outside baton's home.
+pub fn create_named(baton_home: &Path, repo_root: &Path, branch: &str) -> Result<WorktreeInfo> {
+    let branch = branch.trim();
+    if branch.is_empty() {
+        bail!("Enter a branch name");
+    }
+    if branch.chars().count() > 120 {
+        bail!("Use a shorter branch name");
+    }
+    if branch.chars().any(char::is_control)
+        || branch.starts_with('-')
+        || branch == "@"
+        || branch.contains("..")
+        || branch.contains("@{")
+        || branch.contains("//")
+        || branch.starts_with('/')
+        || branch.ends_with('/')
+        || branch.ends_with('.')
+        || branch.ends_with(".lock")
+    {
+        bail!("That branch name is not valid");
+    }
+    if git(
+        repo_root,
+        &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")],
+    )
+    .is_ok()
+    {
+        bail!("A branch named {branch} already exists");
+    }
+    if git(repo_root, &["check-ref-format", "--branch", branch]).is_err() {
+        bail!("That branch name is not valid");
+    }
+    let create_lock = worktree_create_lock(repo_root);
+    let _create_guard = create_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let base_ref = git(repo_root, &["rev-parse", "HEAD"])?;
+    let short = uuid::Uuid::new_v4().to_string();
+    let short = &short[..8];
+    let slug = slugify(branch);
+    let path = baton_home.join("worktrees").join(short).join(&slug);
+    if path.exists() {
+        bail!("A worktree for that branch already exists");
+    }
+    let path_text = path.to_string_lossy().to_string();
+    git(
+        repo_root,
+        &["worktree", "add", "-b", branch, &path_text, &base_ref],
+    )?;
+    let shared_paths = share_directories(repo_root, &path);
+    Ok(WorktreeInfo {
+        repo_root: repo_root.to_path_buf(),
+        path,
+        branch: branch.to_string(),
+        base_ref,
+        shared_paths,
+    })
+}
+
 /// Creates a worktree at an explicit commit. Source snapshots use the commit
 /// they were captured from so a concurrent source commit cannot desync the
 /// patch baseline.
@@ -4242,6 +4304,31 @@ mod tests {
         let cleanup = clean_managed(home.path(), None, true, &[]).unwrap();
         assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
         assert!(!Path::new(&record.path).exists());
+    }
+
+    #[test]
+    fn creates_a_named_worktree_and_rejects_invalid_or_existing_branches() {
+        let root = repo();
+        let home = tempfile::tempdir().unwrap();
+        let repo_root = repo_root(root.path()).unwrap();
+        let worktree = create_named(home.path(), &repo_root, "feature/billing-audit").unwrap();
+        assert!(worktree.path.is_dir());
+        assert_eq!(worktree.branch, "feature/billing-audit");
+        assert_eq!(
+            git(&worktree.path, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap(),
+            "feature/billing-audit"
+        );
+        let exists = create_named(home.path(), &repo_root, "feature/billing-audit");
+        assert!(exists.is_err());
+        let invalid = create_named(home.path(), &repo_root, "bad branch name");
+        assert!(invalid.is_err());
+        let option = create_named(home.path(), &repo_root, "-dash");
+        assert!(option.is_err());
+        let dots = create_named(home.path(), &repo_root, "a..b");
+        assert!(dots.is_err());
+        let empty = create_named(home.path(), &repo_root, "   ");
+        assert!(empty.is_err());
+        remove(&worktree).unwrap();
     }
 
     #[test]

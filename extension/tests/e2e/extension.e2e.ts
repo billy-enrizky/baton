@@ -1295,34 +1295,36 @@ async function sendPromptAndWaitForReply(
   await settleTransitions(page);
 }
 
-async function openProjectPopover(page: import("playwright").Page) {
-  const trigger = page.locator('[data-action="open-project-scope"]');
-  await trigger.waitFor({ timeout: 15000 });
-  if ((await trigger.getAttribute("aria-expanded")) !== "true") {
-    await trigger.click();
-  }
-  await page.locator("[data-project-popover]").waitFor({ timeout: 15000 });
+async function openNewThreadDialog(page: import("playwright").Page) {
+  await page.locator('[data-action="new-thread"]').first().click();
+  await page.locator("[data-new-thread-dialog]").waitFor({ timeout: 15000 });
 }
 
-async function selectProjectScope(page: import("playwright").Page, key: string) {
-  await openProjectPopover(page);
-  const option =
-    key === ""
-      ? page.locator('[data-project-option="all"]')
-      : page.locator(`[data-project-option="${key}"]`);
+async function chooseNewThreadProject(
+  page: import("playwright").Page,
+  root: string,
+) {
+  const dialog = page.locator("[data-new-thread-dialog]");
+  await dialog
+    .locator('input[name="newThreadProjectQuery"]')
+    .fill(root);
+  const option = dialog.locator(
+    `[data-action="choose-new-thread-project"][data-project-root="${root}"]`,
+  );
   await option.waitFor({ timeout: 15000 });
   await option.click();
-  await page
-    .locator("[data-project-popover]")
-    .waitFor({ state: "detached", timeout: 15000 });
 }
 
-async function currentProjectScope(page: import("playwright").Page) {
-  return (
-    (await page
-      .locator('[data-action="open-project-scope"]')
-      .getAttribute("data-scope")) ?? ""
-  );
+async function startNewThreadThroughModal(
+  page: import("playwright").Page,
+  projectRoot?: string,
+) {
+  await page.locator('.sidebar [data-action="new-thread"]').click();
+  const dialog = page.locator("[data-new-thread-dialog]");
+  await dialog.waitFor({ timeout: 15000 });
+  if (projectRoot) await chooseNewThreadProject(page, projectRoot);
+  await dialog.locator('[data-action="start-new-thread"]').click();
+  await dialog.waitFor({ state: "detached", timeout: 30000 });
 }
 
 const OPTIONAL_RAIL_IDS = [
@@ -3414,7 +3416,7 @@ try {
   if (!openBrowserMcp.includes("openbrowser-ai")) {
     throw new Error(`OpenBrowser MCP was not written: ${openBrowserMcp}`);
   }
-  await workspace.locator('.sidebar [data-action="new-thread"]').click();
+  await startNewThreadThroughModal(workspace);
   const newThreadHeading = await workspace.locator(".workspace__header h1").textContent();
   if (newThreadHeading?.trim() !== "New thread") {
     throw new Error(`new thread header is wrong: ${newThreadHeading}`);
@@ -3449,7 +3451,7 @@ try {
     undefined,
     { timeout: 15000 },
   );
-  await workspace.locator('.sidebar [data-action="new-thread"]').click();
+  await startNewThreadThroughModal(workspace);
   await workspace.waitForFunction(
     () => document.querySelector("h1")?.textContent?.trim() === "New thread",
     undefined,
@@ -6005,35 +6007,49 @@ try {
       `ArrowDown landed on ${String(focusedRowId)}, expected ${String(nextRowId)}`,
     );
   }
-  await openProjectPopover(workspace);
+  // Project scope and the thread status select are gone: projects are chosen
+  // when creating a thread, inside a modal that also owns worktree choice.
+  if ((await workspace.locator('[data-action="open-project-scope"]').count()) !== 0) {
+    throw new Error("the sidebar still renders the project scope popover");
+  }
+  if ((await workspace.locator('select[name="threadStatus"]').count()) !== 0) {
+    throw new Error("the sidebar still renders the thread status select");
+  }
+  await openNewThreadDialog(workspace);
+  const newThreadDialog = workspace.locator("[data-new-thread-dialog]");
+  await newThreadDialog
+    .locator('input[name="newThreadProjectQuery"]')
+    .fill(projectDir);
+  const modalProjectRow = newThreadDialog.locator(
+    `[data-action="choose-new-thread-project"][data-project-root="${projectDir}"]`,
+  );
+  await modalProjectRow.waitFor({ timeout: 15000 });
+  await modalProjectRow.click();
+  await newThreadDialog
+    .getByText("This folder is not a git repository. The thread runs in the folder.")
+    .waitFor({ timeout: 15000 });
   await assertSidebarFits(workspace);
-  if (process.env.BATON_E2E_PROJECT_POPOVER_SCREENSHOT) {
+  if (process.env.BATON_E2E_NEW_THREAD_SCREENSHOT) {
     const previous = workspace.viewportSize();
     await workspace.setViewportSize({ width: 1448, height: 1018 });
-    await workspace.evaluate(() => window.scrollTo(0, 0));
-    await assertSidebarFits(workspace);
+    await settleTransitions(workspace);
     await workspace.screenshot({
-      path: process.env.BATON_E2E_PROJECT_POPOVER_SCREENSHOT,
+      path: process.env.BATON_E2E_NEW_THREAD_SCREENSHOT,
     });
     if (previous) await workspace.setViewportSize(previous);
   }
-  await workspace.locator('input[name="projectQuery"]').fill("no such project");
-  await workspace.locator(".project-popover__empty").waitFor({ timeout: 15000 });
-  await workspace.locator('input[name="projectQuery"]').fill("");
-  await workspace.keyboard.press("Escape");
-  await workspace
-    .locator("[data-project-popover]")
-    .waitFor({ state: "detached", timeout: 15000 });
-  await selectProjectScope(workspace, projectDir);
-  await workspace.locator(".thread-row-wrap").first().waitFor({ timeout: 15000 });
-  await selectProjectScope(workspace, "");
+  await newThreadDialog
+    .locator('[data-action="cancel-new-thread"]')
+    .click();
+  await newThreadDialog.waitFor({ state: "detached", timeout: 15000 });
 
-  // Hiding the sidebar closes its portaled project popover too.
-  await openProjectPopover(workspace);
+  // Hiding the sidebar closes the New thread entry point with it.
   await workspace.keyboard.press("Control+b");
-  await workspace
-    .locator("[data-project-popover]")
-    .waitFor({ state: "detached", timeout: 15000 });
+  await workspace.waitForFunction(
+    () => document.querySelector("#thread-sidebar")?.hasAttribute("hidden") === true,
+    undefined,
+    { timeout: 15000 },
+  );
   await workspace.keyboard.press("Control+b");
   await workspace.waitForFunction(
     () => document.querySelector("#thread-sidebar")?.hasAttribute("hidden") === false,
@@ -6045,7 +6061,6 @@ try {
   // it. Hiding a project removes its threads and scope, persists the choice,
   // and leaves a collapsed Hiding N projects section at the bottom to restore.
   const projectSelector = `section[data-project-group="${projectDir}"]`;
-  await selectProjectScope(workspace, projectDir);
   await workspace.locator(projectSelector).waitFor({ timeout: 15000 });
   const activeProjectGroup = workspace.locator(projectSelector);
   const hiddenProjectLabel =
@@ -6059,10 +6074,6 @@ try {
   await workspace
     .locator(projectSelector)
     .waitFor({ state: "detached", timeout: 15000 });
-  const scopeAfterHide = await currentProjectScope(workspace);
-  if (scopeAfterHide !== "") {
-    throw new Error(`hiding the scoped project did not reset the scope: ${scopeAfterHide}`);
-  }
   const hiddenSection = workspace.locator("[data-hidden-projects]");
   await hiddenSection.waitFor({ timeout: 15000 });
   if (!(await hiddenSection.textContent())?.includes("Hiding 1 project")) {
@@ -6076,14 +6087,6 @@ try {
   if (!storedHiddenProject) {
     throw new Error("hidden project did not persist in extension storage");
   }
-  await openProjectPopover(workspace);
-  await workspace
-    .locator(`[data-project-option="${projectDir}"]`)
-    .waitFor({ state: "detached", timeout: 15000 });
-  await workspace.keyboard.press("Escape");
-  await workspace
-    .locator("[data-project-popover]")
-    .waitFor({ state: "detached", timeout: 15000 });
   await hiddenSection.locator('[data-action="toggle-hidden-projects"]').click();
   const hiddenRow = hiddenSection.locator(`[data-hidden-project="${projectDir}"]`);
   await hiddenRow.waitFor({ timeout: 15000 });
@@ -6115,7 +6118,6 @@ try {
   ) {
     throw new Error("showing a hidden project did not expand its group");
   }
-  await selectProjectScope(workspace, "");
   // Sidebar footer mirrors the T3 utility row: Settings, Tasks, Changes,
   // Usage, and Activity, with the current page marked aria-current.
   for (const action of [
@@ -6505,7 +6507,7 @@ try {
   // the command palette open the same dialog, and confirming a running thread
   // interrupts it, waits for settle, deletes the thread, and writes exactly
   // one thread.delete audit row.
-  await workspace.locator('.sidebar [data-action="new-thread"]').click();
+  await startNewThreadThroughModal(workspace);
   await workspace.locator('textarea[name="prompt"]').fill("steer delete target");
   await workspace.locator('[data-action="send"]').click();
   await workspace.waitForFunction(
@@ -6687,7 +6689,7 @@ try {
 
   // Retry and resume controls: a failed turn offers retry, and an
   // unimported local session resumes as a new thread.
-  await workspace.locator('.sidebar [data-action="new-thread"]').click();
+  await startNewThreadThroughModal(workspace);
   await workspace.locator('textarea[name="prompt"]').fill("fail turn");
   await workspace.locator('[data-action="send"]').click();
   await workspace.locator('[data-action="retry-turn"]').waitFor({ timeout: 30000 });
@@ -6759,7 +6761,7 @@ try {
     .waitFor({ state: "detached", timeout: 15000 });
 
   // Approvals and questions: the fake harness asks, and the workspace answers.
-  await workspace.locator('.sidebar [data-action="new-thread"]').click();
+  await startNewThreadThroughModal(workspace);
   await selectHarness(workspace, "codex");
   await openSessionSettings(workspace);
   await workspace.locator('input[name="cwd"]').fill(projectDir);
@@ -8486,7 +8488,7 @@ try {
   ).count;
   mentionDb.close();
   await workspace.locator('[data-rail="threads"]').click();
-  await workspace.locator('.sidebar [data-action="new-thread"]').click();
+  await startNewThreadThroughModal(workspace);
   const tabMentionInput = workspace.locator('textarea[name="prompt"]');
   await tabMentionInput.click();
   await tabMentionInput.fill("@tab:");
@@ -8573,7 +8575,7 @@ try {
   await revokeMentionRow.locator('[data-action="revoke-grant"]').click();
   await revokeMentionRow.waitFor({ state: "detached", timeout: 15000 });
   await workspace.locator('[data-rail="threads"]').click();
-  await workspace.locator('.sidebar [data-action="new-thread"]').click();
+  await startNewThreadThroughModal(workspace);
   const omittedMentionInput = workspace.locator('textarea[name="prompt"]');
   await omittedMentionInput.fill(`Summarize @tab:${focusTabId}`);
   await omittedMentionInput.press("Escape");
@@ -8638,7 +8640,7 @@ try {
   await workspace.locator('.terminal-header [data-state="open"]').waitFor({ timeout: 15000 });
   await selectHarness(workspace, "codex");
   await workspace.locator('[data-action="open-composer-picker"]').waitFor({ timeout: 15000 });
-  await workspace.locator('.sidebar [data-action="new-thread"]').click();
+  await startNewThreadThroughModal(workspace);
   await workspace.locator('textarea[name="prompt"]').fill("slow turn");
   await workspace.locator('[data-action="send"]').click();
   await workspace.waitForFunction(
@@ -9647,7 +9649,7 @@ try {
   }
   await workspace.locator('[data-rail="threads"]').click();
   await selectHarness(workspace, "claude");
-  await workspace.locator('.sidebar [data-action="new-thread"]').click();
+  await startNewThreadThroughModal(workspace);
   try {
     await workspace.waitForFunction(
       (expected) => {
@@ -9700,7 +9702,7 @@ try {
   if (otherModel) {
     await selectModel(workspace, otherModel);
   }
-  await workspace.locator('.sidebar [data-action="new-thread"]').click();
+  await startNewThreadThroughModal(workspace);
   await workspace.waitForFunction(
     (expected) =>
       document
@@ -9882,8 +9884,8 @@ try {
   await workspace
     .locator("[data-right-panel]")
     .waitFor({ state: "detached", timeout: 15000 });
-  // Archived threads stay out of the default sidebar and return through the
-  // status filter, including after a reload.
+  // Settled threads stay out of the default sidebar and return through the
+  // Settled disclosure, including after a reload.
   const archiveDb = new Database(join(batonHome, "baton.sqlite"));
   const archiveTarget = archiveDb
     .query("select id from threads where archived_at is null limit 1")
@@ -9902,8 +9904,16 @@ try {
   if ((await archivedRow.count()) > 0) {
     throw new Error("an archived thread appeared in the default sidebar");
   }
-  const statusSelect = workspace.locator('select[name="threadStatus"]');
-  await statusSelect.selectOption("archived");
+  const archivedSettledToggle = workspace.locator('[data-action="toggle-settled"]');
+  await archivedSettledToggle.waitFor({ timeout: 15000 });
+  const settledCount = Number(
+    (await archivedSettledToggle.locator("[data-settled-count]").textContent()) ?? "0",
+  );
+  if (!(settledCount >= 1)) {
+    throw new Error(`the Settled disclosure did not count the archived thread: ${settledCount}`);
+  }
+  await archivedSettledToggle.click();
+  await workspace.locator("[data-settled-section]").waitFor({ timeout: 15000 });
   await archivedRow.waitFor({ timeout: 15000 });
   const archivedLabel = await archivedRow
     .locator(".thread-row__provider")
@@ -9911,23 +9921,23 @@ try {
   if (!archivedLabel?.includes("archived")) {
     throw new Error(`archived row is not labelled: ${archivedLabel}`);
   }
-  await workspace.reload();
-  await workspace.waitForLoadState("domcontentloaded");
-  await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
-  const persistedStatus = await statusSelect.inputValue();
-  if (persistedStatus !== "archived") {
-    throw new Error(`thread status did not persist: ${persistedStatus}`);
-  }
-  await archivedRow.waitFor({ timeout: 15000 });
   await archivedRow.click();
   await workspace
     .locator(".transcript article[data-role]")
     .first()
     .waitFor({ timeout: 15000 });
-  await statusSelect.selectOption("active");
+  await archivedSettledToggle.click();
+  await workspace
+    .locator("[data-settled-section]")
+    .waitFor({ state: "detached", timeout: 15000 });
+  await workspace.reload();
+  await workspace.waitForLoadState("domcontentloaded");
+  await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
   if ((await archivedRow.count()) > 0) {
-    throw new Error("an archived thread stayed in the active filter");
+    throw new Error("an archived thread returned to the default sidebar after reload");
   }
+  await workspace.locator('[data-action="toggle-settled"]').click();
+  await archivedRow.waitFor({ timeout: 15000 });
 
   // Review notes: a turn diff renders as rows, a note anchors to a line, and
   // sending it clears the notes and records the audit rows.
@@ -10959,6 +10969,118 @@ try {
   await workspace
     .locator("[data-composer-picker]")
     .waitFor({ state: "detached", timeout: 15000 });
+
+  // New thread modal: project first, worktree second. Creating a named
+  // worktree starts the thread there, and its sidebar row stays grouped under
+  // the project with a worktree label.
+  await workspace.locator('[data-rail="threads"]').click();
+  await openNewThreadDialog(workspace);
+  const worktreeDialog = workspace.locator("[data-new-thread-dialog]");
+  await chooseNewThreadProject(workspace, projectDir);
+  await worktreeDialog
+    .locator('[data-action="choose-new-thread-worktree"]')
+    .first()
+    .waitFor({ timeout: 15000 });
+  const newWorktreeRow = worktreeDialog.locator(
+    '[data-action="new-thread-new-worktree"]',
+  );
+  await newWorktreeRow.waitFor({ timeout: 15000 });
+  await newWorktreeRow.click();
+  const branchInput = worktreeDialog.locator('input[name="newThreadBranch"]');
+  await branchInput.fill("bad branch");
+  await worktreeDialog.locator('[data-action="start-new-thread"]').click();
+  await worktreeDialog
+    .getByText("Branch names cannot contain spaces.")
+    .waitFor({ timeout: 15000 });
+  if (process.env.BATON_E2E_NEW_THREAD_WORKTREE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_NEW_THREAD_WORKTREE_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await branchInput.fill("e2e/new-thread-modal");
+  await worktreeDialog.locator('[data-action="start-new-thread"]').click();
+  await worktreeDialog.waitFor({ state: "detached", timeout: 30000 });
+  await workspace.locator('textarea[name="prompt"]').waitFor({ timeout: 15000 });
+  await selectHarness(workspace, "codex");
+  const createdWorktree = await workspace.evaluate(async () => {
+    const stored = await chrome.storage.local.get("defaultCwd");
+    return String(stored.defaultCwd ?? "");
+  });
+  if (
+    !createdWorktree.startsWith(join(batonHome, "worktrees")) ||
+    !existsSync(createdWorktree)
+  ) {
+    throw new Error(`the new thread did not land in a worktree: ${createdWorktree}`);
+  }
+  await sendPromptAndWaitForReply(workspace, "worktree modal smoke", "rewrote the file");
+  await workspace.locator('[data-rail="threads"]').click();
+  await workspace.waitForFunction(
+    ({ root, path }) => {
+      const group = Array.from(
+        document.querySelectorAll<HTMLElement>("section[data-project-group]"),
+      ).find((element) => element.dataset.projectGroup === root);
+      if (!group) return false;
+      return Array.from(group.querySelectorAll<HTMLElement>(".thread-row__worktree")).some(
+        (label) => label.getAttribute("title") === path,
+      );
+    },
+    { root: projectDir, path: createdWorktree },
+    { timeout: 15000 },
+  );
+
+  // Light theme capture for the new thread dialog: same modal, theme-aware
+  // tokens, so the light and dark screenshots prove both palettes.
+  if (process.env.BATON_E2E_NEW_THREAD_LIGHT_SCREENSHOT) {
+    await workspace.locator('[data-rail="settings"]').click();
+    const customColors = workspace.locator('input[name="customColors"]');
+    const hadCustomColors = await customColors.isChecked();
+    if (hadCustomColors) await customColors.uncheck();
+    await workspace.locator('select[name="theme"]').selectOption("light");
+    await workspace.waitForFunction(
+      () => document.documentElement.dataset.theme === "light",
+      undefined,
+      { timeout: 15000 },
+    );
+    await workspace.locator('[data-rail="threads"]').click();
+    await openNewThreadDialog(workspace);
+    const lightDialog = workspace.locator("[data-new-thread-dialog]");
+    await lightDialog
+      .locator('[data-action="choose-new-thread-worktree"]')
+      .first()
+      .waitFor({ timeout: 15000 });
+    const selectedProject = await lightDialog
+      .locator('[data-action="choose-new-thread-project"][aria-current="true"]')
+      .getAttribute("data-project-root");
+    if (selectedProject !== projectDir) {
+      throw new Error(
+        `the dialog opened on ${selectedProject}, not the project root ${projectDir}`,
+      );
+    }
+    const previousViewport = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_NEW_THREAD_LIGHT_SCREENSHOT,
+    });
+    if (previousViewport) await workspace.setViewportSize(previousViewport);
+    await lightDialog.locator('[data-action="cancel-new-thread"]').click();
+    await lightDialog.waitFor({ state: "detached", timeout: 15000 });
+    await workspace.locator('[data-rail="settings"]').click();
+    await workspace.locator('select[name="theme"]').selectOption("dark");
+    await workspace.waitForFunction(
+      () => document.documentElement.dataset.theme === "dark",
+      undefined,
+      { timeout: 15000 },
+    );
+    if (hadCustomColors) {
+      await workspace.locator('input[name="customColors"]').check();
+    }
+    await workspace.locator('[data-rail="threads"]').click();
+  }
 
   // Host reachability truth check: one transport timeout keeps the workspace
   // connected instead of flickering, and consecutive timeouts flip the status

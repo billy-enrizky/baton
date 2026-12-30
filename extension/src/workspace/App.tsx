@@ -249,6 +249,8 @@ import {
   shouldRetryBootProbe,
   transportDetailMessage,
 } from "./hostHealth";
+import { BootSurface } from "./BootSurface";
+import { workspaceSurface } from "./surfaceModel";
 import { workedForTurn, workingForLabel } from "./turnStatus";
 import {
   canMergePr,
@@ -1355,19 +1357,28 @@ export function App() {
     window.scrollTo({ top, behavior });
   }
 
-  const chooseProjectView = !workspaceOpen && !thread && messages.length === 0;
-  const onboardingLanding =
-    !chooseProjectView &&
-    workspaceSection === "threads" &&
-    !thread &&
-    messages.length === 0 &&
-    !providerOnboardingDismissed;
-  const hostBootPending = !hostHealth.booted && bridge.kind === "connecting";
-  const helperVisible =
-    (chooseProjectView || onboardingLanding) &&
-    bridge.kind === "unavailable" &&
-    bridge.helperMissing;
-  const firstRunLanding = onboardingLanding && !helperVisible;
+  // Every render decision and deferred request reads one explicit surface
+  // phase (boot, helper, chooser, onboarding, workspace) from `surfaceModel`.
+  const surface = workspaceSurface({
+    booted: hostHealth.booted,
+    bridge: bridge.kind,
+    helperMissing: bridge.kind === "unavailable" && bridge.helperMissing,
+    workspaceOpen,
+    hasThread: thread !== null,
+    hasMessages: messages.length > 0,
+    workspaceSection,
+    providerOnboardingDismissed,
+    tourActive: tourStep !== null,
+  });
+  const {
+    bootPending: hostBootPending,
+    helperVisible,
+    chooseProjectView,
+    firstRunLanding,
+    minimalShell,
+    transcriptVisible,
+    workspaceReady,
+  } = surface;
   const selectedHarness = harnesses.find((entry) => entry.id === selected);
   const firstRunReady =
     firstRunLanding &&
@@ -1381,17 +1392,8 @@ export function App() {
         ...harnesses.filter((entry) => entry.id !== selectedHarness.id),
       ]
     : harnesses;
-  // The tour spotlights the real workspace, so the simplified shell yields to
-  // the normal one while the overlay is open. Outside the tour, the first
-  // home page shows only the project, the setup sheet, and a ready composer.
-  const minimalShell =
-    chooseProjectView || helperVisible || (firstRunLanding && tourStep === null);
   const shellPanelOpen =
     rightPanelOpen && !minimalShell && !firstRunLanding;
-  // The transcript scrolls the window, and Settings, Files, and Usage share
-  // that document, so follow only while the transcript is on screen.
-  const transcriptVisible =
-    !chooseProjectView && !firstRunLanding && workspaceSection === "threads";
   const transcriptVisibleRef = useRef(transcriptVisible);
   useEffect(() => {
     transcriptVisibleRef.current = transcriptVisible;
@@ -2346,7 +2348,7 @@ export function App() {
   const pollThreadId = thread?.id;
 
   useEffect(() => {
-    if (!polling || !pollThreadId) return;
+    if (!workspaceReady || !polling || !pollThreadId) return;
     let active = true;
     let timer = 0;
     let sawActivity = false;
@@ -2474,7 +2476,7 @@ export function App() {
       active = false;
       window.clearTimeout(timer);
     };
-  }, [polling, pollThreadId, transcriptGeneration]);
+  }, [workspaceReady, polling, pollThreadId, transcriptGeneration]);
 
   useEffect(() => {
     if (!turnRunning) return;
@@ -2496,7 +2498,7 @@ export function App() {
   // workspace sits idle. Reconcile on focus, visibility, returning to the
   // threads workspace, and a bounded interval so the banner stays honest.
   useEffect(() => {
-    if (chooseProjectView || workspaceSection !== "threads" || !thread?.id) return;
+    if (!workspaceReady || workspaceSection !== "threads" || !thread?.id) return;
     const refresh = () => {
       void refreshThreads();
     };
@@ -2512,14 +2514,14 @@ export function App() {
       document.removeEventListener("visibilitychange", onVisibility);
       window.clearInterval(timer);
     };
-  }, [chooseProjectView, workspaceSection, thread?.id]);
+  }, [workspaceReady, workspaceSection, thread?.id]);
 
   useEffect(() => {
     promptLatest.current = prompt;
   }, [prompt]);
 
   useEffect(() => {
-    if (chooseProjectView || workspaceSection !== "automations") return;
+    if (!workspaceReady || workspaceSection !== "automations") return;
     if (automationTab === "runs" && !allRunsLoaded && !allRunsBusy) {
       void refreshAllScheduleRuns();
     }
@@ -2532,7 +2534,7 @@ export function App() {
       setScheduleForm((current) => ({ ...current, thread: defaultThread }));
     }
   }, [
-    chooseProjectView,
+    workspaceReady,
     workspaceSection,
     schedulesLoaded,
     schedulesBusy,
@@ -2542,17 +2544,17 @@ export function App() {
   ]);
 
   useEffect(() => {
-    if (chooseProjectView || workspaceSection !== "tasks" || !taskCwd) return;
+    if (!workspaceReady || workspaceSection !== "tasks" || !taskCwd) return;
     if (tasksLoadedCwd === taskCwd) return;
     void refreshTasks();
-  }, [chooseProjectView, workspaceSection, taskCwd, tasksLoadedCwd]);
+  }, [workspaceReady, workspaceSection, taskCwd, tasksLoadedCwd]);
 
   useEffect(() => {
-    if (chooseProjectView || workspaceSection !== "skills") return;
+    if (!workspaceReady || workspaceSection !== "skills") return;
     if (skillTargets === null) {
       void refreshSkillTargets();
     }
-  }, [chooseProjectView, workspaceSection, skillTargets]);
+  }, [workspaceReady, workspaceSection, skillTargets]);
 
   function applyProfiles(catalog: ProfileCatalog) {
     setProfileCatalog(catalog);
@@ -6437,6 +6439,7 @@ export function App() {
   }
 
   useEffect(() => {
+    if (!workspaceReady) return;
     if (!gitCwd) {
       setGitState("idle");
       return;
@@ -6464,7 +6467,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [gitCwd]);
+  }, [workspaceReady, gitCwd]);
 
   useEffect(() => {
     if (thread) return;
@@ -6487,13 +6490,13 @@ export function App() {
   }, [launchDefaults]);
 
   useEffect(() => {
-    if (rightPanelOpen && rightPanelTab === "agents") {
+    if (workspaceReady && rightPanelOpen && rightPanelTab === "agents") {
       void loadSessions(false);
     }
-  }, [rightPanelOpen, rightPanelTab]);
+  }, [workspaceReady, rightPanelOpen, rightPanelTab]);
 
   useEffect(() => {
-    if (!rightPanelOpen || rightPanelTab !== "worker" || !workerRun) return;
+    if (!workspaceReady || !rightPanelOpen || rightPanelTab !== "worker" || !workerRun) return;
     const live = workerRun.tasks.some((task) => {
       const state = workerPaneState(task.status);
       return state === "running" || state === "queued";
@@ -6505,27 +6508,28 @@ export function App() {
         .catch(() => undefined);
     }, 2000);
     return () => window.clearInterval(timer);
-  }, [rightPanelOpen, rightPanelTab, workerRun]);
+  }, [workspaceReady, rightPanelOpen, rightPanelTab, workerRun]);
 
   useEffect(() => {
-    if (!rightPanelOpen || rightPanelTab !== "checks") return;
+    if (!workspaceReady || !rightPanelOpen || rightPanelTab !== "checks") return;
     const cleanCwd = (thread?.cwd ?? cwd).trim();
     const targetKey = thread?.id ? `thread:${thread.id}` : cleanCwd ? `cwd:${cleanCwd}` : "default";
     if (checksLoadedKey === targetKey || checksBusy) return;
     void refreshChecks(cleanCwd);
-  }, [rightPanelOpen, rightPanelTab, thread?.id, thread?.cwd, cwd, checksLoadedKey, checksBusy]);
+  }, [workspaceReady, rightPanelOpen, rightPanelTab, thread?.id, thread?.cwd, cwd, checksLoadedKey, checksBusy]);
 
   useEffect(() => {
     const viewingFiles =
-      (!chooseProjectView && workspaceSection === "files") ||
-      (rightPanelOpen && rightPanelTab === "files");
+      workspaceReady &&
+      (workspaceSection === "files" ||
+        (rightPanelOpen && rightPanelTab === "files"));
     if (!viewingFiles) return;
     const cleanCwd = (thread?.cwd ?? cwd).trim();
     const targetKey = thread?.id ? `thread:${thread.id}` : cleanCwd ? `cwd:${cleanCwd}` : "";
     if (!targetKey || filesLoadedKey === targetKey || filesBusy) return;
     void loadFiles();
   }, [
-    chooseProjectView,
+    workspaceReady,
     workspaceSection,
     rightPanelOpen,
     rightPanelTab,
@@ -6538,15 +6542,17 @@ export function App() {
 
   useEffect(() => {
     const viewingChanges =
-      (!chooseProjectView && workspaceSection === "changes") ||
-      (rightPanelOpen && (rightPanelTab === "changes" || rightPanelTab === "checks"));
+      workspaceReady &&
+      (workspaceSection === "changes" ||
+        (rightPanelOpen &&
+          (rightPanelTab === "changes" || rightPanelTab === "checks")));
     if (!viewingChanges) return;
     const cleanCwd = (thread?.cwd ?? cwd).trim();
     const targetKey = thread?.id ? `thread:${thread.id}` : cleanCwd ? `cwd:${cleanCwd}` : "default";
     if (gitWorkflowLoadedKey === targetKey || gitWorkflowBusy) return;
     void refreshGitWorkflowStatus(cleanCwd);
   }, [
-    chooseProjectView,
+    workspaceReady,
     workspaceSection,
     rightPanelOpen,
     rightPanelTab,
@@ -6558,7 +6564,7 @@ export function App() {
   ]);
 
   useEffect(() => {
-    if (chooseProjectView) return;
+    if (!workspaceReady) return;
     const cleanCwd = (thread?.cwd ?? cwd).trim();
     const targetKey = thread?.id ? `thread:${thread.id}` : cleanCwd ? `cwd:${cleanCwd}` : "";
     if (!targetKey || targetKey === branchLoadedKey.current) return;
@@ -6568,7 +6574,7 @@ export function App() {
     setBranchError(null);
     const timer = window.setTimeout(() => void refreshBranches("", cleanCwd), 200);
     return () => window.clearTimeout(timer);
-  }, [chooseProjectView, thread?.id, thread?.cwd, cwd]);
+  }, [workspaceReady, thread?.id, thread?.cwd, cwd]);
 
   useEffect(() => {
     if (paletteOpen) return;
@@ -8682,9 +8688,11 @@ export function App() {
   return (
     <div
       className="workspace-shell"
+      data-surface={surface.phase}
+      data-minimal-shell={minimalShell ? "true" : "false"}
       data-choose-project={chooseProjectView ? "true" : "false"}
       data-boot-pending={hostBootPending ? "true" : "false"}
-      data-first-run={minimalShell && !chooseProjectView ? "true" : "false"}
+      data-first-run={firstRunLanding && tourStep === null ? "true" : "false"}
       data-helper={helperVisible ? "true" : "false"}
       data-openbrowser-state={openBrowserState}
       data-rail-auto-hide={railAutoHide ? "true" : "false"}
@@ -9184,7 +9192,7 @@ export function App() {
                   B
                 </span>
                 <h1 title="Baton">Baton</h1>
-                {!chooseProjectView ? (
+                {firstRunLanding ? (
                   <span
                     className="workspace__project-name"
                     title={activeCwd || "Workspace"}
@@ -9193,7 +9201,7 @@ export function App() {
                   </span>
                 ) : null}
               </div>
-              {!chooseProjectView && !helperVisible ? (
+              {firstRunLanding ? (
                 <button
                   type="button"
                   className="workspace__change-project"
@@ -9259,7 +9267,9 @@ export function App() {
             </div>
           ) : null}
         </header>
-      {hostBootPending ? null : helperVisible ? (
+      {hostBootPending ? (
+        <BootSurface />
+      ) : helperVisible ? (
         <HelperSetup
           detail={bridge.kind === "unavailable" ? bridge.detail : ""}
           checking={helperChecking}
@@ -9398,6 +9408,7 @@ export function App() {
           )}
         </section>
       ) : null}
+      {!hostBootPending ? (
       <section className="workspace__status" aria-live="polite" data-state={bridge.kind}>
         <p
           className={bridge.kind === "connecting" ? "loading-line" : undefined}
@@ -9426,6 +9437,7 @@ export function App() {
           </div>
         ) : null}
       </section>
+      ) : null}
       {!minimalShell && !firstRunLanding && workspaceSection === "threads" && localImport && hasLocalImport ? (
         <details className="local-import" data-local-details>
           <summary>
@@ -9953,7 +9965,7 @@ export function App() {
                               role={notice.tone === "error" ? "alert" : "status"}
                               data-skill-publish-result={skill.name}
                             >
-                              {notice.message}
+                              {transportDetailMessage(notice.message)}
                             </p>
                           ) : null}
                         </li>
@@ -10085,7 +10097,7 @@ export function App() {
                       role={mcpSyncNotice.tone === "error" ? "alert" : "status"}
                       data-mcp-sync-result
                     >
-                      {mcpSyncNotice.message}
+                      {transportDetailMessage(mcpSyncNotice.message)}
                     </p>
                   ) : null}
                 </div>
@@ -10171,7 +10183,7 @@ export function App() {
                       role={mcpRestoreNotice.tone === "error" ? "alert" : "status"}
                       data-mcp-restore-result
                     >
-                      {mcpRestoreNotice.message}
+                      {transportDetailMessage(mcpRestoreNotice.message)}
                     </p>
                   ) : null}
                 </div>
@@ -12423,6 +12435,7 @@ export function App() {
             <GoalBanner
               model={goalBanner}
               busy={goalBusy}
+              busyAction={goalAction}
               onPause={() => runGoalAction("pause", false)}
               onResume={() => runGoalAction("resume", false)}
               onClear={() => runGoalAction("clear", false)}
@@ -12896,7 +12909,7 @@ export function App() {
                     list={branchList}
                     loading={branchLoading}
                     busy={branchBusy}
-                    error={branchError}
+                    error={branchError ? transportDetailMessage(branchError) : null}
                     blockedReason={
                       turnRunning ? "Wait for this chat's turn to finish." : null
                     }
@@ -13381,12 +13394,12 @@ export function App() {
               (thread?.id === threadDeleteTarget.id && turnRunning),
           }}
           busy={threadDeleteBusy}
-          error={threadDeleteError}
+          error={threadDeleteError ? transportDetailMessage(threadDeleteError) : null}
           onCancel={() => closeThreadDelete(true)}
           onConfirm={() => void confirmThreadDelete()}
         />
       ) : null}
-      {tourStep !== null ? (
+      {tourStep !== null && !minimalShell ? (
         <Tour step={tourStep} onStep={setTourStep} onDone={closeTour} />
       ) : null}
     </div>

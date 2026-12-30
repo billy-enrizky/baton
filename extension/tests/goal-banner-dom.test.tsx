@@ -85,4 +85,73 @@ describe("goal banner last check DOM", () => {
     expect(document.querySelector("[data-goal-last-check]")).toBeNull();
     await act(async () => root.unmount());
   });
+
+  test("shows a per-action spinner and aria-busy while a goal action runs", async () => {
+    const model = goalBannerModel(
+      {
+        goal: "Ship the release",
+        goal_paused: false,
+        goal_status: "active",
+        goal_started_at: "2026-12-25T12:00:00.000Z",
+        goal_paused_at: null,
+      },
+      NOW,
+    );
+    if (!model) throw new Error("expected a banner model");
+    const root = createRoot(document.getElementById("root")!);
+    const render = (busyAction: "clear" | "pause" | "resume" | null) =>
+      act(async () => {
+        root.render(
+          <GoalBanner
+            model={model}
+            busy={busyAction !== null}
+            busyAction={busyAction}
+            onPause={() => {}}
+            onResume={() => {}}
+            onClear={() => {}}
+          />,
+        );
+      });
+    await render("clear");
+    const clear = document.querySelector<HTMLElement>('[data-goal-action="clear"]');
+    const pause = document.querySelector<HTMLElement>('[data-goal-action="pause"]');
+    expect(clear?.getAttribute("aria-busy")).toBe("true");
+    expect(clear?.querySelector("[data-spinner]")).not.toBeNull();
+    expect(pause?.getAttribute("aria-busy")).toBeNull();
+    expect(pause?.querySelector("[data-spinner]")).toBeNull();
+
+    await render("pause");
+    expect(clear?.getAttribute("aria-busy")).toBeNull();
+    expect(pause?.getAttribute("aria-busy")).toBe("true");
+    expect(pause?.querySelector("[data-spinner]")).not.toBeNull();
+    expect(clear?.querySelector("[data-spinner]")).toBeNull();
+
+    const pausedModel = goalBannerModel(
+      {
+        goal: "Ship the release",
+        goal_paused: true,
+        goal_status: "paused",
+        goal_started_at: "2026-12-25T12:00:00.000Z",
+        goal_paused_at: "2026-12-25T12:02:00.000Z",
+      },
+      NOW,
+    );
+    if (!pausedModel) throw new Error("expected a paused banner model");
+    await act(async () => {
+      root.render(
+        <GoalBanner
+          model={pausedModel}
+          busy={true}
+          busyAction="resume"
+          onPause={() => {}}
+          onResume={() => {}}
+          onClear={() => {}}
+        />,
+      );
+    });
+    const resume = document.querySelector<HTMLElement>('[data-goal-action="resume"]');
+    expect(resume?.getAttribute("aria-busy")).toBe("true");
+    expect(resume?.querySelector("[data-spinner]")).not.toBeNull();
+    await act(async () => root.unmount());
+  });
 });

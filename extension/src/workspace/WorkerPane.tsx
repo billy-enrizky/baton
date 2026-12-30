@@ -7,6 +7,7 @@ import {
   FileIcon,
 } from "@radix-ui/react-icons";
 import { MessageBody } from "./MessageBody";
+import { transportDetailMessage } from "./hostHealth";
 import { BusyLabel, Spinner } from "./Spinner";
 import { WorkerGlyph } from "./WorkerGlyph";
 import {
@@ -492,7 +493,7 @@ export function WorkerPane({
       ) : null}
       {error ? (
         <p className="worker-pane__error" role="alert" data-worker-error-line>
-          {error}
+          {transportDetailMessage(error)}
         </p>
       ) : null}
       <footer className="worker-pane__status" data-worker-status>

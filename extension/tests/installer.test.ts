@@ -1,9 +1,32 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const installer = join(import.meta.dirname, "..", "native", "install.sh");
+
+// Replace the desktop openers on PATH and record any call, so a test can
+// prove the installer never launches a browser at the Chrome Web Store.
+function stubOpeners(root: string) {
+  const bin = join(root, "openers");
+  mkdirSync(bin, { recursive: true });
+  const calls = join(root, "opener-calls.txt");
+  for (const name of ["open", "xdg-open"]) {
+    const stub = join(bin, name);
+    writeFileSync(stub, `#!/bin/sh\nprintf '%s\\n' "$*" >> '${calls}'\nexit 0\n`);
+    chmodSync(stub, 0o755);
+  }
+  return { bin, calls };
+}
 
 describe.skipIf(process.platform === "win32")("native host installer", () => {
   test("writes an executable wrapper and a scoped manifest", () => {
@@ -143,6 +166,7 @@ describe.skipIf(process.platform === "win32")("native host installer", () => {
     try {
       const browserDir = join(root, "browser");
       const home = join(root, "home");
+      const openers = stubOpeners(root);
       const result = Bun.spawnSync(
         [
           "sh",
@@ -160,7 +184,9 @@ describe.skipIf(process.platform === "win32")("native host installer", () => {
         {
           env: {
             ...process.env,
+            PATH: `${openers.bin}:${process.env.PATH ?? ""}`,
             BATON_EXTENSION_ID: "storeidstoreidstoreid",
+            BATON_NO_STORE_OPEN: "1",
           },
         },
       );
@@ -171,6 +197,7 @@ describe.skipIf(process.platform === "win32")("native host installer", () => {
       expect(result.stdout.toString()).toContain(
         "https://chromewebstore.google.com/detail/storeidstoreidstoreid",
       );
+      expect(existsSync(openers.calls)).toBe(false);
       const wrapper = readFileSync(join(root, "install", "baton-native-host"), "utf8");
       expect(wrapper).toContain('native-host "$@"');
 

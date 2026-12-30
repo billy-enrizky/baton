@@ -1606,6 +1606,14 @@ pub struct BatonConfigFile {
         skip_serializing_if = "Option::is_none"
     )]
     pub prompt_suggestions: Option<bool>,
+    /// Permanently delete old tool calls and reasoning from idle threads once
+    /// the database is over 1 GiB. Off unless set.
+    #[serde(
+        default,
+        rename = "deleteOldToolCalls",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub delete_old_tool_calls: Option<bool>,
 }
 
 pub const MAX_CONTEXT_WINDOW: i64 = 100_000_000;
@@ -1963,6 +1971,25 @@ pub fn bell_enabled_with(home: &Path, managed: Option<&crate::policy::LoadedPoli
     }
     managed
         .and_then(|policy| policy.setting_bool(crate::policy::SETTING_NOTIFICATIONS_BELL))
+        .unwrap_or(false)
+}
+
+/// Locked policy value, then the user's explicit choice, then an unlocked
+/// policy default, then off.
+pub fn delete_old_tool_calls_with(
+    home: &Path,
+    managed: Option<&crate::policy::LoadedPolicy>,
+) -> bool {
+    if let Some(locked) =
+        managed.and_then(|policy| policy.locked_bool(crate::policy::SETTING_DELETE_OLD_TOOL_CALLS))
+    {
+        return locked;
+    }
+    if let Some(configured) = load_config_file(home).and_then(|file| file.delete_old_tool_calls) {
+        return configured;
+    }
+    managed
+        .and_then(|policy| policy.setting_bool(crate::policy::SETTING_DELETE_OLD_TOOL_CALLS))
         .unwrap_or(false)
 }
 
@@ -3547,6 +3574,32 @@ mod tests {
     }
 
     #[test]
+    fn delete_old_tool_calls_follows_policy_lock_then_config_then_default() {
+        let home = tempfile::tempdir().unwrap();
+        let policy_root = tempfile::tempdir().unwrap();
+        assert!(!delete_old_tool_calls_with(home.path(), None));
+        let defaults_path = policy_root.path().join("defaults.json");
+        std::fs::write(
+            &defaults_path,
+            r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"deleteOldToolCalls":{"value":true,"locked":false}},"limits":{}}"#,
+        )
+        .unwrap();
+        let defaults = crate::policy::load_from(&defaults_path).unwrap();
+        assert!(delete_old_tool_calls_with(home.path(), Some(&defaults)));
+        std::fs::write(config_path(home.path()), r#"{"deleteOldToolCalls":false}"#).unwrap();
+        assert!(!delete_old_tool_calls_with(home.path(), Some(&defaults)));
+        std::fs::write(config_path(home.path()), r#"{"deleteOldToolCalls":true}"#).unwrap();
+        let locked_path = policy_root.path().join("locked.json");
+        std::fs::write(
+            &locked_path,
+            r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"deleteOldToolCalls":{"value":false,"locked":true}},"limits":{}}"#,
+        )
+        .unwrap();
+        let locked = crate::policy::load_from(&locked_path).unwrap();
+        assert!(!delete_old_tool_calls_with(home.path(), Some(&locked)));
+    }
+
+    #[test]
     fn command_overrides_replace_a_builtin_program_and_keep_leading_args() {
         let file: BatonConfigFile = serde_json::from_str(
             r#"{"commandOverrides":{"antigravity":["/opt/wrap","--profile","work"]}}"#,
@@ -4884,6 +4937,7 @@ mod tests {
                 vec!["/opt/wrap".to_string(), "--profile".to_string()],
             )]),
             prompt_suggestions: Some(true),
+            delete_old_tool_calls: Some(true),
         };
         let value = serde_json::to_value(&sample).unwrap();
         let mut registered: BTreeSet<String> = value.as_object().unwrap().keys().cloned().collect();

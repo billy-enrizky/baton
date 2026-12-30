@@ -103,6 +103,10 @@
         <h3>Fit the terminal you already use.</h3>
         <p>Baton follows the terminal's light or dark background, parks the hidden cursor so IME input appears at the text, paints headings, nested lists, tables, code, and diffs in distinct colors, and shows a harness reply on screen in well under a second.</p>
       </li>
+      <li>
+        <h3>Keep the store from growing forever.</h3>
+        <p>An opt-in Labs setting, <code>deleteOldToolCalls</code>, deletes old tool calls and reasoning from idle threads once the database passes 1 GiB, while messages, answers, diffs, shell rows, and failed tool calls stay. <code>/settings</code> toggles it and a managed policy can lock it.</p>
+      </li>
     </ul>
   </section>
 

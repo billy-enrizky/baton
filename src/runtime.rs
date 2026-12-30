@@ -1000,7 +1000,7 @@ fn persist_tool_records(
     for record in records {
         let (marker, label) = match record.outcome {
             ToolOutcome::Done => ("✓", record.label.clone()),
-            ToolOutcome::Failed => ("✗", record.label.clone()),
+            ToolOutcome::Failed => (crate::store::FAILED_TOOL_MARKER, record.label.clone()),
             ToolOutcome::Declined => ("⊘", record.label.clone()),
             ToolOutcome::Running => ("■", format!("{} (stopped)", record.label)),
         };

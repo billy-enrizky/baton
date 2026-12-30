@@ -10094,6 +10094,44 @@ pub async fn schedule_loop(
     }
 }
 
+/// Background step retention for the host: checks on startup and then every
+/// 30 seconds whether `retention::run_due` is due. Keeping this loop separate
+/// from `schedule_loop` means a long pruning pass cannot delay schedules.
+pub async fn retention_loop(
+    store: Arc<Mutex<BatonStore>>,
+    home: PathBuf,
+    policy: Option<crate::policy::LoadedPolicy>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => break,
+            _ = interval.tick() => {}
+        }
+        let store = store.clone();
+        let home = home.clone();
+        let policy = policy.clone();
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            match crate::retention::run_due(&store, &home, policy.as_ref(), chrono::Utc::now()) {
+                Ok(Some(pass)) if pass.deleted > 0 => {
+                    eprintln!(
+                        "baton: retention deleted {} old tool call(s) and reasoning row(s)",
+                        pass.deleted
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => eprintln!("baton: retention: {error}"),
+            }
+        })
+        .await
+        {
+            eprintln!("baton: retention task failed: {error}");
+        }
+    }
+}
+
 pub fn fire_due_resumes(
     store: &Arc<Mutex<BatonStore>>,
     home: &Path,

@@ -14,6 +14,10 @@ use crate::types::{
     GoalStatus, PermissionMode, ProviderId, ProviderKey, SessionMode, TurnPhase, TurnUsage,
 };
 
+/// The prefix `persist_tool_records` writes on a failed tool call. Step
+/// retention keeps failed steps, so the prune rule matches this marker.
+pub(crate) const FAILED_TOOL_MARKER: &str = "✗";
+
 #[derive(Debug, Clone)]
 pub struct ScheduleRow {
     pub id: String,
@@ -8816,6 +8820,81 @@ impl BatonStore {
         from_turn: i64,
     ) -> Result<()> {
         self.rewind_thread_inner(thread_id, from_turn, true)
+    }
+
+    /// The main database file size and the bytes SQLite can reuse without
+    /// growing it. Step retention runs only when the difference reaches 1 GiB.
+    pub fn database_pages(&self) -> Result<(u64, u64)> {
+        let page_size: i64 = self
+            .db
+            .query_row("PRAGMA page_size", [], |row| row.get(0))?;
+        let page_count: i64 = self
+            .db
+            .query_row("PRAGMA page_count", [], |row| row.get(0))?;
+        let freelist: i64 = self
+            .db
+            .query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+        let page_size = page_size.max(0) as u64;
+        Ok((
+            page_count.max(0) as u64 * page_size,
+            freelist.max(0) as u64 * page_size,
+        ))
+    }
+
+    /// Deletes up to `limit` old tool and reasoning rows. A thread is eligible
+    /// when nothing touched it since `thread_cutoff`, or since
+    /// `delegated_cutoff` when an orchestration task owns the thread. Messages,
+    /// answers, diffs, shell rows, failed tool calls, side chats, and threads
+    /// with an active turn or queued task stay.
+    pub fn prune_old_steps(
+        &self,
+        thread_cutoff: &str,
+        delegated_cutoff: &str,
+        limit: usize,
+    ) -> Result<usize> {
+        let write = self.write()?;
+        let removed = write.execute(
+            "DELETE FROM messages
+              WHERE id IN (
+                SELECT m.id
+                  FROM messages m
+                  JOIN threads t ON t.id = m.thread_id
+                 WHERE m.role IN ('tool', 'reasoning')
+                   AND NOT (m.role = 'tool' AND substr(m.text, 1, 1) = ?1)
+                   AND t.updated_at <= CASE
+                         WHEN EXISTS (
+                           SELECT 1 FROM orchestration_tasks ot WHERE ot.thread_id = t.id
+                         ) THEN ?3
+                         ELSE ?2
+                       END
+                   AND NOT EXISTS (SELECT 1 FROM side_chats sc WHERE sc.thread_id = t.id)
+                   AND NOT EXISTS (
+                     SELECT 1 FROM turns tu
+                      WHERE tu.thread_id = t.id
+                        AND tu.phase IN ('queued', 'running', 'settling')
+                   )
+                   AND NOT EXISTS (
+                     SELECT 1 FROM orchestration_tasks ot
+                      WHERE ot.thread_id = t.id AND ot.status IN ('queued', 'running')
+                   )
+                 ORDER BY m.id
+                 LIMIT ?4
+              )",
+            params![
+                FAILED_TOOL_MARKER,
+                thread_cutoff,
+                delegated_cutoff,
+                limit as i64
+            ],
+        )?;
+        write.commit()?;
+        Ok(removed)
+    }
+
+    /// Returns free pages to the file system when the store uses incremental
+    /// auto-vacuum. Step retention calls this after a pass that deleted rows.
+    pub fn reclaim_free_pages(&self) -> Result<()> {
+        self.incremental_vacuum()
     }
 
     /// Replaces the transcript with a summary pair for `/compact`. Unlike a

@@ -333,6 +333,7 @@ fn resolve_config_precedence() {
             context_windows: Default::default(),
             command_overrides: Default::default(),
             prompt_suggestions: None,
+            delete_old_tool_calls: None,
         },
     )
     .unwrap();

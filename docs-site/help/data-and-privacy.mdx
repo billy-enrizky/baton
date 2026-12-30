@@ -17,12 +17,15 @@ State lives in `~/.baton`, or in `BATON_HOME` when that variable is set.
 | Location | Contents |
 |---|---|
 | `baton.sqlite` | Threads, messages, turns, usage, rate-limit snapshots, review notes, queues, and process records |
+| `compacted-at-v2` | When the last step-retention pass finished, in epoch milliseconds |
 | `config.json` | Provider overrides and settings, written with owner-only permissions on Unix |
 | `roles.json` and `roles/` | Role models, hooks, and prompts |
 | `worktrees/` | Orchestration and thread worktrees |
 | `model-cache/` | The last model list reported by each harness |
 
 Checkpoints are hidden git refs under `refs/baton/checkpoints/` in each project. They are not files in `~/.baton`.
+
+With `deleteOldToolCalls` on and a store over 1 GiB, `baton serve` deletes old tool calls and reasoning from idle threads (30 days, or 2 days for an orchestration worker) and keeps messages, answers, diffs, shell rows, failed tool calls, side chats, and threads with active or queued work. Turning the setting off stops future deletion but cannot restore rows already deleted.
 
 Deleting the Baton directory removes threads and configuration. It does not remove checkpoint refs from your repositories.
 

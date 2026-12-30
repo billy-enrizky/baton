@@ -3275,6 +3275,11 @@ textarea:focus-visible {
   color: var(--muted);
 }
 
+.project-chooser__field input:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 .project-chooser__field input:focus-visible {
   outline: none;
   border-color: color-mix(in srgb, var(--accent) 60%, transparent);
@@ -3339,8 +3344,40 @@ textarea:focus-visible {
   overflow-wrap: anywhere;
 }
 
-.project-chooser__preview[data-state="error"] {
+.project-chooser__preview[data-state="error"],
+.project-chooser__preview[data-state="blocked"] {
   color: var(--diff-del);
+}
+
+.project-chooser__status {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 18px;
+}
+
+.project-chooser__retry {
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  padding: 2px 4px;
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color var(--motion-fast) var(--ease-standard);
+}
+
+.project-chooser__retry:hover:not(:disabled),
+.project-chooser__retry:focus-visible {
+  color: var(--canvas-text);
+}
+
+.project-chooser__retry:disabled {
+  cursor: default;
+  opacity: 0.6;
 }
 
 .project-chooser__preview[data-state="create"] {
@@ -3406,9 +3443,14 @@ textarea:focus-visible {
   cursor: pointer;
 }
 
-.project-chooser__recent button:hover,
+.project-chooser__recent button:hover:not(:disabled),
 .project-chooser__recent button:focus-visible {
   background: var(--surface-hover);
+}
+
+.project-chooser__recent button:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 .project-chooser__recent-name {
@@ -3425,7 +3467,8 @@ textarea:focus-visible {
 @media (prefers-reduced-motion: reduce) {
   .project-chooser__field input,
   .project-chooser__pick,
-  .project-chooser__submit {
+  .project-chooser__submit,
+  .project-chooser__retry {
     transition: none;
   }
 }

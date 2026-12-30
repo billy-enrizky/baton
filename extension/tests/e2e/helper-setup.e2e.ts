@@ -261,6 +261,152 @@ function writeNativeHostManifest(targetProfile: string = profile) {
   return wrapper;
 }
 
+type ChooserMock = {
+  timeouts: Record<string, number>;
+  hold: Record<string, number>;
+  lateTimeouts: Record<string, { count: number; delayMs: number }>;
+};
+
+async function setChooserMock(
+  page: Page,
+  update: {
+    timeouts?: Record<string, number>;
+    hold?: Record<string, number>;
+    lateTimeouts?: Record<string, { count: number; delayMs: number }>;
+  },
+) {
+  await page.evaluate((patch) => {
+    const mock = (window as unknown as { __batonChooserMock?: ChooserMock })
+      .__batonChooserMock;
+    if (!mock) throw new Error("chooser mock is not installed");
+    if (patch.timeouts) Object.assign(mock.timeouts, patch.timeouts);
+    if (patch.hold) Object.assign(mock.hold, patch.hold);
+    if (patch.lateTimeouts) Object.assign(mock.lateTimeouts, patch.lateTimeouts);
+  }, update);
+}
+
+async function releaseHeld(page: Page) {
+  await page.evaluate(() => {
+    const release = (
+      window as unknown as { __batonReleaseHeld?: () => void }
+    ).__batonReleaseHeld;
+    if (release) release();
+  });
+}
+
+async function assertChooserLocked(page: Page, step: string) {
+  await page
+    .locator("[data-project-preview][data-state='blocked']")
+    .waitFor({ timeout: 10000 });
+  if ((await page.locator('[data-chooser-locked="true"]').count()) !== 1) {
+    throw new Error(`${step} did not lock the chooser`);
+  }
+  const preview = (await page.locator("[data-project-preview]").textContent())?.trim();
+  if (preview !== "Baton Helper is not responding.") {
+    throw new Error(`${step} blocked copy is wrong: ${preview}`);
+  }
+  if ((await page.locator("[data-helper-setup]").count()) !== 0) {
+    throw new Error(`${step} pushed the page back to helper setup`);
+  }
+  if (
+    (await page.locator('[data-choose-project="true"]').count()) !== 1 ||
+    (await page.locator('[data-surface="chooser"]').count()) !== 1
+  ) {
+    throw new Error(`${step} dropped the project chooser`);
+  }
+  if (
+    (await page.locator(".workspace__status").getAttribute("data-state")) !==
+    "connected"
+  ) {
+    throw new Error(`${step} flipped the host strip to unavailable`);
+  }
+  const controls = await page
+    .locator(
+      '.project-chooser [data-action="pick-project-folder"], .project-chooser [data-action="choose-project"], .project-chooser [data-action="start-without-folder"], .project-chooser input[name="projectPath"], .project-chooser [data-action="pick-recent-project"], .project-chooser [data-action="retry-chooser"]',
+    )
+    .evaluateAll((elements) =>
+      elements.map((element) => {
+        const control = element as HTMLInputElement | HTMLButtonElement;
+        return {
+          name:
+            control.getAttribute("data-action") ??
+            control.getAttribute("name") ??
+            control.tagName.toLowerCase(),
+          disabled: control.disabled,
+        };
+      }),
+    );
+  if (controls.length < 5) {
+    throw new Error(`${step} chooser controls missing: ${JSON.stringify(controls)}`);
+  }
+  const clickable = controls.filter(
+    (control) => !control.disabled && control.name !== "retry-chooser",
+  );
+  if (clickable.length > 0) {
+    throw new Error(
+      `${step} chooser controls stayed clickable while blocked: ${clickable
+        .map((control) => control.name)
+        .join(", ")}`,
+    );
+  }
+  const retry = page.locator('[data-action="retry-chooser"]');
+  if ((await retry.count()) !== 1) {
+    throw new Error(`${step} blocked chooser must offer one retry action`);
+  }
+  if (await retry.isDisabled()) {
+    throw new Error(`${step} chooser retry must be enabled while blocked`);
+  }
+  if (((await retry.textContent()) ?? "").trim() !== "Try again") {
+    throw new Error(`${step} retry label is wrong: ${await retry.textContent()}`);
+  }
+}
+
+async function retryLockedChooser(
+  page: Page,
+  expectSpinner: boolean,
+  screenshotPath?: string,
+) {
+  const retry = page.locator('[data-action="retry-chooser"]');
+  if (expectSpinner) {
+    await setChooserMock(page, { hold: { status: 1 } });
+  }
+  await retry.click();
+  if (expectSpinner) {
+    await page.waitForFunction(
+      () => {
+        const button = document.querySelector('[data-action="retry-chooser"]');
+        return (
+          button?.getAttribute("aria-busy") === "true" &&
+          button.querySelector("[data-spinner]") !== null
+        );
+      },
+      undefined,
+      { timeout: 5000, polling: 25 },
+    );
+    if (screenshotPath) await capture(page, screenshotPath);
+    await releaseHeld(page);
+  }
+  await page.locator('[data-chooser-locked="false"]').waitFor({ timeout: 10000 });
+  if ((await page.locator("[data-project-preview][data-state='blocked']").count()) !== 0) {
+    throw new Error("chooser stayed blocked after a successful retry");
+  }
+  if ((await page.locator('[data-action="retry-chooser"]').count()) !== 0) {
+    throw new Error("retry button stayed visible after recovery");
+  }
+  if (await page.locator('input[name="projectPath"]').isDisabled()) {
+    throw new Error("chooser input stayed disabled after recovery");
+  }
+  try {
+    await page.waitForFunction(
+      () => document.querySelectorAll(".project-chooser [aria-busy='true']").length === 0,
+      undefined,
+      { timeout: 15000, polling: 100 },
+    );
+  } catch {
+    throw new Error("chooser loading state stayed busy after retry");
+  }
+}
+
 function stopAutoStartedServer() {
   try {
     if (!existsSync(join(batonHome, "baton.sqlite"))) return;
@@ -457,9 +603,26 @@ try {
     (
       window as unknown as { __batonOrigTransport?: typeof original }
     ).__batonOrigTransport = original;
-    const timeouts: Record<string, number> = {
-      profiles: 1,
-      "project-pick-folder": 2,
+    const mock: ChooserMock = {
+      timeouts: {
+        profiles: 1,
+        "project-pick-folder": 2,
+        "project-choice": 0,
+      },
+      hold: {},
+      lateTimeouts: {},
+    };
+    (
+      window as unknown as { __batonChooserMock?: ChooserMock }
+    ).__batonChooserMock = mock;
+    let releaseHeld: (() => void) | null = null;
+    (
+      window as unknown as { __batonReleaseHeld?: () => void }
+    ).__batonReleaseHeld = () => {
+      if (!releaseHeld) return;
+      const resolve = releaseHeld;
+      releaseHeld = null;
+      resolve();
     };
     runtime.sendMessage = (async (...args: unknown[]) => {
       const payload = args[0] as
@@ -468,9 +631,30 @@ try {
       const command =
         payload?.type === "baton-request" ? payload.request?.command : undefined;
       if (command) {
-        const remaining = timeouts[command] ?? 0;
+        const holdLeft = mock.hold[command] ?? 0;
+        if (holdLeft > 0) {
+          mock.hold[command] = holdLeft - 1;
+          await new Promise<void>((resolve) => {
+            releaseHeld = resolve;
+          });
+        }
+        const late = mock.lateTimeouts[command];
+        if (late && late.count > 0) {
+          late.count -= 1;
+          return new Promise((resolve) =>
+            setTimeout(
+              () =>
+                resolve({
+                  ok: false,
+                  error: `Error: native host timed out (${command})`,
+                }),
+              late.delayMs,
+            ),
+          );
+        }
+        const remaining = mock.timeouts[command] ?? 0;
         if (remaining > 0) {
-          timeouts[command] = remaining - 1;
+          mock.timeouts[command] = remaining - 1;
           return {
             ok: false,
             error: `Error: native host timed out (${command})`,
@@ -530,60 +714,69 @@ try {
   ) {
     throw new Error(`profiles timeout leaked raw wording: ${afterProfilesText}`);
   }
-  for (let attempt = 0; attempt < 2; attempt++) {
-    await workspace.locator('[data-action="pick-project-folder"]').click();
-    await workspace
-      .locator("[data-project-preview][data-state='error']")
-      .waitFor({ timeout: 10000 });
-    if ((await workspace.locator("[data-helper-setup]").count()) !== 0) {
-      throw new Error(`timeout ${attempt + 1} pushed the page back to helper setup`);
-    }
-    if (
-      (await workspace.locator('[data-choose-project="true"]').count()) !== 1 ||
-      (await workspace.locator('[data-surface="chooser"]').count()) !== 1
-    ) {
-      throw new Error(`timeout ${attempt + 1} dropped the project chooser`);
-    }
-    if (
-      (await workspace.locator(".workspace__status").getAttribute("data-state")) !==
-      "connected"
-    ) {
-      throw new Error(`timeout ${attempt + 1} flipped the host strip to unavailable`);
-    }
-    const chooserErrorCopy = (
-      await workspace.locator("[data-project-preview]").textContent()
-    )?.trim();
-    if (chooserErrorCopy !== "Baton Helper is not responding.") {
-      throw new Error(`chooser error copy is wrong: ${chooserErrorCopy}`);
-    }
-    // The recent-project list loads independently of the folder picker, so
-    // let every chooser loading state settle before asserting none is busy.
-    try {
-      await workspace.waitForFunction(
-        () => document.querySelectorAll(".project-chooser [aria-busy='true']").length === 0,
-        undefined,
-        { timeout: 15000, polling: 100 },
-      );
-    } catch {
-      const busyChooser = await workspace
-        .locator(".project-chooser [aria-busy='true']")
-        .evaluateAll((elements) =>
-          elements.map((element) => {
-            const html = element as HTMLElement;
-            const id = html.id ? `#${html.id}` : "";
-            const classes = String(html.className ?? "")
-              .trim()
-              .split(/\s+/)
-              .filter(Boolean)
-              .map((entry) => `.${entry}`)
-              .join("");
-            return `${html.tagName.toLowerCase()}${id}${classes}`;
-          }),
-        );
-      throw new Error(
-        `chooser loading state stayed busy after timeout ${attempt + 1}: ${busyChooser.join(", ")}`,
-      );
-    }
+  // First timeout: the folder pick locks every chooser control and offers one
+  // retry. The probe is deliberately slow so the spinner is observable.
+  await workspace.locator('[data-action="pick-project-folder"]').click();
+  await assertChooserLocked(workspace, "folder-pick timeout 1");
+  if (process.env.BATON_E2E_CHOOSER_BLOCKED_SCREENSHOT) {
+    await capture(workspace, process.env.BATON_E2E_CHOOSER_BLOCKED_SCREENSHOT);
+  }
+  await retryLockedChooser(
+    workspace,
+    true,
+    process.env.BATON_E2E_CHOOSER_PROBING_SCREENSHOT,
+  );
+
+  // Second timeout: same lock, immediate retry.
+  await workspace.locator('[data-action="pick-project-folder"]').click();
+  await assertChooserLocked(workspace, "folder-pick timeout 2");
+  await retryLockedChooser(workspace, false);
+
+  // A background request that started before a lock and resolves successfully
+  // must not clear the lock or pull the retry button out from under the
+  // pointer: only Try again proves the helper is back.
+  await setChooserMock(workspace, {
+    timeouts: { "project-pick-folder": 1 },
+    hold: { "project-list": 1 },
+  });
+  await workspace.locator('[data-action="pick-project-folder"]').click();
+  await assertChooserLocked(workspace, "background reply lock 1");
+  await workspace.locator('[data-action="retry-chooser"]').click();
+  await workspace
+    .locator('[data-chooser-locked="false"]')
+    .waitFor({ timeout: 10000 });
+  await workspace
+    .locator('.project-chooser .loading-line[aria-busy="true"]')
+    .waitFor({ timeout: 5000 });
+  await setChooserMock(workspace, { timeouts: { "project-pick-folder": 1 } });
+  await workspace.locator('[data-action="pick-project-folder"]').click();
+  await assertChooserLocked(workspace, "background reply lock 2");
+  await releaseHeld(workspace);
+  await workspace
+    .locator(".project-chooser .loading-line")
+    .waitFor({ state: "detached", timeout: 10000 });
+  await Bun.sleep(150);
+  await assertChooserLocked(workspace, "background reply cleared the lock");
+  await retryLockedChooser(workspace, false);
+
+  // A timeout from a request that started before a successful retry must not
+  // re-lock the chooser when it finally lands.
+  await setChooserMock(workspace, {
+    timeouts: { "project-choice": 1 },
+    lateTimeouts: { "project-pick-folder": { count: 1, delayMs: 900 } },
+  });
+  await workspace.locator('[data-action="pick-project-folder"]').click();
+  await workspace
+    .locator('input[name="projectPath"]')
+    .fill("/tmp/baton-late-timeout");
+  await assertChooserLocked(workspace, "stale timeout setup");
+  await retryLockedChooser(workspace, false);
+  await Bun.sleep(1300);
+  if ((await workspace.locator('[data-chooser-locked="true"]').count()) !== 0) {
+    throw new Error("a stale timeout re-locked the chooser after recovery");
+  }
+  if ((await workspace.locator("[data-project-preview][data-state='blocked']").count()) !== 0) {
+    throw new Error("a stale timeout put the helper error back on the chooser");
   }
   const chooserText = await workspace.evaluate(() => document.body.innerText);
   if (

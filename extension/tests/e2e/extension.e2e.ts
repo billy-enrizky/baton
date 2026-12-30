@@ -7450,12 +7450,18 @@ try {
   }
   await mentionInput.fill("Try $local");
   await workspace.locator("[data-skill-suggestions]").waitFor({ timeout: 15000 });
+  await workspace
+    .locator('[data-skill-mention="local-fixture"]')
+    .waitFor({ timeout: 15000 });
   await mentionInput.press("Escape");
   await workspace
     .locator("[data-skill-suggestions]")
     .waitFor({ state: "detached", timeout: 5000 });
-  if ((await mentionInput.inputValue()) !== "Try $local") {
-    throw new Error("Escape changed the skill mention text");
+  const afterSkillEscape = await mentionInput.inputValue();
+  if (afterSkillEscape !== "Try $local") {
+    throw new Error(
+      `Escape changed the skill mention text: ${JSON.stringify(afterSkillEscape)}`,
+    );
   }
   await mentionInput.fill("");
   await sendPromptAndWaitForReply(workspace, "Run $codex-fixture", "rewrote the file");

@@ -11128,7 +11128,7 @@ try {
       `one transport timeout must not flip the host state: ${stateAfterOneTimeout}`,
     );
   }
-  const bannerAfterRecovery = await workspace.locator(".workspace__error").count();
+  const bannerAfterRecovery = await workspace.locator("[data-global-error]").count();
   if (bannerAfterRecovery !== 0) {
     throw new Error("a recovered transport error stayed in the page banner");
   }
@@ -11157,6 +11157,12 @@ try {
     }
     if ((await workspace.locator(".workspace__status-recovery").count()) !== 0) {
       throw new Error("repeated command timeouts painted the recovery strip");
+    }
+    const activityTimeoutMessage = (
+      await workspace.locator("[data-activity-error]").textContent()
+    )?.trim();
+    if (activityTimeoutMessage !== "Baton Helper is not responding.") {
+      throw new Error(`activity timeout message is wrong: ${activityTimeoutMessage}`);
     }
   }
 

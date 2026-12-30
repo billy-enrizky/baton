@@ -936,6 +936,7 @@ export function App() {
   const [runs, setRuns] = useState<OrchestrationRun[]>([]);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
   const [activityBusy, setActivityBusy] = useState(false);
+  const [activityError, setActivityError] = useState<string | null>(null);
   const [latestDiff, setLatestDiff] = useState<LatestDiff | null>(null);
   const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
   const [checkpointDiff, setCheckpointDiff] = useState<CheckpointDiff | null>(null);
@@ -2719,6 +2720,7 @@ export function App() {
     clear(setPrMergeError);
     clear(setThreadsError);
     clear(setThreadDeleteError);
+    clear(setActivityError);
     clear(setProfileMessage);
     clear(setUpdateNotice);
   }
@@ -3795,6 +3797,7 @@ export function App() {
 
   async function refreshActivity() {
     setActivityBusy(true);
+    setActivityError(null);
     const seq = ++subagentRequestSeq.current;
     try {
       const threadArgs = thread ? { thread: thread.id } : {};
@@ -3809,7 +3812,7 @@ export function App() {
       setRuns(runPage.runs);
       setAuditEvents(auditPage.events);
     } catch (caught) {
-      setError(String(caught));
+      setActivityError(String(caught));
     } finally {
       setActivityBusy(false);
     }
@@ -8432,6 +8435,11 @@ export function App() {
             {activityBusy ? <BusyLabel>Refreshing...</BusyLabel> : "Refresh"}
           </button>
         </div>
+        {activityError ? (
+          <p className="workspace__error" role="alert" data-activity-error>
+            {transportDetailMessage(activityError)}
+          </p>
+        ) : null}
         {activityBusy &&
         subagents.length === 0 &&
         runs.length === 0 &&
@@ -9497,7 +9505,7 @@ export function App() {
         </details>
       ) : null}
       {globalErrorBanner(error) && !helperVisible ? (
-        <p className="workspace__error" role="alert">
+        <p className="workspace__error" role="alert" data-global-error>
           {globalErrorBanner(error)}
         </p>
       ) : null}

@@ -171,6 +171,27 @@ export function reconcileTabActivity(
   return changed ? next : entries;
 }
 
+/// Combines rows already in memory with rows restored from session storage
+/// after a reload. Rows added while the restore was in flight stay first,
+/// stored rows fill in the rest, and the list keeps one row per tab and its
+/// cap.
+export function mergeTabActivity(
+  current: TabActivityEntry[],
+  restored: TabActivityEntry[],
+): TabActivityEntry[] {
+  if (current.length === 0) return restored.slice(0, TAB_ACTIVITY_LIMIT);
+  if (restored.length === 0) return current.slice(0, TAB_ACTIVITY_LIMIT);
+  const seen = new Set(current.map((entry) => entry.tabId));
+  const merged = current.slice(0, TAB_ACTIVITY_LIMIT);
+  for (const entry of restored) {
+    if (seen.has(entry.tabId)) continue;
+    seen.add(entry.tabId);
+    merged.push(entry);
+    if (merged.length >= TAB_ACTIVITY_LIMIT) break;
+  }
+  return merged;
+}
+
 export function tabActivityLabel(entry: TabActivityEntry): string {
   return entry.title || entry.origin || entry.url || "New tab";
 }

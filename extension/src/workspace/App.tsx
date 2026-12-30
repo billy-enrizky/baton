@@ -398,6 +398,7 @@ import {
   applyTabUpdate,
   createTabActivity,
   markTabClosed,
+  mergeTabActivity,
   parseStoredTabActivity,
   reconcileTabActivity,
   rememberTabActivity,
@@ -1937,7 +1938,9 @@ export function App() {
           }
           if (!active) return;
           const reconciled = tabs ? reconcileTabActivity(parsed, tabs) : parsed;
-          setTabActivity((current) => (current.length > 0 ? current : reconciled));
+          // A row remembered while the query was in flight stays first and
+          // the restored rows fill in behind it.
+          setTabActivity((current) => mergeTabActivity(current, reconciled));
         })
         .catch(() => undefined);
     } catch {

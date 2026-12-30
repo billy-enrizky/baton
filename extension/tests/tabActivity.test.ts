@@ -4,6 +4,7 @@ import {
   applyTabUpdate,
   createTabActivity,
   markTabClosed,
+  mergeTabActivity,
   parseStoredTabActivity,
   reconcileTabActivity,
   rememberTabActivity,
@@ -124,6 +125,27 @@ describe("tab activity model", () => {
     ]);
     expect(staysClosed).toBe(closed);
     expect(staysClosed[0]?.state).toBe("closed");
+  });
+
+  test("merge keeps current rows first and fills in restored rows once per tab", () => {
+    const current = [entry(3, "fresh-3")];
+    const restored = [entry(3, "stored-3"), entry(2), entry(1)];
+    const merged = mergeTabActivity(current, restored);
+    expect(merged.map((item) => item.tabId)).toEqual([3, 2, 1]);
+    expect(merged[0]?.actionId).toBe("fresh-3");
+    expect(merged).toHaveLength(3);
+    expect(mergeTabActivity([], restored)).toEqual(restored);
+    expect(mergeTabActivity(current, [])).toEqual(current);
+  });
+
+  test("merge never exceeds the tab activity limit", () => {
+    const current = Array.from({ length: TAB_ACTIVITY_LIMIT + 2 }, (_, i) => entry(i + 1));
+    const restored = Array.from({ length: TAB_ACTIVITY_LIMIT }, (_, i) => entry(i + 1));
+    const merged = mergeTabActivity(current, restored);
+    expect(merged).toHaveLength(TAB_ACTIVITY_LIMIT);
+    expect(merged.map((item) => item.tabId)).toEqual(
+      current.slice(0, TAB_ACTIVITY_LIMIT).map((item) => item.tabId),
+    );
   });
 
   test("reads labels and status words", () => {

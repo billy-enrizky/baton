@@ -1207,6 +1207,7 @@ const HOST_CLAIM_SCHEMA_VERSION: i64 = 2;
 pub struct BatonStore {
     db: Connection,
     home: Option<PathBuf>,
+    db_path: Option<PathBuf>,
     host_id: Option<String>,
 }
 
@@ -2474,6 +2475,7 @@ impl BatonStore {
         Ok(BatonStore {
             db,
             home: store_home(path),
+            db_path: Some(path.to_path_buf()),
             host_id: None,
         })
     }
@@ -2488,6 +2490,10 @@ impl BatonStore {
 
     pub fn host_id(&self) -> Option<&str> {
         self.host_id.as_deref()
+    }
+
+    pub fn db_path(&self) -> Option<&Path> {
+        self.db_path.as_deref()
     }
 
     /// Open a store for a CLI client. A trusted host child keeps its generation.
@@ -2543,6 +2549,7 @@ impl BatonStore {
             Ok(BatonStore {
                 db,
                 home: store_home(path),
+                db_path: Some(path.to_path_buf()),
                 host_id: None,
             })
         })();
@@ -2570,7 +2577,33 @@ impl BatonStore {
         Ok(BatonStore {
             db,
             home: store_home(path),
+            db_path: Some(path.to_path_buf()),
             host_id: None,
+        })
+    }
+
+    /// Opens a short-lived writable connection for the live host generation
+    /// without re-running the migration DDL the host already sealed. Onboarding
+    /// writes (project registration, folder-pick audits) use this so a slow
+    /// ordered worker command cannot hold up the setup surface.
+    pub fn open_host_connection(path: &Path, host_id: Option<&str>) -> Result<BatonStore> {
+        let db = Connection::open(path)?;
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version < SCHEMA_VERSION {
+            anyhow::bail!(
+                "schema_too_old: store schema {version}, binary expects {SCHEMA_VERSION}"
+            );
+        }
+        if version > SCHEMA_VERSION {
+            return Err(schema_too_new(version));
+        }
+        register_search_functions(&db)?;
+        Ok(BatonStore {
+            db,
+            home: store_home(path),
+            db_path: Some(path.to_path_buf()),
+            host_id: host_id.map(str::to_string),
         })
     }
 
@@ -2603,6 +2636,7 @@ impl BatonStore {
         Ok(BatonStore {
             db,
             home: None,
+            db_path: None,
             host_id: None,
         })
     }
@@ -14456,6 +14490,84 @@ CREATE TABLE audit_events (
             .err()
             .expect("schema refusal");
         assert!(error.to_string().contains("schema_too_new"), "{error}");
+    }
+
+    #[test]
+    fn host_connection_refuses_old_and_future_schemas() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        drop(BatonStore::open(&path).unwrap());
+        {
+            let db = Connection::open(&path).unwrap();
+            db.pragma_update(None, "user_version", SCHEMA_VERSION - 1)
+                .unwrap();
+        }
+        let old = BatonStore::open_host_connection(&path, None)
+            .err()
+            .expect("an old schema must be refused");
+        assert!(old.to_string().contains("schema_too_old"), "{old}");
+        {
+            let db = Connection::open(&path).unwrap();
+            db.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+                .unwrap();
+        }
+        let future = BatonStore::open_host_connection(&path, None)
+            .err()
+            .expect("a future schema must be refused");
+        assert!(future.to_string().contains("schema_too_new"), "{future}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_connection_keeps_write_fencing_for_the_live_host() {
+        use crate::claim::{acquire, ClaimOutcome, SystemProbe};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let host_id = uuid::Uuid::new_v4().to_string();
+        let host = BatonStore::open_hosted(&path, &host_id).unwrap();
+        assert!(matches!(
+            acquire(&host, dir.path(), &host_id, &SystemProbe).unwrap(),
+            ClaimOutcome::Claimed(_)
+        ));
+
+        let fresh = BatonStore::open_host_connection(&path, Some(&host_id)).unwrap();
+        assert_eq!(fresh.db_path(), Some(path.as_path()));
+        assert_eq!(fresh.host_id(), Some(host_id.as_str()));
+        fresh
+            .create_thread(NewThread {
+                title: "fresh".into(),
+                cwd: dir.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .expect("a fresh connection with the live host id can write");
+
+        let wrong = BatonStore::open_host_connection(&path, Some("stale-host")).unwrap();
+        let error = wrong
+            .create_thread(NewThread {
+                title: "wrong".into(),
+                cwd: dir.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("not_the_host"), "{error}");
+        assert!(error.downcast_ref::<NotTheHost>().is_some(), "{error}");
+
+        let anonymous = BatonStore::open_host_connection(&path, None).unwrap();
+        let error = anonymous
+            .create_thread(NewThread {
+                title: "anonymous".into(),
+                cwd: dir.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("not_the_host"), "{error}");
     }
 
     #[test]

@@ -1584,7 +1584,7 @@ fn lookup_onboarding_job(id: &Value, job_id: &str) -> Result<crate::onboarding::
 }
 
 fn finalize_onboarding_job(store: &BatonStore, handle: &crate::onboarding::JobHandle) {
-    let Some(terminal) = crate::onboarding::pending_finalization(handle) else {
+    let Some(terminal) = crate::onboarding::begin_finalization(handle) else {
         return;
     };
     let snapshot = &terminal.snapshot;
@@ -1641,6 +1641,8 @@ fn finalize_onboarding_job(store: &BatonStore, handle: &crate::onboarding::JobHa
     }
     if complete {
         crate::onboarding::mark_finalized(handle);
+    } else {
+        crate::onboarding::abort_finalization(handle);
     }
 }
 
@@ -4716,6 +4718,7 @@ mod tests {
             },
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             finalized: false,
+            finalizing: false,
             grant_id: "grant-onboarding".to_string(),
             environment: "test".to_string(),
         }

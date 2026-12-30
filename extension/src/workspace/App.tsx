@@ -1310,14 +1310,23 @@ export function App() {
     return firstVisibleAnchor(rows, window.scrollY);
   }
 
+  function captureScrollAnchor() {
+    if (followRef.current.following || !transcriptVisibleRef.current) return;
+    scrollAnchorRef.current = readTranscriptAnchor();
+  }
+
   function restoreScrollAnchor() {
     const anchor = scrollAnchorRef.current;
     if (!anchor || followRef.current.following || !transcriptVisibleRef.current) {
       return;
     }
-    // A poll can re-render while a smooth scroll is in flight; restoring from
-    // the previous scroll position would cancel the scroll.
-    if (anchorStaleForScroll(anchor, window.scrollY)) return;
+    // A poll can re-render while a smooth scroll is in flight; re-read the
+    // moved window instead of cancelling it, so a stale anchor cannot disable
+    // later layout restores.
+    if (anchorStaleForScroll(anchor, window.scrollY)) {
+      scrollAnchorRef.current = readTranscriptAnchor();
+      return;
+    }
     const row = transcriptAnchorRows().find(
       (child) => child.dataset.anchorKey === anchor.key,
     );
@@ -1498,6 +1507,7 @@ export function App() {
     toolGroupsExpanded,
     toolGroupOverrides,
     rightPanelOpen,
+    sidebarOpen,
     transcriptVisible,
   ]);
 
@@ -4315,6 +4325,7 @@ export function App() {
     });
   }
   function toggleSidebar() {
+    captureScrollAnchor();
     setSidebarOpen((current) => {
       const next = !current;
       void chrome.storage.local.set({ sidebarOpen: next });
@@ -4915,6 +4926,7 @@ export function App() {
   }
 
   function toggleRightPanel() {
+    captureScrollAnchor();
     setSurfaceLauncherOpen(false);
     if (shellPanelOpen) {
       setRightPanelOpen(false);
@@ -4927,6 +4939,7 @@ export function App() {
   }
 
   function openRightPanel(tab: RightTab) {
+    captureScrollAnchor();
     if (firstRunLanding) dismissProviderOnboarding();
     setSurfaceLauncherOpen(false);
     setRightPanelTab(tab);
@@ -4992,6 +5005,7 @@ export function App() {
   }
 
   function toggleTerminalPanel() {
+    captureScrollAnchor();
     if (shellPanelOpen && rightPanelTab === "terminal") {
       setRightPanelOpen(false);
       void chrome.storage.local.set({ rightPanelOpen: false });
@@ -6573,11 +6587,13 @@ export function App() {
   }, [paletteOpen, paletteQuery, thread?.id]);
 
   const toggleToolGroups = () => {
+    captureScrollAnchor();
     setToolGroupsExpanded((current) => !current);
     setToolGroupOverrides({});
   };
 
   const toggleToolGroup = (key: string) => {
+    captureScrollAnchor();
     setToolGroupOverrides((current) => ({
       ...current,
       [key]: !(current[key] ?? toolGroupsExpanded),
@@ -6606,6 +6622,7 @@ export function App() {
         event.key.toLowerCase() === "b"
       ) {
         event.preventDefault();
+        captureScrollAnchor();
         setSidebarOpen((current) => {
           const next = !current;
           void chrome.storage.local.set({ sidebarOpen: next });

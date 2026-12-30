@@ -1492,6 +1492,7 @@ pub async fn socket_loop(
 ) -> Result<()> {
     let listener = TokioUnixListener::from_std(listener).context("register the host socket")?;
     let pty = crate::pty_host::PtyRegistry::default();
+    let host_target = HostStoreTarget::from_store(&store);
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     // The host terminal is the pairing surface. A daemonized host sees EOF
     // immediately and keeps serving with no host commands.
@@ -1534,9 +1535,17 @@ pub async fn socket_loop(
                             let engine = engine.clone();
                             let home = home.to_path_buf();
                             let pty = pty.clone();
+                            let host_target = host_target.clone();
                             clients.push(tokio::spawn(async move {
-                                if let Err(error) =
-                                    serve_socket_client(store, stream, engine, home, pty).await
+                                if let Err(error) = serve_socket_client(
+                                    store,
+                                    stream,
+                                    engine,
+                                    home,
+                                    pty,
+                                    host_target,
+                                )
+                                .await
                                 {
                                 eprintln!("baton: socket client ended: {error}");
                             }
@@ -1583,6 +1592,7 @@ pub async fn socket_loop(
         .create(&pipe_name)
         .with_context(|| format!("create host pipe {pipe_name}"))?;
     let pty = crate::pty_host::PtyRegistry::default();
+    let host_target = HostStoreTarget::from_store(&store);
     let mut clients = Vec::new();
     let result = loop {
         tokio::select! {
@@ -1600,9 +1610,17 @@ pub async fn socket_loop(
                 let engine = engine.clone();
                 let home = home.to_path_buf();
                 let pty = pty.clone();
+                let host_target = host_target.clone();
                 clients.push(tokio::spawn(async move {
-                    if let Err(error) =
-                        serve_socket_client(store, connected, engine, home, pty).await
+                    if let Err(error) = serve_socket_client(
+                        store,
+                        connected,
+                        engine,
+                        home,
+                        pty,
+                        host_target,
+                    )
+                    .await
                     {
                         eprintln!("baton: pipe client ended: {error}");
                     }
@@ -2239,15 +2257,57 @@ impl HostClientStream for tokio::net::windows::named_pipe::NamedPipeServer {
     }
 }
 
-/// Serves one client connection. Unix passes a Unix stream and checks the
-/// peer uid; Windows passes a connected named-pipe server whose default ACL
-/// already restricts the pipe to this user.
+/// File-backed store coordinates captured once when the host starts serving.
+/// Boot, catalog, and chooser reads open a short-lived connection from these
+/// instead of waiting behind the ordered worker's single `BatonStore` mutex.
+#[derive(Clone)]
+struct HostStoreTarget {
+    db_path: PathBuf,
+    host_id: Option<String>,
+}
+
+impl HostStoreTarget {
+    fn from_store(store: &Mutex<BatonStore>) -> Option<Self> {
+        let store = store.lock().unwrap();
+        store.db_path().map(|path| Self {
+            db_path: path.to_path_buf(),
+            host_id: store.host_id().map(str::to_string),
+        })
+    }
+
+    fn open(&self) -> Result<BatonStore> {
+        BatonStore::open_host_connection(&self.db_path, self.host_id.as_deref())
+    }
+}
+
+/// Runs `run` against a fresh host connection when the store is file-backed,
+/// and otherwise falls back to the shared locked store (in-memory tests).
+fn with_host_store<T>(
+    shared: &Arc<Mutex<BatonStore>>,
+    target: Option<&HostStoreTarget>,
+    run: impl FnOnce(&BatonStore) -> T,
+) -> T {
+    if let Some(target) = target {
+        if let Ok(store) = target.open() {
+            return run(&store);
+        }
+    }
+    let store = shared.lock().unwrap();
+    run(&store)
+}
+
+/// Serves one client connection with precomputed file-backed store coordinates
+/// so accepting a client never waits on the ordered worker's store mutex.
+/// Unix passes a Unix stream and checks the peer uid; Windows passes a
+/// connected named-pipe server whose default ACL already restricts the pipe to
+/// this user.
 async fn serve_socket_client<S>(
     store: Arc<Mutex<BatonStore>>,
     mut stream: S,
     engine: Option<EnginePool>,
     home: std::path::PathBuf,
     pty: crate::pty_host::PtyRegistry,
+    host_target: Option<HostStoreTarget>,
 ) -> Result<()>
 where
     S: HostClientStream,
@@ -2325,8 +2385,15 @@ where
             let engine = engine.clone();
             let home = home.clone();
             let responses = responses.clone();
+            let host_target = host_target.clone();
             tokio::task::spawn_blocking(move || {
-                let response = handle_local_import_shared(&store, &home, &line, engine.as_ref());
+                let response = handle_local_import_shared(
+                    &store,
+                    host_target.as_ref(),
+                    &home,
+                    &line,
+                    engine.as_ref(),
+                );
                 if let Ok(text) = serde_json::to_vec(&response) {
                     let _ = responses.send(text);
                 }
@@ -2356,9 +2423,50 @@ where
             let engine = engine.clone();
             let home = home.clone();
             let responses = responses.clone();
+            let host_target = host_target.clone();
             tokio::task::spawn_blocking(move || {
-                let response =
-                    handle_unlocked_onboarding_shared(&store, &home, engine.as_ref(), &line);
+                let response = handle_unlocked_onboarding_shared(
+                    &store,
+                    host_target.as_ref(),
+                    &home,
+                    engine.as_ref(),
+                    &line,
+                );
+                if let Ok(text) = serde_json::to_vec(&response) {
+                    let _ = responses.send(text);
+                }
+            });
+            continue;
+        }
+        if matches!(
+            command.as_deref(),
+            Some(
+                "status"
+                    | "threads"
+                    | "profiles"
+                    | "harnesses"
+                    | "models"
+                    | "efforts"
+                    | "auth-options"
+                    | "project-list"
+                    | "project-choice"
+                    | "project-pick-folder"
+                    | "project-pick-status"
+            )
+        ) {
+            // The chooser and first-run setup fan out these requests together
+            // with slow worker commands. Each opens its own short-lived store
+            // connection so a held store lock cannot time out the setup page.
+            let store = store.clone();
+            let engine = engine.clone();
+            let home = home.clone();
+            let pty = pty.clone();
+            let responses = responses.clone();
+            let host_target = host_target.clone();
+            tokio::task::spawn_blocking(move || {
+                let response = with_host_store(&store, host_target.as_ref(), |fresh| {
+                    handle_socket_line_with_pty(fresh, &home, &line, engine.as_ref(), &pty)
+                });
                 if let Ok(text) = serde_json::to_vec(&response) {
                     let _ = responses.send(text);
                 }
@@ -2775,6 +2883,7 @@ fn record_openbrowser_install_audit(
 /// out.
 fn handle_unlocked_onboarding_shared(
     store: &Arc<Mutex<BatonStore>>,
+    host_target: Option<&HostStoreTarget>,
     home: &std::path::Path,
     engine: Option<&EnginePool>,
     line: &str,
@@ -2787,15 +2896,12 @@ fn handle_unlocked_onboarding_shared(
     }
     let id = value["id"].clone();
     let command = value["command"].as_str().unwrap_or_default();
-    let grant = {
-        let store = store.lock().unwrap();
-        match verify_socket_grant(&store, &value, command, &id) {
-            Ok(Some(grant)) => grant,
-            Ok(None) => {
-                return error_response(id, "not_permitted", format!("{command} needs a grant"))
-            }
-            Err(response) => return response,
-        }
+    let grant = match with_host_store(store, host_target, |store| {
+        verify_socket_grant(store, &value, command, &id)
+    }) {
+        Ok(Some(grant)) => grant,
+        Ok(None) => return error_response(id, "not_permitted", format!("{command} needs a grant")),
+        Err(response) => return response,
     };
     if command == "harness-install-plan" {
         return crate::host_commands::harness_install_plan(id, &value);
@@ -2811,15 +2917,17 @@ fn handle_unlocked_onboarding_shared(
     }
     if command == "openbrowser-ensure" {
         let result = run_openbrowser_ensure(&value);
-        let store = store.lock().unwrap();
-        record_openbrowser_ensure_audit(&store, &grant, engine, &result);
+        with_host_store(store, host_target, |store| {
+            record_openbrowser_ensure_audit(store, &grant, engine, &result);
+        });
         return response(id, result);
     }
     if command == "openbrowser-install" {
         return match run_openbrowser_install(home, &value) {
             Ok(result) => {
-                let store = store.lock().unwrap();
-                record_openbrowser_install_audit(&store, &grant, engine, &value, &result);
+                with_host_store(store, host_target, |store| {
+                    record_openbrowser_install_audit(store, &grant, engine, &value, &result);
+                });
                 response(id, result)
             }
             Err((code, message)) => error_response(id, code, message),
@@ -2843,8 +2951,9 @@ fn handle_unlocked_onboarding_shared(
         .and_then(|result| result.get("job_id"))
         .and_then(Value::as_str)
     {
-        let store = store.lock().unwrap();
-        crate::host_commands::finalize_onboarding_job_by_id(&store, job_id);
+        with_host_store(store, host_target, |store| {
+            crate::host_commands::finalize_onboarding_job_by_id(store, job_id);
+        });
     }
     response
 }
@@ -2854,6 +2963,7 @@ fn handle_unlocked_onboarding_shared(
 /// row under a short lock.
 fn handle_local_import_shared(
     store: &Arc<Mutex<BatonStore>>,
+    host_target: Option<&HostStoreTarget>,
     home: &std::path::Path,
     line: &str,
     engine: Option<&EnginePool>,
@@ -2866,13 +2976,12 @@ fn handle_local_import_shared(
     }
     let id = value["id"].clone();
     let command = value["command"].as_str().unwrap_or_default();
-    let grant = {
-        let store = store.lock().unwrap();
-        match verify_socket_grant(&store, &value, command, &id) {
-            Ok(Some(grant)) => grant,
-            Ok(None) => return error_response(id, "not_permitted", "local-import needs a grant"),
-            Err(response) => return response,
-        }
+    let grant = match with_host_store(store, host_target, |store| {
+        verify_socket_grant(store, &value, command, &id)
+    }) {
+        Ok(Some(grant)) => grant,
+        Ok(None) => return error_response(id, "not_permitted", "local-import needs a grant"),
+        Err(response) => return response,
     };
     let args = value.get("args").and_then(Value::as_object);
     let cwd = args
@@ -2883,8 +2992,9 @@ fn handle_local_import_shared(
     let limit = local_import_limit(args);
     let sources = crate::local_import::LocalSources::from_environment();
     let result = crate::local_import::import_local_shared(store, home, &cwd, &sources, limit);
-    let store = store.lock().unwrap();
-    finish_local_import(id, &store, &grant, engine, result)
+    with_host_store(store, host_target, |store| {
+        finish_local_import(id, store, &grant, engine, result)
+    })
 }
 
 /// A host-managed workspace for people who start without a folder. It lives
@@ -19498,6 +19608,7 @@ exit 1
                 None,
                 home.path().to_path_buf(),
                 crate::pty_host::PtyRegistry::default(),
+                HostStoreTarget::from_store(&store),
             ));
             let (read, mut write) = client.into_split();
             let mut reader = BufReader::new(read);
@@ -19569,6 +19680,179 @@ exit 1
 
     #[cfg(unix)]
     #[test]
+    fn boot_and_chooser_requests_answer_while_the_store_worker_is_blocked() {
+        use crate::grants::{mint, GrantRequest, Scope};
+        use std::sync::{mpsc, Arc, Mutex};
+
+        let _env = crate::test_support::ENV_LOCK.lock().unwrap();
+        let previous_picker = std::env::var_os("BATON_FOLDER_PICKER_COMMAND");
+        std::env::set_var(
+            "BATON_FOLDER_PICKER_COMMAND",
+            "printf '/tmp/baton-picked\\n'",
+        );
+
+        let (_dir, store) = claimed_store();
+        let store = Arc::new(Mutex::new(store));
+        let home = tempfile::tempdir().unwrap();
+        let scoped = mint(
+            &store.lock().unwrap(),
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let read_only = mint(
+            &store.lock().unwrap(),
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read]),
+        )
+        .unwrap();
+        let host_target = HostStoreTarget::from_store(&store);
+        assert!(host_target.is_some(), "claimed_store is file-backed");
+
+        // Hold the ordered worker's mutex, as a slow git, task, or provider
+        // request does while the chooser is booting.
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let locker_store = store.clone();
+        let locker = std::thread::spawn(move || {
+            let _guard = locker_store.lock().unwrap();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(3)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (replies, pick_id) = runtime.block_on(async {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            let (server, client) = tokio::net::UnixStream::pair().unwrap();
+            let task = tokio::spawn(serve_socket_client(
+                store.clone(),
+                server,
+                None,
+                home.path().to_path_buf(),
+                crate::pty_host::PtyRegistry::default(),
+                host_target,
+            ));
+            let (read, mut write) = client.into_split();
+            let mut reader = BufReader::new(read);
+            let request =
+                |id: u64, command: &str, grant: &crate::grants::MintedGrant, args: Value| {
+                    json!({
+                        "v": 1,
+                        "kind": "request",
+                        "id": id,
+                        "command": command,
+                        "grant_id": &grant.summary.grant_id,
+                        "secret": &grant.secret,
+                        "args": args,
+                    })
+                    .to_string()
+                };
+            let chosen = home.path().to_string_lossy().to_string();
+            for line in [
+                request(1, "status", &scoped, json!({})),
+                request(2, "profiles", &scoped, json!({})),
+                request(3, "harnesses", &scoped, json!({})),
+                request(4, "project-list", &scoped, json!({"limit": 8})),
+                request(5, "project-choice", &scoped, json!({"input": chosen})),
+                request(6, "project-pick-folder", &scoped, json!({})),
+                request(
+                    9,
+                    "harness-install-plan",
+                    &scoped,
+                    json!({"provider": "codex"}),
+                ),
+                request(10, "auth-options", &scoped, json!({})),
+            ] {
+                write.write_all(line.as_bytes()).await.unwrap();
+                write.write_all(b"\n").await.unwrap();
+            }
+            write.flush().await.unwrap();
+
+            let read_replies = async {
+                let mut replies = std::collections::HashMap::new();
+                let mut pick_id = String::new();
+                for _ in 0..8 {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    let value: Value = serde_json::from_str(&line).unwrap();
+                    let id = value["id"].as_u64().unwrap();
+                    if id == 6 {
+                        pick_id = value["result"]["pick_id"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string();
+                    }
+                    replies.insert(id, value);
+                }
+                for line in [
+                    request(
+                        7,
+                        "project-pick-status",
+                        &scoped,
+                        json!({"pick_id": pick_id.clone()}),
+                    ),
+                    request(8, "project-pick-folder", &read_only, json!({})),
+                ] {
+                    write.write_all(line.as_bytes()).await.unwrap();
+                    write.write_all(b"\n").await.unwrap();
+                }
+                write.flush().await.unwrap();
+                for _ in 0..2 {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    let value: Value = serde_json::from_str(&line).unwrap();
+                    replies.insert(value["id"].as_u64().unwrap(), value);
+                }
+                (replies, pick_id)
+            };
+            let (replies, pick_id) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), read_replies)
+                    .await
+                    .expect("boot and chooser requests answer while the store worker is blocked");
+            drop(write);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), task).await;
+            (replies, pick_id)
+        });
+        let _ = release_tx.send(());
+        locker.join().unwrap();
+        match previous_picker {
+            Some(value) => std::env::set_var("BATON_FOLDER_PICKER_COMMAND", value),
+            None => std::env::remove_var("BATON_FOLDER_PICKER_COMMAND"),
+        }
+
+        for id in [1, 2, 3, 4, 5, 6, 9, 10] {
+            let reply = replies
+                .get(&id)
+                .unwrap_or_else(|| panic!("missing reply {id}: {replies:?}"));
+            assert_eq!(reply["ok"], true, "reply {id} should succeed: {reply}");
+        }
+        assert_eq!(
+            replies[&10]["result"]["sources"].as_array().map(Vec::len),
+            Some(6),
+            "auth-options must list all six sources: {}",
+            replies[&10]
+        );
+        assert!(!pick_id.is_empty(), "project-pick-folder returns a pick id");
+        assert_eq!(replies[&7]["ok"], true, "{}", replies[&7]);
+        assert_eq!(
+            replies[&8]["error"]["code"], "not_permitted",
+            "{}",
+            replies[&8]
+        );
+        let events = store.lock().unwrap().list_audit_events(50).unwrap();
+        assert!(
+            events.iter().any(|event| event.action == "folder.pick"),
+            "project-pick-folder must persist its audit row off the worker: {events:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn off_loop_openbrowser_install_keeps_ping_and_status_responsive() {
         use crate::grants::{mint, GrantRequest, Scope};
         use std::io::Write as _;
@@ -19602,6 +19886,7 @@ exit 1
         .unwrap();
         let denied = handle_unlocked_onboarding_shared(
             &store,
+            None,
             home.path(),
             None,
             &json!({
@@ -19629,6 +19914,7 @@ exit 1
                 None,
                 home.path().to_path_buf(),
                 crate::pty_host::PtyRegistry::default(),
+                HostStoreTarget::from_store(&store),
             ));
             let (read, mut write) = client.into_split();
             let mut reader = BufReader::new(read);
@@ -19746,6 +20032,7 @@ exit 1
             &GrantRequest::new(vec![Scope::Read]),
         )
         .unwrap();
+        let host_target = HostStoreTarget::from_store(&store);
 
         // Hold the store the way a slow git, task, or provider request does,
         // on its own thread so the guard never crosses an await.
@@ -19773,6 +20060,7 @@ exit 1
                 None,
                 home.path().to_path_buf(),
                 crate::pty_host::PtyRegistry::default(),
+                host_target,
             ));
             let (read, mut write) = client.into_split();
             let mut reader = BufReader::new(read);
@@ -19825,6 +20113,13 @@ exit 1
         use std::sync::{mpsc, Arc, Mutex};
 
         let (_dir, store) = claimed_store();
+        let thread_id = store
+            .list_threads(None)
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("the protocol thread")
+            .id;
         let store = Arc::new(Mutex::new(store));
         let home = tempfile::tempdir().unwrap();
         let grant = mint(
@@ -19833,6 +20128,7 @@ exit 1
             &GrantRequest::new(vec![Scope::Read]),
         )
         .unwrap();
+        let host_target = HostStoreTarget::from_store(&store);
 
         let (locked_tx, locked_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel::<()>();
@@ -19858,6 +20154,7 @@ exit 1
                 None,
                 home.path().to_path_buf(),
                 crate::pty_host::PtyRegistry::default(),
+                host_target,
             ));
             let (read, mut write) = client.into_split();
             let mut reader = BufReader::new(read);
@@ -19865,9 +20162,10 @@ exit 1
                 "v": 1,
                 "kind": "request",
                 "id": 8,
-                "command": "status",
+                "command": "usage",
                 "grant_id": grant.summary.grant_id,
                 "secret": grant.secret,
+                "args": {"thread": &thread_id},
             })
             .to_string();
             let ping = json!({
@@ -19942,6 +20240,7 @@ exit 1
             &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
         )
         .unwrap();
+        let host_target = HostStoreTarget::from_store(&store);
 
         let (locked_tx, locked_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel::<()>();
@@ -19967,6 +20266,7 @@ exit 1
                 None,
                 home.path().to_path_buf(),
                 crate::pty_host::PtyRegistry::default(),
+                host_target,
             ));
             let (read, mut write) = client.into_split();
             let mut reader = BufReader::new(read);
@@ -20065,6 +20365,7 @@ exit 1
 
         let (_dir, store) = claimed_store();
         let store = Arc::new(Mutex::new(store));
+        let host_target = HostStoreTarget::from_store(&store);
         let home = tempfile::tempdir().unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -20110,6 +20411,7 @@ exit 1
                 None,
                 home.path().to_path_buf(),
                 crate::pty_host::PtyRegistry::default(),
+                host_target,
             ));
             let (read, mut write) = client.into_split();
             let mut reader = BufReader::new(read);
@@ -20247,6 +20549,7 @@ exit 1
         .unwrap();
         let denied = handle_local_import_shared(
             &store,
+            None,
             home.path(),
             &json!({
                 "v": 1,
@@ -20263,6 +20566,7 @@ exit 1
         assert_eq!(denied["error"]["code"], "not_permitted", "{denied}");
         let unsigned = handle_local_import_shared(
             &store,
+            None,
             home.path(),
             &json!({"v": 1, "kind": "request", "id": 8, "command": "local-import"}).to_string(),
             None,

@@ -86,7 +86,7 @@ describe("host health helpers", () => {
     expect(isHostDisconnectError("Error: native host timed out (profiles)")).toBe(false);
   });
 
-  it("keeps the workspace stable on one timeout and only flips after a confirmed disconnect", () => {
+  it("never flips a connected host on any number of command timeouts", () => {
     expect(initialHostHealth.booted).toBe(false);
     let state = reduceHostHealth(initialHostHealth, {
       type: "boot-failed",
@@ -106,30 +106,25 @@ describe("host health helpers", () => {
     state = reduceHostHealth(state, { type: "helper-probe-succeeded" });
     expect(state.bridge.kind).toBe("connected");
 
-    state = reduceHostHealth(state, {
-      type: "transport-failed",
-      detail: "Error: native host timed out (profiles)",
-    });
-    expect(state.bridge.kind).toBe("connected");
-    expect(state.transportFailures).toBe(1);
+    const timeouts = [
+      "Error: native host timed out (profiles)",
+      "Error: native host timed out (project-pick-folder)",
+      "Error: native host timed out (project-list)",
+      "Error: native host timed out (threads)",
+      "Error: native host timed out (status)",
+    ];
+    for (const detail of timeouts) {
+      state = reduceHostHealth(state, { type: "transport-failed", detail });
+      expect(state.bridge.kind).toBe("connected");
+      expect(state.transportFailures).toBeGreaterThan(0);
+      expect(state.transportFailures).toBeLessThanOrEqual(2);
+    }
+    // A late success settles the diagnostic counter without changing pages.
     state = reduceHostHealth(state, { type: "transport-ok" });
     expect(state.bridge.kind).toBe("connected");
     expect(state.transportFailures).toBe(0);
 
-    state = reduceHostHealth(state, {
-      type: "transport-failed",
-      detail: "Error: native host timed out (projects)",
-    });
-    state = reduceHostHealth(state, {
-      type: "transport-failed",
-      detail: "Error: native host timed out (project-pick-folder)",
-    });
-    expect(state.bridge.kind).toBe("unavailable");
-    if (state.bridge.kind === "unavailable") {
-      expect(state.bridge.helperMissing).toBe(false);
-    }
-
-    state = reduceHostHealth(state, { type: "boot-connected" });
+    // Only an explicit disconnect changes reachability.
     state = reduceHostHealth(state, {
       type: "transport-failed",
       detail: "Native host has exited.",
@@ -150,6 +145,28 @@ describe("host health helpers", () => {
       detail: "native host unavailable",
     });
     expect(state.bridge.kind).toBe("unavailable");
+  });
+
+  it("shows helper setup only for a missing manifest, never for a boot timeout", () => {
+    const timedOut = reduceHostHealth(initialHostHealth, {
+      type: "boot-failed",
+      detail: "Error: native host timed out (profiles)",
+    });
+    expect(timedOut.bridge.kind).toBe("unavailable");
+    if (timedOut.bridge.kind === "unavailable") {
+      expect(timedOut.bridge.helperMissing).toBe(false);
+    }
+    expect(timedOut.booted).toBe(true);
+
+    const connected = reduceHostHealth(timedOut, { type: "boot-connected" });
+    const missing = reduceHostHealth(connected, {
+      type: "transport-failed",
+      detail: "Error: Specified native messaging host not found.",
+    });
+    expect(missing.bridge.kind).toBe("unavailable");
+    if (missing.bridge.kind === "unavailable") {
+      expect(missing.bridge.helperMissing).toBe(true);
+    }
   });
 
   it("keeps the host state object stable while already healthy", () => {

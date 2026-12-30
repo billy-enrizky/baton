@@ -1023,10 +1023,11 @@ export function App() {
   const [filePreview, setFilePreview] = useState<FilePreview | null>(null);
   const [fileOpening, setFileOpening] = useState<string | null>(null);
   const [filesAction, setFilesAction] = useState<
-    "list" | "search" | "open" | "grep" | null
+    "list" | "search" | "grep" | null
   >(null);
   const filesLoadSeq = useRef(0);
   const fileActionSeq = useRef(0);
+  const fileOpenSeq = useRef(0);
   const [promptCursor, setPromptCursor] = useState(0);
   const [mentionFiles, setMentionFiles] = useState<string[]>([]);
   const [mentionTabs, setMentionTabs] = useState<TabInfo[]>([]);
@@ -3646,31 +3647,26 @@ export function App() {
   }
 
   function closeFilePreview() {
-    fileActionSeq.current += 1;
+    fileOpenSeq.current += 1;
     setFileOpening(null);
-    setFilesAction((current) => (current === "open" ? null : current));
     setFilePreview(null);
   }
 
   async function openFile(path: string) {
     const scope = fileScopeArgs();
-    if (!scope || filesAction !== null) return;
-    const seq = ++fileActionSeq.current;
-    setFilesAction("open");
+    if (!scope) return;
+    const seq = ++fileOpenSeq.current;
     setFileOpening(path);
     setFilesError(null);
     try {
       const preview = await request<FilePreview>("file-read", { ...scope, path });
-      if (fileActionSeq.current !== seq) return;
+      if (fileOpenSeq.current !== seq) return;
       setFilePreview(preview);
     } catch (caught) {
-      if (fileActionSeq.current !== seq) return;
+      if (fileOpenSeq.current !== seq) return;
       setFilesError(String(caught));
     } finally {
-      if (fileActionSeq.current === seq) {
-        setFileOpening(null);
-        setFilesAction(null);
-      }
+      if (fileOpenSeq.current === seq) setFileOpening(null);
     }
   }
 
@@ -6517,6 +6513,7 @@ export function App() {
   useEffect(() => {
     filesLoadSeq.current += 1;
     fileActionSeq.current += 1;
+    fileOpenSeq.current += 1;
     setFilesAction(null);
     setFileListing(null);
     setFilesLoadedKey("");
@@ -7770,16 +7767,12 @@ export function App() {
                     data-action="file-open"
                     data-path={row.path}
                     aria-current={filePreview?.path === row.path ? "true" : undefined}
-                    aria-busy={
-                      filesAction === "open" && fileOpening === row.path
-                        ? true
-                        : undefined
-                    }
+                    aria-busy={fileOpening === row.path ? true : undefined}
                     style={{ paddingLeft: `${6 + row.depth * 12}px` }}
                     onClick={() => void openFile(row.path)}
                   >
                     <span className="file-tree__icon" aria-hidden="true">
-                      {filesAction === "open" && fileOpening === row.path ? (
+                      {fileOpening === row.path ? (
                         <Spinner />
                       ) : (
                         <FileKindIcon path={row.path} />
@@ -7796,7 +7789,7 @@ export function App() {
           <FileViewer
             key={filePreview.path}
             preview={filePreview}
-            busy={filesAction === "open"}
+            busy={fileOpening !== null}
             onClose={closeFilePreview}
             onReload={() => void openFile(filePreview.path)}
           />

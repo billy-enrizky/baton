@@ -8535,6 +8535,18 @@ try {
     focusTabId,
     "focus tab switch",
   );
+  // The focus switch leaves the workspace tab in the background, where rAF
+  // polling never runs; poll on a timer instead.
+  await workspace.waitForFunction(
+    () => {
+      const button = document.querySelector<HTMLButtonElement>(
+        '[data-action="undo-tab-action"]',
+      );
+      return button !== null && !button.disabled;
+    },
+    undefined,
+    { timeout: 15000, polling: 100 },
+  );
   await workspace
     .locator('[data-action="undo-tab-action"]')
     .dispatchEvent("click");
@@ -10005,7 +10017,7 @@ try {
     (expected) =>
       (document.querySelector('input[name="defaultCwd"]') as HTMLInputElement)
         ?.value === expected,
-    projectDir,
+    realpathSync(projectDir),
     { timeout: 15000 },
   );
   if (await workspace.locator('input[name="notificationsEnabled"]').isChecked()) {
@@ -10187,10 +10199,21 @@ try {
   }
   const archivedSettledToggle = workspace.locator('[data-action="toggle-settled"]');
   await archivedSettledToggle.waitFor({ timeout: 15000 });
-  const settledCount = Number(
-    (await archivedSettledToggle.locator("[data-settled-count]").textContent()) ?? "0",
-  );
-  if (!(settledCount >= 1)) {
+  try {
+    await workspace.waitForFunction(
+      () => {
+        const count = Number(
+          document.querySelector("[data-settled-count]")?.textContent ?? "0",
+        );
+        return count >= 1;
+      },
+      undefined,
+      { timeout: 15000, polling: 100 },
+    );
+  } catch {
+    const settledCount = Number(
+      (await archivedSettledToggle.locator("[data-settled-count]").textContent()) ?? "0",
+    );
     throw new Error(`the Settled disclosure did not count the archived thread: ${settledCount}`);
   }
   await archivedSettledToggle.click();
@@ -11309,7 +11332,7 @@ try {
         (label) => label.getAttribute("title") === path,
       );
     },
-    { root: projectDir, path: createdWorktree },
+    { root: realpathSync(projectDir), path: realpathSync(createdWorktree) },
     { timeout: 15000 },
   );
 

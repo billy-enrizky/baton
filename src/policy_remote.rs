@@ -6,7 +6,9 @@
 //! URL, and applies the policy in its claims. The last usable token is kept
 //! under the Baton home for the next start. A pointer with no usable download
 //! and no usable saved copy refuses to load unless it sets `required: false`,
-//! in which case the pointer applies and restricts nothing.
+//! in which case the pointer applies and restricts nothing. A running process
+//! reuses its last verified answer while the pointer and the saved token are
+//! unchanged.
 
 use anyhow::{bail, Context, Result};
 use jsonwebtoken::{
@@ -14,8 +16,11 @@ use jsonwebtoken::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::policy::Policy;
@@ -98,17 +103,46 @@ pub fn validate_remote_url(value: &str) -> Result<()> {
     }
 }
 
-/// Download the token served at `url`. Redirects are refused, the wait is
-/// bounded, and the body is capped.
+/// Download the token served at `url`. Redirects are refused, one deadline
+/// covers the whole download, and the body is capped.
 pub fn fetch_remote_policy(url: &str) -> Result<String> {
+    fetch_remote_policy_within(url, REMOTE_POLICY_TIMEOUT)
+}
+
+/// Download the token served at `url`, returning within `timeout` however
+/// slowly the server sends the body. The request runs on its own thread so
+/// the deadline is absolute and a blocking client never runs on an async
+/// worker.
+fn fetch_remote_policy_within(url: &str, timeout: Duration) -> Result<String> {
     validate_remote_url(url)?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let worker_url = url.trim().to_string();
+    std::thread::Builder::new()
+        .name("baton-policy-download".to_string())
+        .spawn(move || {
+            let _ = sender.send(download_remote_policy(&worker_url, timeout));
+        })
+        .context("could not start the remote policy download")?;
+    match receiver.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => {
+            bail!("the remote policy download did not finish within {timeout:?}")
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            bail!("the remote policy download stopped before it finished")
+        }
+    }
+}
+
+fn download_remote_policy(url: &str, timeout: Duration) -> Result<String> {
     let client = reqwest::blocking::Client::builder()
-        .timeout(REMOTE_POLICY_TIMEOUT)
+        .timeout(timeout)
+        .connect_timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("could not build the remote policy client")?;
     let response = client
-        .get(url.trim())
+        .get(url)
         .send()
         .context("the remote policy cannot be downloaded")?;
     let status = response.status();
@@ -238,14 +272,53 @@ pub fn save_cached_token(path: &Path, token: &str) -> Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("cannot create {}", parent.display()))?;
     }
-    let temporary = path.with_extension(format!("jwt-{}.tmp", std::process::id()));
-    std::fs::write(&temporary, token.as_bytes())
-        .with_context(|| format!("cannot write {}", temporary.display()))?;
+    let (temporary, mut file) = create_cache_temporary(path)?;
+    let wrote = file
+        .write_all(token.as_bytes())
+        .and_then(|_| file.flush())
+        .with_context(|| format!("cannot write {}", temporary.display()));
+    drop(file);
+    if let Err(error) = wrote {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
     if let Err(error) = std::fs::rename(&temporary, path) {
         let _ = std::fs::remove_file(&temporary);
         return Err(error).with_context(|| format!("cannot replace {}", path.display()));
     }
     Ok(())
+}
+
+/// A new, empty temporary file next to `path` that no other writer shares.
+/// Creating it exclusively means a concurrent writer cannot rename the file
+/// this write holds open.
+fn create_cache_temporary(path: &Path) -> Result<(PathBuf, std::fs::File)> {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let mut last_error = None;
+    for _ in 0..16 {
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temporary = path.with_extension(format!("jwt-{}-{sequence}.tmp", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+        {
+            Ok(file) => return Ok((temporary, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_error = Some(error);
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot create {}", temporary.display()))
+            }
+        }
+    }
+    Err(last_error
+        .map(anyhow::Error::from)
+        .unwrap_or_else(|| anyhow::anyhow!("cannot create a temporary policy cache file"))
+        .context(format!(
+            "cannot create a temporary file next to {}",
+            path.display()
+        )))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -317,6 +390,65 @@ pub fn resolve_remote_policy(
             Err(error)
         }
     }
+}
+
+/// The pointer and saved-token state one cached installed resolution was
+/// verified for.
+#[derive(Clone, PartialEq, Eq)]
+struct InstalledResolutionKey {
+    remote: RemotePolicy,
+    cache_path: Option<PathBuf>,
+    saved: Option<String>,
+}
+
+static INSTALLED_RESOLUTION: OnceLock<Mutex<Option<(InstalledResolutionKey, RemoteResolution)>>> =
+    OnceLock::new();
+
+fn installed_resolution_cache() -> &'static Mutex<Option<(InstalledResolutionKey, RemoteResolution)>>
+{
+    INSTALLED_RESOLUTION.get_or_init(|| Mutex::new(None))
+}
+
+fn saved_token_key(cache: Option<&Path>) -> Option<String> {
+    cache
+        .and_then(|path| std::fs::read(path).ok())
+        .map(|bytes| sha256_hex(&bytes))
+}
+
+/// Resolve an installed pointer, reusing the last verified answer while the
+/// pointer and the saved token are unchanged. A running Baton loads its
+/// policy on every turn, so an unchanged remote pointer must not download
+/// again. A changed pointer or a changed saved copy is checked afresh.
+pub fn resolve_installed_remote_policy(
+    remote: &RemotePolicy,
+    cache: Option<&Path>,
+) -> Result<RemoteResolution> {
+    let key = InstalledResolutionKey {
+        remote: remote.clone(),
+        cache_path: cache.map(Path::to_path_buf),
+        saved: saved_token_key(cache),
+    };
+    {
+        let guard = installed_resolution_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((cached, resolution)) = guard.as_ref() {
+            if *cached == key {
+                return Ok(resolution.clone());
+            }
+        }
+    }
+    let resolution = resolve_remote_policy(remote, true, cache)?;
+    let resolved_key = InstalledResolutionKey {
+        remote: remote.clone(),
+        cache_path: cache.map(Path::to_path_buf),
+        saved: saved_token_key(cache),
+    };
+    let mut guard = installed_resolution_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Some((resolved_key, resolution.clone()));
+    Ok(resolution)
 }
 
 #[cfg(test)]
@@ -944,5 +1076,170 @@ mod tests {
         assert_eq!(limits.max_permission_mode.as_deref(), Some("acceptEdits"));
         assert_eq!(limits.allow_remote, Some(false));
         assert!(verified.remote.is_none());
+    }
+
+    #[test]
+    fn a_download_past_one_deadline_gives_up_even_when_the_server_trickles() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let _server = thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request);
+            let head = "HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\n";
+            if stream.write_all(head.as_bytes()).is_err() {
+                return;
+            }
+            // One byte at a time for well past the deadline. A per-read timeout
+            // alone would let this trickle run for many seconds.
+            for _ in 0..20 {
+                if stream.write_all(b"x").is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let url = format!("http://{address}/baton.jwt");
+        let started = std::time::Instant::now();
+        let error = fetch_remote_policy_within(&url, Duration::from_millis(120))
+            .unwrap_err()
+            .to_string();
+        let elapsed = started.elapsed();
+        assert!(error.contains("did not finish within"), "{error}");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "the download outlived its deadline: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn concurrent_cache_writes_leave_one_complete_token_and_no_temporary_files() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(CACHE_FILE_NAME);
+        let mut tokens = Vec::new();
+        for thread in 0..8 {
+            for round in 0..40 {
+                let width = (thread * 31 + round * 7) % 400;
+                tokens.push(format!("token-{thread}-{round}-{}", "x".repeat(width)));
+            }
+        }
+        let tokens = std::sync::Arc::new(tokens);
+        let handles = (0..8)
+            .map(|thread| {
+                let path = path.clone();
+                let tokens = tokens.clone();
+                thread::spawn(move || {
+                    for round in 0..40 {
+                        let index = thread * 40 + round;
+                        save_cached_token(&path, &tokens[index]).unwrap();
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            tokens.contains(&saved),
+            "the cache holds a mixed token of {} bytes",
+            saved.len()
+        );
+        let leftovers = std::fs::read_dir(root.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn an_unchanged_remote_pointer_is_not_downloaded_on_every_load() {
+        let root = tempfile::tempdir().unwrap();
+        let pointer_path = root.path().join("policy.json");
+        let cache = root.path().join(CACHE_FILE_NAME);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = format!("http://{address}/baton.jwt");
+        let token = sign_remote_policy(&strict(), &url, admin_private().as_bytes()).unwrap();
+        let document = json!({
+            "schemaVersion": 1,
+            "organization": "Example Corp",
+            "remote": { "url": url, "publicKeys": [admin_public()] },
+        });
+        std::fs::write(&pointer_path, document.to_string()).unwrap();
+
+        let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server = {
+            let connections = connections.clone();
+            let stop = stop.clone();
+            let token = token.clone();
+            thread::spawn(move || {
+                listener.set_nonblocking(true).unwrap();
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let mut request = [0u8; 2048];
+                            let _ = stream.read(&mut request);
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                token.len()
+                            );
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(token.as_bytes());
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+        };
+
+        let first = crate::policy::load_installed_from(&pointer_path, Some(&cache)).unwrap();
+        let second = crate::policy::load_installed_from(&pointer_path, Some(&cache)).unwrap();
+        assert_eq!(first.organization(), "Example Corp");
+        assert_eq!(second.fingerprint, first.fingerprint);
+        assert_eq!(
+            connections.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "an unchanged pointer must not download again"
+        );
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_async_load_resolves_a_remote_pointer_off_the_async_worker() {
+        let root = tempfile::tempdir().unwrap();
+        let pointer_path = root.path().join("policy.json");
+        let cache = root.path().join(CACHE_FILE_NAME);
+
+        let server = Server::new();
+        let url = server.url.clone();
+        let token = sign_remote_policy(&strict(), &url, admin_private().as_bytes()).unwrap();
+        let document = json!({
+            "schemaVersion": 1,
+            "organization": "Example Corp",
+            "remote": { "url": url, "publicKeys": [admin_public()] },
+        });
+        std::fs::write(&pointer_path, document.to_string()).unwrap();
+        let handle = server.serve(vec![(200, token.as_bytes().to_vec())]);
+
+        let missing_platform = root.path().join("no-platform-policy.json");
+        let loaded =
+            crate::policy::load_with_async(missing_platform, Some(pointer_path), Some(cache))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(loaded.organization(), "Example Corp");
+        assert_eq!(loaded.source, url);
+        handle.join().unwrap();
     }
 }

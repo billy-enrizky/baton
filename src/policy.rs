@@ -416,10 +416,42 @@ pub fn load() -> Result<Option<LoadedPolicy>> {
     load_with(&platform_path(), override_path.as_deref())
 }
 
+/// Loads the machine policy off the async executor. A remote pointer can
+/// download its document, so async callers use this instead of `load`.
+pub async fn load_async() -> Result<Option<LoadedPolicy>> {
+    load_with_async(
+        platform_path(),
+        env_path()?,
+        Some(crate::policy_remote::cache_path()),
+    )
+    .await
+}
+
+pub(crate) async fn load_with_async(
+    platform: PathBuf,
+    override_path: Option<PathBuf>,
+    cache: Option<PathBuf>,
+) -> Result<Option<LoadedPolicy>> {
+    tokio::task::spawn_blocking(move || {
+        load_with_cache(&platform, override_path.as_deref(), cache.as_deref())
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!("the policy loader did not finish: {error}"))?
+}
+
 /// Loads one policy source. The platform file is authoritative when it exists;
 /// an override is used only when no platform file is installed. Two sources are
 /// refused so a user cannot shadow an administrator file with a weaker one.
 fn load_with(platform: &Path, override_path: Option<&Path>) -> Result<Option<LoadedPolicy>> {
+    let cache = crate::policy_remote::cache_path();
+    load_with_cache(platform, override_path, Some(cache.as_path()))
+}
+
+fn load_with_cache(
+    platform: &Path,
+    override_path: Option<&Path>,
+    cache: Option<&Path>,
+) -> Result<Option<LoadedPolicy>> {
     let platform_exists = match std::fs::symlink_metadata(platform) {
         Ok(_) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
@@ -427,14 +459,13 @@ fn load_with(platform: &Path, override_path: Option<&Path>) -> Result<Option<Loa
             return Err(error).with_context(|| format!("cannot inspect {}", platform.display()))
         }
     };
-    let cache = crate::policy_remote::cache_path();
     match (platform_exists, override_path) {
         (true, Some(_)) => bail!(
             "both {} and {POLICY_ENV} are installed; use one policy source",
             platform.display()
         ),
-        (true, None) => load_installed_from(platform, Some(cache.as_path())).map(Some),
-        (false, Some(path)) => load_installed_from(path, Some(cache.as_path())).map(Some),
+        (true, None) => load_installed_from(platform, cache).map(Some),
+        (false, Some(path)) => load_installed_from(path, cache).map(Some),
         (false, None) => Ok(None),
     }
 }
@@ -542,7 +573,7 @@ pub fn load_from(path: &Path) -> Result<LoadedPolicy> {
 pub(crate) fn load_installed_from(path: &Path, cache: Option<&Path>) -> Result<LoadedPolicy> {
     let (policy, bytes) = read_policy_file(path)?;
     if let Some(remote) = policy.remote.as_ref() {
-        return match crate::policy_remote::resolve_remote_policy(remote, true, cache)
+        return match crate::policy_remote::resolve_installed_remote_policy(remote, cache)
             .map_err(|error| anyhow::anyhow!("remote policy {}: {error:#}", remote.url.trim()))?
         {
             crate::policy_remote::RemoteResolution::Resolved(resolved) => {

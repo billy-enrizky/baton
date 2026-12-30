@@ -3001,10 +3001,16 @@ where
     let response = if is_http_wait_call(&frame) {
         handle_http_wait(&server, frame, grant.as_ref()).await?
     } else {
-        server
-            .lock()
-            .map_err(|_| anyhow::anyhow!("MCP server lock poisoned"))?
-            .handle_with(frame, grant.as_ref())
+        let server = server.clone();
+        let grant = grant.clone();
+        tokio::task::spawn_blocking(move || {
+            let guard = server
+                .lock()
+                .map_err(|_| anyhow::anyhow!("MCP server lock poisoned"))?;
+            Ok::<Option<Value>, anyhow::Error>(guard.handle_with(frame, grant.as_ref()))
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("MCP request task failed: {error}"))??
     };
     match response {
         Some(response) => {

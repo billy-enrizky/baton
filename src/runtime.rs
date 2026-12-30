@@ -2652,7 +2652,7 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
             thread.role,
         )
     };
-    let managed_policy = crate::policy::load()?;
+    let managed_policy = crate::policy::load_async().await?;
     if let Some(reason) = managed_policy
         .as_ref()
         .and_then(|policy| policy.provider_denial(&key))

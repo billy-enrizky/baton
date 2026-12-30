@@ -251,6 +251,15 @@ import {
 } from "./hostHealth";
 import { BootSurface } from "./BootSurface";
 import { workspaceSurface } from "./surfaceModel";
+import {
+  INITIAL_TURN_POLL,
+  beginTurnPoll,
+  ensureTurnPoll,
+  reduceTurnPoll,
+  stopTurnPoll,
+  type TurnPollEvent,
+  type TurnPollState,
+} from "./turnPollModel";
 import { workedForTurn, workingForLabel } from "./turnStatus";
 import {
   canMergePr,
@@ -903,9 +912,17 @@ export function App() {
     replyTarget !== null &&
     (!replyTarget.messageId ||
       messages.some((entry) => String(entry.id) === replyTarget.messageId));
-  const [polling, setPolling] = useState(false);
+  // One owner for the turn poll lifecycle: the model state lives in a ref
+  // and the two booleans below are its UI projection, so the spinner and the
+  // loop can never disagree after a timeout, a settle, or a thread switch.
+  const turnPollRef = useRef<TurnPollState>(INITIAL_TURN_POLL);
+  const [turnPollUi, setTurnPollUi] = useState<{
+    polling: boolean;
+    turnRunning: boolean;
+  }>({ polling: false, turnRunning: false });
+  const polling = turnPollUi.polling;
+  const turnRunning = turnPollUi.turnRunning;
   const [transcriptGeneration, setTranscriptGeneration] = useState(0);
-  const [turnRunning, setTurnRunning] = useState(false);
   const [turnStartedAt, setTurnStartedAt] = useState<string | null>(null);
   const [turnClock, setTurnClock] = useState(() => Date.now());
   const [sending, setSending] = useState(false);
@@ -2082,7 +2099,7 @@ export function App() {
         if (active && savedThread?.id) {
           setThread(savedThread);
           setTranscriptLoading(true);
-          setPolling(true);
+          startTurnPoll(false, false);
         }
 
         // Boot owns one readiness gate: no catalog, queue, project, or
@@ -2347,130 +2364,198 @@ export function App() {
 
   const pollThreadId = thread?.id;
 
+  // Every mutation of the turn poll lifecycle goes through these helpers so
+  // the model ref is the single owner and React only renders its projection.
+  function applyTurnPoll(next: TurnPollState) {
+    const previous = turnPollRef.current;
+    if (next === previous) return;
+    turnPollRef.current = next;
+    if (
+      previous.polling !== next.polling ||
+      previous.turnRunning !== next.turnRunning
+    ) {
+      setTurnPollUi({ polling: next.polling, turnRunning: next.turnRunning });
+    }
+  }
+
+  function dispatchTurnPoll(event: TurnPollEvent) {
+    const transition = reduceTurnPoll(turnPollRef.current, event);
+    applyTurnPoll(transition.state);
+    return transition.effect;
+  }
+
+  function startTurnPoll(expectingTurn: boolean, turnRunning = expectingTurn) {
+    applyTurnPoll(
+      beginTurnPoll(turnPollRef.current, {
+        now: Date.now(),
+        expectingTurn,
+        turnRunning,
+      }),
+    );
+  }
+
+  function refreshAfterTurn(threadId: string) {
+    void refreshRetryable(threadId);
+    void refreshChanges(threadId);
+    void refreshUsage(threadId);
+    void refreshWorktrees(threadId);
+    void refreshSubagents(threadId);
+  }
+
   useEffect(() => {
     if (!workspaceReady || !polling || !pollThreadId) return;
     let active = true;
     let timer = 0;
-    let sawActivity = false;
-    let startedAt = Date.now();
+    const session = turnPollRef.current.epoch;
+    // A loop that resumes after a pause (workspace remount, thread switch)
+    // must not count the paused time against the "did not start" clock.
+    dispatchTurnPoll({ type: "wake", now: Date.now() });
+    const schedule = (delayMs: number) => {
+      if (!active) return;
+      timer = window.setTimeout(() => void tick(), delayMs);
+    };
+
     const tick = async () => {
+      if (!active || turnPollRef.current.epoch !== session) return;
+      let page: MessagesPage;
       try {
-        const page = await request<MessagesPage>("messages", {
+        page = await request<MessagesPage>("messages", {
           thread: pollThreadId,
           after: cursor.current,
           limit: 200,
         });
-        if (!active) return;
-        setTranscriptLoading(false);
-        const rejection = freshTurnRejection(page.rejection, rejectionSeq.current);
-        if (page.rejection && Number.isFinite(page.rejection.seq)) {
-          rejectionSeq.current = Math.max(rejectionSeq.current, page.rejection.seq);
-        }
-        const hostRunning = page.running_turns > 0 || Boolean(page.live);
-        const activity = page.messages.length > 0 || hostRunning;
-        const pending = pendingSubmit.current;
-        if (activity && pending?.threadId === pollThreadId) {
-          pendingSubmit.current = null;
-        }
-        if (
-          rejection &&
-          !activity &&
-          pending &&
-          pending.threadId === pollThreadId
-        ) {
-          pendingSubmit.current = null;
-          setTurnRunning(false);
-          setTurnStartedAt(null);
-          setPolling(false);
-          setLive("");
-          setLiveReasoning("");
-          const restored = !promptLatest.current.trim() && pending.text !== "";
-          if (restored) {
-            promptLatest.current = pending.text;
-            setPrompt(pending.text);
-            setComposerExpanded(true);
-            saveDraft(pollThreadId, pending.text);
-          }
-          setError(turnRejectionNotice(rejection, restored));
-          void refreshThreads();
-          void refreshRetryable(pollThreadId);
-          return;
-        }
-        if (page.messages.length > 0) {
-          sawActivity = true;
-          setMessages((current) => [...current, ...page.messages]);
-          cursor.current = page.cursor;
-        }
-        void refreshInteractions(pollThreadId);
-        // The submit response returns before the engine records the turn. Hold
-        // the optimistic running state for a short grace window so the first
-        // poll cannot briefly flip the composer and delete warning to idle.
-        const awaitingStart =
-          !activity &&
-          pending?.threadId === pollThreadId &&
-          Date.now() - startedAt < 3000;
-        const running = hostRunning || awaitingStart;
-        setTurnRunning(running);
-        setTurnStartedAt(running ? (page.turn_started_at ?? null) : null);
-        if (running) {
-          sawActivity = true;
-          void refreshSubagents(pollThreadId);
-        }
-        setLive(page.live?.text ?? "");
-        setLiveReasoning(page.live?.reasoning ?? "");
-        const inDrainGrace = Date.now() < drainGraceUntil.current;
-        if (!running && (sawActivity || inDrainGrace)) {
-          const queued = await request<QueuePage>("queue", { thread: pollThreadId });
-          if (!active) return;
-          setQueue(queued.queue);
-          if (queued.queue.length > 0) {
-            const outcome = await drainNext(pollThreadId);
-            if (!active) return;
-            if (outcome === "drained") {
-              sawActivity = false;
-              startedAt = Date.now();
-              setLive("");
-              setLiveReasoning("");
-            } else if (outcome === "busy" || outcome === null) {
-              // A turn is still settling or another drain is in flight.
-              // The next tick observes it and drains when it ends.
-            } else {
-              setTurnRunning(false);
-              setPolling(false);
-              setTurnRunning(false);
-              setPolling(false);
-              void refreshRetryable(pollThreadId);
-              void refreshChanges(pollThreadId);
-              void refreshUsage(pollThreadId);
-              void refreshWorktrees(pollThreadId);
-              void refreshSubagents(pollThreadId);
-              return;
-            }
-          } else if (sawActivity) {
-            setTurnRunning(false);
-            setPolling(false);
-            void refreshRetryable(pollThreadId);
-            void refreshChanges(pollThreadId);
-            void refreshUsage(pollThreadId);
-            void refreshWorktrees(pollThreadId);
-            void refreshSubagents(pollThreadId);
-            return;
-          }
-        }
-        if (!sawActivity && Date.now() - startedAt > 15000) {
-          setError("the turn did not start");
-          setPolling(false);
-          return;
-        }
       } catch (caught) {
-        if (!active) return;
-        setTranscriptLoading(false);
-        setError(String(caught));
-        setPolling(false);
+        if (!active || turnPollRef.current.epoch !== session) return;
+        const detail = String(caught);
+        if (isTransportError(detail)) {
+          // A timed-out poll is a transient transport failure: keep the turn,
+          // the spinner, and the loop, and retry with bounded backoff.
+          const effect = dispatchTurnPoll({
+            type: "transport-error",
+            now: Date.now(),
+          });
+          if (effect.type === "poll") schedule(effect.delayMs);
+          return;
+        }
+        dispatchTurnPoll({ type: "host-error", now: Date.now() });
+        setError(detail);
         return;
       }
-      timer = window.setTimeout(() => void tick(), 250);
+      if (!active || turnPollRef.current.epoch !== session) return;
+      setTranscriptLoading(false);
+
+      const rejection = freshTurnRejection(page.rejection, rejectionSeq.current);
+      if (page.rejection && Number.isFinite(page.rejection.seq)) {
+        rejectionSeq.current = Math.max(rejectionSeq.current, page.rejection.seq);
+      }
+      const hostRunning = page.running_turns > 0 || Boolean(page.live);
+      const activity = page.messages.length > 0 || hostRunning;
+      const pending = pendingSubmit.current;
+      const pendingHere = pending?.threadId === pollThreadId;
+      const now = Date.now();
+      const effect = dispatchTurnPoll({
+        type: "poll",
+        now,
+        hasMessages: page.messages.length > 0,
+        hostRunning,
+        rejection: Boolean(rejection),
+        pendingSubmit: pendingHere,
+        drainGrace: now < drainGraceUntil.current,
+      });
+
+      if (effect.type === "rejected") {
+        pendingSubmit.current = null;
+        setLive("");
+        setLiveReasoning("");
+        const pendingText = pending?.text ?? "";
+        const restored = !promptLatest.current.trim() && pendingText !== "";
+        if (restored) {
+          promptLatest.current = pendingText;
+          setPrompt(pendingText);
+          setComposerExpanded(true);
+          saveDraft(pollThreadId, pendingText);
+        }
+        setError(turnRejectionNotice(rejection!, restored));
+        void refreshThreads();
+        void refreshRetryable(pollThreadId);
+        return;
+      }
+
+      if (activity && pendingHere) pendingSubmit.current = null;
+      if (page.messages.length > 0) {
+        setMessages((current) => [...current, ...page.messages]);
+        cursor.current = page.cursor;
+      }
+      void refreshInteractions(pollThreadId);
+      setLive(page.live?.text ?? "");
+      setLiveReasoning(page.live?.reasoning ?? "");
+      setTurnStartedAt(hostRunning ? (page.turn_started_at ?? null) : null);
+      if (hostRunning) void refreshSubagents(pollThreadId);
+
+      if (effect.type === "check-queue") {
+        try {
+          const queued = await request<QueuePage>("queue", { thread: pollThreadId });
+          if (!active || turnPollRef.current.epoch !== session) return;
+          setQueue(queued.queue);
+          const outcome =
+            queued.queue.length > 0
+              ? await drainNext(pollThreadId)
+              : ("idle" as const);
+          if (!active || turnPollRef.current.epoch !== session) return;
+          if (outcome === "drained") {
+            setLive("");
+            setLiveReasoning("");
+          }
+          if (outcome === "transport") {
+            const retry = dispatchTurnPoll({
+              type: "transport-error",
+              now: Date.now(),
+            });
+            if (retry.type === "poll") schedule(retry.delayMs);
+            return;
+          }
+          const settleEffect = dispatchTurnPoll({
+            type: "settled",
+            now: Date.now(),
+            outcome,
+          });
+          if (settleEffect.type === "poll") {
+            schedule(settleEffect.delayMs);
+            return;
+          }
+          if (settleEffect.type === "refresh") {
+            refreshAfterTurn(pollThreadId);
+          }
+          return;
+        } catch (caught) {
+          if (!active || turnPollRef.current.epoch !== session) return;
+          const detail = String(caught);
+          if (isTransportError(detail)) {
+            const retry = dispatchTurnPoll({
+              type: "transport-error",
+              now: Date.now(),
+            });
+            if (retry.type === "poll") schedule(retry.delayMs);
+            return;
+          }
+          dispatchTurnPoll({ type: "host-error", now: Date.now() });
+          setError(detail);
+          return;
+        }
+      }
+
+      if (effect.type === "stalled") {
+        setError("the turn did not start");
+        return;
+      }
+      if (effect.type === "poll") {
+        schedule(effect.delayMs);
+        return;
+      }
+      // A rejected turn or an idle opened thread ends here; the model already
+      // cleared polling and the spinner.
     };
+
     void tick();
     return () => {
       active = false;
@@ -3388,7 +3473,7 @@ export function App() {
 
   async function drainNext(
     threadId: string,
-  ): Promise<"drained" | "busy" | "idle" | "error" | null> {
+  ): Promise<"drained" | "busy" | "idle" | "error" | "transport" | null> {
     if (draining.current) return null;
     draining.current = true;
     try {
@@ -3399,17 +3484,17 @@ export function App() {
       await refreshQueue(threadId);
       if (result.drained) {
         drainGraceUntil.current = Date.now() + 5000;
-        setTurnRunning(true);
-        setPolling(true);
         return "drained";
       }
       if (result.busy) {
-        setPolling(true);
+        applyTurnPoll(ensureTurnPoll(turnPollRef.current, Date.now()));
         return "busy";
       }
       return "idle";
     } catch (caught) {
-      setError(String(caught));
+      const detail = String(caught);
+      if (isTransportError(detail)) return "transport";
+      setError(detail);
       return "error";
     } finally {
       draining.current = false;
@@ -3481,7 +3566,7 @@ export function App() {
       setTurnNotice(
         result.accepted ? "Interrupt requested." : "The host did not accept the interrupt.",
       );
-      setPolling(true);
+      applyTurnPoll(ensureTurnPoll(turnPollRef.current, Date.now()));
     } catch (caught) {
       setError(String(caught));
     } finally {
@@ -3656,7 +3741,7 @@ export function App() {
         );
       }
     } catch (caught) {
-      setUpdateNotice(String(caught));
+      setUpdateNotice(transportDetailMessage(String(caught)));
     } finally {
       setUpdateBusy(false);
     }
@@ -3758,8 +3843,16 @@ export function App() {
           result.steering ? " into the running turn" : ""
         }.`,
       );
-      setTurnRunning(true);
-      if (!result.steering) setPolling(true);
+      if (result.steering) {
+        applyTurnPoll(
+          ensureTurnPoll(
+            { ...turnPollRef.current, turnRunning: true },
+            Date.now(),
+          ),
+        );
+      } else {
+        startTurnPoll(true);
+      }
       void refreshThreads();
     } catch (caught) {
       setError(String(caught));
@@ -3951,8 +4044,7 @@ export function App() {
       });
       pendingSubmit.current = { threadId: thread.id, text: "" };
       setRetryable([]);
-      setTurnRunning(true);
-      setPolling(true);
+      startTurnPoll(true);
       setTurnNotice(`Retrying turn ${turn}...`);
     } catch (caught) {
       setError(String(caught));
@@ -4583,10 +4675,9 @@ export function App() {
     setEditingQueueText("");
     setRetryable([]);
     setHandoff(null);
-    setTurnRunning(false);
+    applyTurnPoll(stopTurnPoll(turnPollRef.current));
     setTurnStartedAt(null);
     setTurnNotice(null);
-    setPolling(false);
     if (projectOverride) setProjectRootHint(projectOverride);
     const settings = projectSettings[(projectOverride ?? projectKey).trim()];
     const harnessId =
@@ -5189,12 +5280,18 @@ export function App() {
     setBranchError(null);
     branchLoadedKey.current = "";
     setPrompt(drafts[summary.id] ?? "");
-    setTurnRunning(summary.running_turns > 0);
+    applyTurnPoll(
+      beginTurnPoll(turnPollRef.current, {
+        now: Date.now(),
+        expectingTurn: false,
+        turnRunning: summary.running_turns > 0,
+        newSession: true,
+      }),
+    );
     setTurnStartedAt(null);
     setTurnNotice(null);
     clearSubagentRoster();
     setThread(next);
-    setPolling(true);
     void chrome.storage.local.set({ thread: next });
     void refreshQueue(summary.id);
     void refreshSubagents(summary.id);
@@ -5733,7 +5830,7 @@ export function App() {
       await readTabsNow();
       return true;
     } catch (caught) {
-      setTurnNotice(`Could not open the tab: ${String(caught)}`);
+      setTurnNotice(`Could not open the tab: ${transportDetailMessage(String(caught))}`);
       return false;
     } finally {
       setBrowserAction(null);
@@ -6231,7 +6328,12 @@ export function App() {
       setComposerExpanded(false);
       const entries = await refreshQueue(target.id);
       if (entries.length > 0) {
-        await drainNext(target.id);
+        const outcome = await drainNext(target.id);
+        if (outcome === "drained") {
+          startTurnPoll(true);
+        } else if (outcome === "busy" || outcome === "transport" || outcome === null) {
+          applyTurnPoll(ensureTurnPoll(turnPollRef.current, Date.now()));
+        }
       }
     } else {
       await request("submit", {
@@ -6244,8 +6346,7 @@ export function App() {
       pendingSubmit.current = { threadId: target.id, text };
       setPrompt("");
       setComposerExpanded(false);
-      setTurnRunning(true);
-      setPolling(true);
+      startTurnPoll(true);
     }
     void refreshThreads();
   }

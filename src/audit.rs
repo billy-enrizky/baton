@@ -101,6 +101,7 @@ pub enum AuditAction {
     ProjectSetup,
     ProjectTeardown,
     ProjectCreate,
+    WorktreeCreate,
     FolderPick,
     SkillToggle,
     SkillPublish,
@@ -184,6 +185,7 @@ impl AuditAction {
             AuditAction::ProjectSetup => "project.setup",
             AuditAction::ProjectTeardown => "project.teardown",
             AuditAction::ProjectCreate => "project.create",
+            AuditAction::WorktreeCreate => "worktree.create",
             AuditAction::FolderPick => "folder.pick",
             AuditAction::SkillToggle => "skill.toggle",
             AuditAction::SkillPublish => "skill.publish",
@@ -219,7 +221,9 @@ impl AuditAction {
             | AuditAction::ProjectTerminalUntrust
             | AuditAction::ProjectSetup
             | AuditAction::ProjectTeardown => ADMIN_SCOPE,
-            AuditAction::ProjectCreate | AuditAction::FolderPick => OPERATE_SCOPE,
+            AuditAction::ProjectCreate
+            | AuditAction::WorktreeCreate
+            | AuditAction::FolderPick => OPERATE_SCOPE,
             AuditAction::TurnSubmit | AuditAction::ScheduleTrigger | AuditAction::LimitResume => {
                 OPERATE_SCOPE
             }

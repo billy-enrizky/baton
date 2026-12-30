@@ -2546,6 +2546,7 @@ fn socket_command_scope(command: &str) -> &'static str {
         | "harness-install"
         | "project-create"
         | "project-scratch"
+        | "worktree-create"
         | "project-pick-folder"
         | "schedule-add"
         | "schedule-trigger"
@@ -3229,6 +3230,10 @@ fn handle_socket_line_with_pty(
                 "registered": registered,
             }),
         );
+    }
+    if command == "worktree-create" {
+        let grant = grant.expect("worktree-create requires a verified grant");
+        return worktree_create_request(store, home, engine, &grant, id, &value);
     }
     if command == "openbrowser-install" {
         let grant = grant.expect("openbrowser-install requires a verified grant");
@@ -9001,7 +9006,7 @@ fn worktrees_request(
     id: Value,
     value: &Value,
 ) -> Value {
-    let (_thread, cwd, _args) = match project_root(store, grant, id.clone(), value) {
+    let (cwd, _args) = match project_root_or_cwd(store, grant, id.clone(), value) {
         Ok(target) => target,
         Err(response) => return response,
     };
@@ -9043,6 +9048,72 @@ fn worktrees_request(
         worktrees.push(Value::Object(current));
     }
     response(id, json!({ "worktrees": worktrees }))
+}
+
+fn worktree_create_request(
+    store: &BatonStore,
+    home: &std::path::Path,
+    engine: Option<&EnginePool>,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let (cwd, args) = match project_root_or_cwd(store, grant, id.clone(), value) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let branch = args
+        .get("branch")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if branch.is_empty() {
+        return error_response(id, "invalid_branch", "Enter a branch name");
+    }
+    let root = match crate::worktree::project_identity_root(&cwd) {
+        Some(root) => root,
+        None => {
+            return error_response(
+                id,
+                "invalid_project",
+                "This folder is not a git repository",
+            )
+        }
+    };
+    let created = match crate::worktree::create_named(home, &root, branch) {
+        Ok(created) => created,
+        Err(error) => {
+            let message = error.to_string();
+            let message = message.trim().strip_prefix("fatal: ").unwrap_or(message.trim());
+            return error_response(id, "worktree_create_failed", message.to_string());
+        }
+    };
+    let cwd_text = cwd.to_string_lossy().to_string();
+    let path_text = created.path.to_string_lossy().to_string();
+    let environment = engine
+        .map(EnginePool::environment)
+        .unwrap_or_else(|| "unclaimed".into());
+    if let Ok(event) = crate::audit::grant_event(
+        &grant.grant_id,
+        &environment,
+        Some(cwd_text.as_str()),
+        None,
+        crate::audit::AuditAction::WorktreeCreate,
+        &json!({
+            "project": cwd_text,
+            "path": path_text,
+            "branch": created.branch,
+        }),
+    ) {
+        let _ = store.append_audit_event(&event);
+    }
+    response(
+        id,
+        json!({
+            "path": path_text,
+            "branch": created.branch,
+        }),
+    )
 }
 
 fn answer_request(
@@ -9571,10 +9642,16 @@ fn threads(
                     .unwrap_or_else(|| "default".to_string()),
             ),
         };
+        let project_root = row.project_root.clone().unwrap_or_else(|| {
+            crate::worktree::project_identity_root(std::path::Path::new(&row.cwd))
+                .map(|path| path.to_string_lossy().to_string())
+                .unwrap_or_else(|| row.cwd.clone())
+        });
         listed.push(json!({
             "id": row.id,
             "title": row.title,
             "cwd": row.cwd,
+            "project_root": project_root,
             "provider": row.provider_key.as_str(),
             "model": model,
             "effort": row.reasoning_effort,
@@ -17625,6 +17702,115 @@ exit 1
         assert!(worktrees.iter().any(|worktree| {
             worktree["path"].as_str() == Some(canonical.to_string_lossy().as_ref())
         }));
+    }
+
+    #[test]
+    fn worktree_create_makes_a_named_worktree_and_audits() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(project.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(project.path().join("README.md"), "worktree fixture\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-q", "-m", "fixture"]);
+
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let pty = crate::pty_host::PtyRegistry::default();
+        let request = |grant: &crate::grants::MintedGrant, id: u64, command: &str, args: Value| {
+            handle_socket_line_with_pty(
+                &store,
+                home.path(),
+                &json!({
+                    "v": 1,
+                    "kind": "request",
+                    "id": id,
+                    "command": command,
+                    "grant_id": &grant.summary.grant_id,
+                    "secret": &grant.secret,
+                    "args": args,
+                })
+                .to_string(),
+                None,
+                &pty,
+            )
+        };
+        let cwd = project.path().to_string_lossy().to_string();
+
+        let listed = request(&read, 1, "worktrees", json!({"cwd": &cwd}));
+        assert_eq!(listed["ok"], true, "{listed}");
+        assert_eq!(listed["result"]["worktrees"].as_array().unwrap().len(), 1);
+
+        let denied = request(
+            &read,
+            2,
+            "worktree-create",
+            json!({"cwd": &cwd, "branch": "feature/modal"}),
+        );
+        assert_eq!(denied["error"]["code"], "not_permitted");
+
+        let invalid = request(
+            &operate,
+            3,
+            "worktree-create",
+            json!({"cwd": &cwd, "branch": "bad branch name"}),
+        );
+        assert_eq!(invalid["ok"], false, "{invalid}");
+        assert_eq!(invalid["error"]["code"], "worktree_create_failed");
+
+        let created = request(
+            &operate,
+            4,
+            "worktree-create",
+            json!({"cwd": &cwd, "branch": "feature/modal"}),
+        );
+        assert_eq!(created["ok"], true, "{created}");
+        let path = created["result"]["path"].as_str().unwrap();
+        assert!(std::path::Path::new(path).is_dir());
+        assert_eq!(created["result"]["branch"], "feature/modal");
+
+        let duplicate = request(
+            &operate,
+            5,
+            "worktree-create",
+            json!({"cwd": &cwd, "branch": "feature/modal"}),
+        );
+        assert_eq!(duplicate["ok"], false, "{duplicate}");
+
+        let after = request(&read, 6, "worktrees", json!({"cwd": &cwd}));
+        assert_eq!(after["result"]["worktrees"].as_array().unwrap().len(), 2);
+
+        let audit = store.list_audit_events(20).unwrap();
+        assert!(audit
+            .iter()
+            .any(|event| event.action == "worktree.create" && event.scope == "operate"));
+
+        let not_git = tempfile::tempdir().unwrap();
+        let plain = request(
+            &operate,
+            7,
+            "worktree-create",
+            json!({"cwd": not_git.path().to_string_lossy(), "branch": "feature/none"}),
+        );
+        assert_eq!(plain["error"]["code"], "invalid_project", "{plain}");
     }
 
     #[cfg(unix)]

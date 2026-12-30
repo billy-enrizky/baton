@@ -887,9 +887,7 @@ fn is_bare_extensionless_path_char(ch: char) -> bool {
 /// Orca's bare filename scanner links a known extensionless project file when
 /// it is the whole token or the leaf of a relative path. The host's file check
 /// keeps prose words and remote targets out.
-fn bare_extensionless_filename_candidate(
-    token: &str,
-) -> Option<(&str, Option<u64>, Option<u64>)> {
+fn bare_extensionless_filename_candidate(token: &str) -> Option<(&str, Option<u64>, Option<u64>)> {
     let token = token.trim_end_matches(['.', '!', '?', ':']);
     if token.is_empty()
         || token.len() > MAX_BARE_EXTENSIONLESS_TOKEN_BYTES
@@ -907,6 +905,15 @@ fn bare_extensionless_filename_candidate(
         return None;
     }
     Some((path, line_number, column))
+}
+
+/// A bare token split out of `https://host/(Podfile)` loses the scheme prefix
+/// that `is_inside_uri_scheme` looks for, so walk back to whitespace first.
+fn bare_token_inside_uri_scheme(line: &str, start: usize) -> bool {
+    let chunk_start = line[..start].rfind(char::is_whitespace).map_or(0, |index| {
+        index + line[index..].chars().next().map_or(1, char::len_utf8)
+    });
+    line[chunk_start..start].contains("://")
 }
 
 fn windows_relative_root_regex() -> &'static Regex {
@@ -2790,6 +2797,7 @@ fn line_links(line: &str, context: &LinkContext<'_>) -> Vec<FileLink> {
             links.push(link);
         }
     }
+    let mut owned_quoted_spans: Vec<(usize, usize)> = Vec::new();
     for caps in quoted_regex().captures_iter(scan_line) {
         let Some(matched) = caps.get(0) else {
             continue;
@@ -2806,6 +2814,7 @@ fn line_links(line: &str, context: &LinkContext<'_>) -> Vec<FileLink> {
             .or_else(|| caps.name("word_column"))
             .and_then(|m| m.as_str().parse::<u64>().ok());
         if let Some(link) = context.resolved(path, line_number, column, line) {
+            owned_quoted_spans.push((matched.start(), matched.end()));
             links.push(link);
         }
     }
@@ -2828,6 +2837,7 @@ fn line_links(line: &str, context: &LinkContext<'_>) -> Vec<FileLink> {
             continue;
         }
         if let Some(link) = context.resolved(&span.text, None, None, line) {
+            owned_quoted_spans.push((span.inner_start, span.inner_end));
             links.push(link);
         }
     }
@@ -2835,10 +2845,19 @@ fn line_links(line: &str, context: &LinkContext<'_>) -> Vec<FileLink> {
         if blocked(start) {
             continue;
         }
+        if owned_quoted_spans
+            .iter()
+            .any(|(from, to)| start >= *from && start < *to)
+        {
+            continue;
+        }
         let Some((path, line_number, column)) = bare_extensionless_filename_candidate(token) else {
             continue;
         };
-        if is_inside_uri_scheme(scan_line, start, path) {
+        if prefix_paths.contains(path)
+            || bare_token_inside_uri_scheme(scan_line, start)
+            || is_inside_uri_scheme(scan_line, start, path)
+        {
             continue;
         }
         if let Some(link) = context.resolved(path, line_number, column, line) {
@@ -3287,6 +3306,45 @@ mod tests {
         std::fs::write(deep.join("Podfile"), "x\n").unwrap();
         let too_long = format!("{}/Podfile", "d".repeat(120));
         assert!(scan([too_long.as_str()], root.path()).is_empty());
+    }
+
+    #[test]
+    fn bare_extensionless_links_skip_quoted_fragments_urls_and_diagnostic_duplicates() {
+        let root = project();
+        std::fs::create_dir_all(root.path().join("My Dir")).unwrap();
+        std::fs::write(root.path().join("My Dir/Podfile"), "x\n").unwrap();
+        std::fs::create_dir_all(root.path().join("Dir")).unwrap();
+        std::fs::write(root.path().join("Dir/Podfile"), "x\n").unwrap();
+        std::fs::write(root.path().join("Podfile"), "x\n").unwrap();
+
+        let quoted = scan([r#""My Dir/Podfile""#], root.path());
+        assert_eq!(quoted.len(), 1, "{quoted:?}");
+        assert_eq!(quoted[0].path, "My Dir/Podfile");
+
+        let bare_quoted = scan([r#"see "Podfile" here"#], root.path());
+        assert_eq!(bare_quoted.len(), 1, "{bare_quoted:?}");
+        assert_eq!(bare_quoted[0].path, "Podfile");
+
+        let url = scan(
+            ["see https://example.com/(Podfile) and (Podfile)"],
+            root.path(),
+        );
+        assert_eq!(url.len(), 1, "{url:?}");
+        assert_eq!(url[0].path, "Podfile");
+
+        let diagnostics = scan(
+            [
+                r#"File "Podfile", line 12"#,
+                "fatal: bad config line 4 in file Podfile",
+                "(from line 3 of Podfile)",
+            ],
+            root.path(),
+        );
+        assert_eq!(diagnostics.len(), 3, "{diagnostics:?}");
+        assert!(
+            diagnostics.iter().all(|link| link.line.is_some()),
+            "{diagnostics:?}"
+        );
     }
 
     #[test]

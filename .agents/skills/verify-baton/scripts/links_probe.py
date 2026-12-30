@@ -72,10 +72,15 @@ TRANSCRIPT = "\n".join(
         "logs/2026-12-28T10:30:00.123-05:00",
         "open Podfile:12 and Podfile, Brewfile, Vagrantfile, Dangerfile, CODEOWNERS, ios/Podfile",
         "prose notPodfile Customfile Fastfile",
+        'File "Gemfile", line 3',
+        "fatal: bad config line 4 in file Rakefile",
+        "(from line 3 of Justfile)",
+        'quoted fragment "My Dir/Podfile"',
+        "url paren https://example.com/(Procfile)",
     ]
 )
 
-EXPECTED_LINKS = 36
+EXPECTED_LINKS = 40
 EXPECTED_SRC_MATCHES = 10
 
 FAKE_CODEX = r'''#!/usr/bin/env python3
@@ -207,6 +212,14 @@ def prepare() -> tuple[str, str, str, Path]:
     (repo / "Customfile").write_text("not a known extensionless name\n")
     (repo / "ios").mkdir()
     (repo / "ios/Podfile").write_text("platform :ios\n")
+    (repo / "Gemfile").write_text("source 'https://rubygems.org'\n")
+    (repo / "Rakefile").write_text("task :default\n")
+    (repo / "Justfile").write_text("default:\n")
+    (repo / "Procfile").write_text("web: bin/run\n")
+    (repo / "My Dir").mkdir()
+    (repo / "My Dir/Podfile").write_text("platform :ios\n")
+    (repo / "Dir").mkdir()
+    (repo / "Dir/Podfile").write_text("platform :ios\n")
     (repo / "src/my dir").mkdir()
     for name in ("a.txt", "b.txt", "c.txt", "d.txt"):
         (repo / "src/my dir" / name).write_text("# curly\n")
@@ -286,11 +299,11 @@ def main() -> int:
         screen = screen_text(transcript, args.width, args.height)
         picker = picker_text(screen)
         screens["all"] = screen
-        checks["thirty-six links"] = f"1/{EXPECTED_LINKS}" in picker
+        checks["forty links"] = f"1/{EXPECTED_LINKS}" in picker
         checks["spaced folder line 1 hidden"] = "My Docs/a.txt:1" not in picker
 
         views = [picker]
-        for _ in range(5):
+        for _ in range(8):
             os.write(master, b"j" * 5)
             probe.pump(master, 0.4, transcript)
             views.append(picker_text(screen_text(transcript, args.width, args.height)))
@@ -348,6 +361,17 @@ def main() -> int:
         } <= labels
         checks["unknown or missing bare names ignored"] = not (
             {"Customfile", "Fastfile", "notPodfile"} & labels
+        )
+        checks["bare extensionless diagnostics keep one link"] = {
+            "Gemfile:3",
+            "Rakefile:4",
+            "Justfile:3",
+        } <= labels and not ({"Gemfile", "Rakefile", "Justfile"} & labels)
+        checks["bare extensionless quoted fragment single link"] = (
+            "My Dir/Podfile" in labels and "Dir/Podfile" not in labels
+        )
+        checks["bare extensionless url parentheses ignored"] = (
+            "Procfile" not in labels
         )
         checks["cksum decoy ignored"] = "checksums.txt" not in combined
         checks["remote target filtered"] = "docs/readme.md" not in combined

@@ -5245,3 +5245,228 @@ async fn acp_ignores_prompt_suggestions_when_not_advertised() {
         "no suggestion is emitted without the capability: {events:?}"
     );
 }
+
+async fn fake_acp_compaction_agent(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let id = frame.get("id").cloned();
+        match method.as_str() {
+            "initialize" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "protocolVersion": 2, "authMethods": [] }
+                    }),
+                )
+                .await;
+            }
+            "session/new" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "sessionId": "acp-compaction-1" }
+                    }),
+                )
+                .await;
+            }
+            "session/resume"
+            | "session/load"
+            | "session/set_mode"
+            | "session/set_config_option"
+            | "session/set_model" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+            }
+            "session/prompt" => {
+                for update in [
+                    json!({
+                        "sessionUpdate": "compaction_update",
+                        "compactionId": "c1",
+                        "status": "in_progress"
+                    }),
+                    json!({
+                        "sessionUpdate": "compaction_update",
+                        "compactionId": "c1",
+                        "status": "completed"
+                    }),
+                    json!({
+                        "sessionUpdate": "compaction_summary_chunk",
+                        "compactionId": "c1",
+                        "content": { "type": "text", "text": "compaction summary" }
+                    }),
+                    json!({
+                        "sessionUpdate": "session_info_update",
+                        "_meta": {
+                            "opencode/compaction": {
+                                "status": "failed",
+                                "messageId": "m2",
+                                "reason": "manual",
+                                "error": {
+                                    "type": "compaction.failed",
+                                    "message": "defect trace\nstack frame"
+                                }
+                            }
+                        }
+                    }),
+                    json!({
+                        "sessionUpdate": "compaction_update",
+                        "compactionId": "c2",
+                        "status": "failed",
+                        "error": "quota exceeded"
+                    }),
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "final reply" }
+                    }),
+                ] {
+                    send(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "acp-compaction-1",
+                                "update": update
+                            }
+                        }),
+                    )
+                    .await;
+                }
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "stopReason": "end_turn" }
+                    }),
+                )
+                .await;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_compaction_updates_reach_the_turn_events() {
+    let spawner: HalvesSpawner = Arc::new(
+        |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_acp_compaction_agent(server_read, server_write));
+            Ok(halves)
+        },
+    );
+    let mut adapter = AcpAdapter::new(ProviderId::Grok, spawner);
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.start_turn(
+            baton::adapters::TurnStartInput {
+                turn: 1,
+                thread_id: "bt".into(),
+                cwd: "/work".into(),
+                model: "grok-build".into(),
+                effort: None,
+                prompt: "hello".into(),
+                permission_mode: PermissionMode::Default,
+                auth_env: vec![],
+                prompt_suggestions: false,
+            },
+            None,
+            event_sender,
+        ),
+    )
+    .await
+    .expect("turn completes within 10s")
+    .expect("turn should complete");
+    let events: Vec<TurnEvent> = event_receiver.iter().collect();
+    adapter.dispose().await.unwrap();
+
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            TurnEvent::ToolStarted { id: Some(id), tool, detail: Some(detail) }
+                if id == "compaction:c1" && tool == "compact" && detail == "compacting context"
+        )),
+        "in-progress compaction starts a compact row: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            TurnEvent::ToolCompleted {
+                id: Some(id),
+                tool,
+                detail: Some(detail),
+                exit_code: Some(0),
+                ..
+            } if id == "compaction:c1" && tool == "compact" && detail == "context compacted"
+        )),
+        "completed compaction completes its row: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            TurnEvent::ToolCompleted {
+                id: Some(id),
+                detail: Some(detail),
+                exit_code: Some(1),
+                ..
+            } if id == "compaction:m2" && detail == "failed"
+        )),
+        "the OpenCode defect marker fails the row without its trace: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            TurnEvent::ToolCompleted {
+                id: Some(id),
+                detail: Some(detail),
+                exit_code: Some(1),
+                ..
+            } if id == "compaction:c2" && detail == "failed: quota exceeded"
+        )),
+        "a standard failure keeps its reason: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            TurnEvent::TurnCompleted { final_text, .. } if final_text == "final reply"
+        )),
+        "the summary chunk never joins the reply: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| {
+            matches!(
+                event,
+                TurnEvent::ToolCompleted { detail: Some(detail), .. }
+                    | TurnEvent::ToolStarted { detail: Some(detail), .. }
+                    if detail.contains("stack frame") || detail.contains("compaction summary")
+            )
+        }),
+        "neither the defect trace nor the summary reaches a row: {events:?}"
+    );
+}

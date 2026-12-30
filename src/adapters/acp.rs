@@ -2955,6 +2955,146 @@ fn update_acp_background(
     }
 }
 
+/// ACP compaction reports arrive either as the standard `compaction_update`
+/// notification or as OpenCode's `session_info_update` marker, which it sends
+/// when the client did not advertise `session.compaction` (Baton keeps the
+/// strict built-in capability shape). The marker names the same statuses and
+/// hides a `compaction.failed` defect's multi-line cause.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AcpCompactionStatus {
+    InProgress,
+    Completed,
+    Failed { detail: Option<String> },
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AcpCompactionReport {
+    id: String,
+    status: AcpCompactionStatus,
+}
+
+fn acp_compaction_report(update: &Value) -> Option<AcpCompactionReport> {
+    let (id, status) = match update.get("sessionUpdate").and_then(Value::as_str)? {
+        "compaction_update" => {
+            let id = update
+                .get("compactionId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())?;
+            let error = update
+                .get("error")
+                .and_then(Value::as_str)
+                .map(|error| acp_sanitized_line(error.trim(), ACP_TOOL_TITLE_MAX_CHARS))
+                .filter(|error| !error.is_empty());
+            let status = match update.get("status").and_then(Value::as_str)? {
+                "in_progress" => AcpCompactionStatus::InProgress,
+                "completed" => AcpCompactionStatus::Completed,
+                "failed" => AcpCompactionStatus::Failed { detail: error },
+                "cancelled" => AcpCompactionStatus::Cancelled,
+                _ => return None,
+            };
+            (id, status)
+        }
+        "session_info_update" => {
+            let marker = update
+                .get("_meta")
+                .and_then(|meta| meta.get("opencode/compaction"))?;
+            let id = marker
+                .get("messageId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())?;
+            let status = match marker.get("status").and_then(Value::as_str)? {
+                "started" => AcpCompactionStatus::InProgress,
+                "completed" => AcpCompactionStatus::Completed,
+                "failed" => {
+                    let error = marker.get("error");
+                    let kind = error
+                        .and_then(|error| error.get("type"))
+                        .and_then(Value::as_str);
+                    let message = error
+                        .and_then(|error| error.get("message"))
+                        .and_then(Value::as_str);
+                    if matches!(kind, Some("aborted" | "compaction.interrupted")) {
+                        AcpCompactionStatus::Cancelled
+                    } else if kind == Some("compaction.failed")
+                        && message.is_some_and(|message| message.contains('\n'))
+                    {
+                        AcpCompactionStatus::Failed { detail: None }
+                    } else {
+                        let detail = message
+                            .map(|message| {
+                                acp_sanitized_line(message.trim(), ACP_TOOL_TITLE_MAX_CHARS)
+                            })
+                            .filter(|message| !message.is_empty());
+                        AcpCompactionStatus::Failed { detail }
+                    }
+                }
+                _ => return None,
+            };
+            (id, status)
+        }
+        _ => return None,
+    };
+    Some(AcpCompactionReport {
+        id: id.to_string(),
+        status,
+    })
+}
+
+/// Render an ACP compaction report as the same `compact` tool row a Codex
+/// context compaction gets. A cancelled or failed compaction is a failed row;
+/// the turn continues and the provider's own error still fails it.
+fn emit_acp_compaction(update: &Value, emit: &TurnEventSender) {
+    let Some(report) = acp_compaction_report(update) else {
+        return;
+    };
+    let id = Some(format!("compaction:{}", report.id));
+    match report.status {
+        AcpCompactionStatus::InProgress => {
+            emit_tool_started(
+                emit,
+                id,
+                "compact".into(),
+                Some("compacting context".into()),
+                None,
+            );
+        }
+        AcpCompactionStatus::Completed => {
+            let _ = emit.send(TurnEvent::ToolCompleted {
+                id,
+                tool: "compact".into(),
+                detail: Some("context compacted".into()),
+                exit_code: Some(0),
+                declined: false,
+            });
+        }
+        AcpCompactionStatus::Failed { detail } => {
+            let detail = match detail {
+                Some(detail) => format!("failed: {detail}"),
+                None => "failed".into(),
+            };
+            let _ = emit.send(TurnEvent::ToolCompleted {
+                id,
+                tool: "compact".into(),
+                detail: Some(detail),
+                exit_code: Some(1),
+                declined: false,
+            });
+        }
+        AcpCompactionStatus::Cancelled => {
+            let _ = emit.send(TurnEvent::ToolCompleted {
+                id,
+                tool: "compact".into(),
+                detail: Some("cancelled".into()),
+                exit_code: Some(1),
+                declined: false,
+            });
+        }
+    }
+}
+
 /// ACP chunks that share a message id belong to one assistant message. A new
 /// id closes the previous message, so the turn's final text is the last one
 /// and a pre-tool reply is not concatenated into the final answer.
@@ -4269,6 +4409,7 @@ impl BatonAdapter for AcpAdapter {
                             }
                         }
                         _ => {
+                            emit_acp_compaction(&update, &emit);
                             handle_session_update(
                                 &update,
                                 &self.key,
@@ -4388,6 +4529,7 @@ impl BatonAdapter for AcpAdapter {
                                         emit_prompt_suggestions_update(&update, &input.prompt, &emit);
                                     }
                                 } else {
+                                    emit_acp_compaction(&update, &emit);
                                     handle_session_update(
                                         &update,
                                         &self.key,
@@ -4554,12 +4696,13 @@ mod tests {
         antigravity_model_level, antigravity_question_prompts, antigravity_question_response,
         antigravity_retry_log_line, antigravity_session_loss_notice, approval_decision_or_cancel,
         approval_summary, client_capabilities, effort_option, elicitation_form_response,
-        handle_session_update, merged_tool_call, merged_tool_update, model_options,
-        permission_choices, pick_permission_option, prompt_content, question_answers_or_cancel,
-        read_acp_client_text_file, remember_tool_call, retained_prompt_cwd, tool_call_label,
-        tool_call_path, update_acp_background, xai_question_prompts, xai_question_response,
-        AcpAdapter, AntigravityRetryLog, BackgroundTask, EffortOption, HalvesSpawner, OpenPrompt,
-        TurnEvent, ACP_CLIENT_FILE_MAX_BYTES, ACP_TOOL_COMMAND_MAX_CHARS,
+        emit_acp_compaction, handle_session_update, merged_tool_call, merged_tool_update,
+        model_options, permission_choices, pick_permission_option, prompt_content,
+        question_answers_or_cancel, read_acp_client_text_file, remember_tool_call,
+        retained_prompt_cwd, tool_call_label, tool_call_path, update_acp_background,
+        xai_question_prompts, xai_question_response, AcpAdapter, AntigravityRetryLog,
+        BackgroundTask, EffortOption, HalvesSpawner, OpenPrompt, TurnEvent,
+        ACP_CLIENT_FILE_MAX_BYTES, ACP_TOOL_COMMAND_MAX_CHARS,
     };
     use crate::adapters::{BatonAdapter, RetryKind};
     use crate::types::{
@@ -5603,6 +5746,187 @@ mod tests {
                 .any(|event| matches!(event, TurnEvent::ContextWindow { .. })),
             "a zero size is unknown: {events:?}"
         );
+    }
+
+    #[test]
+    fn acp_compaction_updates_map_to_compact_rows() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        emit_acp_compaction(
+            &json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "c1",
+                "status": "in_progress",
+            }),
+            &sender,
+        );
+        emit_acp_compaction(
+            &json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "c1",
+                "status": "completed",
+            }),
+            &sender,
+        );
+        let events: Vec<TurnEvent> = receiver.try_iter().collect();
+        assert!(
+            matches!(
+                &events[0],
+                TurnEvent::ToolStarted { id: Some(id), tool, detail: Some(detail) }
+                    if id == "compaction:c1" && tool == "compact" && detail == "compacting context"
+            ),
+            "{events:?}"
+        );
+        assert!(
+            matches!(
+                &events[1],
+                TurnEvent::ToolCompleted {
+                    id: Some(id),
+                    tool,
+                    detail: Some(detail),
+                    exit_code: Some(0),
+                    declined: false,
+                } if id == "compaction:c1" && tool == "compact" && detail == "context compacted"
+            ),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn acp_compaction_failures_and_cancellations_are_failed_rows() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        emit_acp_compaction(
+            &json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "c1",
+                "status": "failed",
+                "error": "quota exceeded\nretry later",
+            }),
+            &sender,
+        );
+        emit_acp_compaction(
+            &json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "c2",
+                "status": "cancelled",
+            }),
+            &sender,
+        );
+        emit_acp_compaction(
+            &json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "c3",
+                "status": "failed",
+            }),
+            &sender,
+        );
+        let events: Vec<TurnEvent> = receiver.try_iter().collect();
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert!(
+            matches!(
+                &events[0],
+                TurnEvent::ToolCompleted { id: Some(id), detail: Some(detail), exit_code: Some(1), .. }
+                    if id == "compaction:c1" && detail == "failed: quota exceeded retry later"
+            ),
+            "{events:?}"
+        );
+        assert!(
+            matches!(
+                &events[1],
+                TurnEvent::ToolCompleted { id: Some(id), detail: Some(detail), exit_code: Some(1), .. }
+                    if id == "compaction:c2" && detail == "cancelled"
+            ),
+            "{events:?}"
+        );
+        assert!(
+            matches!(
+                &events[2],
+                TurnEvent::ToolCompleted { id: Some(id), detail: Some(detail), exit_code: Some(1), .. }
+                    if id == "compaction:c3" && detail == "failed"
+            ),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn opencode_compaction_markers_map_statuses_and_hide_defect_causes() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        for marker in [
+            json!({ "status": "started", "messageId": "m1", "reason": "manual" }),
+            json!({ "status": "completed", "messageId": "m1", "reason": "manual" }),
+            json!({
+                "status": "failed",
+                "messageId": "m2",
+                "reason": "manual",
+                "error": { "type": "compaction.failed", "message": "defect\nstack trace" },
+            }),
+            json!({
+                "status": "failed",
+                "messageId": "m3",
+                "reason": "manual",
+                "error": { "type": "aborted", "message": "aborted" },
+            }),
+            json!({
+                "status": "failed",
+                "messageId": "m4",
+                "reason": "manual",
+                "error": { "type": "provider", "message": "  rate limited  " },
+            }),
+        ] {
+            emit_acp_compaction(
+                &json!({
+                    "sessionUpdate": "session_info_update",
+                    "_meta": { "opencode/compaction": marker },
+                }),
+                &sender,
+            );
+        }
+        let events: Vec<TurnEvent> = receiver.try_iter().collect();
+        assert_eq!(events.len(), 5, "{events:?}");
+        assert!(
+            matches!(&events[0], TurnEvent::ToolStarted { id: Some(id), .. } if id == "compaction:m1"),
+            "{events:?}"
+        );
+        assert!(
+            matches!(&events[1], TurnEvent::ToolCompleted { id: Some(id), exit_code: Some(0), detail: Some(detail), .. } if id == "compaction:m1" && detail == "context compacted"),
+            "{events:?}"
+        );
+        assert!(
+            matches!(&events[2], TurnEvent::ToolCompleted { id: Some(id), exit_code: Some(1), detail: Some(detail), .. } if id == "compaction:m2" && detail == "failed"),
+            "a multi-line defect cause stays hidden: {events:?}"
+        );
+        assert!(
+            matches!(&events[3], TurnEvent::ToolCompleted { id: Some(id), exit_code: Some(1), detail: Some(detail), .. } if id == "compaction:m3" && detail == "cancelled"),
+            "{events:?}"
+        );
+        assert!(
+            matches!(&events[4], TurnEvent::ToolCompleted { id: Some(id), exit_code: Some(1), detail: Some(detail), .. } if id == "compaction:m4" && detail == "failed: rate limited"),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn acp_compaction_summary_chunks_never_join_the_reply() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut text = String::new();
+        let mut message_id = None;
+        handle_session_update(
+            &json!({
+                "sessionUpdate": "compaction_summary_chunk",
+                "compactionId": "c1",
+                "content": { "type": "text", "text": "compacted summary" },
+            }),
+            &crate::types::ProviderKey::from(crate::types::ProviderId::Antigravity),
+            &sender,
+            &mut text,
+            &mut message_id,
+            None,
+            "",
+        );
+        assert!(
+            text.is_empty(),
+            "summary chunks are not reply text: {text:?}"
+        );
+        assert!(receiver.try_iter().next().is_none());
     }
 
     #[test]

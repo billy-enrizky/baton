@@ -11036,6 +11036,9 @@ try {
   // tokens, so the light and dark screenshots prove both palettes.
   if (process.env.BATON_E2E_NEW_THREAD_LIGHT_SCREENSHOT) {
     await workspace.locator('[data-rail="settings"]').click();
+    const customColors = workspace.locator('input[name="customColors"]');
+    const hadCustomColors = await customColors.isChecked();
+    if (hadCustomColors) await customColors.uncheck();
     await workspace.locator('select[name="theme"]').selectOption("light");
     await workspace.waitForFunction(
       () => document.documentElement.dataset.theme === "light",
@@ -11049,6 +11052,14 @@ try {
       .locator('[data-action="choose-new-thread-worktree"]')
       .first()
       .waitFor({ timeout: 15000 });
+    const selectedProject = await lightDialog
+      .locator('[data-action="choose-new-thread-project"][aria-current="true"]')
+      .getAttribute("data-project-root");
+    if (selectedProject !== projectDir) {
+      throw new Error(
+        `the dialog opened on ${selectedProject}, not the project root ${projectDir}`,
+      );
+    }
     const previousViewport = workspace.viewportSize();
     await workspace.setViewportSize({ width: 1448, height: 1018 });
     await settleTransitions(workspace);
@@ -11065,6 +11076,9 @@ try {
       undefined,
       { timeout: 15000 },
     );
+    if (hadCustomColors) {
+      await workspace.locator('input[name="customColors"]').check();
+    }
     await workspace.locator('[data-rail="threads"]').click();
   }
 

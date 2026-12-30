@@ -8803,6 +8803,74 @@ try {
     });
     if (previous) await workspace.setViewportSize(previous);
   }
+  // A single `messages` timeout is a transient transport failure. The turn
+  // keeps running behind its spinner, the loop keeps polling, the host stays
+  // connected, and no raw timeout wording reaches the page.
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    const probe = {
+      original,
+      injected: false,
+      timedOut: false,
+      pollsAfterTimeout: 0,
+    };
+    (
+      window as unknown as { __batonTurnTimeoutProbe?: typeof probe }
+    ).__batonTurnTimeoutProbe = probe;
+    runtime.sendMessage = (async (message: unknown) => {
+      const request = (message as { request?: { command?: string } }).request;
+      if (request?.command === "messages") {
+        if (!probe.injected) {
+          probe.injected = true;
+          probe.timedOut = true;
+          return {
+            ok: false,
+            error: "Error: native host timed out (messages)",
+          };
+        }
+        probe.pollsAfterTimeout += 1;
+      }
+      return original(message);
+    }) as typeof runtime.sendMessage;
+  });
+  await workspace.waitForFunction(
+    () =>
+      (window as unknown as { __batonTurnTimeoutProbe?: { timedOut?: boolean } })
+        .__batonTurnTimeoutProbe?.timedOut === true,
+    undefined,
+    { timeout: 5000 },
+  );
+  await workspace.waitForFunction(
+    () =>
+      ((window as unknown as { __batonTurnTimeoutProbe?: { pollsAfterTimeout?: number } })
+        .__batonTurnTimeoutProbe?.pollsAfterTimeout ?? 0) >= 2,
+    undefined,
+    { timeout: 5000 },
+  );
+  await workspace.waitForFunction(
+    () => {
+      const working = document.querySelector("[data-working]");
+      const status = document.querySelector('[data-state="connected"]');
+      return (
+        working !== null &&
+        working.querySelector("[data-spinner]") !== null &&
+        status !== null &&
+        document.querySelector("[data-global-error]") === null
+      );
+    },
+    undefined,
+    { timeout: 5000 },
+  );
+  const timeoutLeak = await workspace.evaluate(() => {
+    const text = document.body.innerText.toLowerCase();
+    return text.includes("native host timed out") || text.includes("ping timed out");
+  });
+  if (timeoutLeak) {
+    throw new Error("a messages timeout leaked raw transport wording into the page");
+  }
   // A submit the host engine refuses while a turn runs is kept as the
   // thread's last rejection so a polling client can see it instead of timing
   // out on a turn that never started.

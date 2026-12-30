@@ -800,6 +800,7 @@ fn git_binary_files(line: &str) -> Vec<&str> {
 
 const MAX_MARKDOWN_DESTINATION_BYTES: usize = 2048;
 const MAX_SAFE_POSITION: u64 = 9_007_199_254_740_991;
+const MAX_BARE_EXTENSIONLESS_TOKEN_BYTES: usize = 120;
 const ESCAPABLE_MARKDOWN_PUNCTUATION: &str = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
 
 fn is_escapable_markdown_punctuation(ch: char) -> bool {
@@ -820,6 +821,10 @@ fn is_known_extensionless_filename(name: &str) -> bool {
             | "Justfile"
             | "Rakefile"
             | "Gemfile"
+            | "Podfile"
+            | "Brewfile"
+            | "Vagrantfile"
+            | "Dangerfile"
             | "Fastfile"
             | "Appfile"
             | "Pipfile"
@@ -832,7 +837,76 @@ fn is_known_extensionless_filename(name: &str) -> bool {
             | "AUTHORS"
             | "NOTICE"
             | "CONTRIBUTING"
+            | "CODEOWNERS"
     )
+}
+
+fn bare_filename_tokens(line: &str) -> Vec<(usize, &str)> {
+    let mut tokens = Vec::new();
+    let mut start: Option<usize> = None;
+    for (index, ch) in line.char_indices() {
+        if ch.is_whitespace()
+            || matches!(
+                ch,
+                '(' | ')' | '[' | ']' | '{' | '}' | '\'' | '"' | ',' | ';' | '<' | '>' | '|' | '`'
+            )
+        {
+            if let Some(token_start) = start.take() {
+                tokens.push((token_start, &line[token_start..index]));
+            }
+        } else if start.is_none() {
+            start = Some(index);
+        }
+    }
+    if let Some(token_start) = start {
+        tokens.push((token_start, &line[token_start..]));
+    }
+    tokens
+}
+
+fn is_bare_extensionless_path_char(ch: char) -> bool {
+    ch.is_alphanumeric()
+        || is_unicode_mark(ch)
+        || matches!(
+            ch,
+            '_' | '.'
+                | '~'
+                | '@'
+                | '+'
+                | '-'
+                | '/'
+                | '%'
+                | '$'
+                | '\u{30FB}'
+                | '\u{FF65}'
+                | '\u{301C}'
+                | '\u{FF5E}'
+        )
+}
+
+/// Orca's bare filename scanner links a known extensionless project file when
+/// it is the whole token or the leaf of a relative path. The host's file check
+/// keeps prose words and remote targets out.
+fn bare_extensionless_filename_candidate(
+    token: &str,
+) -> Option<(&str, Option<u64>, Option<u64>)> {
+    let token = token.trim_end_matches(['.', '!', '?', ':']);
+    if token.is_empty()
+        || token.len() > MAX_BARE_EXTENSIONLESS_TOKEN_BYTES
+        || token.contains("://")
+        || token.starts_with("//")
+    {
+        return None;
+    }
+    let (path, line_number, column) = split_colon_location(token);
+    if path.is_empty() || !path.chars().all(is_bare_extensionless_path_char) {
+        return None;
+    }
+    let name = after_last_separator(path);
+    if !is_known_extensionless_filename(name) {
+        return None;
+    }
+    Some((path, line_number, column))
 }
 
 fn windows_relative_root_regex() -> &'static Regex {
@@ -2757,6 +2831,20 @@ fn line_links(line: &str, context: &LinkContext<'_>) -> Vec<FileLink> {
             links.push(link);
         }
     }
+    for (start, token) in bare_filename_tokens(scan_line) {
+        if blocked(start) {
+            continue;
+        }
+        let Some((path, line_number, column)) = bare_extensionless_filename_candidate(token) else {
+            continue;
+        };
+        if is_inside_uri_scheme(scan_line, start, path) {
+            continue;
+        }
+        if let Some(link) = context.resolved(path, line_number, column, line) {
+            links.push(link);
+        }
+    }
     for group in windows_path_groups(scan_line) {
         for candidate in group {
             if blocked(candidate.start) {
@@ -3122,6 +3210,83 @@ mod tests {
         assert!(links.iter().any(|link| link.path == "My Docs/a.txt"
             && link.line == Some(1)
             && link.column.is_none()));
+    }
+
+    #[test]
+    fn bare_extensionless_filenames_link_known_existing_names() {
+        let root = project();
+        for name in [
+            "Podfile",
+            "Brewfile",
+            "Vagrantfile",
+            "Dangerfile",
+            "CODEOWNERS",
+            "Dockerfile",
+        ] {
+            std::fs::write(root.path().join(name), "x\n").unwrap();
+        }
+        std::fs::create_dir_all(root.path().join("ios")).unwrap();
+        std::fs::write(root.path().join("ios/Podfile"), "x\n").unwrap();
+        let links = scan(
+            [
+                "Podfile",
+                "open (Brewfile), then Vagrantfile.",
+                "check Dangerfile and CODEOWNERS",
+                "ios/Podfile:12:3 and ./Podfile:4",
+                "Dockerfile",
+            ],
+            root.path(),
+        );
+        assert_eq!(links.len(), 8, "{links:?}");
+        let find = |path: &str, line: Option<u64>| {
+            links
+                .iter()
+                .find(|link| link.path == path && link.line == line)
+                .unwrap_or_else(|| panic!("missing {path}:{line:?} in {links:?}"))
+        };
+        for name in [
+            "Podfile",
+            "Brewfile",
+            "Vagrantfile",
+            "Dangerfile",
+            "CODEOWNERS",
+            "Dockerfile",
+        ] {
+            find(name, None);
+        }
+        let nested = find("ios/Podfile", Some(12));
+        assert_eq!(nested.column, Some(3));
+        let relative = find("./Podfile", Some(4));
+        assert_eq!(relative.column, None);
+    }
+
+    #[test]
+    fn bare_extensionless_names_need_a_known_existing_file_and_stay_out_of_urls() {
+        let root = project();
+        std::fs::write(root.path().join("Podfile"), "x\n").unwrap();
+        std::fs::write(root.path().join("Customfile"), "x\n").unwrap();
+        std::fs::write(root.path().join("notes.txt"), "x\n").unwrap();
+        std::fs::create_dir_all(root.path().join("ios")).unwrap();
+        std::fs::write(root.path().join("ios/Podfile"), "x\n").unwrap();
+        let links = scan(
+            [
+                "Customfile",
+                "Brewfile",
+                "Brewfile:12",
+                "https://example.com/Podfile",
+                "scp deploy@host:ios/Podfile .",
+                "notPodfile and Podfile.tmp and Podfile2",
+                "(notes.txt, line 3) in prose",
+                "Podfile:abc",
+            ],
+            root.path(),
+        );
+        assert!(links.is_empty(), "{links:?}");
+        let deep = root.path().join("d".repeat(120));
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("Podfile"), "x\n").unwrap();
+        let too_long = format!("{}/Podfile", "d".repeat(120));
+        assert!(scan([too_long.as_str()], root.path()).is_empty());
     }
 
     #[test]

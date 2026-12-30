@@ -12023,6 +12023,276 @@ try {
     delete (window as unknown as { __batonTranscriptGate?: unknown }).__batonTranscriptGate;
   });
 
+  // Side chat load race: the Side button on the Agents list opens a side chat
+  // whose messages read is sequenced. Hold thread A's reply, click Side on A,
+  // assert the loading line and spinner, then switch back to Agents and click
+  // Side on B. Release A's reply and assert B stays on screen with no A
+  // messages, no loading line, and no error. Then fail the read and assert a
+  // plain error with a retry, and that the retry paints the messages again.
+  const sideThreads = await workspace.evaluate(async (projectRoot) => {
+    const create = async (title: string, id: number) => {
+      const reply = await chrome.runtime.sendMessage({
+        type: "baton-request",
+        request: {
+          v: 1,
+          kind: "request",
+          id,
+          command: "thread-create",
+          args: { cwd: projectRoot, provider: "claude", title },
+        },
+      });
+      if (!reply?.ok || !reply.response?.ok) throw new Error(JSON.stringify(reply));
+      return (reply.response.result as { thread: { id: string } }).thread.id;
+    };
+    return {
+      a: await create("Side race A", 7721),
+      b: await create("Side race B", 7722),
+    };
+  }, projectDir);
+  const sideDb = openWriteDb();
+  const seedSideMessage = (threadId: string, text: string) => {
+    sideDb
+      .query(
+        "insert into messages (thread_id, turn, role, provider, model, text, created_at) values (?, 1, 'assistant', 'claude', NULL, ?, ?)",
+      )
+      .run(threadId, text, new Date().toISOString());
+  };
+  seedSideMessage(sideThreads.a, "side chat from thread A");
+  seedSideMessage(sideThreads.b, "side chat from thread B");
+  sideDb.close();
+  await Promise.all([
+    workspace.waitForNavigation({ waitUntil: "domcontentloaded" }),
+    workspace.evaluate(async () => {
+      sessionStorage.setItem("batonWorkspaceOpen", "1");
+      await chrome.storage.local.set({
+        providerOnboardingDismissed: true,
+        sidebarOpen: true,
+        rightPanelOpen: true,
+        rightPanelTab: "agents",
+      });
+      await chrome.storage.local.remove(["thread"]);
+      location.reload();
+    }),
+  ]);
+  await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  const sideButtonA = workspace.locator(
+    `[data-action="open-side-thread"][data-side-thread="${sideThreads.a}"]`,
+  );
+  const sideButtonB = workspace.locator(
+    `[data-action="open-side-thread"][data-side-thread="${sideThreads.b}"]`,
+  );
+  await sideButtonA.waitFor({ timeout: 15000 });
+  await sideButtonB.waitFor({ timeout: 15000 });
+  await workspace.evaluate(
+    (threadA) => {
+      const runtime = chrome.runtime as unknown as {
+        sendMessage: (...args: unknown[]) => Promise<unknown>;
+      };
+      const original = runtime.sendMessage.bind(chrome.runtime);
+      type Held = { release: () => void };
+      const gate: {
+        original: typeof original;
+        held: Held[];
+        mode: "hold" | "host-error" | "pass";
+      } = { original, held: [], mode: "hold" };
+      (
+        window as unknown as { __batonSideChatGate?: typeof gate }
+      ).__batonSideChatGate = gate;
+      runtime.sendMessage = (async (message: unknown) => {
+        const request = (
+          message as { request?: { command?: string; args?: { thread?: string } } }
+        ).request;
+        if (request?.command === "messages" && request.args?.thread === threadA) {
+          if (gate.mode === "host-error") {
+            return {
+              ok: true,
+              response: {
+                ok: false,
+                error: { message: "The host could not read this side chat" },
+              },
+            };
+          }
+          if (gate.mode === "hold" && gate.held.length === 0) {
+            const pending = original(message);
+            return await new Promise((resolve, reject) => {
+              gate.held.push({ release: () => pending.then(resolve, reject) });
+            });
+          }
+        }
+        return original(message);
+      }) as typeof runtime.sendMessage;
+    },
+    sideThreads.a,
+  );
+  await sideButtonA.click();
+  await workspace.waitForFunction(
+    () =>
+      (window as unknown as { __batonSideChatGate?: { held: unknown[] } })
+        .__batonSideChatGate?.held.length === 1,
+    undefined,
+    { timeout: 15000 },
+  );
+  const sideLoadingState = await workspace.evaluate(() => {
+    const surface = document.querySelector('.right-panel [data-surface="side"]');
+    const line = surface?.querySelector(".loading-line");
+    return {
+      heading: document.querySelector("#side-thread-heading")?.textContent?.trim() ?? "",
+      lineText: line?.textContent?.trim() ?? "",
+      spinner: line?.querySelector("[data-spinner]") !== null,
+      surfaceBusy: surface?.getAttribute("aria-busy") ?? null,
+      lineBusy: line?.getAttribute("aria-busy") ?? null,
+    };
+  });
+  if (
+    sideLoadingState.heading !== "Side race A" ||
+    sideLoadingState.lineText !== "Loading messages..." ||
+    !sideLoadingState.spinner ||
+    sideLoadingState.surfaceBusy !== "true" ||
+    sideLoadingState.lineBusy !== "true"
+  ) {
+    throw new Error(
+      `the side chat loading line lost its spinner: ${JSON.stringify(sideLoadingState)}`,
+    );
+  }
+  if (process.env.BATON_E2E_SIDE_CHAT_RACE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_SIDE_CHAT_RACE_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace.locator('[data-right-tab="agents"]').click();
+  await sideButtonB.waitFor({ timeout: 15000 });
+  await sideButtonB.click();
+  await workspace
+    .locator('.right-panel [data-surface="side"]')
+    .getByText("side chat from thread B")
+    .waitFor({ timeout: 15000 });
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonSideChatGate?: { held: Array<{ release: () => void }> };
+      }
+    ).__batonSideChatGate;
+    for (const entry of gate?.held ?? []) entry.release();
+  });
+  await workspace.waitForTimeout(200);
+  const sideAfterRelease = await workspace.evaluate(() => {
+    const surface = document.querySelector('.right-panel [data-surface="side"]');
+    const text = surface?.textContent ?? "";
+    return {
+      activeTab:
+        document
+          .querySelector('.right-panel [role="tab"][aria-selected="true"]')
+          ?.getAttribute("data-right-tab") ?? null,
+      heading: document.querySelector("#side-thread-heading")?.textContent?.trim() ?? "",
+      staleA: text.includes("side chat from thread A"),
+      freshB: text.includes("side chat from thread B"),
+      loadingLine: surface?.querySelector(".loading-line")?.textContent?.trim() ?? null,
+      spinner: surface?.querySelector("[data-spinner]") !== null,
+      error: surface?.querySelector("[data-side-error]")?.textContent?.trim() ?? null,
+    };
+  });
+  if (
+    sideAfterRelease.activeTab !== "side" ||
+    sideAfterRelease.heading !== "Side race B"
+  ) {
+    throw new Error(
+      `the side chat switched away from thread B: ${JSON.stringify(sideAfterRelease)}`,
+    );
+  }
+  if (sideAfterRelease.staleA || !sideAfterRelease.freshB) {
+    throw new Error(
+      `a held side chat reply painted over thread B: ${JSON.stringify(sideAfterRelease)}`,
+    );
+  }
+  if (
+    sideAfterRelease.loadingLine !== null ||
+    sideAfterRelease.spinner ||
+    sideAfterRelease.error !== null
+  ) {
+    throw new Error(
+      `thread B kept a loading line, spinner, or error after settling: ${JSON.stringify(sideAfterRelease)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonSideChatGate?: { mode: string } }
+    ).__batonSideChatGate;
+    if (!gate) throw new Error("side chat gate missing");
+    gate.mode = "host-error";
+  });
+  await workspace.locator('[data-right-tab="agents"]').click();
+  await sideButtonA.waitFor({ timeout: 15000 });
+  await sideButtonA.click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-side-error]")
+        ?.textContent?.includes("The host could not read this side chat") === true,
+    undefined,
+    { timeout: 15000 },
+  );
+  const sideFailed = await workspace.evaluate(() => {
+    const surface = document.querySelector('.right-panel [data-surface="side"]');
+    return {
+      error: surface?.querySelector("[data-side-error]")?.textContent?.trim() ?? null,
+      loadingLine: surface?.querySelector(".loading-line")?.textContent?.trim() ?? null,
+      spinner: surface?.querySelector("[data-spinner]") !== null,
+      retry: surface?.querySelector('[data-action="retry-side-thread"]') !== null,
+    };
+  });
+  if (
+    sideFailed.loadingLine !== null ||
+    sideFailed.spinner ||
+    !sideFailed.retry ||
+    !sideFailed.error?.includes("The host could not read this side chat")
+  ) {
+    throw new Error(
+      `the side chat did not show a plain error with retry: ${JSON.stringify(sideFailed)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonSideChatGate?: { mode: string } }
+    ).__batonSideChatGate;
+    if (!gate) throw new Error("side chat gate missing");
+    gate.mode = "pass";
+  });
+  await workspace.locator('[data-action="retry-side-thread"]').click();
+  await workspace
+    .locator('.right-panel [data-surface="side"]')
+    .getByText("side chat from thread A")
+    .waitFor({ timeout: 15000 });
+  const sideRetried = await workspace.evaluate(() => {
+    const surface = document.querySelector('.right-panel [data-surface="side"]');
+    return {
+      error: surface?.querySelector("[data-side-error]")?.textContent?.trim() ?? null,
+      loadingLine: surface?.querySelector(".loading-line")?.textContent?.trim() ?? null,
+      spinner: surface?.querySelector("[data-spinner]") !== null,
+    };
+  });
+  if (
+    sideRetried.error !== null ||
+    sideRetried.loadingLine !== null ||
+    sideRetried.spinner
+  ) {
+    throw new Error(
+      `the side chat retry left an error or spinner on screen: ${JSON.stringify(sideRetried)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as { sendMessage: unknown };
+    const gate = (
+      window as unknown as { __batonSideChatGate?: { original?: unknown } }
+    ).__batonSideChatGate;
+    if (gate?.original) runtime.sendMessage = gate.original;
+    delete (window as unknown as { __batonSideChatGate?: unknown }).__batonSideChatGate;
+  });
+  await workspace.locator('[data-action="close-side-thread"]').click();
+
   // Start without a folder: reset to the chooser, then open the host-managed
   // scratch workspace. It lands on the new-thread composer with the Connect
   // AI sheet, stays private, and is registered with the host.

@@ -44,5 +44,5 @@ The probe is zero-cost. A fake `claude` writes its argv to a log, answers each p
 - `tui::tests::escape_dismisses_a_prompt_suggestion_before_priming_rewind`
 - `tui::tests::a_new_turn_clears_the_previous_prompt_suggestion`
 - `tui::tests::a_prompt_suggestion_is_hidden_while_a_turn_runs_or_the_draft_has_text`
-- `scripts/prompt_suggestion_probe.py`, 20/20 at `prompt-suggestion-1798605303-52002`; the pre-change 0.4.411 binary failed 9 checks at `prompt-suggestion-1798605332-53075`
+- `scripts/prompt_suggestion_probe.py`, 19/19 at `prompt-suggestion-1798605303-52002`; the pre-change 0.4.411 binary failed 8 checks at `prompt-suggestion-1798605332-53075`
 - the `prompt-suggestion-state-machine` gate: 66 states, 26 distinct, depth 8, six mutants

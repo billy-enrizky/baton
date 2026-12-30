@@ -282,6 +282,17 @@ import {
   type TranscriptLoadState,
 } from "./transcriptLoad";
 import {
+  INITIAL_SIDE_CHAT,
+  beginSideChatOpen,
+  closeSideChat,
+  isSideChatCurrent,
+  sideChatFailed,
+  sideChatLoaded,
+  sideChatThreadDeleted,
+  sideChatView,
+  type SideChatState,
+} from "./sideChatLoad";
+import {
   INITIAL_TURN_POLL,
   beginTurnPoll,
   ensureTurnPoll,
@@ -910,6 +921,43 @@ function usePanelLoadController() {
   };
 }
 
+/// Owns the side chat load state in a ref and publishes its projection to
+/// React. The ref is the source of truth for async reply checks, so a stale
+/// messages reply is dropped before it paints the wrong chat or clears the
+/// spinner of a newer Side click.
+function useSideChatController() {
+  const stateRef = useRef<SideChatState>(INITIAL_SIDE_CHAT);
+  const [state, setState] = useState<SideChatState>(INITIAL_SIDE_CHAT);
+  function commit(next: SideChatState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    open(threadId: string) {
+      const next = beginSideChatOpen(stateRef.current, threadId);
+      commit(next.state);
+      return next.requestId;
+    },
+    loaded(requestId: number) {
+      commit(sideChatLoaded(stateRef.current, requestId));
+    },
+    failed(requestId: number, error: string) {
+      commit(sideChatFailed(stateRef.current, requestId, error));
+    },
+    close() {
+      commit(closeSideChat(stateRef.current));
+    },
+    threadDeleted(threadId: string) {
+      commit(sideChatThreadDeleted(stateRef.current, threadId));
+    },
+    isCurrent(requestId: number) {
+      return isSideChatCurrent(stateRef.current, requestId);
+    },
+  };
+}
+
 /// Owns the transcript open state in a ref and publishes its projection to
 /// React. The ref is the source of truth for async reply checks, so a stale
 /// history or imported reply is dropped before it switches the thread or
@@ -1071,7 +1119,8 @@ export function App() {
   const [workerRunId, setWorkerRunId] = useState<string | null>(null);
   const [dismissedWorkerIds, setDismissedWorkerIds] = useState<string[]>([]);
   const [sideMessages, setSideMessages] = useState<Message[]>([]);
-  const [sideBusy, setSideBusy] = useState(false);
+  const sideChat = useSideChatController();
+  const sideView = sideChatView(sideChat.state);
   const [handoff, setHandoff] = useState<{
     payload: string;
     unseen: number;
@@ -4883,6 +4932,7 @@ export function App() {
       return next;
     });
     if (sideThread && deleted.has(sideThread.id)) {
+      sideChat.threadDeleted(sideThread.id);
       setSideThread(null);
       setSideMessages([]);
       setRightPanelTab("agents");
@@ -5717,24 +5767,26 @@ export function App() {
   async function openSideThread(summary: ThreadSummary) {
     setSideThread(summary);
     setSideMessages([]);
-    setSideBusy(true);
     setRightPanelTab("side");
     setRightPanelOpen(true);
     void chrome.storage.local.set({ rightPanelOpen: true, rightPanelTab: "agents" });
+    const requestId = sideChat.open(summary.id);
     try {
       const page = await request<MessagesPage>("messages", {
         thread: summary.id,
         cursor: 0,
       });
+      if (!sideChat.isCurrent(requestId)) return;
       setSideMessages(page.messages);
+      sideChat.loaded(requestId);
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setSideBusy(false);
+      if (!sideChat.isCurrent(requestId)) return;
+      sideChat.failed(requestId, errorText(caught));
     }
   }
 
   function closeSideThread() {
+    sideChat.close();
     setSideThread(null);
     setSideMessages([]);
     openRightPanel("agents");
@@ -7833,10 +7885,11 @@ export function App() {
           })()}
         </section>
       ) : null}
-      {rightPanelOpen && sideThread ? (
+      {rightPanelOpen && sideView.open && sideThread ? (
         <section
           className="side-thread"
           aria-labelledby="side-thread-heading"
+          aria-busy={sideView.busy || undefined}
           data-side-thread
           data-surface="side"
         >
@@ -7853,8 +7906,20 @@ export function App() {
               <Cross2Icon aria-hidden width={14} height={14} />
             </button>
           </div>
-          {sideBusy ? (
+          {sideView.busy ? (
             <LoadingLine>Loading messages...</LoadingLine>
+          ) : sideView.error ? (
+            <div className="side-chat__error" role="alert" data-side-error>
+              <span>{transportDetailMessage(sideView.error)}</span>
+              <button
+                type="button"
+                className="side-chat__retry"
+                data-action="retry-side-thread"
+                onClick={() => void openSideThread(sideThread)}
+              >
+                Try again
+              </button>
+            </div>
           ) : sideMessages.length === 0 ? (
             <p className="workspace__detail">No messages.</p>
           ) : (

@@ -7,9 +7,11 @@ remote scp target that must not link, an email sentence beside a local path,
 curly-quoted paths (also inside curly prose), a route-folder path with a
 parenthesized or colon line, an R traceback `path.R#line` reference, Erlang
 stack-trace frames, Git stat/numstat/mode/brace-rename lines, Markdown
-destinations, and a cksum decoy. The probe opens `/links`, scrolls past the
-first window, filters it, opens one link in a stub editor, and asserts the
-picker rows and the editor argument.
+destinations, line-prefix diagnostics, a Node stack frame with punctuation in
+the folder, a timestamp filename, spaced filenames with line ranges, and a
+cksum decoy. The probe opens `/links`, scrolls past the first window, filters
+it, opens one link in a stub editor, and asserts the picker rows and the editor
+argument.
 
 No model tokens are spent and the real store is never touched.
 """
@@ -62,11 +64,17 @@ TRANSCRIPT = "\n".join(
         "[notes](docs/notes.md:7)",
         "[spaced](<Space Dir/notes.md:4>)",
         "[page](app/(shop)/[id]/page.tsx:14)",
+        "src/my file.ts:12-20",
+        "src/my file.ts:12:5-18:10",
+        "    ^ (from line 3 of requirements.txt)",
+        "fatal: bad config line 4 in file .git/config",
+        "    at run (__REPO__/R&D/start.cjs:2:9)",
+        "logs/2026-12-28T10:30:00.123-05:00",
     ]
 )
 
-EXPECTED_LINKS = 23
-EXPECTED_SRC_MATCHES = 8
+EXPECTED_LINKS = 29
+EXPECTED_SRC_MATCHES = 10
 
 FAKE_CODEX = r'''#!/usr/bin/env python3
 import json
@@ -124,6 +132,19 @@ def picker_text(screen: str) -> str:
     return "\n".join(box)
 
 
+def picker_labels(picker: str) -> set[str]:
+    labels = set()
+    for line in picker.splitlines():
+        if not line.startswith("│"):
+            continue
+        body = line.strip("│").strip()
+        if not body or body.startswith("links |"):
+            continue
+        body = body.removeprefix("❯ ").strip()
+        labels.add(body.split("  ", 1)[0])
+    return labels
+
+
 def wait_screen(master, needle, timeout, transcript, width, height):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -169,6 +190,13 @@ def prepare() -> tuple[str, str, str, Path]:
     (repo / "assets/logo.png").write_bytes(b"\x89PNG\r\n")
     (repo / "it's & co.md").write_text("# co\n")
     (repo / "a & b.md'").write_text("# trailing apostrophe\n")
+    (repo / ".git/config").write_text("[core]\n")
+    (repo / "requirements.txt").write_text("demo==1\n")
+    (repo / "src/my file.ts").write_text("x\n")
+    (repo / "R&D").mkdir()
+    (repo / "R&D/start.cjs").write_text("x\n")
+    (repo / "logs").mkdir()
+    (repo / "logs/2026-12-28T10:30:00.123-05:00").write_text("x\n")
     (repo / "src/my dir").mkdir()
     for name in ("a.txt", "b.txt", "c.txt", "d.txt"):
         (repo / "src/my dir" / name).write_text("# curly\n")
@@ -185,7 +213,8 @@ def prepare() -> tuple[str, str, str, Path]:
     vim.chmod(0o755)
 
     agent = bin_dir / "fake_codex.py"
-    agent.write_text(FAKE_CODEX.replace("__TEXT__", json.dumps(TRANSCRIPT)))
+    transcript = TRANSCRIPT.replace("__REPO__", str(repo))
+    agent.write_text(FAKE_CODEX.replace("__TEXT__", json.dumps(transcript)))
     agent.chmod(0o755)
     codex = bin_dir / "codex"
     codex.write_text("#!/bin/sh\nexec " + str(sys.executable) + " " + str(agent) + ' "$@"\n')
@@ -247,21 +276,11 @@ def main() -> int:
         screen = screen_text(transcript, args.width, args.height)
         picker = picker_text(screen)
         screens["all"] = screen
-        checks["erlang stack frame line"] = "src/a.erl:12" in picker
-        checks["erlang tuple line"] = "src/a.hrl:9" in picker
-        checks["git stat line"] = "package.json" in picker
-        checks["git numstat line"] = "packages/web/app.ts" in picker
-        checks["git mode line"] = "packages/web/cart.ts" in picker
-        checks["git brace rename"] = "src/b/app.ts" in picker
-        checks["git rename summary"] = "guide book.md" in picker
-        checks["markdown destination"] = "docs/notes.md:7" in picker
-        checks["markdown angle destination"] = "Space Dir/notes.md:4" in picker
-        checks["markdown route destination"] = "app/(shop)/[id]/page.tsx:14" in picker
-        checks["twenty-three links"] = f"1/{EXPECTED_LINKS}" in picker
+        checks["twenty-nine links"] = f"1/{EXPECTED_LINKS}" in picker
         checks["spaced folder line 1 hidden"] = "My Docs/a.txt:1" not in picker
 
         views = [picker]
-        for _ in range(3):
+        for _ in range(5):
             os.write(master, b"j" * 5)
             probe.pump(master, 0.4, transcript)
             views.append(picker_text(screen_text(transcript, args.width, args.height)))
@@ -271,7 +290,30 @@ def main() -> int:
         scrolled = picker_text(screen)
         views.append(scrolled)
         combined = "\n".join(views)
+        labels = picker_labels(combined)
         screens["scrolled"] = screen
+        checks["erlang stack frame line"] = "src/a.erl:12" in combined
+        checks["erlang tuple line"] = "src/a.hrl:9" in combined
+        checks["git stat line"] = "package.json" in combined
+        checks["git numstat line"] = "packages/web/app.ts" in combined
+        checks["git mode line"] = "packages/web/cart.ts" in combined
+        checks["git brace rename"] = "src/b/app.ts" in combined
+        checks["git rename summary"] = "guide book.md" in combined
+        checks["markdown destination"] = "docs/notes.md:7" in combined
+        checks["markdown angle destination"] = "Space Dir/notes.md:4" in combined
+        checks["markdown route destination"] = "app/(shop)/[id]/page.tsx:14" in combined
+        checks["line-prefix diagnostics"] = {
+            ".git/config:4",
+            "requirements.txt:3",
+        } <= labels
+        checks["node stack punctuation"] = f"{repo}/R&D/start.cjs:2:9" in labels
+        checks["timestamp filename"] = (
+            "logs/2026-12-28T10:30:00.123-05:00" in labels
+        )
+        checks["spaced filename range"] = {
+            "src/my file.ts:12",
+            "src/my file.ts:12:5",
+        } <= labels
         checks["curly double quoted path"] = "src/my dir/a.txt" in combined
         checks["curly single quoted path"] = "src/my dir/b.txt" in combined
         checks["straight quote inside curly prose"] = "src/my dir/c.txt" in combined

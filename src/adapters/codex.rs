@@ -9,9 +9,10 @@ use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
 use crate::adapters::{
     emit_tool_started, standard_approval_choices, tool_input_json, ActiveTurn, AdapterLifecycle,
-    AdapterTurnGuard, BatonAdapter, CompactSessionInput, ForkSessionInput, LineReader, LineWriter,
-    ModelListInput, RetryKind, RevertSessionInput, SteerFuture, SteerHandle, SteerOutcome,
-    SteerRequest, TransportHalves, TurnEvent, TurnEventSender, TurnStartInput,
+    AdapterTurnGuard, BatonAdapter, CompactSessionInput, ForkSessionInput, LateTurnEventSender,
+    LineReader, LineWriter, ModelListInput, RetryKind, RevertSessionInput, SteerFuture,
+    SteerHandle, SteerOutcome, SteerRequest, TransportHalves, TurnEvent, TurnEventSender,
+    TurnStartInput,
 };
 use crate::config::auth_signature;
 use crate::types::{
@@ -75,8 +76,18 @@ pub struct CodexAdapter {
     next_id: Arc<AtomicU32>,
     auth_signature: Arc<Mutex<Option<String>>>,
     spawned_identity: Arc<Mutex<Option<String>>>,
+    /// The newest Baton turn begun per thread. A `thread/sample` sent after a
+    /// turn may finish after a newer turn for the same thread started, so the
+    /// sample carries its turn and is dropped once this map has moved on.
+    latest_turn: Arc<Mutex<HashMap<String, i64>>>,
+    /// The runtime's redacting sender for events after `start_turn` returns.
+    late_events: Option<LateTurnEventSender>,
     lifecycle: AdapterLifecycle,
 }
+
+/// How long a thread/sample request may wait before it is abandoned. The
+/// sample is best effort: a slow or missing answer just means no suggestion.
+const CODEX_SAMPLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn spawn_reader(runtime: Arc<CodexRuntime>) {
     tokio::spawn(async move {
@@ -602,6 +613,8 @@ impl CodexAdapter {
             next_id: Arc::new(AtomicU32::new(1)),
             auth_signature: Arc::new(Mutex::new(None)),
             spawned_identity: Arc::new(Mutex::new(None)),
+            latest_turn: Arc::new(Mutex::new(HashMap::new())),
+            late_events: None,
             lifecycle: AdapterLifecycle::new(),
         }
     }
@@ -1822,6 +1835,10 @@ impl BatonAdapter for CodexAdapter {
         self.ensure_initialized(&runtime).await
     }
 
+    fn set_late_event_sender(&mut self, sender: LateTurnEventSender) {
+        self.late_events = Some(sender);
+    }
+
     async fn start_turn(
         &mut self,
         input: TurnStartInput,
@@ -1830,6 +1847,15 @@ impl BatonAdapter for CodexAdapter {
     ) -> Result<()> {
         let _turn_guard = AdapterTurnGuard::new(self.lifecycle.clone());
         self.lifecycle.starting(&input.thread_id);
+        let suggestion_thread_id = input.thread_id.clone();
+        let suggestion_turn = input.turn;
+        let suggestion_prompt = input.prompt.clone();
+        let suggestion_enabled = input.prompt_suggestions;
+        let late_events = self.late_events.clone();
+        self.latest_turn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(suggestion_thread_id.clone(), suggestion_turn);
         let runtime = self.ensure_runtime(&input.auth_env).await?;
         self.ensure_initialized(&runtime).await?;
         self.lifecycle.turn_running(&input.thread_id);
@@ -1980,6 +2006,7 @@ impl BatonAdapter for CodexAdapter {
                             .and_then(Value::as_str)
                             .map(str::to_string);
                         if let Some(id) = turn.get("id").and_then(Value::as_str) {
+                            current_turn_id = Some(id.to_string());
                             if let Some(active) = runtime.active_turn.lock().await.as_mut() {
                                 if active.native_thread_id == completed_thread {
                                     active.native_turn_id = Some(id.to_string());
@@ -2080,6 +2107,56 @@ impl BatonAdapter for CodexAdapter {
         self.notification_receiver = Some(receiver);
         *runtime.current_emit.lock().await = None;
         *runtime.active_turn.lock().await = None;
+        if result.is_ok() && suggestion_enabled {
+            if let (Some(late), Some(native_turn_id)) =
+                (late_events, current_turn_id.clone())
+            {
+                let runtime = runtime.clone();
+                let next_id = self.next_id.clone();
+                let latest_turn = self.latest_turn.clone();
+                let native_thread_id = thread_id.clone();
+                tokio::spawn(async move {
+                    let params = json!({
+                        "threadId": native_thread_id,
+                        "expectedTurnId": native_turn_id,
+                        "turnTrigger": "automation",
+                        "prompt": crate::prompt_suggestion::PROMPT_SUGGESTION_INSTRUCTION,
+                        "effort": "low",
+                    });
+                    // Best effort: older Codex lacks thread/sample, and the
+                    // server refuses a sample once the user sends again.
+                    let Ok(response) = request_on(
+                        &runtime,
+                        &next_id,
+                        "thread/sample",
+                        params,
+                        CODEX_SAMPLE_TIMEOUT,
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    let Some(text) = response.get("text").and_then(Value::as_str) else {
+                        return;
+                    };
+                    let Some(text) = crate::prompt_suggestion::offerable_prompt_suggestion(
+                        text,
+                        &suggestion_prompt,
+                    ) else {
+                        return;
+                    };
+                    let current = latest_turn
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .get(&suggestion_thread_id)
+                        .copied()
+                        == Some(suggestion_turn);
+                    if current {
+                        late(TurnEvent::PromptSuggestion { text });
+                    }
+                });
+            }
+        }
         result
     }
 

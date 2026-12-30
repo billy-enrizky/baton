@@ -3480,3 +3480,370 @@ async fn a_turn_start_payload_matches_the_codex_profile_model() {
         "the UI clear sentinel is omitted on the wire: {turn_start}"
     );
 }
+
+#[derive(Clone, Copy)]
+enum SuggestionSample {
+    Text,
+    Error,
+    StaleThenFresh,
+}
+
+async fn fake_server_prompt_suggestion(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+    sample_params: tokio::sync::mpsc::UnboundedSender<Value>,
+    behavior: SuggestionSample,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    let mut turn = 0u32;
+    let mut stale_sample: Option<Value> = None;
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let id = frame.get("id").cloned();
+        match method.as_str() {
+            "initialize" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+            }
+            "thread/start" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "thread": { "id": "native-t1", "path": "/rollout.jsonl" } }
+                    }),
+                )
+                .await;
+            }
+            "turn/start" => {
+                turn += 1;
+                let turn_id = format!("turn-{turn}");
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "turn": { "id": turn_id, "status": "inProgress" } }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": "native-t1",
+                            "turn": {
+                                "id": turn_id,
+                                "status": "completed",
+                                "items": [ { "type": "agentMessage", "text": "hello there" } ]
+                            }
+                        }
+                    }),
+                )
+                .await;
+            }
+            "thread/sample" => {
+                let params = frame.get("params").cloned().unwrap_or(Value::Null);
+                let _ = sample_params.send(params.clone());
+                let expected = params
+                    .get("expectedTurnId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                match behavior {
+                    SuggestionSample::Text => {
+                        send(
+                            &mut write,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "text": "  add tests for subtract\n" }
+                            }),
+                        )
+                        .await;
+                    }
+                    SuggestionSample::Error => {
+                        send(
+                            &mut write,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "message": "thread/sample is not supported" }
+                            }),
+                        )
+                        .await;
+                    }
+                    SuggestionSample::StaleThenFresh => {
+                        if expected == "turn-1" {
+                            stale_sample = id;
+                        } else {
+                            send(
+                                &mut write,
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "text": "fresh suggestion" }
+                                }),
+                            )
+                            .await;
+                            if let Some(stale_id) = stale_sample.take() {
+                                send(
+                                    &mut write,
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": stale_id,
+                                        "result": { "text": "stale suggestion" }
+                                    }),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn suggestion_adapter(
+    behavior: SuggestionSample,
+    sample_params: tokio::sync::mpsc::UnboundedSender<Value>,
+) -> CodexAdapter {
+    let slot = Arc::new(std::sync::Mutex::new(Some(sample_params)));
+    let spawner = Arc::new(
+        move |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            let sample_params = slot.lock().unwrap().take().expect("spawner called once");
+            tokio::spawn(fake_server_prompt_suggestion(
+                server_read,
+                server_write,
+                sample_params,
+                behavior,
+            ));
+            Ok(halves)
+        },
+    );
+    CodexAdapter::new(spawner)
+}
+
+fn suggestion_input(turn: i64, prompt: &str, enabled: bool) -> baton::adapters::TurnStartInput {
+    baton::adapters::TurnStartInput {
+        turn,
+        thread_id: "baton-thread".into(),
+        cwd: "/work".into(),
+        model: "gpt-6.1-sol".into(),
+        effort: None,
+        prompt: prompt.into(),
+        permission_mode: PermissionMode::Default,
+        auth_env: vec![],
+        prompt_suggestions: enabled,
+    }
+}
+
+fn late_suggestion_channel() -> (
+    baton::adapters::LateTurnEventSender,
+    tokio::sync::mpsc::UnboundedReceiver<baton::adapters::TurnEvent>,
+) {
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    (
+        Arc::new(move |event| {
+            let _ = sender.send(event);
+        }),
+        receiver,
+    )
+}
+
+/// True when no late event arrives within the wait. A closed channel also
+/// means nothing was sent, since the sender is dropped when its task ends.
+async fn no_late_event(
+    receiver: &mut tokio::sync::mpsc::UnboundedReceiver<baton::adapters::TurnEvent>,
+    wait: Duration,
+) -> bool {
+    match tokio::time::timeout(wait, receiver.recv()).await {
+        Err(_) => true,
+        Ok(None) => true,
+        Ok(Some(_)) => false,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_completed_codex_turn_samples_a_prompt_suggestion() {
+    let (sample_sender, mut sample_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut adapter = suggestion_adapter(SuggestionSample::Text, sample_sender);
+    let (late, mut late_receiver) = late_suggestion_channel();
+    adapter.set_late_event_sender(late);
+    let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.start_turn(
+            suggestion_input(1, "add subtract()", true),
+            None,
+            event_sender,
+        ),
+    )
+    .await
+    .expect("turn completes within 10s")
+    .expect("turn should complete");
+
+    let params = tokio::time::timeout(Duration::from_secs(5), sample_receiver.recv())
+        .await
+        .expect("thread/sample params arrive")
+        .expect("thread/sample params channel");
+    assert_eq!(params["threadId"], "native-t1");
+    assert_eq!(params["expectedTurnId"], "turn-1");
+    assert_eq!(params["turnTrigger"], "automation");
+    assert_eq!(params["effort"], "low");
+    assert_eq!(
+        params["prompt"],
+        baton::prompt_suggestion::PROMPT_SUGGESTION_INSTRUCTION
+    );
+    assert!(
+        params.get("stream").is_none(),
+        "the sample is not streamed: {params}"
+    );
+
+    let event = tokio::time::timeout(Duration::from_secs(5), late_receiver.recv())
+        .await
+        .expect("late suggestion arrives")
+        .expect("late suggestion channel");
+    match event {
+        baton::adapters::TurnEvent::PromptSuggestion { text } => {
+            assert_eq!(text, "add tests for subtract")
+        }
+        other => panic!("expected a prompt suggestion, got {other:?}"),
+    }
+    adapter.dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disabled_codex_turn_never_requests_a_sample() {
+    let (sample_sender, mut sample_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut adapter = suggestion_adapter(SuggestionSample::Text, sample_sender);
+    let (late, mut late_receiver) = late_suggestion_channel();
+    adapter.set_late_event_sender(late);
+    let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.start_turn(
+            suggestion_input(1, "add subtract()", false),
+            None,
+            event_sender,
+        ),
+    )
+    .await
+    .expect("turn completes within 10s")
+    .expect("turn should complete");
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), sample_receiver.recv())
+            .await
+            .is_err(),
+        "a turn with prompt suggestions off must not call thread/sample"
+    );
+    assert!(
+        late_receiver.try_recv().is_err(),
+        "a disabled turn emits no suggestion"
+    );
+    adapter.dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_codex_sample_emits_nothing() {
+    let (sample_sender, mut sample_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut adapter = suggestion_adapter(SuggestionSample::Error, sample_sender);
+    let (late, mut late_receiver) = late_suggestion_channel();
+    adapter.set_late_event_sender(late);
+    let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.start_turn(
+            suggestion_input(1, "add subtract()", true),
+            None,
+            event_sender,
+        ),
+    )
+    .await
+    .expect("turn completes within 10s")
+    .expect("turn should complete");
+
+    tokio::time::timeout(Duration::from_secs(5), sample_receiver.recv())
+        .await
+        .expect("thread/sample params arrive")
+        .expect("thread/sample params channel");
+    assert!(
+        no_late_event(&mut late_receiver, Duration::from_millis(300)).await,
+        "a sample the server refuses emits no suggestion"
+    );
+    adapter.dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sample_superseded_by_a_newer_turn_is_dropped() {
+    let (sample_sender, mut sample_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut adapter = suggestion_adapter(SuggestionSample::StaleThenFresh, sample_sender);
+    let (late, mut late_receiver) = late_suggestion_channel();
+    adapter.set_late_event_sender(late);
+
+    let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.start_turn(suggestion_input(1, "hello", true), None, event_sender),
+    )
+    .await
+    .expect("first turn completes within 10s")
+    .expect("first turn should complete");
+    let first = tokio::time::timeout(Duration::from_secs(5), sample_receiver.recv())
+        .await
+        .expect("first sample requested")
+        .expect("sample channel");
+    assert_eq!(first["expectedTurnId"], "turn-1");
+
+    let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.start_turn(suggestion_input(2, "hello again", true), None, event_sender),
+    )
+    .await
+    .expect("second turn completes within 10s")
+    .expect("second turn should complete");
+
+    let second = tokio::time::timeout(Duration::from_secs(5), sample_receiver.recv())
+        .await
+        .expect("second sample requested")
+        .expect("sample channel");
+    assert_eq!(second["expectedTurnId"], "turn-2");
+    let event = tokio::time::timeout(Duration::from_secs(5), late_receiver.recv())
+        .await
+        .expect("fresh suggestion arrives")
+        .expect("late suggestion channel");
+    match event {
+        baton::adapters::TurnEvent::PromptSuggestion { text } => {
+            assert_eq!(text, "fresh suggestion")
+        }
+        other => panic!("expected the fresh prompt suggestion, got {other:?}"),
+    }
+    assert!(
+        no_late_event(&mut late_receiver, Duration::from_millis(300)).await,
+        "the sample from the superseded turn must be dropped"
+    );
+    adapter.dispose().await.unwrap();
+}

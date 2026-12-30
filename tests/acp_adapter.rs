@@ -4992,3 +4992,256 @@ async fn a_clean_background_exit_drops_its_row() {
         "the turn completes: {events:?}"
     );
 }
+
+async fn fake_acp_prompt_suggestions_agent(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+    initialize_params: tokio::sync::mpsc::UnboundedSender<Value>,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    let mut replayed = false;
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let id = frame.get("id").cloned();
+        match method.as_str() {
+            "initialize" => {
+                let _ = initialize_params.send(frame.get("params").cloned().unwrap_or(Value::Null));
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "protocolVersion": 2, "authMethods": [] }
+                    }),
+                )
+                .await;
+            }
+            "session/new" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "sessionId": "acp-session-1" } }),
+                )
+                .await;
+                if !replayed {
+                    replayed = true;
+                    // Queued before the prompt: a replayed update must not
+                    // become this turn's suggestion.
+                    send(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "acp-session-1",
+                                "update": {
+                                    "sessionUpdate": "prompt_suggestions_update",
+                                    "suggestions": [
+                                        { "prompt": [ { "type": "text", "text": "stale replay" } ] }
+                                    ]
+                                }
+                            }
+                        }),
+                    )
+                    .await;
+                }
+            }
+            "session/resume"
+            | "session/load"
+            | "session/set_mode"
+            | "session/set_config_option"
+            | "session/set_model" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+            }
+            "session/prompt" => {
+                // A resource_link candidate is skipped; the first all-text
+                // candidate is offered.
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "acp-session-1",
+                            "update": {
+                                "sessionUpdate": "prompt_suggestions_update",
+                                "suggestions": [
+                                    { "prompt": [ { "type": "resource_link", "uri": "file:///tmp/a.rs", "name": "a.rs" } ] },
+                                    { "prompt": [
+                                        { "type": "text", "text": "add " },
+                                        { "type": "text", "text": "tests for subtract" }
+                                    ] }
+                                ]
+                            }
+                        }
+                    }),
+                )
+                .await;
+                // An echo of the prompt is not offerable, so the second
+                // update withdraws the first by sending empty text.
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "acp-session-1",
+                            "update": {
+                                "sessionUpdate": "prompt_suggestions_update",
+                                "suggestions": [
+                                    { "prompt": [ { "type": "text", "text": "hello" } ] }
+                                ]
+                            }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "acp-session-1",
+                            "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "done" } }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "acp-session-1",
+                            "update": { "sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn" }
+                        }
+                    }),
+                )
+                .await;
+                if let Some(id) = id {
+                    send(
+                        &mut write,
+                        json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+                    )
+                    .await;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn prompt_suggestion_events(events: &[TurnEvent]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            TurnEvent::PromptSuggestion { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn run_prompt_suggestion_turn(advertise: bool) -> (Value, Vec<TurnEvent>) {
+    let (initialize_sender, mut initialize_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let slot = Arc::new(Mutex::new(Some(initialize_sender)));
+    let spawner = Arc::new(
+        move |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            let initialize_sender = slot.lock().unwrap().take().expect("spawner called once");
+            tokio::spawn(fake_acp_prompt_suggestions_agent(
+                server_read,
+                server_write,
+                initialize_sender,
+            ));
+            Ok(halves)
+        },
+    );
+    let mut adapter = AcpAdapter::new(ProviderId::Grok, spawner).with_prompt_suggestions(advertise);
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.start_turn(
+            baton::adapters::TurnStartInput {
+                turn: 1,
+                thread_id: "bt".into(),
+                cwd: "/work".into(),
+                model: "grok-build".into(),
+                effort: None,
+                prompt: "hello".into(),
+                permission_mode: PermissionMode::Default,
+                auth_env: vec![],
+                prompt_suggestions: true,
+            },
+            None,
+            event_sender,
+        ),
+    )
+    .await
+    .expect("turn completes within 10s")
+    .expect("turn should complete");
+    let initialize = tokio::time::timeout(Duration::from_secs(2), initialize_receiver.recv())
+        .await
+        .expect("initialize params arrive")
+        .expect("initialize params channel");
+    let events: Vec<TurnEvent> = event_receiver.iter().collect();
+    adapter.dispose().await.unwrap();
+    (initialize, events)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_offers_and_withdraws_a_prompt_suggestion_when_enabled() {
+    let (initialize, events) = run_prompt_suggestion_turn(true).await;
+    assert_eq!(
+        initialize.pointer("/clientCapabilities/session/promptSuggestions"),
+        Some(&json!({})),
+        "the initialize handshake advertises text-only prompt suggestions: {initialize}"
+    );
+    assert_eq!(
+        prompt_suggestion_events(&events),
+        vec!["add tests for subtract", ""],
+        "the all-text candidate is offered, then an unofferable list withdraws it: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::TurnCompleted { final_text, .. } if final_text == "done")),
+        "the turn still completes: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::PromptSuggestion { text } if text.contains("stale replay"))),
+        "an update queued before the prompt is a replay and is dropped: {events:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_ignores_prompt_suggestions_when_not_advertised() {
+    let (initialize, events) = run_prompt_suggestion_turn(false).await;
+    assert!(
+        initialize.pointer("/clientCapabilities/session").is_none(),
+        "the capability is omitted when off: {initialize}"
+    );
+    assert!(
+        prompt_suggestion_events(&events).is_empty(),
+        "no suggestion is emitted without the capability: {events:?}"
+    );
+}

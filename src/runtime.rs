@@ -1110,6 +1110,10 @@ pub fn build_adapters(
     home: &std::path::Path,
     cwd: &std::path::Path,
 ) -> Vec<SharedAdapter> {
+    // ACP advertises the session promptSuggestions capability at initialize,
+    // which runs once per process, so the flag is read when the adapters are
+    // built and reaches the next process that starts.
+    let prompt_suggestions = crate::config::prompt_suggestions(home);
     let process_recorder =
         crate::process::ProcessRecorder::new(store.clone(), cwd.to_string_lossy().to_string());
     let claude_recorder = process_recorder.clone();
@@ -1259,12 +1263,16 @@ pub fn build_adapters(
         )),
         crate::provider_runtime::build_codex_adapter(store, cwd),
         Arc::new(tokio::sync::Mutex::new(
-            Box::new(crate::adapters::acp::AcpAdapter::new_cursor(cursor_spawner))
-                as Box<dyn crate::adapters::BatonAdapter>,
+            Box::new(
+                crate::adapters::acp::AcpAdapter::new_cursor(cursor_spawner)
+                    .with_prompt_suggestions(prompt_suggestions),
+            ) as Box<dyn crate::adapters::BatonAdapter>,
         )),
         Arc::new(tokio::sync::Mutex::new(
-            Box::new(crate::adapters::acp::AcpAdapter::new_grok(grok_spawner))
-                as Box<dyn crate::adapters::BatonAdapter>,
+            Box::new(
+                crate::adapters::acp::AcpAdapter::new_grok(grok_spawner)
+                    .with_prompt_suggestions(prompt_suggestions),
+            ) as Box<dyn crate::adapters::BatonAdapter>,
         )),
         crate::provider_runtime::build_opencode_adapter(store, cwd),
         Arc::new(tokio::sync::Mutex::new(Box::new(
@@ -1279,7 +1287,8 @@ pub fn build_adapters(
                     .collect(),
                 antigravity_home.join("gemini"),
                 Some(antigravity_log),
-            ),
+            )
+            .with_prompt_suggestions(prompt_suggestions),
         )
             as Box<dyn crate::adapters::BatonAdapter>)),
     ];
@@ -1313,7 +1322,8 @@ pub fn build_adapters(
                 },
             );
             adapters.push(Arc::new(tokio::sync::Mutex::new(Box::new(
-                crate::adapters::acp::AcpAdapter::configured(agent.key, spawner),
+                crate::adapters::acp::AcpAdapter::configured(agent.key, spawner)
+                    .with_prompt_suggestions(prompt_suggestions),
             )
                 as Box<dyn crate::adapters::BatonAdapter>)));
         }
@@ -3272,6 +3282,21 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
         native_session_id: session.native_session_id,
         rollout_path: session.rollout_path,
     });
+    // A provider can compute a predicted next prompt after the turn has
+    // already settled. The closure carries this turn's thread and redaction
+    // keys, so a late event reaches the TUI exactly like an in-turn one.
+    let late_event_sender: crate::adapters::LateTurnEventSender = {
+        let tui_sender = std::sync::Mutex::new(turn_event_sender.clone());
+        let late_thread_id = thread_id.to_string();
+        std::sync::Arc::new(move |mut event: TurnEvent| {
+            redact_turn_event(&mut event, &secrets);
+            let sender = tui_sender
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = sender.send((late_thread_id.clone(), event));
+        })
+    };
+    adapter_guard.set_late_event_sender(late_event_sender);
     let adapter_result = adapter_guard
         .start_turn(input, session_ref, event_sender)
         .await;
@@ -11258,6 +11283,114 @@ mod tests {
         async fn dispose(&mut self) -> Result<()> {
             Ok(())
         }
+    }
+
+    struct LateSuggestionAdapter {
+        late: Option<crate::adapters::LateTurnEventSender>,
+    }
+
+    #[async_trait::async_trait]
+    impl BatonAdapter for LateSuggestionAdapter {
+        fn id(&self) -> crate::types::ProviderKey {
+            ProviderId::Codex.into()
+        }
+
+        fn interrupt_handle(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+
+        fn set_late_event_sender(&mut self, sender: crate::adapters::LateTurnEventSender) {
+            self.late = Some(sender);
+        }
+
+        async fn start_turn(
+            &mut self,
+            input: TurnStartInput,
+            _session: Option<crate::types::NativeSessionRef>,
+            emit: TurnEventSender,
+        ) -> Result<()> {
+            assert!(
+                input.prompt_suggestions,
+                "the home config enables prompt suggestions"
+            );
+            let _ = emit.send(TurnEvent::TextDelta {
+                text: "answer".into(),
+            });
+            let _ = emit.send(TurnEvent::TurnCompleted {
+                final_text: "answer".into(),
+                usage: None,
+                native_session_id: None,
+                rollout_path: None,
+            });
+            // The suggestion lands after start_turn returns and carries the
+            // configured secret, so the late path proves it redacts too.
+            if let Some(late) = self.late.take() {
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    late(TurnEvent::PromptSuggestion {
+                        text: "use sk-live-abcdef123456 next".into(),
+                    });
+                });
+            }
+            Ok(())
+        }
+
+        async fn dispose(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_prompt_suggestion_reaches_the_tui_redacted() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"codex":{"api_key":"sk-live-abcdef123456"},"promptSuggestions":true}"#,
+        )
+        .unwrap();
+        let store: SharedStore = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "t".into(),
+                cwd: "/work".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        let (turn_sender, turn_receiver) = std::sync::mpsc::channel();
+        execute_turn_with_adapter(
+            &store,
+            home.path(),
+            &thread.id,
+            Box::new(LateSuggestionAdapter { late: None }),
+            &turn_sender,
+        )
+        .await
+        .expect("turn completes");
+        let mut suggestion = None;
+        for _ in 0..50 {
+            match turn_receiver.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok((
+                    _,
+                    TurnEvent::PromptSuggestion {
+                        text,
+                    },
+                )) => {
+                    suggestion = Some(text);
+                    break;
+                }
+                Ok(_) => continue,
+                Err(_) => continue,
+            }
+        }
+        assert_eq!(
+            suggestion.as_deref(),
+            Some("use [redacted] next"),
+            "a late suggestion reaches the TUI with the turn's secrets redacted"
+        );
     }
 
     #[test]

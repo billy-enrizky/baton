@@ -90,6 +90,11 @@ for line in sys.stdin:
 '''
 
 
+FAKE_OPENCODE = '''#!/usr/bin/env python3
+import sys
+sys.exit(1)
+'''
+
 
 def set_size(fd: int, width: int, height: int) -> None:
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
@@ -118,6 +123,32 @@ def rss_limit_mb(baseline_mb: float, tolerance: float, floor_mb: float) -> float
     # floor keeps that noise from turning a knife-edge baseline red without
     # hiding a real regression, which is far larger than 64 KiB.
     return baseline_mb * (1.0 + tolerance) + floor_mb
+
+
+def isolated_env(
+    home: Path,
+    harness_dir: Path,
+    base: dict[str, str] | None = None,
+) -> dict[str, str]:
+    env = dict(os.environ if base is None else base)
+    env.pop("BATON_TEST_NO_AUTO_IMPORT", None)
+    env["HOME"] = str(home)
+    env["BATON_HOME"] = str(home)
+    env["XDG_CONFIG_HOME"] = str(home / ".config")
+    env["XDG_DATA_HOME"] = str(home / ".local" / "share")
+    env["CODEX_HOME"] = str(home / ".codex")
+    env["CLAUDE_CONFIG_DIR"] = str(home / ".claude")
+    env["OPENCLAUDE_CONFIG_DIR"] = str(home / ".openclaude")
+    env["CURSOR_HOME"] = str(home / ".cursor")
+    env["GROK_HOME"] = str(home / ".grok")
+    env["GEMINI_HOME"] = str(home / ".gemini")
+    env["HERMES_HOME"] = str(home / ".hermes")
+    env["DSH_HOME"] = str(home / ".dsh")
+    env["QWEN_CONFIG_DIR"] = str(home / ".qwen")
+    env["BATON_OPENCODE_BIN"] = str(harness_dir / "opencode")
+    env["PATH"] = f"{harness_dir}:{env.get('PATH', '')}"
+    env["TERM"] = "xterm-256color"
+    return env
 
 
 _LIBPROC = None
@@ -220,6 +251,20 @@ def main() -> int:
         assert rss_anon_kb("RssAnon:\tnot-a-number\n") is None
         assert rss_limit_mb(5.18359375, 0.10, 0.0625) > 5.70703125
         assert rss_limit_mb(5.0, 0.10, 0.0625) < 6.0
+        home = Path("/tmp/baton-rss-home")
+        harness = Path("/tmp/baton-rss-bin")
+        env = isolated_env(
+            home,
+            harness,
+            {"HOME": "/real", "PATH": "/usr/bin", "BATON_TEST_NO_AUTO_IMPORT": "1"},
+        )
+        assert env["HOME"] == str(home)
+        assert env["BATON_HOME"] == str(home)
+        assert env["CODEX_HOME"] == str(home / ".codex")
+        assert env["CLAUDE_CONFIG_DIR"] == str(home / ".claude")
+        assert env["BATON_OPENCODE_BIN"] == str(harness / "opencode")
+        assert env["PATH"] == f"{harness}:/usr/bin"
+        assert "BATON_TEST_NO_AUTO_IMPORT" not in env
         print("rss metric self-test passed")
         return 0
 
@@ -235,17 +280,17 @@ def main() -> int:
     fake_codex = harness_dir / "codex"
     fake_codex.write_text(FAKE_CODEX)
     fake_codex.chmod(0o755)
+    fake_opencode = harness_dir / "opencode"
+    fake_opencode.write_text(FAKE_OPENCODE)
+    fake_opencode.chmod(0o755)
     Path(home, "config.json").write_text(
         json.dumps({"defaultProvider": "codex", "defaultMode": "single"}) + "\n"
     )
+    child_env = isolated_env(Path(home), harness_dir)
     pid, master = pty.fork()
     if pid == 0:
         os.chdir(workdir)
-        env = os.environ.copy()
-        env["BATON_HOME"] = home
-        env["PATH"] = f"{harness_dir}:{env.get('PATH', '')}"
-        env["TERM"] = "xterm-256color"
-        os.execvpe(str(binary), [str(binary)], env)
+        os.execvpe(str(binary), [str(binary)], child_env)
 
     set_size(master, args.width, args.height)
     idle_samples: list[int] = []

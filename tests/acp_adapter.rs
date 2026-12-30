@@ -5559,30 +5559,91 @@ async fn fake_acp_compaction_boundary_agent(
                     .await;
                     continue;
                 }
-                let mut updates = vec![
-                    json!({
-                        "sessionUpdate": "agent_message_chunk",
-                        "messageId": "m1",
-                        "content": { "type": "text", "text": "early reply" }
-                    }),
-                    json!({
+                let updates = if prompts == 3 {
+                    vec![
+                        json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "messageId": "m1",
+                            "content": { "type": "text", "text": "First" }
+                        }),
+                        json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "messageId": "m2",
+                            "content": { "type": "text", "text": "Second" }
+                        }),
+                        json!({
+                            "sessionUpdate": "compaction_update",
+                            "compactionId": "c4",
+                            "status": "in_progress"
+                        }),
+                        json!({
+                            "sessionUpdate": "compaction_update",
+                            "compactionId": "c4",
+                            "status": "completed"
+                        }),
+                    ]
+                } else if prompts == 4 {
+                    vec![
+                        json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": "A" }
+                        }),
+                        json!({
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "call-1",
+                            "title": "Read",
+                            "kind": "read",
+                            "status": "in_progress"
+                        }),
+                        json!({
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": "call-1",
+                            "title": "Read",
+                            "kind": "read",
+                            "status": "completed"
+                        }),
+                        json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": "B" }
+                        }),
+                        json!({
+                            "sessionUpdate": "compaction_update",
+                            "compactionId": "c5",
+                            "status": "in_progress"
+                        }),
+                        json!({
+                            "sessionUpdate": "compaction_update",
+                            "compactionId": "c5",
+                            "status": "completed"
+                        }),
+                    ]
+                } else {
+                    let mut updates = vec![
+                        json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "messageId": "m1",
+                            "content": { "type": "text", "text": "early reply" }
+                        }),
+                        json!({
+                            "sessionUpdate": "compaction_update",
+                            "compactionId": "c1",
+                            "status": "in_progress"
+                        }),
+                    ];
+                    if prompts > 1 {
+                        updates.push(json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "messageId": "m1",
+                            "content": { "type": "text", "text": "after" }
+                        }));
+                    }
+                    updates.push(json!({
                         "sessionUpdate": "compaction_update",
                         "compactionId": "c1",
-                        "status": "in_progress"
-                    }),
-                ];
-                if prompts > 1 {
-                    updates.push(json!({
-                        "sessionUpdate": "agent_message_chunk",
-                        "messageId": "m1",
-                        "content": { "type": "text", "text": "after" }
+                        "status": "completed"
                     }));
-                }
-                updates.push(json!({
-                    "sessionUpdate": "compaction_update",
-                    "compactionId": "c1",
-                    "status": "completed"
-                }));
+                    updates
+                };
                 for update in updates {
                     send(
                         &mut write,
@@ -5698,6 +5759,32 @@ async fn acp_compaction_closes_the_reply_streamed_before_it() {
         )),
         "the final answer is the text after the boundary, not the closed reply: {second:?}"
     );
+
+    for (turn, expected) in [(3, "FirstSecond"), (4, "B")] {
+        let (event_sender, event_receiver) = std::sync::mpsc::channel();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            adapter.start_turn(
+                input(turn),
+                Some(NativeSessionRef {
+                    native_session_id: "acp-compaction-2".into(),
+                    rollout_path: None,
+                }),
+                event_sender,
+            ),
+        )
+        .await
+        .expect("boundary turn completes within 10s")
+        .expect("boundary turn should complete");
+        let events: Vec<TurnEvent> = event_receiver.try_iter().collect();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                TurnEvent::TurnCompleted { final_text, .. } if final_text == expected
+            )),
+            "turn {turn} reports the exact flushed reply {expected:?}: {events:?}"
+        );
+    }
 
     adapter.dispose().await.unwrap();
 }

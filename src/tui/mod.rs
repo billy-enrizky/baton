@@ -2917,6 +2917,10 @@ struct ThreadRunState {
     /// Text that closed before a tool started, keyed by the tool index it
     /// precedes. The renderer interleaves these blocks with the tool rows.
     pre_tool_blocks: Vec<(usize, String)>,
+    /// A complete `AssistantText` message arrived since the last tool
+    /// boundary, so a matching completion is a new reply rather than the
+    /// flushed block.
+    assistant_text_since_tool: bool,
     reasoning_text: String,
     tool_lines: Vec<ToolLine>,
     live_subagents: Vec<AgentEntry>,
@@ -3248,6 +3252,10 @@ pub struct TuiState {
     /// Text that closed before a tool started, keyed by the tool index it
     /// precedes. The renderer interleaves these blocks with the tool rows.
     pre_tool_blocks: Vec<(usize, String)>,
+    /// A complete `AssistantText` message arrived since the last tool
+    /// boundary, so a matching completion is a new reply rather than the
+    /// flushed block.
+    assistant_text_since_tool: bool,
     /// Live reasoning from the active harness turn. Cleared when the turn
     /// settles so the stored transcript stays answer-only.
     reasoning_text: String,
@@ -3799,6 +3807,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         queued_provider: None,
         streaming_text: String::new(),
         pre_tool_blocks: Vec::new(),
+        assistant_text_since_tool: false,
         reasoning_text: String::new(),
         tool_lines: Vec::new(),
         live_subagents: Vec::new(),
@@ -6267,6 +6276,7 @@ fn apply_engine_event(
                     run.queued_provider = Some(provider.clone());
                     run.streaming_text.clear();
                     run.pre_tool_blocks.clear();
+                    run.assistant_text_since_tool = false;
                     run.tool_lines.clear();
                 }
                 return;
@@ -6280,6 +6290,7 @@ fn apply_engine_event(
             state.queued_provider = Some(provider);
             state.streaming_text.clear();
             state.pre_tool_blocks.clear();
+            state.assistant_text_since_tool = false;
             state.tool_lines.clear();
         }
         EngineEvent::TurnStarted { thread_id } => {
@@ -6306,6 +6317,7 @@ fn apply_engine_event(
                     run.queued_provider = None;
                     run.streaming_text.clear();
                     run.pre_tool_blocks.clear();
+                    run.assistant_text_since_tool = false;
                     run.tool_lines.clear();
                 }
                 return;
@@ -6316,6 +6328,7 @@ fn apply_engine_event(
             state.queued_provider = None;
             state.streaming_text.clear();
             state.pre_tool_blocks.clear();
+            state.assistant_text_since_tool = false;
             state.reasoning_text.clear();
             state.tool_lines.clear();
             state.notice = None;
@@ -6386,6 +6399,7 @@ fn apply_engine_event(
                     run.queued_provider = None;
                     run.streaming_text.clear();
                     run.pre_tool_blocks.clear();
+                    run.assistant_text_since_tool = false;
                     run.tool_lines.clear();
                     run.live_subagents.clear();
                 }
@@ -6489,6 +6503,7 @@ fn apply_engine_event(
             state.queued_provider = None;
             state.streaming_text.clear();
             state.pre_tool_blocks.clear();
+            state.assistant_text_since_tool = false;
             state.tool_lines.clear();
             {
                 let guard = store.lock().unwrap();
@@ -7028,6 +7043,7 @@ fn apply_engine_event(
                     state.queued_provider = None;
                     state.streaming_text.clear();
                     state.pre_tool_blocks.clear();
+                    state.assistant_text_since_tool = false;
                     state.tool_lines.clear();
                 }
                 if settle_pending_delete(state, store, &thread_id) {
@@ -7076,6 +7092,7 @@ fn apply_engine_event(
                     run.queued_provider = None;
                     run.streaming_text.clear();
                     run.pre_tool_blocks.clear();
+                    run.assistant_text_since_tool = false;
                     run.tool_lines.clear();
                 }
                 if settle_pending_delete(state, store, &thread_id) {
@@ -7557,6 +7574,7 @@ fn apply_orchestration_event(
                             state.history_older = older;
                             state.streaming_text.clear();
                             state.pre_tool_blocks.clear();
+                            state.assistant_text_since_tool = false;
                             state.tool_lines.clear();
                             state.live_subagents.clear();
                         }
@@ -8820,11 +8838,22 @@ fn pre_tool_block_lines(state: &TuiState, text: &str, width: usize) -> Vec<Line<
         .current_model
         .clone()
         .unwrap_or_else(|| thread_provider_config(state, state.thread.current_provider).model);
+    pre_tool_block_lines_for(
+        state.thread.provider_key.as_str(),
+        model.as_str(),
+        text,
+        width,
+    )
+}
+
+fn pre_tool_block_lines_for(
+    provider_key: &str,
+    model: &str,
+    text: &str,
+    width: usize,
+) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    if let Some(label) = assistant_label(
-        Some(state.thread.provider_key.as_str()),
-        Some(model.as_str()),
-    ) {
+    if let Some(label) = assistant_label(Some(provider_key), Some(model)) {
         lines.extend(assistant_identity_lines(&label, width));
     }
     let text = crate::sanitize::sanitize_for_markdown(text);
@@ -8855,8 +8884,9 @@ fn terminal_text_already_shown(
     blocks: &[(usize, String)],
     streaming_text: &str,
     final_text: &str,
+    assistant_text_since_tool: bool,
 ) -> bool {
-    if !streaming_text.is_empty() {
+    if assistant_text_since_tool || !streaming_text.is_empty() {
         return false;
     }
     let final_text = crate::sanitize::sanitize_for_markdown(final_text);
@@ -9302,7 +9332,11 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
             state.retry_by_thread.remove(&state.thread.id);
             push_text_delta(&mut state.reasoning_text, &text);
         }
-        TurnEvent::AssistantText { .. } => {}
+        TurnEvent::AssistantText { text } => {
+            if !text.is_empty() {
+                state.assistant_text_since_tool = true;
+            }
+        }
         TurnEvent::Notice { text } => state.notice = Some(text),
         TurnEvent::RetryActivity { kind, message } => {
             state
@@ -9336,6 +9370,7 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
                 tool_count,
                 &mut state.streaming_text,
             );
+            state.assistant_text_since_tool = false;
             track_tool_started(&mut state.tool_lines, id, tool, detail)
         }
         TurnEvent::ToolCompleted {
@@ -9462,11 +9497,14 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
         TurnEvent::TurnCompleted { final_text, .. } => {
             state.retry_by_thread.remove(&state.thread.id);
             if state.running {
-                if !terminal_text_already_shown(
+                let already_shown = terminal_text_already_shown(
                     &state.pre_tool_blocks,
                     &state.streaming_text,
                     &final_text,
-                ) {
+                    state.assistant_text_since_tool,
+                );
+                state.assistant_text_since_tool = false;
+                if !already_shown {
                     set_terminal_text(&mut state.streaming_text, final_text);
                 }
                 state.provider_finished = true;
@@ -9582,6 +9620,7 @@ fn background_queue_advance(
     run.queued_provider = None;
     run.streaming_text.clear();
     run.pre_tool_blocks.clear();
+    run.assistant_text_since_tool = false;
     run.tool_lines.clear();
     let _ = engine_command_sender.send(EngineCommand::Submit {
         display_text: None,
@@ -9654,6 +9693,11 @@ fn apply_background_turn_event(state: &mut TuiState, thread_id: &str, event: Tur
             run.provider_finished = false;
             push_text_delta(&mut run.reasoning_text, &text);
         }
+        TurnEvent::AssistantText { text } => {
+            if !text.is_empty() {
+                run.assistant_text_since_tool = true;
+            }
+        }
         TurnEvent::ToolStarted { id, tool, detail } => {
             run.provider_finished = false;
             let tool_count = run.tool_lines.len();
@@ -9662,6 +9706,7 @@ fn apply_background_turn_event(state: &mut TuiState, thread_id: &str, event: Tur
                 tool_count,
                 &mut run.streaming_text,
             );
+            run.assistant_text_since_tool = false;
             track_tool_started(&mut run.tool_lines, id, tool, detail)
         }
         TurnEvent::ToolCompleted {
@@ -9692,8 +9737,14 @@ fn apply_background_turn_event(state: &mut TuiState, thread_id: &str, event: Tur
         } => track_subagent_finished(&mut run.live_subagents, id, name, status, detail, effort),
         TurnEvent::TurnCompleted { final_text, .. } => {
             run.provider_finished = true;
-            if !terminal_text_already_shown(&run.pre_tool_blocks, &run.streaming_text, &final_text)
-            {
+            let already_shown = terminal_text_already_shown(
+                &run.pre_tool_blocks,
+                &run.streaming_text,
+                &final_text,
+                run.assistant_text_since_tool,
+            );
+            run.assistant_text_since_tool = false;
+            if !already_shown {
                 set_terminal_text(&mut run.streaming_text, final_text);
             }
             stop_running_tools(&mut run.tool_lines);
@@ -28830,6 +28881,7 @@ fn dispatch_submit(
         state.queued_provider = None;
         state.streaming_text.clear();
         state.pre_tool_blocks.clear();
+        state.assistant_text_since_tool = false;
         state.tool_lines.clear();
         true
     } else {
@@ -50120,6 +50172,7 @@ fn submit_question_follow_up(
         run.queued_provider = None;
         run.streaming_text.clear();
         run.pre_tool_blocks.clear();
+        run.assistant_text_since_tool = false;
         run.tool_lines.clear();
     }
     let sent = engine_command_sender.send(EngineCommand::Submit {
@@ -52333,7 +52386,19 @@ fn draw_secondary_body(
         if let Some(retry) = state.retry_by_thread.get(&tab.thread.id) {
             lines.extend(retry_activity_lines(retry, width));
         }
-        for tool_line in &run.tool_lines {
+        let run_model =
+            tab.thread.current_model.clone().unwrap_or_else(|| {
+                thread_provider_config(state, tab.thread.current_provider).model
+            });
+        for (index, tool_line) in run.tool_lines.iter().enumerate() {
+            for (_, text) in run.pre_tool_blocks.iter().filter(|(at, _)| *at == index) {
+                lines.extend(pre_tool_block_lines_for(
+                    tab.thread.provider_key.as_str(),
+                    run_model.as_str(),
+                    text,
+                    width,
+                ));
+            }
             let marker = match tool_line.status {
                 ToolStatus::Running => spinner,
                 ToolStatus::Done => "✓",
@@ -52353,6 +52418,18 @@ fn draw_secondary_body(
                     output: tool_line.output.as_deref(),
                     input: tool_line.input.as_deref(),
                 },
+            ));
+        }
+        for (_, text) in run
+            .pre_tool_blocks
+            .iter()
+            .filter(|(at, _)| *at >= run.tool_lines.len())
+        {
+            lines.extend(pre_tool_block_lines_for(
+                tab.thread.provider_key.as_str(),
+                run_model.as_str(),
+                text,
+                width,
             ));
         }
         if !run.streaming_text.is_empty() {
@@ -53638,6 +53715,7 @@ impl TuiState {
             queued_provider: self.queued_provider.clone(),
             streaming_text: std::mem::take(&mut self.streaming_text),
             pre_tool_blocks: std::mem::take(&mut self.pre_tool_blocks),
+            assistant_text_since_tool: self.assistant_text_since_tool,
             reasoning_text: std::mem::take(&mut self.reasoning_text),
             tool_lines: std::mem::take(&mut self.tool_lines),
             live_subagents: std::mem::take(&mut self.live_subagents),
@@ -53649,6 +53727,7 @@ impl TuiState {
             || run.queued_provider.is_some()
             || !run.streaming_text.is_empty()
             || !run.pre_tool_blocks.is_empty()
+            || run.assistant_text_since_tool
             || !run.tool_lines.is_empty()
             || !run.live_subagents.is_empty()
             || !run.reasoning_text.is_empty()
@@ -53662,6 +53741,7 @@ impl TuiState {
         self.provider_finished = false;
         self.queued_provider = None;
         self.submit_pending = false;
+        self.assistant_text_since_tool = false;
     }
 
     /// Restores the live turn buffers for the thread that just became active.
@@ -53674,6 +53754,7 @@ impl TuiState {
                 self.queued_provider = run.queued_provider;
                 self.streaming_text = run.streaming_text;
                 self.pre_tool_blocks = run.pre_tool_blocks;
+                self.assistant_text_since_tool = run.assistant_text_since_tool;
                 self.reasoning_text = run.reasoning_text;
                 self.tool_lines = run.tool_lines;
                 self.live_subagents = run.live_subagents;
@@ -53686,6 +53767,7 @@ impl TuiState {
                 self.queued_provider = None;
                 self.streaming_text.clear();
                 self.pre_tool_blocks.clear();
+                self.assistant_text_since_tool = false;
                 self.reasoning_text.clear();
                 self.tool_lines.clear();
                 self.live_subagents.clear();
@@ -54417,6 +54499,7 @@ mod tests {
             queued_provider: None,
             streaming_text: String::new(),
             pre_tool_blocks: Vec::new(),
+            assistant_text_since_tool: false,
             reasoning_text: String::new(),
             tool_lines: Vec::new(),
             live_subagents: Vec::new(),
@@ -64790,6 +64873,7 @@ mod tests {
                 queued_provider: None,
                 streaming_text: String::new(),
                 pre_tool_blocks: Vec::new(),
+                assistant_text_since_tool: false,
                 reasoning_text: String::new(),
                 tool_lines: Vec::new(),
                 live_subagents: Vec::new(),
@@ -65212,6 +65296,137 @@ mod tests {
         );
         let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
         assert_eq!(text.matches("early reply").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn a_snapshot_message_after_a_compaction_boundary_renders_its_own_reply() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.running = true;
+        apply_turn_event(
+            &mut state,
+            TurnEvent::TextDelta {
+                text: "early reply".into(),
+            },
+        );
+        apply_turn_event(
+            &mut state,
+            TurnEvent::ToolStarted {
+                id: Some("compaction:c1".into()),
+                tool: "compact".into(),
+                detail: Some("compacting context".into()),
+            },
+        );
+        apply_turn_event(
+            &mut state,
+            TurnEvent::ToolCompleted {
+                id: Some("compaction:c1".into()),
+                tool: "compact".into(),
+                detail: Some("context compacted".into()),
+                exit_code: Some(0),
+                declined: false,
+            },
+        );
+        apply_turn_event(
+            &mut state,
+            TurnEvent::AssistantText {
+                text: "early reply".into(),
+            },
+        );
+        apply_turn_event(
+            &mut state,
+            TurnEvent::TurnCompleted {
+                final_text: "early reply".into(),
+                usage: None,
+                native_session_id: None,
+                rollout_path: None,
+            },
+        );
+        assert_eq!(state.pre_tool_blocks, vec![(0, "early reply".to_string())]);
+        assert_eq!(
+            state.streaming_text, "early reply",
+            "a complete message after the boundary is a new reply"
+        );
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert_eq!(
+            text.matches("early reply").count(),
+            2,
+            "the closed block and the new complete reply both render: {text}"
+        );
+    }
+
+    #[test]
+    fn the_secondary_pane_renders_a_compaction_closed_reply_above_its_tool() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, _first, second) = two_thread_state(home.path(), &store);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, &format!("/pane open {second}"));
+        state
+            .background_runs
+            .entry(second.clone())
+            .or_default()
+            .running = true;
+        apply_turn_event_for_thread(
+            &mut state,
+            second.clone(),
+            TurnEvent::TextDelta {
+                text: "pane early reply".into(),
+            },
+        );
+        apply_turn_event_for_thread(
+            &mut state,
+            second.clone(),
+            TurnEvent::ToolStarted {
+                id: Some("compaction:c1".into()),
+                tool: "compact".into(),
+                detail: Some("compacting context".into()),
+            },
+        );
+        apply_turn_event_for_thread(
+            &mut state,
+            second.clone(),
+            TurnEvent::ToolCompleted {
+                id: Some("compaction:c1".into()),
+                tool: "compact".into(),
+                detail: Some("context compacted".into()),
+                exit_code: Some(0),
+                declined: false,
+            },
+        );
+        apply_turn_event_for_thread(
+            &mut state,
+            second.clone(),
+            TurnEvent::TurnCompleted {
+                final_text: "pane early reply".into(),
+                usage: None,
+                native_session_id: None,
+                rollout_path: None,
+            },
+        );
+        let run = &state.background_runs[&second];
+        assert_eq!(
+            run.pre_tool_blocks,
+            vec![(0, "pane early reply".to_string())]
+        );
+        assert!(
+            run.streaming_text.is_empty(),
+            "the pane must not repeat the closed reply: {:?}",
+            run.streaming_text
+        );
+        let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert_eq!(text.matches("pane early reply").count(), 1, "{text}");
+        let reply = text
+            .find("pane early reply")
+            .unwrap_or_else(|| panic!("closed reply missing from the pane: {text}"));
+        let tool = text
+            .find("context compacted")
+            .unwrap_or_else(|| panic!("compact row missing from the pane: {text}"));
+        assert!(
+            reply < tool,
+            "the closed block stays above the compact row: {text}"
+        );
     }
 
     #[test]
@@ -103237,6 +103452,7 @@ exit 1
                 queued_provider: None,
                 streaming_text: String::new(),
                 pre_tool_blocks: Vec::new(),
+                assistant_text_since_tool: false,
                 reasoning_text: String::new(),
                 tool_lines: Vec::new(),
                 live_subagents: Vec::new(),

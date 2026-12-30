@@ -205,7 +205,7 @@ for line in sys.stdin:
                 "sessionUpdate": "compaction_update",
                 "compactionId": "c10",
                 "status": "failed",
-                "error": "quota exceeded",
+                "error": "compaction turn failed",
             })
             send({
                 "jsonrpc": "2.0",
@@ -219,6 +219,40 @@ def screen_text(transcript: bytearray, width: int, height: int) -> str:
     screen = Screen(width, height)
     screen.feed(bytes(transcript).decode("utf-8", "replace"))
     return "\n".join(screen.lines())
+
+
+def frame_peak(transcript: bytes | bytearray, width: int, height: int, needle: str) -> int:
+    """Replay every completed redraw frame and return the highest count of
+    `needle` on any of them.
+
+    Sampling only the screen after a pump misses a duplicate that lasts one
+    frame and is overwritten before the next sample. Each redraw starts with
+    the hide-cursor sequence and ends with the SGR reset."""
+    text = bytes(transcript).decode("utf-8", "replace")
+    parts = text.split("\x1b[?25l")
+    screen = Screen(width, height)
+    peak = 0
+    if parts:
+        screen.feed(parts[0])
+    for part in parts[1:]:
+        screen.feed(part)
+        if not part.endswith("\x1b[0m"):
+            continue
+        peak = max(peak, "\n".join(screen.lines()).count(needle))
+    return peak
+
+
+def check_frame_peak_selftest() -> None:
+    """A 1 -> 2 -> 1 blip on one frame must be detected as a peak of 2."""
+    frames = [
+        "\x1b[2J\x1b[Hearly reply",
+        "\x1b[2J\x1b[Hearly reply\r\nearly reply",
+        "\x1b[2J\x1b[Hearly reply",
+    ]
+    transcript = "".join(f"\x1b[?25l{frame}\x1b[0m" for frame in frames).encode()
+    peak = frame_peak(transcript, 80, 12, "early reply")
+    if peak != 2:
+        raise RuntimeError(f"frame peak self-test expected 2, saw {peak}")
 
 
 def only_thread_id(home: Path) -> str:
@@ -263,6 +297,7 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=25.0)
     parser.add_argument("--evidence-dir", default="local_docs/verification/evidence")
     args = parser.parse_args()
+    check_frame_peak_selftest()
     binary = Path(args.binary).expanduser().resolve()
 
     root = Path(tempfile.mkdtemp(prefix="baton-acp-compaction-"))
@@ -432,22 +467,29 @@ def main() -> int:
         release_boundary.write_text("go\n")
 
         deadline = time.time() + args.timeout
-        boundary_frames: list[int] = []
+        boundary_peak = 0
+
+        def sample_boundary_peak() -> None:
+            nonlocal boundary_peak
+            boundary_peak = max(
+                boundary_peak,
+                frame_peak(transcript, args.width, args.height, BOUNDARY_REPLY),
+            )
+
         while time.time() < deadline:
             pump(master, 0.02, transcript)
-            screen = screen_text(transcript, args.width, args.height)
-            boundary_frames.append(screen.count(BOUNDARY_REPLY))
+            sample_boundary_peak()
             if rows_for_turn(home, thread_id, 2, "assistant"):
                 break
             time.sleep(0.01)
         else:
             raise RuntimeError("the second turn never stored its reply")
         pump(master, 0.5, transcript)
+        sample_boundary_peak()
         for _ in range(60):
             pump(master, 0.02, transcript)
-            screen = screen_text(transcript, args.width, args.height)
-            boundary_frames.append(screen.count(BOUNDARY_REPLY))
-        boundary_frame_peak = max(boundary_frames or [0])
+            sample_boundary_peak()
+        boundary_frame_peak = boundary_peak
         boundary_screen = screen_text(transcript, args.width, args.height)
         second_tool_rows = rows_for_turn(home, thread_id, 2, "tool")
         second_assistant_rows = rows_for_turn(home, thread_id, 2, "assistant")
@@ -511,10 +553,10 @@ def main() -> int:
         and boundary_frame_peak == 1,
         "first turn renders the final reply": "final reply" in final_screen,
         "third turn stores the failed compact row before its prompt error": third_tool_rows
-        == ["✗ compact failed: quota exceeded"],
+        == ["✗ compact failed: compaction turn failed"],
         "third turn stores no assistant reply": third_assistant_rows == [],
         "third turn fails after emitting its compact row": third_phase == "failed",
-        "third turn renders the failed compact row": "failed: quota exceeded"
+        "third turn renders the failed compact row": "failed: compaction turn failed"
         in error_screen,
         "neither defect marker reaches the screen": not any(
             marker in visible for marker in DEFECT_MARKERS

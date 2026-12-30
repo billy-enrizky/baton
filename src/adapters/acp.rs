@@ -3043,19 +3043,78 @@ fn acp_compaction_report(update: &Value) -> Option<AcpCompactionReport> {
     })
 }
 
+/// The reply state for one ACP prompt. `final_text` keeps the latest assistant
+/// message, `since_tool` mirrors the runtime's pre-tool buffer so a compaction
+/// start closes the exact text the runtime stores, and `last_flushed` is the
+/// text already stored at the most recent tool boundary.
+#[derive(Default)]
+struct AcpReply {
+    final_text: String,
+    message_id: Option<String>,
+    since_tool: String,
+    last_flushed: Option<String>,
+}
+
+impl AcpReply {
+    /// ACP chunks that share a message id belong to one assistant message. A
+    /// new id closes the previous message, so the turn's final text is the
+    /// last one and a pre-tool reply is not concatenated into the final
+    /// answer.
+    fn begin_message(&mut self, update: &Value) {
+        let Some(id) = update
+            .get("messageId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            return;
+        };
+        if self.message_id.as_deref() != Some(id) {
+            self.final_text.clear();
+            self.message_id = Some(id.to_string());
+        }
+    }
+
+    /// The runtime flushes its pre-tool text at every tool start. Mirror that
+    /// boundary: take the text streamed since the previous tool, record it as
+    /// the last flushed reply, and clear the message so text after the
+    /// boundary is separate. A complete snapshot that replaced the streamed
+    /// prefix stays the final answer.
+    fn close_at_tool(&mut self) -> Option<String> {
+        if self.since_tool.is_empty() {
+            return None;
+        }
+        let text = std::mem::take(&mut self.since_tool);
+        self.last_flushed = Some(text.clone());
+        if self.final_text.is_empty() || text.ends_with(&self.final_text) {
+            self.final_text.clear();
+        }
+        Some(text)
+    }
+
+    /// The turn's final answer: the latest assistant message, or the reply
+    /// already flushed at the most recent tool boundary when no new message
+    /// followed it.
+    fn completion_text(&self) -> String {
+        if self.final_text.is_empty() {
+            self.last_flushed.clone().unwrap_or_default()
+        } else {
+            self.final_text.clone()
+        }
+    }
+}
+
 /// Render an ACP compaction report as the same `compact` tool row a Codex
 /// context compaction gets. A cancelled or failed compaction is a failed row;
 /// the turn continues and the provider's own error still fails it.
 ///
-/// A compaction start closes the assistant message streamed before it: the
-/// runtime stores that text before the compact row when the row starts, so the
-/// adapter clears it and returns it. Text streamed after the boundary becomes
-/// the next message, and a turn that ends right after the boundary still
-/// reports the closed text as its final answer.
+/// A compaction start is a tool boundary: it closes the text streamed since
+/// the previous tool exactly like the runtime flushes its pre-tool buffer, so
+/// a turn that ends right after the boundary still reports the closed reply
+/// as its final answer.
 fn emit_acp_compaction(
     update: &Value,
     emit: &TurnEventSender,
-    final_text: &mut String,
+    reply: &mut AcpReply,
 ) -> Option<String> {
     let report = acp_compaction_report(update)?;
     let id = Some(format!("compaction:{}", report.id));
@@ -3068,11 +3127,7 @@ fn emit_acp_compaction(
                 Some("compacting context".into()),
                 None,
             );
-            if final_text.is_empty() {
-                None
-            } else {
-                Some(std::mem::take(final_text))
-            }
+            reply.close_at_tool()
         }
         AcpCompactionStatus::Completed => {
             let _ = emit.send(TurnEvent::ToolCompleted {
@@ -3111,29 +3166,11 @@ fn emit_acp_compaction(
     }
 }
 
-/// ACP chunks that share a message id belong to one assistant message. A new
-/// id closes the previous message, so the turn's final text is the last one
-/// and a pre-tool reply is not concatenated into the final answer.
-fn begin_agent_message(update: &Value, message_id: &mut Option<String>, final_text: &mut String) {
-    let Some(id) = update
-        .get("messageId")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-    else {
-        return;
-    };
-    if message_id.as_deref() != Some(id) {
-        final_text.clear();
-        *message_id = Some(id.to_string());
-    }
-}
-
 fn handle_session_update(
     update: &Value,
     provider: &crate::types::ProviderKey,
     emit: &TurnEventSender,
-    final_text: &mut String,
-    message_id: &mut Option<String>,
+    reply: &mut AcpReply,
     cwd: Option<&Path>,
     session_id: &str,
 ) {
@@ -3143,21 +3180,22 @@ fn handle_session_update(
         .unwrap_or("");
     match variant {
         "agent_message_chunk" => {
-            begin_agent_message(update, message_id, final_text);
+            reply.begin_message(update);
             let text = update
                 .get("content")
                 .and_then(|content| content.get("text"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
             if !text.is_empty() {
-                final_text.push_str(text);
+                reply.final_text.push_str(text);
+                reply.since_tool.push_str(text);
                 let _ = emit.send(TurnEvent::TextDelta {
                     text: text.to_string(),
                 });
             }
         }
         "agent_message" => {
-            begin_agent_message(update, message_id, final_text);
+            reply.begin_message(update);
             if let Some(blocks) = update.get("content").and_then(Value::as_array) {
                 let text: String = blocks
                     .iter()
@@ -3165,9 +3203,9 @@ fn handle_session_update(
                     .collect::<Vec<_>>()
                     .join("");
                 if !text.is_empty() {
-                    *final_text = text;
+                    reply.final_text = text;
                     let _ = emit.send(TurnEvent::AssistantText {
-                        text: final_text.clone(),
+                        text: reply.final_text.clone(),
                     });
                 }
             }
@@ -3363,6 +3401,7 @@ fn handle_session_update(
                 }
                 _ => {
                     let input = update.get("rawInput").and_then(tool_input_json);
+                    reply.close_at_tool();
                     emit_tool_started(
                         emit,
                         (!tool_call_id.is_empty()).then_some(tool_call_id.clone()),
@@ -4295,14 +4334,12 @@ impl BatonAdapter for AcpAdapter {
                     update.get("currentModeId").and_then(Value::as_str),
                 ),
                 "session_info_update" | "usage_update" | "goal_updated" => {
-                    let mut stale_text = String::new();
-                    let mut stale_message_id = None;
+                    let mut stale_reply = AcpReply::default();
                     handle_session_update(
                         &update,
                         &self.key,
                         &emit,
-                        &mut stale_text,
-                        &mut stale_message_id,
+                        &mut stale_reply,
                         None,
                         &session_id,
                     );
@@ -4320,9 +4357,7 @@ impl BatonAdapter for AcpAdapter {
             self.notification_receiver = Some(receiver);
             return Err(error);
         }
-        let mut final_text = String::new();
-        let mut closed_at_compaction: Option<String> = None;
-        let mut message_id: Option<String> = None;
+        let mut reply = AcpReply::default();
         let mut usage: Option<TurnUsage> = None;
         let tool_cwd = runtime.session_cwd.lock().await.clone();
         // The ACP prompt reply and the idle state update both carry the stop
@@ -4426,17 +4461,12 @@ impl BatonAdapter for AcpAdapter {
                             }
                         }
                         _ => {
-                            if let Some(closed) =
-                                emit_acp_compaction(&update, &emit, &mut final_text)
-                            {
-                                closed_at_compaction = Some(closed);
-                            }
+                            emit_acp_compaction(&update, &emit, &mut reply);
                             handle_session_update(
                                 &update,
                                 &self.key,
                                 &emit,
-                                &mut final_text,
-                                &mut message_id,
+                                &mut reply,
                                 tool_cwd.as_deref(), &session_id,
                             )
                         }
@@ -4556,17 +4586,12 @@ impl BatonAdapter for AcpAdapter {
                                 emit_prompt_suggestions_update(&update, &input.prompt, &emit);
                             }
                         } else {
-                            if let Some(closed) =
-                                emit_acp_compaction(&update, &emit, &mut final_text)
-                            {
-                                closed_at_compaction = Some(closed);
-                            }
+                            emit_acp_compaction(&update, &emit, &mut reply);
                             handle_session_update(
                                 &update,
                                 &self.key,
                                 &emit,
-                                &mut final_text,
-                                &mut message_id,
+                                &mut reply,
                                 tool_cwd.as_deref(), &session_id,
                             );
                         }
@@ -4606,11 +4631,7 @@ impl BatonAdapter for AcpAdapter {
                     });
                     return Ok(());
                 }
-                let completion_text = if final_text.is_empty() {
-                    closed_at_compaction.take().unwrap_or_default()
-                } else {
-                    final_text
-                };
+                let completion_text = reply.completion_text();
                 if self.builtin == Some(ProviderId::Antigravity) {
                     if let Some(notice) = antigravity_failure_notice(&completion_text) {
                         if antigravity_session_loss_notice(notice) {
@@ -4735,7 +4756,7 @@ mod tests {
         model_options, permission_choices, pick_permission_option, prompt_content,
         question_answers_or_cancel, read_acp_client_text_file, remember_tool_call,
         retained_prompt_cwd, tool_call_label, tool_call_path, update_acp_background,
-        xai_question_prompts, xai_question_response, AcpAdapter, AntigravityRetryLog,
+        xai_question_prompts, xai_question_response, AcpAdapter, AcpReply, AntigravityRetryLog,
         BackgroundTask, EffortOption, HalvesSpawner, OpenPrompt, TurnEvent,
         ACP_CLIENT_FILE_MAX_BYTES, ACP_TOOL_COMMAND_MAX_CHARS,
     };
@@ -5740,14 +5761,12 @@ mod tests {
     #[test]
     fn acp_usage_updates_report_used_and_context_size() {
         let (sender, receiver) = std::sync::mpsc::channel();
-        let mut text = String::new();
-        let mut message_id = None;
+        let mut reply = AcpReply::default();
         handle_session_update(
             &json!({ "sessionUpdate": "usage_update", "used": 42000, "size": 1000000  }),
             &crate::types::ProviderKey::from(crate::types::ProviderId::Antigravity),
             &sender,
-            &mut text,
-            &mut message_id,
+            &mut reply,
             None,
             "",
         );
@@ -5769,8 +5788,7 @@ mod tests {
             &json!({ "sessionUpdate": "usage_update", "used": 5, "size": 0  }),
             &crate::types::ProviderKey::from(crate::types::ProviderId::Antigravity),
             &sender,
-            &mut text,
-            &mut message_id,
+            &mut reply,
             None,
             "",
         );
@@ -5786,7 +5804,7 @@ mod tests {
     #[test]
     fn acp_compaction_updates_map_to_compact_rows() {
         let (sender, receiver) = std::sync::mpsc::channel();
-        let mut final_text = String::new();
+        let mut reply = AcpReply::default();
         emit_acp_compaction(
             &json!({
                 "sessionUpdate": "compaction_update",
@@ -5794,7 +5812,7 @@ mod tests {
                 "status": "in_progress",
             }),
             &sender,
-            &mut final_text,
+            &mut reply,
         );
         emit_acp_compaction(
             &json!({
@@ -5803,7 +5821,7 @@ mod tests {
                 "status": "completed",
             }),
             &sender,
-            &mut final_text,
+            &mut reply,
         );
         let events: Vec<TurnEvent> = receiver.try_iter().collect();
         assert!(
@@ -5832,7 +5850,7 @@ mod tests {
     #[test]
     fn acp_compaction_failures_and_cancellations_are_failed_rows() {
         let (sender, receiver) = std::sync::mpsc::channel();
-        let mut final_text = String::new();
+        let mut reply = AcpReply::default();
         emit_acp_compaction(
             &json!({
                 "sessionUpdate": "compaction_update",
@@ -5841,7 +5859,7 @@ mod tests {
                 "error": "quota exceeded\nretry later",
             }),
             &sender,
-            &mut final_text,
+            &mut reply,
         );
         emit_acp_compaction(
             &json!({
@@ -5850,7 +5868,7 @@ mod tests {
                 "status": "cancelled",
             }),
             &sender,
-            &mut final_text,
+            &mut reply,
         );
         emit_acp_compaction(
             &json!({
@@ -5859,7 +5877,7 @@ mod tests {
                 "status": "failed",
             }),
             &sender,
-            &mut final_text,
+            &mut reply,
         );
         let events: Vec<TurnEvent> = receiver.try_iter().collect();
         assert_eq!(events.len(), 3, "{events:?}");
@@ -5892,7 +5910,7 @@ mod tests {
     #[test]
     fn opencode_compaction_markers_map_statuses_and_hide_defect_causes() {
         let (sender, receiver) = std::sync::mpsc::channel();
-        let mut final_text = String::new();
+        let mut reply = AcpReply::default();
         for marker in [
             json!({ "status": "started", "messageId": "m1", "reason": "manual" }),
             json!({ "status": "completed", "messageId": "m1", "reason": "manual" }),
@@ -5921,7 +5939,7 @@ mod tests {
                     "_meta": { "opencode/compaction": marker },
                 }),
                 &sender,
-                &mut final_text,
+                &mut reply,
             );
         }
         let events: Vec<TurnEvent> = receiver.try_iter().collect();
@@ -5951,7 +5969,20 @@ mod tests {
     #[test]
     fn a_compaction_start_closes_the_message_streamed_before_it() {
         let (sender, receiver) = std::sync::mpsc::channel();
-        let mut final_text = "early reply".to_string();
+        let provider = crate::types::ProviderKey::from(crate::types::ProviderId::Grok);
+        let mut reply = AcpReply::default();
+        handle_session_update(
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "m1",
+                "content": { "type": "text", "text": "early reply" },
+            }),
+            &provider,
+            &sender,
+            &mut reply,
+            None,
+            "",
+        );
         let closed = emit_acp_compaction(
             &json!({
                 "sessionUpdate": "compaction_update",
@@ -5959,15 +5990,31 @@ mod tests {
                 "status": "in_progress",
             }),
             &sender,
-            &mut final_text,
+            &mut reply,
         );
         assert_eq!(closed.as_deref(), Some("early reply"));
         assert!(
-            final_text.is_empty(),
-            "the streamed text closed at the boundary: {final_text:?}"
+            reply.final_text.is_empty(),
+            "the streamed text closed at the boundary: {:?}",
+            reply.final_text
+        );
+        assert_eq!(
+            reply.completion_text(),
+            "early reply",
+            "a turn that ends at the boundary still reports the closed reply"
         );
 
-        final_text.push_str("after");
+        handle_session_update(
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "after" },
+            }),
+            &provider,
+            &sender,
+            &mut reply,
+            None,
+            "",
+        );
         let closed = emit_acp_compaction(
             &json!({
                 "sessionUpdate": "compaction_update",
@@ -5975,10 +6022,13 @@ mod tests {
                 "status": "completed",
             }),
             &sender,
-            &mut final_text,
+            &mut reply,
         );
         assert_eq!(closed, None, "only a row start closes a message");
-        assert_eq!(final_text, "after", "a completion leaves later text alone");
+        assert_eq!(
+            reply.final_text, "after",
+            "a completion leaves later text alone"
+        );
 
         let closed = emit_acp_compaction(
             &json!({
@@ -5988,24 +6038,228 @@ mod tests {
                 "error": "quota exceeded",
             }),
             &sender,
-            &mut final_text,
+            &mut reply,
         );
         assert_eq!(closed, None);
-        assert_eq!(final_text, "after", "a failed row leaves later text alone");
+        assert_eq!(
+            reply.final_text, "after",
+            "a failed row leaves later text alone"
+        );
+        assert_eq!(reply.completion_text(), "after");
         let events: Vec<TurnEvent> = receiver.try_iter().collect();
         assert!(
-            matches!(&events[0], TurnEvent::ToolStarted { id: Some(id), .. } if id == "compaction:c1")
-                && matches!(&events[1], TurnEvent::ToolCompleted { id: Some(id), exit_code: Some(0), .. } if id == "compaction:c1")
-                && matches!(&events[2], TurnEvent::ToolCompleted { id: Some(id), exit_code: Some(1), .. } if id == "compaction:c2"),
+            matches!(&events[0], TurnEvent::TextDelta { text } if text == "early reply")
+                && matches!(&events[1], TurnEvent::ToolStarted { id: Some(id), .. } if id == "compaction:c1")
+                && matches!(&events[2], TurnEvent::TextDelta { text } if text == "after")
+                && matches!(&events[3], TurnEvent::ToolCompleted { id: Some(id), exit_code: Some(0), .. } if id == "compaction:c1")
+                && matches!(&events[4], TurnEvent::ToolCompleted { id: Some(id), exit_code: Some(1), .. } if id == "compaction:c2"),
             "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_compaction_closes_every_message_id_streamed_before_it() {
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        let provider = crate::types::ProviderKey::from(crate::types::ProviderId::Grok);
+        let mut reply = AcpReply::default();
+        for (message_id, text) in [("m1", "First"), ("m2", "Second")] {
+            handle_session_update(
+                &json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": message_id,
+                    "content": { "text": text },
+                }),
+                &provider,
+                &sender,
+                &mut reply,
+                None,
+                "",
+            );
+        }
+        let closed = emit_acp_compaction(
+            &json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "c1",
+                "status": "in_progress",
+            }),
+            &sender,
+            &mut reply,
+        );
+        assert_eq!(
+            closed.as_deref(),
+            Some("FirstSecond"),
+            "the compaction closes every delta the runtime flushed"
+        );
+        assert_eq!(
+            reply.completion_text(),
+            "FirstSecond",
+            "a turn ending at the boundary repeats only the flushed text"
+        );
+    }
+
+    #[test]
+    fn a_compaction_closes_only_the_text_since_the_last_tool() {
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        let provider = crate::types::ProviderKey::from(crate::types::ProviderId::Grok);
+        let mut reply = AcpReply::default();
+        handle_session_update(
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "text": "A" },
+            }),
+            &provider,
+            &sender,
+            &mut reply,
+            None,
+            "",
+        );
+        handle_session_update(
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-1",
+                "title": "Read",
+                "kind": "read",
+                "status": "in_progress",
+            }),
+            &provider,
+            &sender,
+            &mut reply,
+            None,
+            "",
+        );
+        assert_eq!(
+            reply.last_flushed.as_deref(),
+            Some("A"),
+            "an ordinary tool start flushes the streamed text"
+        );
+        handle_session_update(
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "text": "B" },
+            }),
+            &provider,
+            &sender,
+            &mut reply,
+            None,
+            "",
+        );
+        let closed = emit_acp_compaction(
+            &json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "c1",
+                "status": "in_progress",
+            }),
+            &sender,
+            &mut reply,
+        );
+        assert_eq!(
+            closed.as_deref(),
+            Some("B"),
+            "the compaction closes only the text after the ordinary tool"
+        );
+        assert_eq!(
+            reply.completion_text(),
+            "B",
+            "completion must not combine the two flushed replies"
+        );
+    }
+
+    #[test]
+    fn a_compaction_after_an_ordinary_tool_keeps_the_last_flushed_reply() {
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        let provider = crate::types::ProviderKey::from(crate::types::ProviderId::Grok);
+        let mut reply = AcpReply::default();
+        let chunk = |text: &str| {
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "text": text },
+            })
+        };
+        let tool = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-1",
+            "title": "Read",
+            "kind": "read",
+            "status": "in_progress",
+        });
+        let compaction = json!({
+            "sessionUpdate": "compaction_update",
+            "compactionId": "c1",
+            "status": "in_progress",
+        });
+        for update in [chunk("A"), compaction.clone(), chunk("B"), tool, compaction] {
+            handle_session_update(&update, &provider, &sender, &mut reply, None, "");
+            if update.get("sessionUpdate").and_then(Value::as_str) == Some("compaction_update") {
+                emit_acp_compaction(&update, &sender, &mut reply);
+            }
+        }
+        assert_eq!(
+            reply.completion_text(),
+            "B",
+            "the last flushed reply stays the completion fallback"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_message_survives_a_tool_boundary() {
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        let provider = crate::types::ProviderKey::from(crate::types::ProviderId::Grok);
+        let mut reply = AcpReply::default();
+        handle_session_update(
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "m1",
+                "content": { "text": "streamed prefix" },
+            }),
+            &provider,
+            &sender,
+            &mut reply,
+            None,
+            "",
+        );
+        handle_session_update(
+            &json!({
+                "sessionUpdate": "agent_message",
+                "messageId": "m1",
+                "content": [{ "type": "text", "text": "streamed prefix and the rest" }],
+            }),
+            &provider,
+            &sender,
+            &mut reply,
+            None,
+            "",
+        );
+        assert_eq!(reply.final_text, "streamed prefix and the rest");
+        handle_session_update(
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-1",
+                "title": "Read",
+                "kind": "read",
+                "status": "in_progress",
+            }),
+            &provider,
+            &sender,
+            &mut reply,
+            None,
+            "",
+        );
+        assert_eq!(
+            reply.last_flushed.as_deref(),
+            Some("streamed prefix"),
+            "the streamed prefix is what the runtime flushed at the tool"
+        );
+        assert_eq!(
+            reply.completion_text(),
+            "streamed prefix and the rest",
+            "a complete snapshot after the streamed prefix is not lost at the tool"
         );
     }
 
     #[test]
     fn acp_compaction_summary_chunks_never_join_the_reply() {
         let (sender, receiver) = std::sync::mpsc::channel();
-        let mut text = String::new();
-        let mut message_id = None;
+        let mut reply = AcpReply::default();
         handle_session_update(
             &json!({
                 "sessionUpdate": "compaction_summary_chunk",
@@ -6014,14 +6268,14 @@ mod tests {
             }),
             &crate::types::ProviderKey::from(crate::types::ProviderId::Antigravity),
             &sender,
-            &mut text,
-            &mut message_id,
+            &mut reply,
             None,
             "",
         );
         assert!(
-            text.is_empty(),
-            "summary chunks are not reply text: {text:?}"
+            reply.final_text.is_empty(),
+            "summary chunks are not reply text: {:?}",
+            reply.final_text
         );
         assert!(receiver.try_iter().next().is_none());
     }
@@ -6068,8 +6322,7 @@ mod tests {
     #[test]
     fn a_forwarded_child_tool_call_does_not_split_the_reply() {
         let (sender, receiver) = std::sync::mpsc::channel();
-        let mut text = String::new();
-        let mut message_id = None;
+        let mut reply = AcpReply::default();
         let provider = crate::types::ProviderKey::from(crate::types::ProviderId::Antigravity);
         let session = "11111111-2222-4333-8444-555555555555";
         let child = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
@@ -6105,19 +6358,16 @@ mod tests {
                 "status": "in_progress",
             }),
         ] {
-            handle_session_update(
-                &update,
-                &provider,
-                &sender,
-                &mut text,
-                &mut message_id,
-                None,
-                session,
-            );
+            handle_session_update(&update, &provider, &sender, &mut reply, None, session);
         }
 
         let events: Vec<TurnEvent> = receiver.try_iter().collect();
-        assert_eq!(text, "every worker");
+        assert_eq!(
+            reply.last_flushed.as_deref(),
+            Some("every worker"),
+            "a forwarded child tool call does not flush the reply"
+        );
+        assert_eq!(reply.completion_text(), "every worker");
         let child_rows = events.iter().filter(|event| {
             matches!(
                 event,
@@ -6151,8 +6401,7 @@ mod tests {
     #[test]
     fn an_antigravity_update_steps_call_becomes_the_task_list() {
         let (sender, receiver) = std::sync::mpsc::channel();
-        let mut text = String::new();
-        let mut message_id = None;
+        let mut reply = AcpReply::default();
         let provider = crate::types::ProviderKey::from(crate::types::ProviderId::Antigravity);
 
         handle_session_update(
@@ -6169,8 +6418,7 @@ mod tests {
             }),
             &provider,
             &sender,
-            &mut text,
-            &mut message_id,
+            &mut reply,
             None,
             "root-session",
         );
@@ -6208,8 +6456,7 @@ mod tests {
             }),
             &provider,
             &sender,
-            &mut text,
-            &mut message_id,
+            &mut reply,
             None,
             "root-session",
         );
@@ -6234,8 +6481,7 @@ mod tests {
     #[test]
     fn a_child_update_steps_call_is_neither_a_plan_nor_a_tool_row() {
         let (sender, receiver) = std::sync::mpsc::channel();
-        let mut text = String::new();
-        let mut message_id = None;
+        let mut reply = AcpReply::default();
         let provider = crate::types::ProviderKey::from(crate::types::ProviderId::Antigravity);
 
         handle_session_update(
@@ -6251,8 +6497,7 @@ mod tests {
             }),
             &provider,
             &sender,
-            &mut text,
-            &mut message_id,
+            &mut reply,
             None,
             "root-session",
         );
@@ -6593,8 +6838,7 @@ mod tests {
     #[test]
     fn a_generic_tool_row_keeps_its_full_command_for_the_expanded_view() {
         let (sender, receiver) = std::sync::mpsc::channel();
-        let mut text = String::new();
-        let mut message_id = None;
+        let mut reply = AcpReply::default();
         let provider = crate::types::ProviderKey::from(crate::types::ProviderId::Antigravity);
         handle_session_update(
             &json!({
@@ -6605,8 +6849,7 @@ mod tests {
             }),
             &provider,
             &sender,
-            &mut text,
-            &mut message_id,
+            &mut reply,
             None,
             "",
         );
@@ -6654,8 +6897,7 @@ mod tests {
     #[test]
     fn a_running_command_shows_output_and_reads_content_when_only_an_exit_code_remains() {
         let (sender, receiver) = std::sync::mpsc::channel();
-        let mut text = String::new();
-        let mut message_id = None;
+        let mut reply = AcpReply::default();
         let provider = crate::types::ProviderKey::from(crate::types::ProviderId::Antigravity);
         handle_session_update(
             &json!({
@@ -6669,8 +6911,7 @@ mod tests {
             }),
             &provider,
             &sender,
-            &mut text,
-            &mut message_id,
+            &mut reply,
             None,
             "",
         );
@@ -6708,8 +6949,7 @@ mod tests {
             }),
             &provider,
             &sender,
-            &mut text,
-            &mut message_id,
+            &mut reply,
             None,
             "",
         );
@@ -6731,8 +6971,7 @@ mod tests {
     #[test]
     fn a_search_names_its_output_and_a_fetch_keeps_the_agent_title() {
         let (sender, receiver) = std::sync::mpsc::channel();
-        let mut text = String::new();
-        let mut message_id = None;
+        let mut reply = AcpReply::default();
         let provider = crate::types::ProviderKey::from(crate::types::ProviderId::Grok);
         handle_session_update(
             &json!({
@@ -6745,8 +6984,7 @@ mod tests {
             }),
             &provider,
             &sender,
-            &mut text,
-            &mut message_id,
+            &mut reply,
             None,
             "",
         );
@@ -6761,8 +6999,7 @@ mod tests {
             }),
             &provider,
             &sender,
-            &mut text,
-            &mut message_id,
+            &mut reply,
             None,
             "",
         );
@@ -6856,8 +7093,7 @@ mod tests {
     #[test]
     fn a_new_acp_message_replaces_the_final_text() {
         let (sender, receiver) = std::sync::mpsc::channel();
-        let mut text = String::new();
-        let mut message_id = None;
+        let mut reply = AcpReply::default();
         let provider = crate::types::ProviderKey::from(crate::types::ProviderId::Grok);
 
         handle_session_update(
@@ -6868,8 +7104,7 @@ mod tests {
             }),
             &provider,
             &sender,
-            &mut text,
-            &mut message_id,
+            &mut reply,
             None,
             "",
         );
@@ -6881,12 +7116,11 @@ mod tests {
             }),
             &provider,
             &sender,
-            &mut text,
-            &mut message_id,
+            &mut reply,
             None,
             "",
         );
-        assert_eq!(text, "pre-tool reply");
+        assert_eq!(reply.final_text, "pre-tool reply");
         handle_session_update(
             &json!({
                 "sessionUpdate": "agent_message_chunk",
@@ -6895,13 +7129,12 @@ mod tests {
             }),
             &provider,
             &sender,
-            &mut text,
-            &mut message_id,
+            &mut reply,
             None,
             "",
         );
         assert_eq!(
-            text, "final answer",
+            reply.final_text, "final answer",
             "a new message id starts a new final block"
         );
         let deltas: Vec<String> = receiver

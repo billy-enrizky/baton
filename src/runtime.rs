@@ -3251,6 +3251,19 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                     pre_tool_text.push_str(text);
                     let _ = tui_sender.send((event_thread_id.clone(), event));
                 }
+                TurnEvent::AssistantText { text } => {
+                    if let Err(error) =
+                        reasoning.flush(saw_tool, &event_thread_id, &mut reasoning_text)
+                    {
+                        record_reasoning_error(&reasoning_error_for_thread, error);
+                    }
+                    // A complete message is a new assistant reply even when
+                    // its text matches the reply already flushed at a tool.
+                    if !text.is_empty() && saw_tool {
+                        *last_flushed_reply_for_thread.lock().unwrap() = None;
+                    }
+                    let _ = tui_sender.send((event_thread_id.clone(), event));
+                }
                 TurnEvent::DiffPatch { text, fallback } => {
                     let slot = if *fallback {
                         &harness_fallback_for_thread
@@ -3268,6 +3281,12 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                     }
                     saw_tool = true;
                     if !pre_tool_text.is_empty() {
+                        // Per-event redaction cannot see a secret split across
+                        // two deltas, so scrub the assembled buffer again
+                        // before it is persisted and compared with the
+                        // completion's redacted final text.
+                        let clean = crate::redact::redact(&pre_tool_text, &secrets_for_forwarder)
+                            .into_owned();
                         if let Ok(store) = store_for_forwarder.lock() {
                             if store
                                 .add_message(
@@ -3276,12 +3295,11 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                                     "assistant",
                                     Some(key_for_forwarder.as_str()),
                                     Some(&model_for_forwarder),
-                                    &pre_tool_text,
+                                    clean.as_str(),
                                 )
                                 .is_ok()
                             {
-                                *last_flushed_reply_for_thread.lock().unwrap() =
-                                    Some(pre_tool_text.clone());
+                                *last_flushed_reply_for_thread.lock().unwrap() = Some(clean);
                             }
                         }
                         pre_tool_text.clear();
@@ -4679,6 +4697,8 @@ mod tests {
         PreTool,
         PreToolTail,
         PreToolRepeat,
+        PreToolSnapshot,
+        PreToolSplitSecret,
         Reasoning,
     }
 
@@ -4855,6 +4875,58 @@ mod tests {
                     });
                     let _ = emit.send(TurnEvent::TurnCompleted {
                         final_text: "same reply".into(),
+                        usage: None,
+                        native_session_id: None,
+                        rollout_path: None,
+                    });
+                }
+                AdapterMode::PreToolSnapshot => {
+                    let _ = emit.send(TurnEvent::TextDelta {
+                        text: "same reply".into(),
+                    });
+                    let _ = emit.send(TurnEvent::ToolStarted {
+                        id: Some("t1".into()),
+                        tool: "compact".into(),
+                        detail: Some("compacting context".into()),
+                    });
+                    let _ = emit.send(TurnEvent::ToolCompleted {
+                        id: Some("t1".into()),
+                        tool: "compact".into(),
+                        detail: Some("context compacted".into()),
+                        exit_code: Some(0),
+                        declined: false,
+                    });
+                    let _ = emit.send(TurnEvent::AssistantText {
+                        text: "same reply".into(),
+                    });
+                    let _ = emit.send(TurnEvent::TurnCompleted {
+                        final_text: "same reply".into(),
+                        usage: None,
+                        native_session_id: None,
+                        rollout_path: None,
+                    });
+                }
+                AdapterMode::PreToolSplitSecret => {
+                    let _ = emit.send(TurnEvent::TextDelta {
+                        text: "review-synthetic-".into(),
+                    });
+                    let _ = emit.send(TurnEvent::TextDelta {
+                        text: "credential".into(),
+                    });
+                    let _ = emit.send(TurnEvent::ToolStarted {
+                        id: Some("t1".into()),
+                        tool: "compact".into(),
+                        detail: Some("compacting context".into()),
+                    });
+                    let _ = emit.send(TurnEvent::ToolCompleted {
+                        id: Some("t1".into()),
+                        tool: "compact".into(),
+                        detail: Some("context compacted".into()),
+                        exit_code: Some(0),
+                        declined: false,
+                    });
+                    let _ = emit.send(TurnEvent::TurnCompleted {
+                        final_text: "review-synthetic-credential".into(),
                         usage: None,
                         native_session_id: None,
                         rollout_path: None,
@@ -11274,6 +11346,93 @@ mod tests {
                 .count(),
             2,
             "text streamed after the tool boundary is a new message: {messages:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_message_after_a_tool_boundary_is_stored_even_when_its_text_matches() {
+        let (store, thread_id, result) = run_scripted_turn(AdapterMode::PreToolSnapshot).await;
+        result.expect("snapshot pre-tool turn completes");
+        let messages = store.lock().unwrap().list_messages(&thread_id).unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.role == "assistant" && message.text == "same reply")
+                .count(),
+            2,
+            "a complete message after the tool boundary is a new reply: {messages:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_secret_split_across_deltas_is_redacted_before_a_tool_boundary() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"profiles":{"codex":{"inactive":{"mode":"api","api_key":"review-synthetic-credential"}}}}"#,
+        )
+        .unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "t".into(),
+                cwd: repo.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        let adapters: Vec<SharedAdapter> =
+            vec![Arc::new(tokio::sync::Mutex::new(Box::new(ScriptAdapter {
+                mode: AdapterMode::PreToolSplitSecret,
+            })
+                as Box<dyn BatonAdapter>))];
+        let adapter_indices =
+            HashMap::from([(crate::types::ProviderKey::from(ProviderId::Codex), 0)]);
+        let provider_claims: ProviderClaims = Arc::new(Mutex::new(HashMap::new()));
+        let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
+        let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
+        let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
+        execute_turn(ExecuteTurn {
+            store: &store,
+            home: home.path(),
+            adapters: &adapters,
+            adapter_indices: &adapter_indices,
+            provider_claims: &provider_claims,
+            cancel_receiver,
+            thread_id: &thread.id,
+            text: "hello",
+            display_text: None,
+            permission_mode: PermissionMode::Default,
+            skip_handoff: false,
+            handoff_declined: false,
+            expected_provider: None,
+            allow_prompt_suggestions: true,
+            drain_queued: false,
+            engine_event_sender: &engine_sender,
+            turn_event_sender: &turn_sender,
+            drain_id: None,
+        })
+        .await
+        .expect("split-secret turn completes");
+        let messages = store.lock().unwrap().list_messages(&thread.id).unwrap();
+        let rendered = format!("{messages:?}");
+        assert!(
+            !rendered.contains("review-synthetic-credential"),
+            "the assembled secret never reaches the store: {rendered}"
+        );
+        let assistants: Vec<&str> = messages
+            .iter()
+            .filter(|message| message.role == "assistant")
+            .map(|message| message.text.as_str())
+            .collect();
+        assert_eq!(
+            assistants,
+            vec![crate::redact::PLACEHOLDER],
+            "the flushed reply is stored once and compares equal to the redacted completion"
         );
     }
 

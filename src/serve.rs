@@ -19726,7 +19726,7 @@ exit 1
             .enable_all()
             .build()
             .unwrap();
-        let (replies, pick_id) = runtime.block_on(async {
+        let outcome = runtime.block_on(async {
             use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
             let (server, client) = tokio::net::UnixStream::pair().unwrap();
             let task = tokio::spawn(serve_socket_client(
@@ -19810,16 +19810,22 @@ exit 1
                 }
                 (replies, pick_id)
             };
-            let (replies, pick_id) =
-                tokio::time::timeout(std::time::Duration::from_secs(5), read_replies)
-                    .await
-                    .expect("boot and chooser requests answer while the store worker is blocked");
-            drop(write);
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), task).await;
-            (replies, pick_id)
+            match tokio::time::timeout(std::time::Duration::from_secs(5), read_replies).await {
+                Ok((replies, pick_id)) => {
+                    drop(write);
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), task).await;
+                    Ok((replies, pick_id))
+                }
+                Err(elapsed) => Err(elapsed),
+            }
         });
+        // Release the blocked worker before asserting: unwinding here would
+        // drop the runtime first, which waits on the blocking store request
+        // while the locker thread waits on release_tx.
         let _ = release_tx.send(());
         locker.join().unwrap();
+        let (replies, pick_id) =
+            outcome.expect("boot and chooser requests answer while the store worker is blocked");
         match previous_picker {
             Some(value) => std::env::set_var("BATON_FOLDER_PICKER_COMMAND", value),
             None => std::env::remove_var("BATON_FOLDER_PICKER_COMMAND"),

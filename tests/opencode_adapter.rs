@@ -475,6 +475,7 @@ async fn opencode_adapter_streams_deltas_and_completes_on_next_flow() {
                     prompt: "hello".into(),
                     permission_mode: PermissionMode::Default,
                     auth_env: vec![],
+                    prompt_suggestions: false,
                 },
                 None,
                 event_sender,
@@ -927,6 +928,7 @@ async fn v2_form_round_trip(form_session: &'static str) -> String {
                     prompt: "ask me".into(),
                     permission_mode: PermissionMode::Default,
                     auth_env: vec![],
+                    prompt_suggestions: false,
                 },
                 None,
                 event_sender,
@@ -1172,6 +1174,7 @@ fn silent_turn_input() -> baton::adapters::TurnStartInput {
         prompt: "hello".into(),
         permission_mode: PermissionMode::Default,
         auth_env: vec![],
+        prompt_suggestions: false,
     }
 }
 

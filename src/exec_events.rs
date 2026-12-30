@@ -101,6 +101,10 @@ pub fn turn_event_json(thread_id: &str, event: &TurnEvent) -> Value {
             "kind": kind.as_str(),
             "message": message,
         }),
+        TurnEvent::PromptSuggestion { text } => json!({
+            "type": "prompt_suggestion",
+            "text": text,
+        }),
         TurnEvent::ThreadGoal { goal, status } => json!({
             "type": "thread_goal",
             "goal": goal,
@@ -823,6 +827,19 @@ mod tests {
         let timeout_keys: Vec<&String> = timeout.as_object().unwrap().keys().collect();
         assert_eq!(normal_keys, timeout_keys);
         assert!(normal["worker_followup"].is_null());
+    }
+
+    #[test]
+    fn prompt_suggestion_event_carries_its_text() {
+        let value = turn_event_json(
+            "thread-1",
+            &TurnEvent::PromptSuggestion {
+                text: "add tests for subtract".into(),
+            },
+        );
+        assert_eq!(value["type"], "prompt_suggestion");
+        assert_eq!(value["thread_id"], "thread-1");
+        assert_eq!(value["text"], "add tests for subtract");
     }
 
     #[test]

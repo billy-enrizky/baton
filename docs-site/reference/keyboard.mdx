@@ -31,9 +31,9 @@ A single-line answer, such as an Antigravity free-text field, folds typed or pas
 |---|---|
 | Click inside the composer | Expand the input box to a six-row rectangle |
 | Click outside the composer | Collapse the expanded input box |
-| Esc | Collapse the expanded box, clear the draft, or close a picker |
+| Esc | Dismiss an offered prompt suggestion, collapse the expanded box, clear the draft, or close a picker |
 
-The input is a separate bordered box, with the provider, model, and mode line outside it. A click expands the box upward so the first draft row and the meta line stay on the same screen rows, and a wrapped draft grows the expanded box to eight rows. While a completion list is open, Esc clears the draft before it collapses the box; while a turn runs, Esc interrupts the turn first.
+The input is a separate bordered box, with the provider, model, and mode line outside it. A click expands the box upward so the first draft row and the meta line stay on the same screen rows, and a wrapped draft grows the expanded box to eight rows. While a completion list is open, Esc clears the draft before it collapses the box; while a turn runs, Esc interrupts the turn first. When `promptSuggestions` is on and a completed Claude turn offers a predicted next prompt, the empty composer shows it as placeholder text; Tab accepts it into the draft, Esc dismisses it before priming rewind, and typing replaces it.
 
 ## Interrupt and exit
 
@@ -49,12 +49,12 @@ The input is a separate bordered box, with the provider, model, and mode line ou
 |---|---|
 | Alt+1 through Alt+9 | Switch to the open thread in that position |
 | Alt+0 | Nothing; reserved for terminal shortcuts |
-| Tab | Move to the next open thread; a plain draft does not block the switch |
+| Tab | Accept an offered prompt suggestion; otherwise move to the next open thread, where a plain draft does not block the switch |
 | Shift+Tab | Move to the previous open thread |
 | Ctrl+Tab, Ctrl+Shift+Tab | Cycle tabs while the slash or `@` completion list is open |
 | Click a worker row | Open that worker thread from the orchestration panel |
 
-The tab strip appears above the transcript once a second thread is open. Click a tab or use Alt plus its number; Tab and Shift+Tab cycle the strip from an empty composer or a plain draft, and Ctrl+Tab cycles while a completion list is open. A draft stays with its own thread, so switching away and back restores the text. The strip shows up to nine labels at a time and slides to keep the active tab visible, marking hidden tabs with `...`. Worker tabs keep plan order even when a later worker's worktree finishes first, so the cycle walks worker 1, worker 2, and worker 3 in the order the plan lists them. A running turn keeps running when you switch away, and its tab carries a `*` marker until it settles. A tab you return to restores the scroll position you left. A live background command carries `bg`, and a wait that needs you carries `?`. A queued follow-up starts on its own when that background turn finishes, unless a handoff preview is needed. A switch is refused while a request waits for an answer or a picker or full-screen view is open.
+The tab strip appears above the transcript once a second thread is open. Click a tab or use Alt plus its number; when no prompt suggestion is offered, Tab and Shift+Tab cycle the strip from an empty composer or a plain draft, and Ctrl+Tab cycles while a completion list is open. A draft stays with its own thread, so switching away and back restores the text. The strip shows up to nine labels at a time and slides to keep the active tab visible, marking hidden tabs with `...`. Worker tabs keep plan order even when a later worker's worktree finishes first, so the cycle walks worker 1, worker 2, and worker 3 in the order the plan lists them. A running turn keeps running when you switch away, and its tab carries a `*` marker until it settles. A tab you return to restores the scroll position you left. A live background command carries `bg`, and a wait that needs you carries `?`. A queued follow-up starts on its own when that background turn finishes, unless a handoff preview is needed. A switch is refused while a request waits for an answer or a picker or full-screen view is open.
 
 ## Back and forward
 

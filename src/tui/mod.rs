@@ -3148,6 +3148,10 @@ pub struct TuiState {
     /// A transient provider retry per thread. Any new output or the turn end
     /// clears it.
     retry_by_thread: std::collections::HashMap<String, RetryActivity>,
+    /// A harness's predicted next prompt per thread, offered in an empty
+    /// composer after the turn that produced it settled. Starting a turn,
+    /// failing a turn, or dismissing it clears the row.
+    prompt_suggestions: std::collections::HashMap<String, String>,
     secondary_tab: Option<String>,
     /// The secondary pane and split each thread last used, so a tab switch
     /// restores that worktree's layout instead of carrying one pane around.
@@ -3742,6 +3746,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         tab_hits: std::cell::RefCell::new(Vec::new()),
         background_runs: std::collections::HashMap::new(),
         retry_by_thread: std::collections::HashMap::new(),
+        prompt_suggestions: std::collections::HashMap::new(),
         secondary_tab: None,
         pane_layouts: std::collections::HashMap::new(),
         nested_split: 50,
@@ -6275,6 +6280,7 @@ fn apply_engine_event(
         EngineEvent::TurnStarted { thread_id } => {
             state.interrupted_threads.remove(&thread_id);
             state.delivered_steers.remove(&thread_id);
+            state.prompt_suggestions.remove(&thread_id);
             // A provider can emit a question alongside the start of a turn.
             // Start must not clear it; terminal events own request cleanup.
             if let Some(child) = state.multi.as_mut().and_then(|multi| {
@@ -6318,6 +6324,9 @@ fn apply_engine_event(
             phase,
         } => {
             state.parallel_turns.remove(&thread_id);
+            if !ok {
+                state.prompt_suggestions.remove(&thread_id);
+            }
             record_worker_followup(state, store, &thread_id, ok, error.as_deref(), phase);
             state
                 .approvals
@@ -9277,6 +9286,9 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
                 .retry_by_thread
                 .insert(state.thread.id.clone(), RetryActivity { kind, message });
         }
+        // Stored by the thread-level handler so a background thread keeps its
+        // suggestion too.
+        TurnEvent::PromptSuggestion { .. } => {}
         TurnEvent::ModelKept { model } => {
             state.thread.current_model = Some(model.clone());
             state.thread.model_explicit = true;
@@ -9831,6 +9843,9 @@ fn apply_turn_event_for_thread(state: &mut TuiState, thread_id: String, event: T
                 thread_id,
                 usage.input_tokens + usage.cache_read_tokens + usage.cache_creation_tokens,
             );
+        }
+        TurnEvent::PromptSuggestion { text } => {
+            state.prompt_suggestions.insert(thread_id, text);
         }
         TurnEvent::ThreadGoal { goal, status } => {
             apply_thread_goal_event(state, &thread_id, goal, status);
@@ -28321,6 +28336,9 @@ fn handle_composer_key_inner(
             } else if state.composer_expanded && suggestions.is_empty() {
                 state.composer_expanded = false;
                 state.esc_primed = false;
+            } else if state.dismiss_prompt_suggestion() {
+                state.esc_primed = false;
+                state.notice = Some("suggestion dismissed".into());
             } else if state.input.is_empty() {
                 if state.esc_primed {
                     state.esc_primed = false;
@@ -28344,6 +28362,9 @@ fn handle_composer_key_inner(
         {
             let backwards =
                 key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT);
+            if !backwards && state.accept_prompt_suggestion() {
+                return;
+            }
             cycle_open_tab(state, store, if backwards { -1 } else { 1 });
         }
         KeyCode::Char(character)
@@ -51349,8 +51370,12 @@ fn composer_hint(state: &TuiState) -> Option<String> {
         Some(format!("{suffix}; /{}", usage_display(usage)))
     } else if let Some(hint) = workspace_warning_hint(state) {
         Some(hint)
+    } else if let Some(warning) = context_warning(state) {
+        Some(warning)
+    } else if state.prompt_suggestion().is_some() {
+        Some("tab accepts the suggested prompt; esc dismisses it; type to replace".to_string())
     } else {
-        context_warning(state)
+        None
     }
 }
 
@@ -51731,18 +51756,27 @@ fn draw_composer(
     {
         let mut spans: Vec<Span> = Vec::new();
         if state.input.is_empty() {
-            let placeholder = if state.thread.session_mode == SessionMode::Orchestrate {
-                if input_width >= 56 {
-                    "Ask anything; baton will split the work across harnesses"
-                } else if input_width >= 36 {
-                    "Ask anything; baton splits the work"
+            if let Some(suggestion) = state.prompt_suggestion() {
+                spans.push(Span::styled(
+                    elide_end(suggestion, input_width),
+                    Style::default()
+                        .fg(COLORS.muted)
+                        .add_modifier(Modifier::ITALIC),
+                ));
+            } else {
+                let placeholder = if state.thread.session_mode == SessionMode::Orchestrate {
+                    if input_width >= 56 {
+                        "Ask anything; baton will split the work across harnesses"
+                    } else if input_width >= 36 {
+                        "Ask anything; baton splits the work"
+                    } else {
+                        "Ask anything..."
+                    }
                 } else {
                     "Ask anything..."
-                }
-            } else {
-                "Ask anything..."
-            };
-            spans.push(Span::styled(placeholder, Style::default().fg(COLORS.muted)));
+                };
+                spans.push(Span::styled(placeholder, Style::default().fg(COLORS.muted)));
+            }
         } else {
             for (absolute, character) in chars.iter().enumerate().skip(row.char_start).take(row.len)
             {
@@ -53603,6 +53637,37 @@ impl TuiState {
         self.mention_anchor = None;
     }
 
+    /// The predicted next prompt the open thread can offer right now. It shows
+    /// only in an empty composer while no turn runs.
+    fn prompt_suggestion(&self) -> Option<&str> {
+        if self.running || self.submit_pending || !self.input.is_empty() {
+            return None;
+        }
+        self.prompt_suggestions
+            .get(&self.thread.id)
+            .map(String::as_str)
+    }
+
+    /// Fills an empty composer with the offered suggestion, the way Tab
+    /// accepts it. A non-empty draft is never rewritten.
+    fn accept_prompt_suggestion(&mut self) -> bool {
+        let Some(text) = self.prompt_suggestion().map(str::to_string) else {
+            return false;
+        };
+        self.set_input(text);
+        self.suggestion_index = 0;
+        self.esc_primed = false;
+        self.prompt_history_index = None;
+        true
+    }
+
+    fn dismiss_prompt_suggestion(&mut self) -> bool {
+        if self.prompt_suggestion().is_none() {
+            return false;
+        }
+        self.prompt_suggestions.remove(&self.thread.id).is_some()
+    }
+
     fn replace_input_range(&mut self, start: usize, end: usize, text: &str) {
         let start_byte = char_to_byte(&self.input, start);
         let end_byte = char_to_byte(&self.input, end);
@@ -54238,6 +54303,7 @@ mod tests {
             tab_hits: std::cell::RefCell::new(Vec::new()),
             background_runs: std::collections::HashMap::new(),
             retry_by_thread: std::collections::HashMap::new(),
+            prompt_suggestions: std::collections::HashMap::new(),
             secondary_tab: None,
             pane_layouts: std::collections::HashMap::new(),
             nested_split: 50,
@@ -102641,6 +102707,7 @@ exit 1
                     prompt: "plan this".into(),
                     permission_mode: PermissionMode::Default,
                     auth_env: vec![],
+                    prompt_suggestions: false,
                 },
                 None,
                 sender,
@@ -114020,5 +114087,113 @@ exit 1
             "work-model-v2"
         );
         assert_eq!(state.thread.current_model, None);
+    }
+
+    #[test]
+    fn a_prompt_suggestion_fills_an_empty_composer_on_tab_and_shows_in_the_hint() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let thread_id = state.thread.id.clone();
+        apply_turn_event_for_thread(
+            &mut state,
+            thread_id,
+            TurnEvent::PromptSuggestion {
+                text: "add tests for subtract".into(),
+            },
+        );
+
+        let buffer = render_state(&state, 100, 30);
+        let text = buffer_lines(&buffer).join("\n");
+        assert!(
+            text.contains("add tests for subtract"),
+            "the placeholder shows the suggestion"
+        );
+        assert!(composer_hint(&state)
+            .unwrap_or_default()
+            .contains("tab accepts the suggested prompt"));
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Tab));
+        assert_eq!(state.input, "add tests for subtract");
+        assert_eq!(
+            state.input_cursor,
+            "add tests for subtract".chars().count(),
+            "the caret sits after the accepted suggestion"
+        );
+        assert!(
+            state.prompt_suggestion().is_none(),
+            "a filled draft hides the suggestion"
+        );
+    }
+
+    #[test]
+    fn escape_dismisses_a_prompt_suggestion_before_priming_rewind() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let thread_id = state.thread.id.clone();
+        apply_turn_event_for_thread(
+            &mut state,
+            thread_id,
+            TurnEvent::PromptSuggestion {
+                text: "run the tests".into(),
+            },
+        );
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
+        assert!(state.prompt_suggestion().is_none());
+        assert!(!state.esc_primed, "the dismissal is not a rewind prime");
+        assert_eq!(state.notice.as_deref(), Some("suggestion dismissed"));
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
+        assert!(state.esc_primed, "a second escape primes rewind as before");
+    }
+
+    #[test]
+    fn a_new_turn_clears_the_previous_prompt_suggestion() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let thread_id = state.thread.id.clone();
+        apply_turn_event_for_thread(
+            &mut state,
+            thread_id.clone(),
+            TurnEvent::PromptSuggestion {
+                text: "run the tests".into(),
+            },
+        );
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnStarted { thread_id },
+            &engine_command_sender,
+        );
+        assert!(state.prompt_suggestions.is_empty());
+    }
+
+    #[test]
+    fn a_prompt_suggestion_is_hidden_while_a_turn_runs_or_the_draft_has_text() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        apply_turn_event_for_thread(
+            &mut state,
+            thread_id,
+            TurnEvent::PromptSuggestion {
+                text: "run the tests".into(),
+            },
+        );
+        state.running = true;
+        assert!(state.prompt_suggestion().is_none());
+        assert!(!state.accept_prompt_suggestion());
+        state.running = false;
+        state.set_input("draft".into());
+        assert!(state.prompt_suggestion().is_none());
+        assert!(!state.accept_prompt_suggestion());
+        assert_eq!(state.input, "draft", "a non-empty draft is never rewritten");
     }
 }

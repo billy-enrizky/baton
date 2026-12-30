@@ -332,6 +332,7 @@ fn resolve_config_precedence() {
             default_mode: None,
             context_windows: Default::default(),
             command_overrides: Default::default(),
+            prompt_suggestions: None,
         },
     )
     .unwrap();

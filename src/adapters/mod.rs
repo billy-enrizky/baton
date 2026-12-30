@@ -229,6 +229,9 @@ pub struct TurnStartInput {
     pub prompt: String,
     pub permission_mode: PermissionMode,
     pub auth_env: Vec<(String, String)>,
+    /// Ask the harness for a predicted next prompt after this turn. Off
+    /// unless the home config sets `promptSuggestions`.
+    pub prompt_suggestions: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1029,6 +1032,11 @@ pub enum TurnEvent {
     RetryActivity {
         kind: RetryKind,
         message: String,
+    },
+    /// A predicted next prompt the harness offered after the turn's result.
+    /// The TUI shows it in an empty composer; it never joins the transcript.
+    PromptSuggestion {
+        text: String,
     },
     /// A harness-reported thread goal. A null goal clears it; the status
     /// carries active, paused, blocked, limited, or complete lifecycle state.

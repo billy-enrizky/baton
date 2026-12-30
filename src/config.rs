@@ -1598,6 +1598,14 @@ pub struct BatonConfigFile {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub command_overrides: BTreeMap<String, Vec<String>>,
+    /// Whether a completed turn asks the harness for a predicted next prompt,
+    /// offered in an empty composer. Off unless set.
+    #[serde(
+        default,
+        rename = "promptSuggestions",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub prompt_suggestions: Option<bool>,
 }
 
 pub const MAX_CONTEXT_WINDOW: i64 = 100_000_000;
@@ -1926,6 +1934,14 @@ pub fn send_shortcut(home: &Path) -> SendShortcut {
         .and_then(|file| file.send_shortcut)
         .and_then(|value| SendShortcut::parse(&value))
         .unwrap_or_default()
+}
+
+/// Whether a completed turn asks the harness for a predicted next prompt.
+/// Off unless `promptSuggestions` is true.
+pub fn prompt_suggestions(home: &Path) -> bool {
+    load_config_file(home)
+        .and_then(|file| file.prompt_suggestions)
+        .unwrap_or(false)
 }
 
 pub fn notifications(home: &Path) -> NotificationsConfig {
@@ -4867,6 +4883,7 @@ mod tests {
                 "antigravity".to_string(),
                 vec!["/opt/wrap".to_string(), "--profile".to_string()],
             )]),
+            prompt_suggestions: Some(true),
         };
         let value = serde_json::to_value(&sample).unwrap();
         let mut registered: BTreeSet<String> = value.as_object().unwrap().keys().cloned().collect();

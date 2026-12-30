@@ -5,6 +5,7 @@ import {
   createTabActivity,
   markTabClosed,
   parseStoredTabActivity,
+  reconcileTabActivity,
   rememberTabActivity,
   tabActivityLabel,
   tabActivityStatusLabel,
@@ -77,6 +78,52 @@ describe("tab activity model", () => {
     expect(closed[1]?.state).toBe("loading");
     expect(markTabClosed(closed, 1)).toBe(closed);
     expect(markTabClosed(closed, 99)).toBe(closed);
+  });
+
+  test("a late tab update never reopens a closed row", () => {
+    const closed = markTabClosed([entry(1)], 1);
+    expect(closed[0]?.state).toBe("closed");
+    const lateComplete = applyTabUpdate(closed, 1, {
+      status: "complete",
+      title: "Still closed",
+      url: "https://example.com/1",
+    });
+    expect(lateComplete).toBe(closed);
+    const lateLoading = applyTabUpdate(closed, 1, { status: "loading" });
+    expect(lateLoading).toBe(closed);
+  });
+
+  test("reconcile closes rows for gone tabs and reads the real tab state", () => {
+    const loading = [entry(1), entry(2)];
+    const reconciled = reconcileTabActivity(loading, [
+      { id: 1, windowId: 9, title: "One", url: "https://example.com/1", status: "complete" },
+    ]);
+    expect(reconciled[0]).toMatchObject({
+      tabId: 1,
+      state: "loaded",
+      title: "One",
+      windowId: 9,
+    });
+    expect(reconciled[1]?.state).toBe("closed");
+  });
+
+  test("reconcile keeps a loading tab loading, a closed row closed, and unchanged rows stable", () => {
+    const loading = [entry(1)];
+    const stillLoading = reconcileTabActivity(loading, [
+      { id: 1, windowId: 1, title: "", url: "https://example.com/1", status: "loading" },
+    ]);
+    expect(stillLoading[0]?.state).toBe("loading");
+    const unchanged = reconcileTabActivity(loading, [
+      { id: 1, windowId: 1, title: "", url: "https://example.com/1", status: "loading" },
+      { id: 99, status: "complete" },
+    ]);
+    expect(unchanged).toBe(loading);
+    const closed = markTabClosed(loading, 1);
+    const staysClosed = reconcileTabActivity(closed, [
+      { id: 1, windowId: 1, title: "Back", url: "https://example.com/1", status: "complete" },
+    ]);
+    expect(staysClosed).toBe(closed);
+    expect(staysClosed[0]?.state).toBe("closed");
   });
 
   test("reads labels and status words", () => {

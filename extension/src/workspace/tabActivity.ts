@@ -79,6 +79,9 @@ export function applyTabUpdate(
   let changed = false;
   const next = entries.map((entry) => {
     if (entry.tabId !== tabId) return entry;
+    // A closed row is a terminal receipt: a late tab update after close never
+    // brings the removed tab back to loading or loaded.
+    if (entry.state === "closed") return entry;
     const title = patch.title !== undefined ? patch.title.trim() : entry.title;
     const url = patch.url !== undefined ? patch.url.trim() : entry.url;
     const windowId = patch.windowId !== undefined ? patch.windowId : entry.windowId;
@@ -112,6 +115,60 @@ export function markTabClosed(
   return entries.map((entry) =>
     entry.tabId === tabId ? { ...entry, state: "closed" as const } : entry,
   );
+}
+
+export type TabActivityReconcileTab = {
+  id?: number;
+  windowId?: number;
+  title?: string;
+  url?: string;
+  pendingUrl?: string;
+  status?: string;
+};
+
+/// Rebuilds the strip after a page reload: a row whose tab is gone becomes
+/// closed, a row whose tab is still open takes the tab's real load state, and
+/// a closed row stays closed. The page was not listening while it was gone, so
+/// the stored `loading` state alone can never be trusted.
+export function reconcileTabActivity(
+  entries: TabActivityEntry[],
+  tabs: TabActivityReconcileTab[],
+): TabActivityEntry[] {
+  const byId = new Map<number, TabActivityReconcileTab>();
+  for (const tab of tabs) {
+    if (typeof tab.id === "number") byId.set(tab.id, tab);
+  }
+  let changed = false;
+  const next = entries.map((entry) => {
+    if (entry.state === "closed") return entry;
+    const tab = byId.get(entry.tabId);
+    if (!tab) {
+      changed = true;
+      return { ...entry, state: "closed" as const };
+    }
+    const state: TabActivityState = tab.status === "loading" ? "loading" : "loaded";
+    const url = (tab.pendingUrl || tab.url || entry.url).trim();
+    const title = (tab.title ?? entry.title).trim();
+    const windowId = typeof tab.windowId === "number" ? tab.windowId : entry.windowId;
+    if (
+      state === entry.state &&
+      url === entry.url &&
+      title === entry.title &&
+      windowId === entry.windowId
+    ) {
+      return entry;
+    }
+    changed = true;
+    return {
+      ...entry,
+      state,
+      url,
+      title,
+      origin: originOfUrl(url) || entry.origin,
+      windowId,
+    };
+  });
+  return changed ? next : entries;
 }
 
 export function tabActivityLabel(entry: TabActivityEntry): string {

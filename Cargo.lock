@@ -188,6 +188,7 @@ dependencies = [
  "ratatui",
  "regex",
  "reqwest",
+ "ring",
  "rsa",
  "rusqlite",
  "ruzstd",

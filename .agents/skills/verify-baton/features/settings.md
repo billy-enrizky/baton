@@ -57,6 +57,8 @@ The slash probe opens `/settings`, requires the global and Claude rows, the sele
 
 `policy_provider_probe.py` starts the real TUI with an allowlist for Codex only, checks the denied Claude row in `/switch`, confirms the refused selection keeps the picker open with the policy reason, then opens `/multi`, refuses Claude with Space, and selects Codex.
 
+`policy_remote_probe.py` serves a signed remote policy from a local HTTP server and drives the real binary: `baton policy sign` makes the token and refuses a pointer, `baton policy check` resolves the pointer as a draft without writing `BATON_HOME/managed-policy.jwt`, `baton policy show` downloads, verifies, and saves it, wrong key, wrong audience, redirect, and HTML answers are refused, a saved token keeps the policy applied when the URL goes down, a poisoned saved copy refuses a required pointer and leaves an optional one unrestricted, and the TUI starts under the downloaded cap and refuses to start without a usable policy.
+
 ## Gotchas
 - The default session mode applies to new sessions and `/new`. It does not rewrite the current thread. `/fork` keeps the source mode and `/worktree` starts a single-harness thread.
 - Harness rows are intentionally read-only until each harness has a writer that preserves that harness's own configuration. Their value column is a set of available choices, not the provider's live state.

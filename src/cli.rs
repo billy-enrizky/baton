@@ -1072,6 +1072,16 @@ pub enum PolicyCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Print a policy signed for a machine that points at a remote policy
+    Sign {
+        file: PathBuf,
+        /// Ed25519 private key, a PKCS#8 PEM file from `openssl genpkey`
+        #[arg(long)]
+        key: PathBuf,
+        /// The URL the result will be served from, as in the pointer
+        #[arg(long)]
+        url: String,
+    },
 }
 
 #[derive(Subcommand, Clone)]

@@ -2126,20 +2126,21 @@ mod tests {
 
     fn auto_memory_policy(value: bool, locked: bool) -> crate::policy::LoadedPolicy {
         crate::policy::LoadedPolicy {
-            source: std::path::PathBuf::from("test-policy.json"),
+            source: "test-policy.json".to_string(),
             fingerprint: String::new(),
             policy: crate::policy::Policy {
                 schema_version: 1,
                 organization: "Example Corp".to_string(),
                 support_url: None,
-                settings: std::collections::BTreeMap::from([(
+                remote: None,
+                settings: Some(std::collections::BTreeMap::from([(
                     crate::policy::SETTING_AUTO_MEMORY.to_string(),
                     crate::policy::ManagedSetting {
                         value: crate::policy::SettingValue::Bool(value),
                         locked,
                     },
-                )]),
-                limits: Default::default(),
+                )])),
+                limits: None,
             },
             allowed_providers: None,
             allow_configured_agents: false,

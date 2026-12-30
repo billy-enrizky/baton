@@ -420,6 +420,24 @@ fn main_result(started: Instant) -> Result<()> {
     }
 
     if let cli::Commands::Policy {
+        command: cli::PolicyCommand::Sign { file, key, url },
+    } = &command
+    {
+        let policy = baton::policy::load_document(file)?;
+        if policy.remote.is_some() {
+            anyhow::bail!(
+                "{} points at a remote policy; sign the policy to publish there instead",
+                file.display()
+            );
+        }
+        let private_key =
+            std::fs::read(key).with_context(|| format!("cannot read {}", key.display()))?;
+        let token = baton::policy_remote::sign_remote_policy(&policy, url, &private_key)?;
+        println!("{token}");
+        return Ok(());
+    }
+
+    if let cli::Commands::Policy {
         command: cli::PolicyCommand::Check { file, json },
     } = &command
     {
@@ -427,11 +445,7 @@ fn main_result(started: Instant) -> Result<()> {
         if *json {
             println!("{}", serde_json::to_string_pretty(&loaded.summary_json())?);
         } else {
-            println!(
-                "policy ok | {} | {}",
-                loaded.source.display(),
-                loaded.fingerprint
-            );
+            println!("policy ok | {} | {}", loaded.source, loaded.fingerprint);
             println!("organization | {}", loaded.organization());
             match loaded.max_permission_mode() {
                 Some(cap) => println!("max permission mode | {cap}"),
@@ -462,7 +476,7 @@ fn main_result(started: Instant) -> Result<()> {
                 None => println!("updates | {}", loaded.update_mode()),
             }
             print_policy_keymap(&loaded);
-            for (key, setting) in &loaded.policy.settings {
+            for (key, setting) in loaded.policy.settings.iter().flatten() {
                 println!("setting | {key}={}", setting.value.display());
             }
         }
@@ -533,7 +547,7 @@ fn main_result(started: Instant) -> Result<()> {
                         if json {
                             println!("{}", serde_json::to_string_pretty(&loaded.summary_json())?);
                         } else {
-                            println!("source | {}", loaded.source.display());
+                            println!("source | {}", loaded.source);
                             println!("fingerprint | {}", loaded.fingerprint);
                             println!("organization | {}", loaded.organization());
                             match loaded.max_permission_mode() {
@@ -567,7 +581,7 @@ fn main_result(started: Instant) -> Result<()> {
                                 None => println!("updates | {}", loaded.update_mode()),
                             }
                             print_policy_keymap(loaded);
-                            for (key, setting) in &loaded.policy.settings {
+                            for (key, setting) in loaded.policy.settings.iter().flatten() {
                                 println!("setting | {key}={}", setting.value.display());
                             }
                         }
@@ -584,6 +598,9 @@ fn main_result(started: Instant) -> Result<()> {
             }
             cli::PolicyCommand::Check { .. } => {
                 unreachable!("policy check is handled before the installed policy load")
+            }
+            cli::PolicyCommand::Sign { .. } => {
+                unreachable!("policy sign is handled before the installed policy load")
             }
         },
         cli::Commands::Roles { json } => {

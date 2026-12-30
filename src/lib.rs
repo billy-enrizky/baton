@@ -57,6 +57,7 @@ pub mod onboarding;
 pub mod orchestrate;
 pub mod paths;
 pub mod policy;
+pub mod policy_remote;
 pub mod process;
 pub mod profile_cooldown;
 pub mod project_config;

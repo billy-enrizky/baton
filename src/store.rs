@@ -910,6 +910,7 @@ pub struct UsageRow {
     pub provider: ProviderId,
     pub model: Option<String>,
     pub usage: TurnUsage,
+    pub cost_source: Option<crate::usage_pricing::CostSource>,
     pub created_at: String,
 }
 
@@ -1181,7 +1182,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 42;
+pub const SCHEMA_VERSION: i64 = 43;
 const SCHEMA_UPGRADE_STEP: &str = concat!(
     "Another Baton release upgraded this store. Check `baton --version`. If it is older, ",
     "upgrade with `brew upgrade billy-enrizky/baton/baton` or ",
@@ -1469,6 +1470,7 @@ CREATE TABLE IF NOT EXISTS usage (
   cache_read_tokens INTEGER NOT NULL,
   cache_creation_tokens INTEGER NOT NULL,
   cost_usd REAL,
+  cost_source TEXT,
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS usage_thread_idx ON usage (thread_id, id);
@@ -1749,6 +1751,7 @@ SELECT
     schedule_runs.id,
     browser_tab_grants.origin,
     browser_tab_actions.id,
+    usage.cost_source,
     schema_seal.seal_version,
     schema_seal.schema_version
 FROM threads, turns, provider_sessions, deleted_native_sessions, thread_profiles, messages, review_notes, queued_messages, queue_edit_drafts, subagents, prompt_history, memories, recent_files, projects, project_trust, project_terminal_trust, side_chats, checkpoints, native_rewinds, usage, provider_processes, orchestration_runs, orchestration_tasks, plans, provider_rate_limits, idempotent_requests, grants, audit_events, schedules, schedule_runs, host_claim, slash_history, profile_cooldowns, profile_sign_outs, live_replies, browser_tab_grants, browser_tab_actions, schema_seal
@@ -1870,6 +1873,7 @@ const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("schedules", "claimed_at"),
     ("browser_tab_grants", "origin"),
     ("browser_tab_actions", "id"),
+    ("usage", "cost_source"),
     ("schema_seal", "seal_version"),
     ("schema_seal", "schema_version"),
 ];
@@ -2024,6 +2028,7 @@ fn apply_schema(db: &Connection) -> Result<()> {
     ensure_column(db, "audit_events", "target", "TEXT")?;
     ensure_column(db, "subagents", "effort", "TEXT")?;
     ensure_column(db, "schedules", "claimed_at", "TEXT")?;
+    ensure_column(db, "usage", "cost_source", "TEXT")?;
     if !schema_is_complete(db) {
         let gaps = schema_gaps(db);
         let named = if gaps.is_empty() {
@@ -8657,14 +8662,43 @@ impl BatonStore {
         Ok(())
     }
 
+    pub fn add_usage_with_source(
+        &self,
+        thread_id: &str,
+        turn: i64,
+        provider: impl Into<crate::types::ProviderKey>,
+        model: Option<&str>,
+        usage: &TurnUsage,
+        cost_source: crate::usage_pricing::CostSource,
+    ) -> Result<()> {
+        let provider: crate::types::ProviderKey = provider.into();
+        self.write_execute(
+            "INSERT INTO usage (thread_id, turn, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cost_usd, cost_source, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                thread_id,
+                turn,
+                provider.as_str(),
+                model,
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cache_read_tokens,
+                usage.cache_creation_tokens,
+                usage.cost_usd,
+                cost_source.as_str(),
+                now_iso()
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn list_usage(&self, thread_id: Option<&str>) -> Result<Vec<UsageRow>> {
         let (sql, binds): (String, Vec<String>) = match thread_id {
             Some(thread_id) => (
-                "SELECT id, thread_id, turn, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cost_usd, created_at FROM usage WHERE thread_id = ? ORDER BY id".to_string(),
+                "SELECT id, thread_id, turn, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cost_usd, cost_source, created_at FROM usage WHERE thread_id = ? ORDER BY id".to_string(),
                 vec![thread_id.to_string()],
             ),
             None => (
-                "SELECT id, thread_id, turn, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cost_usd, created_at FROM usage ORDER BY id".to_string(),
+                "SELECT id, thread_id, turn, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cost_usd, cost_source, created_at FROM usage ORDER BY id".to_string(),
                 Vec::new(),
             ),
         };
@@ -8684,7 +8718,11 @@ impl BatonStore {
                         cache_creation_tokens: row.get(8)?,
                         cost_usd: row.get(9)?,
                     },
-                    created_at: row.get(10)?,
+                    cost_source: row
+                        .get::<_, Option<String>>(10)?
+                        .as_deref()
+                        .and_then(crate::usage_pricing::CostSource::parse),
+                    created_at: row.get(11)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;

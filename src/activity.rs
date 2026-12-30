@@ -343,6 +343,7 @@ mod tests {
                 cache_creation_tokens: 10,
                 cost_usd: None,
             },
+            cost_source: None,
             created_at: String::new(),
         }];
         let rows = build(

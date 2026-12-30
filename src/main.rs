@@ -3156,6 +3156,7 @@ fn main_result(started: Instant) -> Result<()> {
                                 "cache_read_tokens": totals.cache_read_tokens,
                                 "cache_creation_tokens": totals.cache_creation_tokens,
                                 "cost_usd": totals.cost_usd,
+                                "cost_estimated": totals.cost_estimated,
                             })
                         })
                         .collect::<Vec<_>>();
@@ -3209,6 +3210,7 @@ fn main_result(started: Instant) -> Result<()> {
                         "cache_read_tokens": totals.cache_read_tokens,
                         "cache_creation_tokens": totals.cache_creation_tokens,
                         "cost_usd": totals.cost_usd,
+                        "cost_estimated": totals.cost_estimated,
                     }));
                     continue;
                 }
@@ -6772,6 +6774,7 @@ fn run_serve(
     // No turn can still be running after this host starts, so any live reply
     // left by a crashed host is stale.
     store.clear_live_replies()?;
+    baton::usage_pricing::spawn_refresh(home);
     let socket_target = if stdio {
         None
     } else {
@@ -7055,6 +7058,7 @@ fn run_chat(
     let (engine_event_sender, engine_event_receiver) = std::sync::mpsc::channel();
     let (turn_event_sender, turn_event_receiver) = std::sync::mpsc::channel();
 
+    baton::usage_pricing::spawn_refresh(home);
     let runtime_home = home.to_path_buf();
     let engine_store = store.clone();
     let engine_task = std::thread::spawn(move || {

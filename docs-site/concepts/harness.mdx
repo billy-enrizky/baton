@@ -36,7 +36,7 @@ An ACP agent can also list background terminals while it works. Baton remembers 
 
 - It does not change the harness's own system prompt or tool set.
 - It does not send prompts to any other service.
-- It does not hide the harness's own costs. Usage is reported from what the harness sends back.
+- It does not hide the harness's own costs. Usage is reported from what the harness sends back. A turn with no provider-reported cost is estimated from a cached LiteLLM price table in `~/.baton/usage-pricing.json` (refreshed once a day), and an estimate prints with a `~` prefix so it is never mistaken for a reported bill.
 
 ## Auth
 

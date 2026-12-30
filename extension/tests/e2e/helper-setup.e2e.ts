@@ -556,11 +556,33 @@ try {
     if (chooserErrorCopy !== "Baton Helper is not responding.") {
       throw new Error(`chooser error copy is wrong: ${chooserErrorCopy}`);
     }
-    const busyChooser = await workspace
-      .locator(".project-chooser [aria-busy='true']")
-      .count();
-    if (busyChooser !== 0) {
-      throw new Error(`chooser loading state stayed busy after timeout ${attempt + 1}`);
+    // The recent-project list loads independently of the folder picker, so
+    // let every chooser loading state settle before asserting none is busy.
+    try {
+      await workspace.waitForFunction(
+        () => document.querySelectorAll(".project-chooser [aria-busy='true']").length === 0,
+        undefined,
+        { timeout: 15000, polling: 100 },
+      );
+    } catch {
+      const busyChooser = await workspace
+        .locator(".project-chooser [aria-busy='true']")
+        .evaluateAll((elements) =>
+          elements.map((element) => {
+            const html = element as HTMLElement;
+            const id = html.id ? `#${html.id}` : "";
+            const classes = String(html.className ?? "")
+              .trim()
+              .split(/\s+/)
+              .filter(Boolean)
+              .map((entry) => `.${entry}`)
+              .join("");
+            return `${html.tagName.toLowerCase()}${id}${classes}`;
+          }),
+        );
+      throw new Error(
+        `chooser loading state stayed busy after timeout ${attempt + 1}: ${busyChooser.join(", ")}`,
+      );
     }
   }
   const chooserText = await workspace.evaluate(() => document.body.innerText);

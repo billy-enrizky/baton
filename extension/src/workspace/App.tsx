@@ -398,7 +398,9 @@ import {
   applyTabUpdate,
   createTabActivity,
   markTabClosed,
+  mergeTabActivity,
   parseStoredTabActivity,
+  reconcileTabActivity,
   rememberTabActivity,
   tabActivityLabel,
   tabActivityStatusLabel,
@@ -1922,12 +1924,23 @@ export function App() {
     try {
       void chrome.storage.session
         .get(TAB_ACTIVITY_STORAGE_KEY)
-        .then((stored) => {
+        .then(async (stored) => {
           if (!active) return;
           const parsed = parseStoredTabActivity(stored?.[TAB_ACTIVITY_STORAGE_KEY]);
-          if (parsed.length > 0) {
-            setTabActivity((current) => (current.length > 0 ? current : parsed));
+          if (parsed.length === 0) return;
+          // The page missed tab events while it was gone, so a stored
+          // `loading` row is reconciled against Chrome before it paints.
+          let tabs: chrome.tabs.Tab[] | null = null;
+          try {
+            tabs = await chrome.tabs.query({});
+          } catch {
+            tabs = null;
           }
+          if (!active) return;
+          const reconciled = tabs ? reconcileTabActivity(parsed, tabs) : parsed;
+          // A row remembered while the query was in flight stays first and
+          // the restored rows fill in behind it.
+          setTabActivity((current) => mergeTabActivity(current, reconciled));
         })
         .catch(() => undefined);
     } catch {
@@ -5712,9 +5725,12 @@ export function App() {
         windowId: info?.windowId,
         url: info?.pendingUrl || info?.url || knownUrl,
         title: info?.title ?? "",
-        loading: info?.status === "loading" || info?.status === undefined,
+        loading: info === null ? false : info.status === "loading",
       });
-      updateTabActivity((entries) => rememberTabActivity(entries, entry));
+      updateTabActivity((entries) => {
+        const remembered = rememberTabActivity(entries, entry);
+        return info === null ? markTabClosed(remembered, tabId) : remembered;
+      });
     })();
   }
 
@@ -12173,7 +12189,12 @@ export function App() {
                   <GlobeIcon aria-hidden width={13} height={13} className="tab-activity__icon" />
                   <span className="tab-activity__title">{tabActivityLabel(entry)}</span>
                   <span className="tab-activity__origin">{entry.origin || entry.url || "New tab"}</span>
-                  <span className="tab-activity__status" data-tab-activity-status>
+                  <span
+                    className="tab-activity__status"
+                    data-tab-activity-status
+                    aria-busy={entry.state === "loading" || undefined}
+                  >
+                    {entry.state === "loading" ? <Spinner /> : null}
                     {tabActivityStatusLabel(entry.state)}
                   </span>
                   <button
@@ -12508,6 +12529,7 @@ export function App() {
               <span>Scroll to end</span>
               {followSummary(turnRunning, queue.length) ? (
                 <span className="transcript__follow-summary">
+                  {turnRunning && queue.length === 0 ? <Spinner /> : null}
                   {followSummary(turnRunning, queue.length)}
                 </span>
               ) : null}

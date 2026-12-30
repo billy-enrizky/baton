@@ -11221,6 +11221,9 @@ button:active:not(:disabled) {
 }
 
 .tab-activity__status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
@@ -12609,6 +12612,9 @@ dialog.new-thread::backdrop {
 }
 
 .transcript__follow-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   min-width: 0;
   overflow: hidden;
   color: var(--muted);

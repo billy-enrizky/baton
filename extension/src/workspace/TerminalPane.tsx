@@ -3,6 +3,7 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { request } from "./catalog";
+import { transportDetailMessage } from "./hostHealth";
 import { BusyLabel, Spinner } from "./Spinner";
 
 type PtySnapshot = {
@@ -302,7 +303,7 @@ export function TerminalPane({ cwd, onClose }: { cwd: string; onClose: () => voi
       ) : null}
       {error ? (
         <p className="workspace__error" role="alert">
-          {error}
+          {transportDetailMessage(error)}
         </p>
       ) : null}
       <div ref={hostRef} className="terminal-host" />

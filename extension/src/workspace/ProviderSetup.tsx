@@ -8,6 +8,7 @@ import {
 } from "@radix-ui/react-icons";
 import type { Harness, ProfileCatalog } from "./catalog";
 import { request } from "./catalog";
+import { transportDetailMessage } from "./hostHealth";
 import { BrandLogo } from "./BrandLogo";
 import { BusyLabel, LoadingLine, Spinner } from "./Spinner";
 import {
@@ -1086,7 +1087,7 @@ export function ProviderSetup({
                 <ExclamationTriangleIcon aria-hidden width={13} height={13} />
               ) : null}
               <span>
-                {feedback.message}
+                {transportDetailMessage(feedback.message)}
                 {feedback.hint ? (
                   <span className="provider-setup__hint">{feedback.hint}</span>
                 ) : null}
@@ -1136,7 +1137,7 @@ export function ProviderSetup({
       )}
       {optionsError ? (
         <p className="provider-setup__feedback" data-provider-feedback="error">
-          {optionsError}
+          {transportDetailMessage(optionsError)}
         </p>
       ) : null}
       <details className="provider-setup__tech" data-provider-tech>

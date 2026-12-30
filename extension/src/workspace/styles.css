@@ -12661,14 +12661,14 @@ dialog.new-thread::backdrop {
   color: var(--canvas-text);
 }
 
-.workspace-shell[data-choose-project="false"][data-first-run="true"] {
+.workspace-shell[data-choose-project="false"][data-minimal-shell="true"] {
   grid-template-areas: "main";
   grid-template-columns: minmax(0, 1fr);
   max-width: 960px;
   padding-bottom: 0;
 }
 
-.workspace-shell[data-choose-project="false"][data-first-run="true"] .workspace {
+.workspace-shell[data-choose-project="false"][data-minimal-shell="true"] .workspace {
   width: 100%;
   max-width: 660px;
   min-height: 100dvh;
@@ -12676,17 +12676,30 @@ dialog.new-thread::backdrop {
   padding: 12vh 24px 40px;
 }
 
-.workspace-shell[data-choose-project="false"][data-first-run="true"][data-section="threads"] .workspace {
+.workspace-shell[data-choose-project="false"][data-minimal-shell="true"][data-section="threads"] .workspace {
   padding-right: 24px;
 }
 
-.workspace-shell[data-choose-project="false"][data-first-run="true"] .workspace__header {
+.workspace-shell[data-choose-project="false"][data-minimal-shell="true"] .workspace__header {
   position: static;
   height: auto;
   min-height: 0;
   border-bottom: 0;
   background: transparent;
   padding: 0;
+}
+
+/* Boot: one calm centered spinner and its label, nothing else on the page. */
+.workspace-boot {
+  display: grid;
+  justify-items: center;
+  padding-top: 28vh;
+}
+
+.workspace-boot__line {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
 }
 
 .onboarding-landing {

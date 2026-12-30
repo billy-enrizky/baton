@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { chromium, type Page } from "playwright";
+import { chromium, type BrowserContext, type Page } from "playwright";
 import {
   chmodSync,
   copyFileSync,
@@ -133,23 +133,41 @@ const context = await chromium.launchPersistentContext(profile, {
   ignoreDefaultArgs: ["--disable-extensions"],
 });
 
-await context.addInitScript(() => {
+function screenHistoryInit() {
   const screens: string[] = [];
   (
     globalThis as unknown as { __batonScreenHistory?: string[] }
   ).__batonScreenHistory = screens;
   const sample = () => {
-    const screen = document.querySelector("[data-helper-setup]")
-      ? "helper"
-      : document.querySelector(".project-chooser")
-        ? "chooser"
-        : document.querySelector("[data-onboarding-landing]")
-          ? "landing"
-          : null;
+    const phase = document
+      .querySelector("[data-surface]")
+      ?.getAttribute("data-surface");
+    const screen =
+      phase === "boot" || document.querySelector("[data-boot-surface]")
+        ? "boot"
+        : phase === "helper" || document.querySelector("[data-helper-setup]")
+          ? "helper"
+          : phase === "chooser" ||
+              document.querySelector(".project-chooser") ||
+              document.querySelector('[data-choose-project="true"]')
+            ? "chooser"
+            : phase === "onboarding" ||
+                document.querySelector("[data-onboarding-landing]")
+              ? "landing"
+              : phase === "workspace"
+                ? "workspace"
+                : null;
     if (screen && screens[screens.length - 1] !== screen) screens.push(screen);
   };
-  new MutationObserver(sample).observe(document, { childList: true, subtree: true });
-});
+  new MutationObserver(sample).observe(document, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ["data-surface"],
+  });
+}
+
+await context.addInitScript(screenHistoryInit);
 
 async function screenHistory(page: Page): Promise<string[]> {
   return page.evaluate(
@@ -157,6 +175,18 @@ async function screenHistory(page: Page): Promise<string[]> {
       (
         globalThis as unknown as { __batonScreenHistory?: string[] }
       ).__batonScreenHistory ?? [],
+  );
+}
+
+/// True when `screens` ends with `tail` and everything before it is the
+/// initial boot surface. The boot frame is optional because a fast probe can
+/// settle before the MutationObserver sees it.
+function matchesSurfaceTail(screens: string[], tail: string[]): boolean {
+  if (screens.length < tail.length) return false;
+  const prefix = screens.slice(0, screens.length - tail.length);
+  return (
+    prefix.every((screen) => screen === "boot") &&
+    tail.every((screen, index) => screens[prefix.length + index] === screen)
   );
 }
 
@@ -189,8 +219,8 @@ async function capture(page: Page, path: string) {
   if (previous) await page.setViewportSize(previous);
 }
 
-function writeNativeHostManifest() {
-  const nativeDir = join(profile, "NativeMessagingHosts");
+function writeNativeHostManifest(targetProfile: string = profile) {
+  const nativeDir = join(targetProfile, "NativeMessagingHosts");
   mkdirSync(nativeDir, { recursive: true });
   const wrapper = join(
     mkdtempSync(join(tmpdir(), "baton-helper-native-")),
@@ -254,6 +284,10 @@ function stopAutoStartedServer() {
 
 let satisfied = false;
 let browserCdp: import("playwright").CDPSession | undefined;
+let savedProfile: string | null = null;
+let savedContext: BrowserContext | null = null;
+let savedBrowserCdp: import("playwright").CDPSession | undefined;
+let savedThreadTransitionMs = 0;
 try {
   const worker =
     context.serviceWorkers()[0] ??
@@ -295,7 +329,7 @@ try {
   await helper.waitFor({ timeout: 20000 });
   const helperVisibleMs = Date.now() - actionStart;
   const firstScreens = await screenHistory(workspace);
-  if (firstScreens.join(" -> ") !== "helper") {
+  if (!matchesSurfaceTail(firstScreens, ["helper"])) {
     throw new Error(
       `helper first paint flickered through: ${firstScreens.join(" -> ") || "nothing"}`,
     );
@@ -409,6 +443,42 @@ try {
       "kept";
   });
 
+  // Flicker regression: the reported sequence was a helper `profiles` timeout
+  // followed by a `project-pick-folder` timeout. Install both mocks before the
+  // helper finishes connecting so the `profiles` timeout lands during the
+  // helper-to-chooser handoff, right where the reported flicker happened.
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    (
+      window as unknown as { __batonOrigTransport?: typeof original }
+    ).__batonOrigTransport = original;
+    const timeouts: Record<string, number> = {
+      profiles: 1,
+      "project-pick-folder": 2,
+    };
+    runtime.sendMessage = (async (...args: unknown[]) => {
+      const payload = args[0] as
+        | { type?: string; request?: { command?: string } }
+        | undefined;
+      const command =
+        payload?.type === "baton-request" ? payload.request?.command : undefined;
+      if (command) {
+        const remaining = timeouts[command] ?? 0;
+        if (remaining > 0) {
+          timeouts[command] = remaining - 1;
+          return {
+            ok: false,
+            error: `Error: native host timed out (${command})`,
+          };
+        }
+      }
+      return original(...args);
+    }) as typeof runtime.sendMessage;
+  });
+
   // Simulate the installer registering the native host while the tab is open.
   const manifestWrittenAt = Date.now();
   writeNativeHostManifest();
@@ -427,7 +497,7 @@ try {
     throw new Error("auto transition did not land on the project chooser");
   }
   const transitionScreens = await screenHistory(workspace);
-  if (transitionScreens.join(" -> ") !== "helper -> chooser") {
+  if (!matchesSurfaceTail(transitionScreens, ["helper", "chooser"])) {
     throw new Error(
       `helper transition flickered through: ${transitionScreens.join(" -> ")}`,
     );
@@ -442,38 +512,22 @@ try {
     throw new Error("native host did not bootstrap its grant after install");
   }
 
-  // Flicker regression: the reported sequence was a `profiles` timeout
-  // followed by a `project-pick-folder` timeout, which used to flip the host
-  // strip and paint a second surface. Any number of command timeouts must
-  // keep the chooser on screen, keep the host connected, settle the loading
-  // state, and show plain recovery copy instead of raw transport wording.
-  await workspace.evaluate(() => {
-    const runtime = chrome.runtime as unknown as {
-      sendMessage: (...args: unknown[]) => Promise<unknown>;
-    };
-    const original = runtime.sendMessage.bind(chrome.runtime);
-    (
-      window as unknown as { __batonOrigTransport?: typeof original }
-    ).__batonOrigTransport = original;
-    const timeouts = [
-      "Error: native host timed out (profiles)",
-      "Error: native host timed out (project-pick-folder)",
-    ];
-    runtime.sendMessage = (async (...args: unknown[]) => {
-      const payload = args[0] as
-        | { type?: string; request?: { command?: string } }
-        | undefined;
-      const command =
-        payload?.type === "baton-request" ? payload.request?.command : undefined;
-      // Boot requests still in flight after the chooser lands (project list,
-      // profiles, models, local-import) must not drain the sequence: only the
-      // folder picker timeout is under test.
-      if (command === "project-pick-folder" && timeouts.length > 0) {
-        return { ok: false, error: timeouts.shift() };
-      }
-      return original(...args);
-    }) as typeof runtime.sendMessage;
-  });
+  // The `profiles` timeout landed during the helper-to-chooser handoff. It
+  // must leave the chooser up, the bridge connected, and no raw wording on the
+  // page before the folder-picker timeouts are exercised.
+  if ((await workspace.locator('[data-surface="chooser"]').count()) !== 1) {
+    throw new Error("the profiles timeout changed the chooser surface");
+  }
+  if ((await workspace.locator("[data-helper-setup]").count()) !== 0) {
+    throw new Error("the profiles timeout pushed the page back to helper setup");
+  }
+  const afterProfilesText = await workspace.evaluate(() => document.body.innerText);
+  if (
+    /native host timed out/i.test(afterProfilesText) ||
+    /native host ping timed out/i.test(afterProfilesText)
+  ) {
+    throw new Error(`profiles timeout leaked raw wording: ${afterProfilesText}`);
+  }
   for (let attempt = 0; attempt < 2; attempt++) {
     await workspace.locator('[data-action="pick-project-folder"]').click();
     await workspace
@@ -482,7 +536,10 @@ try {
     if ((await workspace.locator("[data-helper-setup]").count()) !== 0) {
       throw new Error(`timeout ${attempt + 1} pushed the page back to helper setup`);
     }
-    if ((await workspace.locator('[data-choose-project="true"]').count()) !== 1) {
+    if (
+      (await workspace.locator('[data-choose-project="true"]').count()) !== 1 ||
+      (await workspace.locator('[data-surface="chooser"]').count()) !== 1
+    ) {
       throw new Error(`timeout ${attempt + 1} dropped the project chooser`);
     }
     if (
@@ -505,14 +562,17 @@ try {
     }
   }
   const chooserText = await workspace.evaluate(() => document.body.innerText);
-  if (/native host timed out/i.test(chooserText)) {
+  if (
+    /native host timed out/i.test(chooserText) ||
+    /native host ping timed out/i.test(chooserText)
+  ) {
     throw new Error(`raw transport wording leaked into the chooser: ${chooserText}`);
   }
   if (chooserText.includes("Loading projects...")) {
     throw new Error("recent project loading never settled after the timeouts");
   }
   const timeoutScreens = await screenHistory(workspace);
-  if (timeoutScreens.join(" -> ") !== "helper -> chooser") {
+  if (!matchesSurfaceTail(timeoutScreens, ["helper", "chooser"])) {
     throw new Error(`timeouts flickered through: ${timeoutScreens.join(" -> ")}`);
   }
   await workspace.evaluate(() => {
@@ -603,6 +663,167 @@ try {
   const swRecoveryMs = Date.now() - stoppedAt;
   await pageCdp.detach();
 
+  // Saved-thread missing-manifest regression: a restored thread used to bypass
+  // the helper screen because the helper only owned the chooser and landing
+  // surfaces. With a thread in browser storage and no manifest, the helper
+  // must still own the surface, and a real status probe must open the saved
+  // workspace in place once the installer registers the host.
+  const seededThread = await workspace.evaluate(async () => {
+    type Reply = {
+      ok?: boolean;
+      error?: string;
+      response?: {
+        ok?: boolean;
+        result?: unknown;
+        error?: { message?: string };
+      };
+    };
+    const call = async (
+      id: number,
+      command: string,
+      args: Record<string, unknown>,
+    ) => {
+      const reply = (await chrome.runtime.sendMessage({
+        type: "baton-request",
+        request: { v: 1, kind: "request", id, command, args },
+      })) as Reply | null;
+      if (reply?.ok !== true || reply.response?.ok !== true) {
+        throw new Error(
+          `${command} failed: ${reply?.error ?? reply?.response?.error?.message ?? "unknown"}`,
+        );
+      }
+      return reply.response.result as Record<string, unknown>;
+    };
+    const scratch = (await call(8810, "project-scratch", {})) as {
+      path?: string;
+    };
+    if (!scratch.path) throw new Error("project-scratch returned no path");
+    const created = (await call(8811, "thread-create", {
+      cwd: scratch.path,
+      provider: "codex",
+      title: "Saved thread smoke",
+    })) as { thread?: Record<string, unknown> };
+    if (!created.thread?.id) throw new Error("thread-create returned no thread");
+    return created.thread;
+  });
+  if (
+    !seededThread ||
+    typeof seededThread !== "object" ||
+    typeof (seededThread as { id?: unknown }).id !== "string"
+  ) {
+    throw new Error("failed to seed the saved-thread regression");
+  }
+
+  savedProfile = mkdtempSync(join(tmpdir(), "baton-saved-thread-profile-"));
+  savedContext = await chromium.launchPersistentContext(savedProfile, {
+    ...(executablePath ? { executablePath } : { channel: "chromium" }),
+    headless: !headful,
+    viewport: { width: 1280, height: 900 },
+    args: [
+      `--disable-extensions-except=${unpacked}`,
+      `--load-extension=${unpacked}`,
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--use-mock-keychain",
+      "--password-store=basic",
+    ],
+    ignoreDefaultArgs: ["--disable-extensions"],
+  });
+  await savedContext.addInitScript(screenHistoryInit);
+  const savedWorker =
+    savedContext.serviceWorkers()[0] ??
+    (await savedContext.waitForEvent("serviceworker", { timeout: 15000 }));
+  const savedReady = await savedWorker.evaluate(async () => {
+    if (!chrome.action.onClicked.hasListeners()) return false;
+    await chrome.action.getTitle({});
+    return true;
+  });
+  if (!savedReady) {
+    throw new Error("saved-thread extension action listener is not ready");
+  }
+  await savedWorker.evaluate(async (thread) => {
+    const cwd = (thread as { cwd?: unknown }).cwd;
+    await chrome.storage.local.set({
+      thread,
+      defaultCwd: typeof cwd === "string" ? cwd : "",
+      sidebarOpen: true,
+    });
+  }, seededThread);
+  const savedExisting = savedContext.pages();
+  const savedSeedPage = savedExisting[0] ?? (await savedContext.newPage());
+  savedContext.on("page", watch);
+  watch(savedSeedPage);
+  const savedBrowser = savedContext.browser();
+  if (!savedBrowser) throw new Error("saved-thread context has no browser");
+  savedBrowserCdp = await savedBrowser.newBrowserCDPSession();
+  const { targetInfos: savedTargets } = await savedBrowserCdp.send(
+    "Target.getTargets",
+    { filter: [{}] },
+  );
+  const savedTabTarget = savedTargets.find((target) => target.type === "tab");
+  if (!savedTabTarget) throw new Error("no tab target for the saved-thread action");
+  await savedBrowserCdp.send("Target.activateTarget", {
+    targetId: savedTabTarget.targetId,
+  });
+  const savedWorkspacePromise = savedContext.waitForEvent("page", { timeout: 15000 });
+  await savedBrowserCdp.send("Extensions.triggerAction", {
+    id: extensionId,
+    targetId: savedTabTarget.targetId,
+  });
+  const savedWorkspace = await savedWorkspacePromise;
+  await savedWorkspace.waitForLoadState("domcontentloaded");
+  await savedWorkspace.locator("[data-helper-setup]").waitFor({ timeout: 20000 });
+  if ((await savedWorkspace.locator('[data-surface="helper"]').count()) !== 1) {
+    throw new Error("saved thread escaped the helper surface");
+  }
+  const savedHelperScreens = await screenHistory(savedWorkspace);
+  if (!matchesSurfaceTail(savedHelperScreens, ["helper"])) {
+    throw new Error(
+      `saved-thread helper flickered through: ${savedHelperScreens.join(" -> ") || "nothing"}`,
+    );
+  }
+  const savedHelperText = await savedWorkspace.evaluate(() => document.body.innerText);
+  if (savedHelperText.includes("Saved thread smoke")) {
+    throw new Error("saved thread content rendered behind the helper screen");
+  }
+  await savedWorkspace.evaluate(() => {
+    (window as unknown as { __batonSavedThreadNoReload?: string }).__batonSavedThreadNoReload =
+      "kept";
+  });
+  const savedManifestAt = Date.now();
+  writeNativeHostManifest(savedProfile);
+  await savedWorkspace
+    .locator('[data-surface="workspace"]')
+    .waitFor({ timeout: 30000 });
+  savedThreadTransitionMs = Date.now() - savedManifestAt;
+  const savedMarker = await savedWorkspace.evaluate(
+    () =>
+      (window as unknown as { __batonSavedThreadNoReload?: string })
+        .__batonSavedThreadNoReload,
+  );
+  if (savedMarker !== "kept") {
+    throw new Error("saved-thread helper recovery reloaded the page");
+  }
+  await savedWorkspace
+    .locator('.workspace__status[data-state="connected"]')
+    .waitFor({ timeout: 15000 });
+  await savedWorkspace.locator("h1", { hasText: "Saved thread smoke" }).waitFor({
+    timeout: 15000,
+  });
+  const savedScreens = await screenHistory(savedWorkspace);
+  if (!matchesSurfaceTail(savedScreens, ["helper", "workspace"])) {
+    throw new Error(
+      `saved-thread transition flickered through: ${savedScreens.join(" -> ")}`,
+    );
+  }
+  const savedText = await savedWorkspace.evaluate(() => document.body.innerText);
+  if (
+    /native host timed out/i.test(savedText) ||
+    /native host ping timed out/i.test(savedText)
+  ) {
+    throw new Error(`saved-thread recovery leaked raw transport wording: ${savedText}`);
+  }
+
   if (errors.length > 0) throw new Error(`console errors: ${errors.join("; ")}`);
   const userAgent = await workspace.evaluate(() => navigator.userAgent);
   console.log(
@@ -614,6 +835,7 @@ try {
       helperVisibleMs,
       autoTransitionMs,
       swRecoveryMs,
+      savedThreadTransitionMs,
       consoleErrors: errors.length,
     }),
   );
@@ -627,6 +849,26 @@ try {
     console.error(`helper e2e failed; profile kept at ${profile}`);
   }
   stopAutoStartedServer();
+  try {
+    if (savedBrowserCdp) {
+      await Promise.race([
+        savedBrowserCdp.send("Browser.close").catch(() => undefined),
+        new Promise<void>((resolve) => setTimeout(resolve, 3000)),
+      ]);
+    }
+  } catch {
+    // The saved-thread browser may already be gone after a failure.
+  }
+  try {
+    if (savedContext) {
+      await Promise.race([
+        savedContext.close(),
+        new Promise<void>((resolve) => setTimeout(resolve, 5000)),
+      ]);
+    }
+  } catch {
+    // A stopped service worker can keep Playwright's close pending.
+  }
   try {
     if (browserCdp) {
       await Promise.race([
@@ -648,6 +890,7 @@ try {
   }
   if (satisfied) {
     rmSync(profile, { recursive: true, force: true });
+    if (savedProfile) rmSync(savedProfile, { recursive: true, force: true });
     rmSync(unpacked, { recursive: true, force: true });
     rmSync(batonHome, { recursive: true, force: true });
     rmSync(fakeBin, { recursive: true, force: true });

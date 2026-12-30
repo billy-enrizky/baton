@@ -136,6 +136,13 @@ export function reduceHostHealth(
         transportFailures: 0,
       };
     case "boot-connected":
+      // A boot or reconnect probe that lands late must never walk the
+      // workspace off a missing-manifest helper screen. Only the explicit
+      // helper probe can clear it.
+      if (state.bridge.kind === "unavailable" && state.bridge.helperMissing) {
+        return state;
+      }
+      return { bridge: { kind: "connected" }, transportFailures: 0, booted: true };
     case "helper-probe-succeeded":
       return { bridge: { kind: "connected" }, transportFailures: 0, booted: true };
     case "boot-failed": {

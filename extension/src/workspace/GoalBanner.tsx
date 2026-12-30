@@ -7,18 +7,33 @@ import {
   TargetIcon,
   TrashIcon,
 } from "@radix-ui/react-icons";
-import { goalCheckCountLabel, goalStatusChange, type GoalBannerModel } from "./goalModel";
+import {
+  goalCheckCountLabel,
+  goalStatusChange,
+  type GoalAction,
+  type GoalBannerModel,
+} from "./goalModel";
 import { Spinner } from "./Spinner";
 
 type GoalBannerProps = {
   model: GoalBannerModel;
   busy?: boolean;
+  busyAction?: GoalAction | null;
   onPause: () => void;
   onResume: () => void;
   onClear: () => void;
 };
 
-export function GoalBanner({ model, busy = false, onPause, onResume, onClear }: GoalBannerProps) {
+export function GoalBanner({
+  model,
+  busy = false,
+  busyAction = null,
+  onPause,
+  onResume,
+  onClear,
+}: GoalBannerProps) {
+  const actionBusy = (action: GoalAction) =>
+    busy && (busyAction === null || busyAction === action);
   const [expanded, setExpanded] = useState(false);
   const expandLabel = expanded ? "Hide full goal" : "Show full goal";
   const statusChange = goalStatusChange(model.status);
@@ -64,9 +79,14 @@ export function GoalBanner({ model, busy = false, onPause, onResume, onClear }: 
             aria-label="Clear goal"
             title="Clear goal"
             disabled={busy}
+            aria-busy={actionBusy("clear") || undefined}
             onClick={onClear}
           >
-            <TrashIcon aria-hidden width={14} height={14} />
+            {actionBusy("clear") ? (
+              <Spinner />
+            ) : (
+              <TrashIcon aria-hidden width={14} height={14} />
+            )}
           </button>
           {statusChange === "resume" ? (
             <button
@@ -76,9 +96,14 @@ export function GoalBanner({ model, busy = false, onPause, onResume, onClear }: 
               aria-label="Resume goal"
               title="Resume goal"
               disabled={busy}
+              aria-busy={actionBusy("resume") || undefined}
               onClick={onResume}
             >
-              <PlayIcon aria-hidden width={14} height={14} />
+              {actionBusy("resume") ? (
+                <Spinner />
+              ) : (
+                <PlayIcon aria-hidden width={14} height={14} />
+              )}
             </button>
           ) : statusChange === "pause" ? (
             <button
@@ -88,9 +113,14 @@ export function GoalBanner({ model, busy = false, onPause, onResume, onClear }: 
               aria-label="Pause goal"
               title="Pause goal"
               disabled={busy}
+              aria-busy={actionBusy("pause") || undefined}
               onClick={onPause}
             >
-              <PauseIcon aria-hidden width={14} height={14} />
+              {actionBusy("pause") ? (
+                <Spinner />
+              ) : (
+                <PauseIcon aria-hidden width={14} height={14} />
+              )}
             </button>
           ) : null}
           <button

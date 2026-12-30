@@ -11799,6 +11799,230 @@ try {
     await chrome.storage.local.set({ rightPanelOpen: false });
   });
 
+  // Transcript load race: the first messages reply belongs to the thread that
+  // was opened. A held reply from thread A that lands after switching to
+  // thread B must never paint A's transcript or clear B's spinner, and a host
+  // error on the first read clears the loading line instead of leaving it
+  // stuck on screen.
+  const transcriptThreads = await workspace.evaluate(async (projectRoot) => {
+    const create = async (title: string, id: number) => {
+      const reply = await chrome.runtime.sendMessage({
+        type: "baton-request",
+        request: {
+          v: 1,
+          kind: "request",
+          id,
+          command: "thread-create",
+          args: { cwd: projectRoot, provider: "claude", title },
+        },
+      });
+      if (!reply?.ok || !reply.response?.ok) throw new Error(JSON.stringify(reply));
+      return (reply.response.result as { thread: { id: string } }).thread.id;
+    };
+    return {
+      a: await create("Transcript race A", 7711),
+      b: await create("Transcript race B", 7712),
+    };
+  }, projectDir);
+  const transcriptDb = openWriteDb();
+  const seedTranscriptMessage = (threadId: string, text: string) => {
+    transcriptDb
+      .query(
+        "insert into messages (thread_id, turn, role, provider, model, text, created_at) values (?, 1, 'assistant', 'claude', NULL, ?, ?)",
+      )
+      .run(threadId, text, new Date().toISOString());
+  };
+  seedTranscriptMessage(transcriptThreads.a, "stale transcript from thread A");
+  seedTranscriptMessage(transcriptThreads.b, "fresh transcript from thread B");
+  transcriptDb.close();
+  await Promise.all([
+    workspace.waitForNavigation({ waitUntil: "domcontentloaded" }),
+    workspace.evaluate(async () => {
+      sessionStorage.setItem("batonWorkspaceOpen", "1");
+      await chrome.storage.local.set({
+        providerOnboardingDismissed: true,
+        sidebarOpen: true,
+      });
+      await chrome.storage.local.remove(["thread"]);
+      location.reload();
+    }),
+  ]);
+  await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  const transcriptRowA = workspace.locator(
+    `.sidebar .thread-row[data-thread-id="${transcriptThreads.a}"]`,
+  );
+  const transcriptRowB = workspace.locator(
+    `.sidebar .thread-row[data-thread-id="${transcriptThreads.b}"]`,
+  );
+  await transcriptRowA.waitFor({ timeout: 15000 });
+  await transcriptRowB.waitFor({ timeout: 15000 });
+  await workspace.evaluate((threadA) => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    type Held = { release: () => void };
+    const gate: {
+      original: typeof original;
+      held: Held[];
+      mode: "hold" | "host-error" | "pass";
+    } = { original, held: [], mode: "hold" };
+    (
+      window as unknown as { __batonTranscriptGate?: typeof gate }
+    ).__batonTranscriptGate = gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const request = (
+        message as { request?: { command?: string; args?: { thread?: string } } }
+      ).request;
+      if (request?.command === "messages" && request.args?.thread === threadA) {
+        if (gate.mode === "host-error") {
+          return {
+            ok: true,
+            response: {
+              ok: false,
+              error: { message: "The host could not read this thread" },
+            },
+          };
+        }
+        if (gate.mode === "hold" && gate.held.length === 0) {
+          const pending = original(message);
+          return await new Promise((resolve, reject) => {
+            gate.held.push({ release: () => pending.then(resolve, reject) });
+          });
+        }
+      }
+      return original(message);
+    }) as typeof runtime.sendMessage;
+  }, transcriptThreads.a);
+  await transcriptRowA.click();
+  await workspace.waitForFunction(
+    () =>
+      (window as unknown as { __batonTranscriptGate?: { held: unknown[] } })
+        .__batonTranscriptGate?.held.length === 1,
+    undefined,
+    { timeout: 15000 },
+  );
+  const transcriptLoadingState = await workspace.evaluate(() => {
+    const line = document.querySelector(".transcript .loading-line");
+    return {
+      text: line?.textContent?.trim() ?? "",
+      spinner: line?.querySelector("[data-spinner]") !== null,
+      busy: line?.getAttribute("aria-busy") ?? null,
+    };
+  });
+  if (
+    transcriptLoadingState.text !== "Loading messages..." ||
+    !transcriptLoadingState.spinner ||
+    transcriptLoadingState.busy !== "true"
+  ) {
+    throw new Error(
+      `the transcript loading line lost its spinner: ${JSON.stringify(transcriptLoadingState)}`,
+    );
+  }
+  if (process.env.BATON_E2E_TRANSCRIPT_RACE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_TRANSCRIPT_RACE_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await transcriptRowB.click();
+  await workspace
+    .locator(".transcript")
+    .getByText("fresh transcript from thread B")
+    .waitFor({ timeout: 15000 });
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonTranscriptGate?: { held: Array<{ release: () => void }> };
+      }
+    ).__batonTranscriptGate;
+    for (const entry of gate?.held ?? []) entry.release();
+  });
+  await workspace.waitForTimeout(200);
+  const transcriptAfterRelease = await workspace.evaluate((threadB) => {
+    const transcript = document.querySelector(".transcript");
+    const text = transcript?.textContent ?? "";
+    return {
+      current:
+        document
+          .querySelector(".sidebar .thread-row[aria-current='true']")
+          ?.getAttribute("data-thread-id") ?? null,
+      expected: threadB,
+      staleA: text.includes("stale transcript from thread A"),
+      freshB: text.includes("fresh transcript from thread B"),
+      loadingLine:
+        document.querySelector(".transcript .loading-line")?.textContent?.trim() ?? null,
+      error: document.querySelector("[data-global-error]")?.textContent?.trim() ?? null,
+    };
+  }, transcriptThreads.b);
+  if (transcriptAfterRelease.current !== transcriptAfterRelease.expected) {
+    throw new Error(
+      `the transcript switched away from thread B: ${JSON.stringify(transcriptAfterRelease)}`,
+    );
+  }
+  if (transcriptAfterRelease.staleA || !transcriptAfterRelease.freshB) {
+    throw new Error(
+      `a held transcript reply painted over thread B: ${JSON.stringify(transcriptAfterRelease)}`,
+    );
+  }
+  if (transcriptAfterRelease.loadingLine !== null) {
+    throw new Error(
+      `thread B kept its loading line after loading: ${JSON.stringify(transcriptAfterRelease)}`,
+    );
+  }
+  if (transcriptAfterRelease.error !== null) {
+    throw new Error(
+      `a stale transcript reply raised an error: ${JSON.stringify(transcriptAfterRelease)}`,
+    );
+  }
+  // A host error on the first messages read clears the loading line instead
+  // of leaving "Loading messages..." on screen forever.
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonTranscriptGate?: { mode: string } }
+    ).__batonTranscriptGate;
+    if (!gate) throw new Error("transcript gate missing");
+    gate.mode = "host-error";
+  });
+  await transcriptRowA.click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-global-error]")
+        ?.textContent?.includes("The host could not read this thread") === true,
+    undefined,
+    { timeout: 15000 },
+  );
+  const transcriptFailed = await workspace.evaluate(() => {
+    const line = document.querySelector(".transcript .loading-line");
+    return {
+      loadingLine: line?.textContent?.trim() ?? null,
+      spinner: document.querySelector(".transcript [data-spinner]") !== null,
+      error: document.querySelector("[data-global-error]")?.textContent?.trim() ?? null,
+    };
+  });
+  if (transcriptFailed.loadingLine !== null) {
+    throw new Error(
+      `the transcript loading line stuck after a host error: ${JSON.stringify(transcriptFailed)}`,
+    );
+  }
+  if (transcriptFailed.spinner) {
+    throw new Error(
+      `the transcript kept a spinner after a host error: ${JSON.stringify(transcriptFailed)}`,
+    );
+  }
+  await workspace.evaluate(async () => {
+    const runtime = chrome.runtime as unknown as { sendMessage: unknown };
+    const gate = (
+      window as unknown as { __batonTranscriptGate?: { original?: unknown } }
+    ).__batonTranscriptGate;
+    if (gate?.original) runtime.sendMessage = gate.original;
+    delete (window as unknown as { __batonTranscriptGate?: unknown }).__batonTranscriptGate;
+  });
+
   // Start without a folder: reset to the chooser, then open the host-managed
   // scratch workspace. It lands on the new-thread composer with the Connect
   // AI sheet, stays private, and is registered with the host.

@@ -270,6 +270,18 @@ import {
   type PanelLoadState,
 } from "./panelLoad";
 import {
+  INITIAL_TRANSCRIPT_LOAD,
+  beginTranscriptOpen,
+  beginTranscriptResolve,
+  isTranscriptOpenCurrent,
+  resetTranscriptLoad,
+  transcriptLoadFailed,
+  transcriptLoadView,
+  transcriptLoaded,
+  transcriptResolveFailed,
+  type TranscriptLoadState,
+} from "./transcriptLoad";
+import {
   INITIAL_TURN_POLL,
   beginTurnPoll,
   ensureTurnPoll,
@@ -898,6 +910,48 @@ function usePanelLoadController() {
   };
 }
 
+/// Owns the transcript open state in a ref and publishes its projection to
+/// React. The ref is the source of truth for async reply checks, so a stale
+/// history or imported reply is dropped before it switches the thread or
+/// clears the pending line and spinner of a newer open.
+function useTranscriptLoadController() {
+  const stateRef = useRef<TranscriptLoadState>(INITIAL_TRANSCRIPT_LOAD);
+  const [state, setState] = useState<TranscriptLoadState>(INITIAL_TRANSCRIPT_LOAD);
+  function commit(next: TranscriptLoadState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    open(threadId: string) {
+      const next = beginTranscriptOpen(stateRef.current, threadId);
+      commit(next.state);
+      return next.requestId;
+    },
+    resolve(pendingId: string) {
+      const next = beginTranscriptResolve(stateRef.current, pendingId);
+      commit(next.state);
+      return next.requestId;
+    },
+    loaded(threadId: string) {
+      commit(transcriptLoaded(stateRef.current, threadId));
+    },
+    failed(threadId: string) {
+      commit(transcriptLoadFailed(stateRef.current, threadId));
+    },
+    resolveFailed(requestId: number) {
+      commit(transcriptResolveFailed(stateRef.current, requestId));
+    },
+    reset() {
+      commit(resetTranscriptLoad(stateRef.current));
+    },
+    isCurrent(requestId: number) {
+      return isTranscriptOpenCurrent(stateRef.current, requestId);
+    },
+  };
+}
+
 export function App() {
   const version = chrome.runtime.getManifest().version;
   const [hostHealth, dispatchHostHealth] = useReducer(
@@ -979,7 +1033,8 @@ export function App() {
     return (threadId ?? null) === (viewRef.current.threadId ?? null);
   }
   const [messages, setMessages] = useState<Message[]>([]);
-  const [transcriptLoading, setTranscriptLoading] = useState(false);
+  const transcriptLoad = useTranscriptLoadController();
+  const transcriptView = transcriptLoadView(transcriptLoad.state);
   const [live, setLive] = useState("");
   const [liveReasoning, setLiveReasoning] = useState("");
   const [replyTargets, setReplyTargets] = useState<Record<string, ReplyTarget>>({});
@@ -1080,7 +1135,6 @@ export function App() {
   const [checkpointBusyTurn, setCheckpointBusyTurn] = useState<number | null>(null);
   const [quickCommandBusy, setQuickCommandBusy] = useState<string | null>(null);
   const [archiveBusyId, setArchiveBusyId] = useState<string | null>(null);
-  const [openingThreadId, setOpeningThreadId] = useState<string | null>(null);
   const [fileQuery, setFileQuery] = useState("");
   const [fileListing, setFileListing] = useState<FileListing | null>(null);
   const [fileSearch, setFileSearch] = useState<{
@@ -2249,7 +2303,7 @@ export function App() {
         if (active && savedThread?.id) {
           setViewTarget(savedThread.id, savedThread.cwd ?? "");
           setThread(savedThread);
-          setTranscriptLoading(true);
+          transcriptLoad.open(savedThread.id);
           startTurnPoll(false, false);
         }
 
@@ -2594,11 +2648,12 @@ export function App() {
           return;
         }
         dispatchTurnPoll({ type: "host-error", now: Date.now() });
+        transcriptLoad.failed(pollThreadId);
         setError(detail);
         return;
       }
       if (!active || turnPollRef.current.epoch !== session) return;
-      setTranscriptLoading(false);
+      transcriptLoad.loaded(pollThreadId);
 
       const rejection = freshTurnRejection(page.rejection, rejectionSeq.current);
       if (page.rejection && Number.isFinite(page.rejection.seq)) {
@@ -2695,6 +2750,7 @@ export function App() {
             return;
           }
           dispatchTurnPoll({ type: "host-error", now: Date.now() });
+          transcriptLoad.failed(pollThreadId);
           setError(detail);
           return;
         }
@@ -4921,7 +4977,7 @@ export function App() {
     setDraftPermission("default");
     setAttachments([]);
     setMessages([]);
-    setTranscriptLoading(false);
+    transcriptLoad.reset();
     setLive("");
     setLiveReasoning("");
     setPrompt(drafts.new ?? "");
@@ -5570,7 +5626,7 @@ export function App() {
     // must not append its old tail on top of the cleared transcript.
     setTranscriptGeneration((generation) => generation + 1);
     setMessages([]);
-    setTranscriptLoading(true);
+    transcriptLoad.open(summary.id);
     setLive("");
     setLiveReasoning("");
     setQueue([]);
@@ -5637,21 +5693,24 @@ export function App() {
       openThread(existing, recordHistory);
       return;
     }
-    if (openingThreadId !== null) return;
-    setOpeningThreadId(threadId);
+    const requestId = transcriptLoad.resolve(threadId);
     try {
       const listed = await request<{ threads: ThreadSummary[] }>("threads", { include_archived: true });
+      if (!transcriptLoad.isCurrent(requestId)) return;
       setThreads(listed.threads);
       const summary = listed.threads.find((entry) => entry.id === threadId);
       if (!summary) {
-        setError("The history thread is no longer available");
+        const message = "The history thread is no longer available";
+        transcriptLoad.resolveFailed(requestId);
+        setError(message);
         return;
       }
       openThread(summary, recordHistory);
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setOpeningThreadId(null);
+      if (!transcriptLoad.isCurrent(requestId)) return;
+      const message = String(caught);
+      transcriptLoad.resolveFailed(requestId);
+      setError(message);
     }
   }
 
@@ -5682,21 +5741,24 @@ export function App() {
   }
 
   async function openImportedThread(threadId: string) {
-    if (openingThreadId !== null) return;
-    setOpeningThreadId(threadId);
+    const requestId = transcriptLoad.resolve(threadId);
     try {
       const listed = await request<{ threads: ThreadSummary[] }>("threads", { include_archived: true });
+      if (!transcriptLoad.isCurrent(requestId)) return;
       setThreads(listed.threads);
       const summary = listed.threads.find((entry) => entry.id === threadId);
       if (!summary) {
-        setError("The imported thread is no longer available");
+        const message = "The imported thread is no longer available";
+        transcriptLoad.resolveFailed(requestId);
+        setError(message);
         return;
       }
       openThread(summary);
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setOpeningThreadId(null);
+      if (!transcriptLoad.isCurrent(requestId)) return;
+      const message = String(caught);
+      transcriptLoad.resolveFailed(requestId);
+      setError(message);
     }
   }
 
@@ -9948,10 +10010,10 @@ export function App() {
                       type="button"
                       data-imported-thread={imported.id}
                       onClick={() => void openImportedThread(imported.id)}
-                      disabled={openingThreadId !== null}
-                      aria-busy={openingThreadId === imported.id || undefined}
+                      disabled={transcriptView.pendingId === imported.id}
+                      aria-busy={transcriptView.pendingId === imported.id || undefined}
                     >
-                      {openingThreadId === imported.id ? (
+                      {transcriptView.pendingId === imported.id ? (
                         <BusyLabel>Opening...</BusyLabel>
                       ) : (
                         "Open"
@@ -12430,9 +12492,9 @@ export function App() {
             </button>
           </div>
         ) : null}
-        {openingThreadId !== null ? (
+        {transcriptView.opening ? (
           <LoadingLine>Opening thread...</LoadingLine>
-        ) : transcriptLoading && messages.length === 0 && !live && !turnRunning ? (
+        ) : transcriptView.loading && messages.length === 0 && !live && !turnRunning ? (
           <LoadingLine>Loading messages...</LoadingLine>
         ) : null}
         {transcriptItems.map((item) => {

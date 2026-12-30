@@ -1145,6 +1145,7 @@ async fn cancelled_turn_events(by_state_update: bool) -> Vec<TurnEvent> {
                 prompt: "sleep".into(),
                 permission_mode: PermissionMode::Default,
                 auth_env: vec![],
+                prompt_suggestions: false,
             },
             None,
             event_sender,
@@ -1177,6 +1178,7 @@ async fn a_lost_acp_session_starts_a_fresh_one() {
                 prompt: "continue".into(),
                 permission_mode: PermissionMode::Default,
                 auth_env: vec![],
+                prompt_suggestions: false,
             },
             Some(NativeSessionRef {
                 native_session_id: "lost-session".into(),
@@ -1232,6 +1234,7 @@ async fn the_interrupt_handle_cancels_a_running_acp_turn() {
                     prompt: "sleep".into(),
                     permission_mode: PermissionMode::Default,
                     auth_env: vec![],
+                    prompt_suggestions: false,
                 },
                 None,
                 event_sender,
@@ -1350,6 +1353,7 @@ async fn acp_drops_updates_queued_after_the_previous_reply() {
         prompt: "hello".into(),
         permission_mode: PermissionMode::Default,
         auth_env: vec![],
+        prompt_suggestions: false,
     };
 
     let (event_sender, event_receiver) = std::sync::mpsc::channel();
@@ -1474,6 +1478,7 @@ async fn an_acp_agent_that_exits_before_the_handshake_names_itself() {
                 prompt: "hello".into(),
                 permission_mode: PermissionMode::Default,
                 auth_env: vec![],
+                prompt_suggestions: false,
             },
             None,
             event_sender,
@@ -1517,6 +1522,7 @@ async fn an_acp_agent_exit_fails_the_turn_and_restarts_cleanly() {
         prompt: "hello".into(),
         permission_mode: PermissionMode::Default,
         auth_env: vec![],
+        prompt_suggestions: false,
     };
     let (event_sender, event_receiver) = std::sync::mpsc::channel();
     let result = tokio::time::timeout(
@@ -1572,6 +1578,7 @@ async fn an_acp_error_before_the_prompt_releases_the_event_sender() {
                 prompt: "hello".into(),
                 permission_mode: PermissionMode::Default,
                 auth_env: vec![],
+                prompt_suggestions: false,
             },
             None,
             event_sender,
@@ -1790,6 +1797,7 @@ async fn a_refused_model_names_the_kept_model() {
                 prompt: "hello".into(),
                 permission_mode: PermissionMode::Default,
                 auth_env: vec![],
+                prompt_suggestions: false,
             },
             None,
             event_sender,
@@ -1847,6 +1855,7 @@ async fn a_configured_agent_runs_a_full_turn_under_its_own_name() {
                 prompt: "hello".into(),
                 permission_mode: PermissionMode::Default,
                 auth_env: vec![],
+                prompt_suggestions: false,
             },
             None,
             event_sender,
@@ -1900,6 +1909,7 @@ async fn acp_goal_updates_reach_the_thread_goal() {
                 prompt: "hello".into(),
                 permission_mode: PermissionMode::Default,
                 auth_env: vec![],
+                prompt_suggestions: false,
             },
             None,
             event_sender,
@@ -2064,6 +2074,7 @@ async fn acp_grok_goal_updates_map_every_status() {
                 prompt: "hello".into(),
                 permission_mode: PermissionMode::Default,
                 auth_env: vec![],
+                prompt_suggestions: false,
             },
             None,
             event_sender,
@@ -2126,6 +2137,7 @@ async fn acp_adapter_runs_a_full_turn_with_streaming() {
                 prompt: "hello".into(),
                 permission_mode: PermissionMode::Default,
                 auth_env: vec![],
+                prompt_suggestions: false,
             },
             None,
             event_sender,
@@ -2204,6 +2216,7 @@ async fn acp_client_file_reads_use_relative_cwd_and_advertise_read_only() {
         prompt: "read the notes".into(),
         permission_mode: PermissionMode::Default,
         auth_env: vec![],
+        prompt_suggestions: false,
     };
     let (event_sender, event_receiver) = std::sync::mpsc::channel();
     tokio::time::timeout(
@@ -2257,6 +2270,7 @@ async fn a_prompt_that_idles_keeps_its_session_for_late_client_file_reads() {
         prompt: "read after idle".into(),
         permission_mode: PermissionMode::Default,
         auth_env: vec![],
+        prompt_suggestions: false,
     };
     let (event_sender, _event_receiver) = std::sync::mpsc::channel();
     tokio::time::timeout(
@@ -2348,6 +2362,7 @@ async fn acp_adapter_maps_plan_updates() {
                 prompt: "plan".into(),
                 permission_mode: PermissionMode::Default,
                 auth_env: vec![],
+                prompt_suggestions: false,
             },
             None,
             event_sender,
@@ -2443,6 +2458,7 @@ async fn acp_adapter_preserves_markdown_file_and_unknown_plan_kinds() {
                 prompt: "plan".into(),
                 permission_mode: PermissionMode::Default,
                 auth_env: vec![],
+                prompt_suggestions: false,
             },
             None,
             event_sender,
@@ -2517,6 +2533,7 @@ async fn acp_adapter_maps_the_legacy_plan_frame() {
                 prompt: "plan".into(),
                 permission_mode: PermissionMode::Default,
                 auth_env: vec![],
+                prompt_suggestions: false,
             },
             None,
             event_sender,
@@ -2859,6 +2876,7 @@ async fn acp_adapter_maps_permission_decisions_to_options() {
                     prompt: "p".into(),
                     permission_mode: PermissionMode::Default,
                     auth_env: vec![],
+                    prompt_suggestions: false,
                 },
                 Some(baton::types::NativeSessionRef {
                     native_session_id: "acp-perm-1".into(),
@@ -2946,6 +2964,7 @@ async fn acp_adapter_routes_xai_questions_to_the_tui_surface() {
                     prompt: "p".into(),
                     permission_mode: PermissionMode::Default,
                     auth_env: vec![],
+                    prompt_suggestions: false,
                 },
                 None,
                 event_sender,
@@ -3028,6 +3047,7 @@ async fn acp_adapter_routes_antigravity_interactions_to_the_tui_surface() {
                     prompt: "p".into(),
                     permission_mode: PermissionMode::Default,
                     auth_env: vec![],
+                    prompt_suggestions: false,
                 },
                 None,
                 event_sender,
@@ -3207,6 +3227,7 @@ async fn warm_reuses_one_session_and_initializes_once() {
         prompt: "hello".into(),
         permission_mode: PermissionMode::Default,
         auth_env: vec![],
+        prompt_suggestions: false,
     };
     let (event_sender, _event_receiver) = std::sync::mpsc::channel();
     tokio::time::timeout(
@@ -3564,6 +3585,7 @@ fn mode_input(permission_mode: PermissionMode) -> baton::adapters::TurnStartInpu
         prompt: "make a plan".into(),
         permission_mode,
         auth_env: vec![],
+        prompt_suggestions: false,
     }
 }
 
@@ -4246,6 +4268,7 @@ fn notice_turn_input() -> baton::adapters::TurnStartInput {
         prompt: "hello".into(),
         permission_mode: PermissionMode::Default,
         auth_env: vec![],
+        prompt_suggestions: false,
     }
 }
 
@@ -4695,6 +4718,7 @@ async fn background_hold_events(
                 prompt: "start a server".into(),
                 permission_mode: PermissionMode::Default,
                 auth_env: vec![],
+                prompt_suggestions: false,
             },
             None,
             event_sender,
@@ -4898,6 +4922,7 @@ async fn background_exit_events(exit_status: Value) -> Vec<TurnEvent> {
                 prompt: "build".into(),
                 permission_mode: PermissionMode::Default,
                 auth_env: vec![],
+                prompt_suggestions: false,
             },
             None,
             event_sender,

@@ -24,6 +24,14 @@ pub type ClaudeSpawner = Arc<
 
 type SharedWriter = Arc<AsyncMutex<Option<Box<dyn LineWriter>>>>;
 
+/// How long a completed turn waits after `result` for Claude's predicted
+/// next prompt. The harness writes it right after the result while stdin is
+/// still open; a slow or unsupported model must not hold the turn open.
+#[cfg(not(test))]
+const PROMPT_SUGGESTION_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(test)]
+const PROMPT_SUGGESTION_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
+
 #[derive(Debug, Clone)]
 struct ClaudeActiveTool {
     tool: String,
@@ -480,6 +488,10 @@ impl ClaudeAdapter {
             "--model".to_string(),
             input.model.clone(),
         ];
+        if input.prompt_suggestions {
+            args.push("--prompt-suggestions".to_string());
+            args.push("true".to_string());
+        }
         if let Some(effort) = input.effort.as_deref() {
             args.push("--effort".to_string());
             args.push(effort.to_string());
@@ -1228,6 +1240,7 @@ impl BatonAdapter for ClaudeAdapter {
             prompt: "/compact".into(),
             permission_mode,
             auth_env: input.auth_env.clone(),
+            prompt_suggestions: false,
         };
         let message = Self::user_message("/compact", Path::new(&input.cwd))?;
         let (mut reader, mut writer) = (self.spawner)(&turn_input, Some(&session))?;
@@ -1379,6 +1392,7 @@ impl BatonAdapter for ClaudeAdapter {
         let mut tool_calls: HashMap<String, (String, Option<String>, Option<String>)> =
             HashMap::new();
         let mut refusal_fallbacks: HashSet<String> = HashSet::new();
+        let mut suggestion_deadline: Option<tokio::time::Instant> = None;
 
         loop {
             let line = tokio::select! {
@@ -1386,6 +1400,17 @@ impl BatonAdapter for ClaudeAdapter {
                     Ok(Some(line)) => line,
                     _ => break,
                 },
+                _ = async {
+                    if let Some(deadline) = suggestion_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if suggestion_deadline.is_some() => {
+                    // The harness offered no suggestion inside the bounded
+                    // window; settle the turn without one.
+                    break;
+                }
                 _ = async {
                     let mut receiver = interrupt_receiver.clone();
                     while !*receiver.borrow() {
@@ -1816,7 +1841,33 @@ impl BatonAdapter for ClaudeAdapter {
                             error.push_str(" | retry with /mode default");
                         }
                         result = Err(anyhow::anyhow!(error));
+                        break;
                     }
+                    if input.prompt_suggestions {
+                        // Claude writes the predicted next prompt after the
+                        // result while stdin stays open. Wait a bounded window
+                        // for it, then settle.
+                        suggestion_deadline =
+                            Some(tokio::time::Instant::now() + PROMPT_SUGGESTION_WAIT);
+                        continue;
+                    }
+                    break;
+                }
+                "prompt_suggestion" => {
+                    if input.prompt_suggestions {
+                        if let Some(text) = message.get("suggestion").and_then(Value::as_str) {
+                            if let Some(text) =
+                                crate::prompt_suggestion::offerable_prompt_suggestion(
+                                    text,
+                                    &input.prompt,
+                                )
+                            {
+                                let _ = emit.send(TurnEvent::PromptSuggestion { text });
+                            }
+                        }
+                    }
+                    // The result already closed the turn; nothing useful
+                    // follows a suggestion frame.
                     break;
                 }
                 _ => {}
@@ -2170,6 +2221,7 @@ mod tests {
             prompt: "hello".into(),
             permission_mode: PermissionMode::Default,
             auth_env: vec![],
+            prompt_suggestions: false,
         };
         let driver = async move {
             let mut server_read = tokio::io::BufReader::new(server_read);
@@ -2350,6 +2402,7 @@ mod tests {
             prompt: "p".into(),
             permission_mode: PermissionMode::Default,
             auth_env: vec![],
+            prompt_suggestions: false,
         };
         let args = ClaudeAdapter::command_args(&input, None);
         assert!(args.contains(&"--include-partial-messages".to_string()));
@@ -2552,6 +2605,7 @@ mod tests {
             prompt: "hello".into(),
             permission_mode: PermissionMode::Default,
             auth_env: vec![],
+            prompt_suggestions: false,
         };
         let driver = async move {
             let mut server_read = tokio::io::BufReader::new(server_read);
@@ -2672,5 +2726,169 @@ mod tests {
                 .any(|event| matches!(event, TurnEvent::GoalCheck { .. })),
             "{events:?}"
         );
+    }
+
+    async fn prompt_suggestion_events(
+        frames: Vec<Value>,
+        prompt_suggestions: bool,
+        prompt: &str,
+        keep_open: bool,
+    ) -> (std::time::Duration, Vec<TurnEvent>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let (halves, server_read, mut server_write) = crate::adapters::duplex_halves(64 * 1024);
+        let slot = Arc::new(std::sync::Mutex::new(Some(halves)));
+        let spawner: ClaudeSpawner = Arc::new(move |_, _| {
+            slot.lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("spawned twice"))
+        });
+        let mut adapter = ClaudeAdapter::new(spawner);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let input = TurnStartInput {
+            thread_id: "thread-prompt-suggestion".into(),
+            turn: 1,
+            cwd: "/work".into(),
+            model: "claude-sonnet-4-5".into(),
+            effort: None,
+            prompt: prompt.into(),
+            permission_mode: PermissionMode::Default,
+            auth_env: vec![],
+            prompt_suggestions,
+        };
+        let driver = async move {
+            let mut server_read = tokio::io::BufReader::new(server_read);
+            let mut line = String::new();
+            let _ = server_read.read_line(&mut line).await;
+            for frame in frames {
+                let _ = server_write
+                    .write_all(format!("{frame}\n").as_bytes())
+                    .await;
+            }
+            let _ = server_write.flush().await;
+            if keep_open {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+        };
+        let turn = async {
+            let started = std::time::Instant::now();
+            let result = adapter.start_turn(input, None, sender).await;
+            (result, started.elapsed())
+        };
+        let ((result, elapsed), ()) = tokio::join!(turn, driver);
+        result.unwrap();
+        (elapsed, receiver.try_iter().collect())
+    }
+
+    fn prompt_suggestion_texts(events: &[TurnEvent]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                TurnEvent::PromptSuggestion { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn prompt_suggestion_flag_is_added_only_when_enabled() {
+        let base = TurnStartInput {
+            thread_id: "t".into(),
+            turn: 1,
+            cwd: "/work".into(),
+            model: "claude-sonnet-4-5".into(),
+            effort: None,
+            prompt: "p".into(),
+            permission_mode: PermissionMode::Default,
+            auth_env: vec![],
+            prompt_suggestions: false,
+        };
+        assert!(
+            !ClaudeAdapter::command_args(&base, None).contains(&"--prompt-suggestions".to_string())
+        );
+        let mut enabled = base.clone();
+        enabled.prompt_suggestions = true;
+        let args = ClaudeAdapter::command_args(&enabled, None);
+        let position = args
+            .iter()
+            .position(|arg| arg == "--prompt-suggestions")
+            .expect("flag");
+        assert_eq!(args[position + 1], "true");
+    }
+
+    #[tokio::test]
+    async fn a_prompt_suggestion_after_the_result_is_emitted_trimmed() {
+        let (_, events) = prompt_suggestion_events(
+            vec![
+                json!({"type": "result", "result": "done"}),
+                json!({"type": "prompt_suggestion", "suggestion": "  add tests for subtract  "}),
+            ],
+            true,
+            "add subtract()",
+            false,
+        )
+        .await;
+        assert_eq!(
+            prompt_suggestion_texts(&events),
+            vec!["add tests for subtract"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_prompt_suggestion_is_not_read_when_the_option_is_off() {
+        let (_, events) = prompt_suggestion_events(
+            vec![
+                json!({"type": "result", "result": "done"}),
+                json!({"type": "prompt_suggestion", "suggestion": "add tests"}),
+            ],
+            false,
+            "add subtract()",
+            false,
+        )
+        .await;
+        assert!(prompt_suggestion_texts(&events).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_blank_or_echoed_prompt_suggestion_is_not_emitted() {
+        let (_, blank) = prompt_suggestion_events(
+            vec![
+                json!({"type": "result", "result": "done"}),
+                json!({"type": "prompt_suggestion", "suggestion": "..."}),
+            ],
+            true,
+            "add subtract()",
+            false,
+        )
+        .await;
+        assert!(prompt_suggestion_texts(&blank).is_empty());
+        let (_, echoed) = prompt_suggestion_events(
+            vec![
+                json!({"type": "result", "result": "done"}),
+                json!({"type": "prompt_suggestion", "suggestion": "add subtract()"}),
+            ],
+            true,
+            "add subtract()",
+            false,
+        )
+        .await;
+        assert!(prompt_suggestion_texts(&echoed).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_turn_settles_when_no_suggestion_follows_the_result() {
+        let (elapsed, events) = prompt_suggestion_events(
+            vec![json!({"type": "result", "result": "done"})],
+            true,
+            "add subtract()",
+            true,
+        )
+        .await;
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "the bounded wait releases the turn in {elapsed:?}"
+        );
+        assert!(prompt_suggestion_texts(&events).is_empty());
     }
 }

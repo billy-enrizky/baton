@@ -26,6 +26,7 @@ Baton reads configuration from `~/.baton`, from each harness's own settings, and
   "defaultProvider": "claude",
   "defaultMode": "single",
   "sendShortcut": "ctrl-enter",
+  "promptSuggestions": true,
   "notifications": { "bell": false },
   "schedule": { "missedRun": "coalesce" },
   "mcp": { "maxStartsPerDay": 50 },
@@ -62,6 +63,7 @@ Baton reads configuration from `~/.baton`, from each harness's own settings, and
 | `defaultMode` | `orchestrate` or `single` |
 | `sendShortcut` | `enter` (default), `ctrl-enter`, `shift-enter`, or `ctrl-enter-multiline`; the `/settings` send shortcut row writes it. Ctrl+Enter always sends, Alt+Enter always adds a newline, and an unknown value falls back to `enter` |
 | `notifications.bell` | Ring on turn end, an approval, and a provider question |
+| `promptSuggestions` | Ask the harness for a predicted next prompt after a completed turn (Claude only today), shown in an empty composer; Tab accepts it, Esc dismisses it, and the turn waits a short bounded window for it before settling. Off unless `true` |
 | `schedule.missedRun` | `coalesce` fires one late run; `skip` advances past a missed tick without a run. A tick is missed only when a later occurrence was also due. Unknown values fall back to `coalesce` |
 | `mcp.maxStartsPerDay` | Accepted MCP orchestration starts allowed per UTC day, 1 to 1000; omit or set 0 for no limit. A later start is refused, and a malformed config refuses starts; `baton mcp --max-starts-per-day` overrides it with the same 1 to 1000 range |
 | `keymap.<action>` | `ctrl+<letter>` for `expand_diffs`, `command_palette`, `open_terminal`, `open_model`, `open_switch`, `open_threads`, or `new_thread`; fixed shortcuts and duplicates are refused, an unconfigured default moves off a configured collision, and an invalid map falls back to the defaults |

@@ -1053,6 +1053,7 @@ pub(crate) fn redact_turn_event(event: &mut TurnEvent, secrets: &[String]) {
         | TurnEvent::ReasoningDelta { text }
         | TurnEvent::AssistantText { text } => scrub(text, secrets),
         TurnEvent::Notice { text } => scrub(text, secrets),
+        TurnEvent::PromptSuggestion { text } => scrub(text, secrets),
         TurnEvent::RetryActivity { message, .. } => scrub(message, secrets),
         TurnEvent::ThreadGoal {
             goal: Some(goal), ..
@@ -2932,6 +2933,15 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
         }
     }
 
+    // A delegated worker has no one typing, so it never pays for a predicted
+    // next prompt.
+    let prompt_suggestions = crate::config::prompt_suggestions(home)
+        && store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .orchestration_task_for_thread(thread_id)
+            .map(|task| task.is_none())
+            .unwrap_or(false);
     let cwd_for_checkpoint = cwd.clone();
     let input = TurnStartInput {
         thread_id: thread_id.to_string(),
@@ -2942,6 +2952,7 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
         prompt,
         permission_mode,
         auth_env,
+        prompt_suggestions,
     };
 
     let adapter = &adapters[adapter_index];

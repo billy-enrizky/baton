@@ -11032,6 +11032,42 @@ try {
     { timeout: 15000 },
   );
 
+  // Light theme capture for the new thread dialog: same modal, theme-aware
+  // tokens, so the light and dark screenshots prove both palettes.
+  if (process.env.BATON_E2E_NEW_THREAD_LIGHT_SCREENSHOT) {
+    await workspace.locator('[data-rail="settings"]').click();
+    await workspace.locator('select[name="theme"]').selectOption("light");
+    await workspace.waitForFunction(
+      () => document.documentElement.dataset.theme === "light",
+      undefined,
+      { timeout: 15000 },
+    );
+    await workspace.locator('[data-rail="threads"]').click();
+    await openNewThreadDialog(workspace);
+    const lightDialog = workspace.locator("[data-new-thread-dialog]");
+    await lightDialog
+      .locator('[data-action="choose-new-thread-worktree"]')
+      .first()
+      .waitFor({ timeout: 15000 });
+    const previousViewport = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_NEW_THREAD_LIGHT_SCREENSHOT,
+    });
+    if (previousViewport) await workspace.setViewportSize(previousViewport);
+    await lightDialog.locator('[data-action="cancel-new-thread"]').click();
+    await lightDialog.waitFor({ state: "detached", timeout: 15000 });
+    await workspace.locator('[data-rail="settings"]').click();
+    await workspace.locator('select[name="theme"]').selectOption("dark");
+    await workspace.waitForFunction(
+      () => document.documentElement.dataset.theme === "dark",
+      undefined,
+      { timeout: 15000 },
+    );
+    await workspace.locator('[data-rail="threads"]').click();
+  }
+
   // Host reachability truth check: one transport timeout keeps the workspace
   // connected instead of flickering, and consecutive timeouts flip the status
   // to unavailable instead of claiming reachable. Reconnect then runs a real

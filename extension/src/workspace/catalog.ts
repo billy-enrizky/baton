@@ -382,8 +382,14 @@ export type GrepListing = {
 
 export type FilePreview = {
   path: string;
-  text: string;
+  kind?: "text" | "image";
+  text?: string;
   truncated: boolean;
+  mime_type?: string;
+  data_url?: string;
+  width?: number;
+  height?: number;
+  bytes?: number;
 };
 export type UsageRow = {
   turn: number;

@@ -9008,6 +9008,29 @@ fn grep_request(
     )
 }
 
+const FILE_TEXT_PREVIEW_BYTES: usize = 256 * 1024;
+const IMAGE_PREVIEW_BYTES: u64 = 512 * 1024;
+const IMAGE_PREVIEW_PIXELS: u64 = 64 * 1024 * 1024;
+const IMAGE_SNIFF_BYTES: u64 = 32;
+
+fn image_preview_mime(format: image::ImageFormat) -> Option<&'static str> {
+    match format {
+        image::ImageFormat::Png => Some("image/png"),
+        image::ImageFormat::Jpeg => Some("image/jpeg"),
+        image::ImageFormat::Gif => Some("image/gif"),
+        image::ImageFormat::WebP => Some("image/webp"),
+        _ => None,
+    }
+}
+
+fn read_file_prefix(path: &std::path::Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut reader = std::fs::File::open(path)?.take(limit);
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 fn file_read_request(
     store: &BatonStore,
     grant: &crate::store::GrantSummary,
@@ -9032,14 +9055,103 @@ fn file_read_request(
         Ok(target) => target,
         Err(error) => return error_response(id, "not_found", error.to_string()),
     };
-    let bytes = match std::fs::read(&target) {
+    let metadata = match std::fs::metadata(&target) {
+        Ok(metadata) => metadata,
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    let head = match read_file_prefix(&target, IMAGE_SNIFF_BYTES) {
         Ok(bytes) => bytes,
         Err(error) => return error_response(id, "internal", error.to_string()),
     };
-    let limit = 256 * 1024;
-    let truncated = bytes.len() > limit;
-    let slice = &bytes[..bytes.len().min(limit)];
+    let detected_image = image::guess_format(&head).ok();
+    if let Some(format) = detected_image {
+        if let Some(mime) = image_preview_mime(format) {
+            let file = match std::fs::File::open(&target) {
+                Ok(file) => file,
+                Err(error) => return error_response(id, "internal", error.to_string()),
+            };
+            let (width, height) = match image::ImageReader::with_format(
+                std::io::BufReader::new(file),
+                format,
+            )
+            .into_dimensions()
+            {
+                Ok(size) => size,
+                Err(error) => {
+                    return error_response(
+                        id,
+                        "malformed_line",
+                        format!("this image could not be read: {error}"),
+                    )
+                }
+            };
+            let pixels = u64::from(width).saturating_mul(u64::from(height));
+            if metadata.len() > IMAGE_PREVIEW_BYTES || pixels > IMAGE_PREVIEW_PIXELS {
+                return response(
+                    id,
+                    json!({
+                        "path": path,
+                        "kind": "image",
+                        "mime_type": mime,
+                        "width": width,
+                        "height": height,
+                        "bytes": metadata.len(),
+                        "truncated": true,
+                    }),
+                );
+            }
+            let bytes = match std::fs::read(&target) {
+                Ok(bytes) => bytes,
+                Err(error) => return error_response(id, "internal", error.to_string()),
+            };
+            if bytes.len() as u64 > IMAGE_PREVIEW_BYTES {
+                return response(
+                    id,
+                    json!({
+                        "path": path,
+                        "kind": "image",
+                        "mime_type": mime,
+                        "width": width,
+                        "height": height,
+                        "bytes": bytes.len(),
+                        "truncated": true,
+                    }),
+                );
+            }
+            use base64::Engine;
+            let data_url = format!(
+                "data:{mime};base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(&bytes)
+            );
+            return response(
+                id,
+                json!({
+                    "path": path,
+                    "kind": "image",
+                    "mime_type": mime,
+                    "width": width,
+                    "height": height,
+                    "bytes": bytes.len(),
+                    "data_url": data_url,
+                    "truncated": false,
+                }),
+            );
+        }
+    }
+    let bytes = match read_file_prefix(&target, (FILE_TEXT_PREVIEW_BYTES + 1) as u64) {
+        Ok(bytes) => bytes,
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    let truncated = bytes.len() > FILE_TEXT_PREVIEW_BYTES;
+    let slice = &bytes[..bytes.len().min(FILE_TEXT_PREVIEW_BYTES)];
     if slice.contains(&0) {
+        if detected_image.is_some() {
+            return error_response(
+                id,
+                "malformed_line",
+                "this image format cannot be previewed; use PNG, JPEG, GIF, or WebP",
+            );
+        }
         return error_response(id, "malformed_line", "binary files cannot be previewed");
     }
     let text = String::from_utf8_lossy(slice).to_string();
@@ -9047,6 +9159,7 @@ fn file_read_request(
         id,
         json!({
             "path": path,
+            "kind": "text",
             "text": text,
             "truncated": truncated,
         }),
@@ -17545,6 +17658,7 @@ exit 1
             &json!({"args": {"thread": thread.id, "path": "src/main.rs"}}),
         );
         assert_eq!(read_file["ok"], true, "{read_file}");
+        assert_eq!(read_file["result"]["kind"], "text");
         assert!(read_file["result"]["text"]
             .as_str()
             .unwrap()
@@ -17591,6 +17705,126 @@ exit 1
                 .iter()
                 .any(|found| found["path"] == "src/main.rs" && found["line"] == 1));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_read_returns_bounded_image_previews_and_text_kinds() {
+        let (dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let thread = store
+            .list_threads(None)
+            .unwrap()
+            .into_iter()
+            .find(|thread| thread.title == "protocol")
+            .unwrap();
+
+        let image_path = dir.path().join("pixel.png");
+        let image = image::RgbaImage::from_fn(2, 3, |x, y| {
+            image::Rgba([(x * 80) as u8, (y * 60) as u8, 120, 255])
+        });
+        image
+            .save_with_format(&image_path, image::ImageFormat::Png)
+            .unwrap();
+        let image_bytes = std::fs::metadata(&image_path).unwrap().len();
+        assert!(image_bytes <= IMAGE_PREVIEW_BYTES);
+
+        let preview = file_read_request(
+            &store,
+            &read.summary,
+            json!(1),
+            &json!({"args": {"thread": thread.id, "path": "pixel.png"}}),
+        );
+        assert_eq!(preview["ok"], true, "{preview}");
+        assert_eq!(preview["result"]["kind"], "image");
+        assert_eq!(preview["result"]["mime_type"], "image/png");
+        assert_eq!(preview["result"]["width"], 2);
+        assert_eq!(preview["result"]["height"], 3);
+        assert_eq!(preview["result"]["bytes"], image_bytes);
+        assert_eq!(preview["result"]["truncated"], false);
+        assert!(preview["result"]["data_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+        assert!(preview["result"].get("text").is_none());
+        assert!(preview.to_string().len() < crate::native_host::MAX_HOST_TO_CHROME_BYTES);
+
+        let mut padded = std::fs::read(&image_path).unwrap();
+        padded.resize((IMAGE_PREVIEW_BYTES + 1) as usize, 0);
+        std::fs::write(dir.path().join("large.png"), padded).unwrap();
+        let large = file_read_request(
+            &store,
+            &read.summary,
+            json!(2),
+            &json!({"args": {"thread": thread.id, "path": "large.png"}}),
+        );
+        assert_eq!(large["ok"], true, "{large}");
+        assert_eq!(large["result"]["kind"], "image");
+        assert_eq!(large["result"]["truncated"], true);
+        assert_eq!(large["result"]["width"], 2);
+        assert_eq!(large["result"]["height"], 3);
+        assert!(large["result"].get("data_url").is_none());
+        assert!(large["result"]["bytes"].as_u64().unwrap() > IMAGE_PREVIEW_BYTES);
+
+        std::fs::write(
+            dir.path().join("people.csv"),
+            "name,role\nAda,engineer\n",
+        )
+        .unwrap();
+        let csv = file_read_request(
+            &store,
+            &read.summary,
+            json!(3),
+            &json!({"args": {"thread": thread.id, "path": "people.csv"}}),
+        );
+        assert_eq!(csv["ok"], true, "{csv}");
+        assert_eq!(csv["result"]["kind"], "text");
+        assert!(csv["result"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Ada,engineer"));
+
+        let mut bmp = b"BM".to_vec();
+        bmp.resize(64, 0);
+        std::fs::write(dir.path().join("diagram.bmp"), bmp).unwrap();
+        let unsupported = file_read_request(
+            &store,
+            &read.summary,
+            json!(4),
+            &json!({"args": {"thread": thread.id, "path": "diagram.bmp"}}),
+        );
+        assert_eq!(unsupported["ok"], false, "{unsupported}");
+        assert!(unsupported["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("image format cannot be previewed"));
+
+        std::fs::write(
+            dir.path().join("bm-notes.txt"),
+            "BM: a note that only looks like an image header\n",
+        )
+        .unwrap();
+        let header_like_text = file_read_request(
+            &store,
+            &read.summary,
+            json!(5),
+            &json!({"args": {"thread": thread.id, "path": "bm-notes.txt"}}),
+        );
+        assert_eq!(header_like_text["ok"], true, "{header_like_text}");
+        assert_eq!(header_like_text["result"]["kind"], "text");
+    }
+
+    #[test]
+    fn image_preview_limit_fits_the_chrome_native_message_budget() {
+        let base64 = (IMAGE_PREVIEW_BYTES.div_ceil(3) * 4) as usize;
+        let worst_case = base64 + 4096 + 512;
+        assert!(worst_case < crate::native_host::MAX_HOST_TO_CHROME_BYTES);
+        assert_eq!(image_preview_mime(image::ImageFormat::Png), Some("image/png"));
+        assert_eq!(image_preview_mime(image::ImageFormat::Jpeg), Some("image/jpeg"));
+        assert_eq!(image_preview_mime(image::ImageFormat::Gif), Some("image/gif"));
+        assert_eq!(image_preview_mime(image::ImageFormat::WebP), Some("image/webp"));
+        assert_eq!(image_preview_mime(image::ImageFormat::Bmp), None);
     }
 
     #[test]

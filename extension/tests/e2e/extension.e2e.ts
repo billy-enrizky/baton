@@ -26,6 +26,10 @@ const fakeBin = mkdtempSync(join(tmpdir(), "baton-fake-bin-"));
 const projectDir = mkdtempSync(join(tmpdir(), "baton-extension-project-"));
 const bareRemote = mkdtempSync(join(tmpdir(), "baton-extension-remote-"));
 const demoFile = join(projectDir, "demo.txt");
+const csvFile = join(projectDir, "people.csv");
+const imageFile = join(projectDir, "pixel.png");
+const imagePngBase64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAHgAAABACAIAAABeLyRFAAAAmUlEQVR42u3QIQ1AIRQAQJKhUCgK0IQYFEHQCPH1T0AKxNtuuwSXvt7C+XcJJ4kWLVq0aNGiRYsWLVq0aNGiRYsWLVq0aNGiRYsWLVq0aNGiRYsWLVq0aNGiRYsWLfp5dJ4nnLpGOKJFixYtWrRo0aJFixYtWrRo0aJFixYtWrRo0aJFixYtWrRo0aJFixYtWrRo0aJFi37uAmPPFG/k5pQYAAAAAElFTkSuQmCC";
 const followGate = join(mkdtempSync(join(tmpdir(), "baton-follow-gate-")), "go");
 const streamRichGate = join(mkdtempSync(join(tmpdir(), "baton-stream-rich-gate-")), "go");
 const streamRichDoneGate = join(
@@ -7087,6 +7091,11 @@ try {
     .waitFor({ timeout: 15000 });
 
   // Files and content search: the demo file is discoverable and readable.
+  writeFileSync(
+    csvFile,
+    'name,role,notes\nAda,"Engineer, lead","says ""hi"""\nGrace,"Rear admiral","a;b;c"\n',
+  );
+  writeFileSync(imageFile, Buffer.from(imagePngBase64, "base64"));
   Bun.spawnSync(["git", "init", "-q"], { cwd: projectDir });
   Bun.spawnSync(["git", "add", "-A"], { cwd: projectDir });
   Bun.spawnSync(
@@ -7160,6 +7169,119 @@ try {
   await workspace
     .locator("[data-file-preview]")
     .waitFor({ state: "detached", timeout: 5000 });
+
+  // CSV preview: a parsed table by default, with a raw-source toggle.
+  await workspace.locator('input[name="fileQuery"]').fill("people.csv");
+  const csvRow = workspace
+    .locator("[data-file-results]")
+    .getByRole("button", { name: "people.csv" });
+  await csvRow.waitFor({ timeout: 15000 });
+  await csvRow.click();
+  await fileViewer.locator("[data-file-table]").waitFor({ timeout: 15000 });
+  const csvHeaders = await fileViewer
+    .locator("[data-file-table] thead th")
+    .allTextContents();
+  if (csvHeaders.map((cell) => cell.trim()).join("|") !== "#|name|role|notes") {
+    throw new Error(`CSV headers are wrong: ${JSON.stringify(csvHeaders)}`);
+  }
+  const csvCells = await fileViewer
+    .locator("[data-file-table] tbody td")
+    .allTextContents();
+  for (const expected of ["Ada", "Engineer, lead", 'says "hi"', "Grace", "a;b;c"]) {
+    if (!csvCells.includes(expected)) {
+      throw new Error(`CSV table is missing ${JSON.stringify(expected)}: ${JSON.stringify(csvCells)}`);
+    }
+  }
+  if ((await fileViewer.locator("[data-file-meta]").textContent())?.trim() !== "2 rows") {
+    throw new Error(
+      `CSV preview row count is wrong: ${await fileViewer.locator("[data-file-meta]").textContent()}`,
+    );
+  }
+  if (process.env.BATON_E2E_CSV_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.screenshot({ path: process.env.BATON_E2E_CSV_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await fileViewer.locator('[data-action="file-table-toggle"]').click();
+  await fileViewer.locator("[data-file-lines]").waitFor({ timeout: 5000 });
+  if (!(await fileViewer.locator("[data-file-lines]").textContent())?.includes("name,role,notes")) {
+    throw new Error("CSV source toggle did not show the raw file");
+  }
+  await fileViewer.locator('[data-action="file-table-toggle"]').click();
+  await fileViewer.locator("[data-file-table]").waitFor({ timeout: 5000 });
+  await fileViewer.locator('[data-action="file-preview-close"]').click();
+  await workspace
+    .locator("[data-file-preview]")
+    .waitFor({ state: "detached", timeout: 5000 });
+
+  // Image preview: bounded bytes render inline and expand into the pan/zoom viewer.
+  await workspace.locator('input[name="fileQuery"]').fill("pixel.png");
+  const imageRow = workspace
+    .locator("[data-file-results]")
+    .getByRole("button", { name: "pixel.png" });
+  await imageRow.waitFor({ timeout: 15000 });
+  await imageRow.click();
+  await fileViewer.locator("[data-file-image] img").waitFor({ timeout: 15000 });
+  await workspace.waitForFunction(
+    () => {
+      const image = document.querySelector<HTMLImageElement>("[data-file-image] img");
+      return Boolean(image?.complete && image.naturalWidth === 120 && image.naturalHeight === 64);
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  if ((await fileViewer.locator("[data-file-meta]").textContent())?.trim() !== "120 × 64") {
+    throw new Error(
+      `image dimensions are wrong: ${await fileViewer.locator("[data-file-meta]").textContent()}`,
+    );
+  }
+  if (process.env.BATON_E2E_MEDIA_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.screenshot({ path: process.env.BATON_E2E_MEDIA_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await fileViewer.locator('[data-action="file-image-expand"]').click();
+  const imageViewer = workspace.locator("[data-image-viewer]");
+  await imageViewer.waitFor({ timeout: 5000 });
+  if ((await imageViewer.locator("[data-image-title]").textContent())?.trim() !== "pixel.png") {
+    throw new Error(
+      `image viewer title is wrong: ${await imageViewer.locator("[data-image-title]").textContent()}`,
+    );
+  }
+  if ((await imageViewer.locator("[data-image-zoom]").textContent()) !== "100%") {
+    throw new Error(
+      `image viewer should open fitted: ${await imageViewer.locator("[data-image-zoom]").textContent()}`,
+    );
+  }
+  if (process.env.BATON_E2E_MEDIA_VIEWER_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.screenshot({ path: process.env.BATON_E2E_MEDIA_VIEWER_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await imageViewer.locator('[data-action="image-zoom-in"]').click();
+  if ((await imageViewer.locator("[data-image-zoom]").textContent()) !== "125%") {
+    throw new Error(
+      `image zoom in did not step to 125%: ${await imageViewer.locator("[data-image-zoom]").textContent()}`,
+    );
+  }
+  await imageViewer.locator('[data-action="image-fit"]').click();
+  await workspace.keyboard.press("Escape");
+  await imageViewer.waitFor({ state: "detached", timeout: 5000 });
+  const imageFocus = await workspace.evaluate(
+    () => document.activeElement?.getAttribute("data-action") ?? "",
+  );
+  if (imageFocus !== "file-image-expand") {
+    throw new Error(`closing the image viewer did not restore focus: ${imageFocus}`);
+  }
+  await fileViewer.locator('[data-action="file-preview-close"]').click();
+  await workspace
+    .locator("[data-file-preview]")
+    .waitFor({ state: "detached", timeout: 5000 });
+  await workspace.locator('input[name="fileQuery"]').fill("");
+
   // Content search stays optional behind its disclosure.
   await workspace
     .locator("[data-files] details.files__content-search summary")

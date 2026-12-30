@@ -4,6 +4,7 @@ import {
   fileIconKind,
   fileLineCount,
   fileLines,
+  formatFileSize,
   languageForPath,
   splitHighlightedLines,
 } from "../src/workspace/fileView";
@@ -57,6 +58,15 @@ describe("file view model", () => {
     const open = (html.match(/<span/g) ?? []).length;
     const close = (html.match(/<\/span>/g) ?? []).length;
     expect(open).toBe(close);
+  });
+
+  test("formats file sizes for preview metadata and notices", () => {
+    expect(formatFileSize(0)).toBe("0 B");
+    expect(formatFileSize(1023)).toBe("1023 B");
+    expect(formatFileSize(1536)).toBe("1.5 KB");
+    expect(formatFileSize(512 * 1024)).toBe("512 KB");
+    expect(formatFileSize(2_500_000)).toBe("2.4 MB");
+    expect(formatFileSize(-1)).toBe("");
   });
 
   test("reopens an open span on every line it crosses", () => {

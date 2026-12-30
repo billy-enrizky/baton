@@ -11082,10 +11082,11 @@ try {
     await workspace.locator('[data-rail="threads"]').click();
   }
 
-  // Host reachability truth check: one transport timeout keeps the workspace
-  // connected instead of flickering, and consecutive timeouts flip the status
-  // to unavailable instead of claiming reachable. Reconnect then runs a real
-  // ping + status check against the host to restore connected state.
+  // Host reachability truth check: command timeouts never flip the connected
+  // workspace, no matter how many land in a row, and an explicit native-port
+  // disconnect flips the status to unavailable instead of claiming reachable.
+  // Reconnect then runs a real ping + status check against the host to
+  // restore connected state.
   await workspace.evaluate(() => {
     const runtime = chrome.runtime as unknown as {
       sendMessage: (...args: unknown[]) => Promise<unknown>;
@@ -11141,6 +11142,35 @@ try {
       error: "Error: native host timed out",
     })) as typeof runtime.sendMessage;
   });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await refreshActivityButton.click();
+    await workspace
+      .locator('[data-action="refresh-activity"]:not([aria-busy])')
+      .waitFor({ timeout: 10000 });
+    const stateAfterRepeat = await workspace
+      .locator(".workspace__status")
+      .getAttribute("data-state");
+    if (stateAfterRepeat !== "connected") {
+      throw new Error(
+        `repeated command timeouts must not flip the host state: ${stateAfterRepeat}`,
+      );
+    }
+    if ((await workspace.locator(".workspace__status-recovery").count()) !== 0) {
+      throw new Error("repeated command timeouts painted the recovery strip");
+    }
+  }
+
+  // A closed native port is an explicit disconnect: this is the transport
+  // failure that flips the strip.
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    runtime.sendMessage = (async () => ({
+      ok: false,
+      error: "Error: Native host has exited.",
+    })) as typeof runtime.sendMessage;
+  });
   await refreshActivityButton.click();
   await workspace
     .locator('.workspace__status[data-state="unavailable"]')
@@ -11172,7 +11202,7 @@ try {
       `recovery details should start collapsed: ${JSON.stringify(recoveryDetails)}`,
     );
   }
-  if (recoveryDetails.detail !== "Error: native host timed out") {
+  if (recoveryDetails.detail !== "Error: Native host has exited.") {
     throw new Error(
       `recovery details lost the raw transport error: ${JSON.stringify(recoveryDetails)}`,
     );

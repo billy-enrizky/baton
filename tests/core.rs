@@ -6473,6 +6473,7 @@ fn usage_math_and_formatting() {
             cache_creation_tokens: 0,
             cost_usd: Some(0.05),
         },
+        cost_source: None,
         created_at: String::new(),
     }];
     let totals = sum_usage(&rows);
@@ -7050,6 +7051,7 @@ fn usage_row(thread_id: &str, spec: UsageRowSpec<'_>) -> baton::store::UsageRow 
             cache_creation_tokens: 0,
             cost_usd: spec.cost,
         },
+        cost_source: None,
         created_at: spec.created_at.to_string(),
     }
 }

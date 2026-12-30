@@ -19,6 +19,7 @@ pub struct UsageTotals {
     pub cache_read_tokens: i64,
     pub cache_creation_tokens: i64,
     pub cost_usd: Option<f64>,
+    pub cost_estimated: bool,
 }
 
 impl UsageTotals {
@@ -103,6 +104,9 @@ impl UsageSum {
         if let Some(cost) = row.usage.cost_usd {
             self.saw_cost = true;
             self.cost_sum += cost;
+            if row.cost_source == Some(crate::usage_pricing::CostSource::ModelPriced) {
+                self.totals.cost_estimated = true;
+            }
         }
     }
 
@@ -132,6 +136,7 @@ pub fn format_usage_line(totals: &UsageTotals) -> String {
         Some(rate) => format!("cache {:.0}%", rate * 100.0),
     };
     let cost_part = match totals.cost_usd {
+        Some(cost) if totals.cost_estimated => format!(", ~${cost:.2}"),
         Some(cost) => format!(", ${cost:.2}"),
         None => String::new(),
     };
@@ -143,4 +148,46 @@ pub fn format_usage_line(totals: &UsageTotals) -> String {
         cache_part,
         cost_part
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::usage_pricing::CostSource;
+
+    fn row(cost_usd: Option<f64>, cost_source: Option<CostSource>) -> UsageRow {
+        UsageRow {
+            thread_id: "thread".into(),
+            turn: 1,
+            provider: crate::types::ProviderId::Codex,
+            model: Some("gpt-6.3-astra".into()),
+            usage: TurnUsage {
+                input_tokens: 1_000,
+                output_tokens: 300,
+                cache_read_tokens: 5_000,
+                cache_creation_tokens: 0,
+                cost_usd,
+            },
+            cost_source,
+            created_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn estimated_cost_prints_a_tilde_and_reported_cost_does_not() {
+        let estimated = sum_usage(&[row(Some(0.03), Some(CostSource::ModelPriced))]);
+        assert!(estimated.cost_estimated);
+        assert_eq!(
+            format_usage_line(&estimated),
+            "in 6.0k, out 300, cache 83%, ~$0.03"
+        );
+        let reported = sum_usage(&[row(Some(0.03), Some(CostSource::ProviderReported))]);
+        assert!(!reported.cost_estimated);
+        assert_eq!(
+            format_usage_line(&reported),
+            "in 6.0k, out 300, cache 83%, $0.03"
+        );
+        let legacy = sum_usage(&[row(Some(0.03), None)]);
+        assert!(!legacy.cost_estimated);
+    }
 }

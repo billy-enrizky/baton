@@ -3430,7 +3430,17 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                 &outcome.final_text,
             )?;
             if let Some(usage) = outcome.usage {
-                store.add_usage(thread_id, turn, &key, Some(&model), &usage)?;
+                let (cost_usd, cost_source) =
+                    crate::usage_pricing::price_turn(home, &model, &usage);
+                let priced = crate::types::TurnUsage { cost_usd, ..usage };
+                store.add_usage_with_source(
+                    thread_id,
+                    turn,
+                    &key,
+                    Some(&model),
+                    &priced,
+                    cost_source,
+                )?;
             }
             if let Some(native_session_id) = outcome.native_session_id.as_ref() {
                 store.upsert_provider_session_with_binding(

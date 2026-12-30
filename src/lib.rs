@@ -98,6 +98,7 @@ pub mod tui;
 pub mod types;
 pub mod updater;
 pub mod usage;
+pub mod usage_pricing;
 pub mod version;
 pub mod windows_console;
 pub mod windows_path;

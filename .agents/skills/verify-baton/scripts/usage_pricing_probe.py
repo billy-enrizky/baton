@@ -12,7 +12,9 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -133,6 +135,76 @@ OTHER_TABLE = {
 }
 
 
+MAKERS = {"openai", "anthropic", "google", "mistral", "cohere", "xai", "deepseek", "meta"}
+
+
+def token_rates(input_cost: float, output_cost: float, cache_read: float | None) -> dict:
+    return {
+        "input_cost_per_token": input_cost,
+        "output_cost_per_token": output_cost,
+        "cache_read_cost_per_token": cache_read,
+        "cache_creation_cost_per_token": input_cost,
+        "cache_creation_1h_cost_per_token": input_cost,
+    }
+
+
+def model_rate(input_cost: float, output_cost: float, cache_read: float | None) -> dict:
+    return {
+        "rates": {
+            "standard": token_rates(input_cost, output_cost, cache_read),
+            "fast": None,
+            "ultrafast": None,
+        },
+        "context_tiers": [],
+    }
+
+
+def resolved_rates(document: dict) -> dict[str, tuple]:
+    """Mirror the maker-preferred bare alias for these small fixtures."""
+    resolved: dict[str, tuple] = {}
+    bare: dict[str, tuple] = {}
+    for name, raw in document.items():
+        rate = (raw["input_cost_per_token"], raw["output_cost_per_token"], raw.get("cache_read_input_token_cost"))
+        key = name.lower()
+        resolved[key] = rate
+        bare_name = key.rsplit("/", 1)[-1]
+        maker = key.split("/", 1)[0] if "/" in key else ""
+        if bare_name not in bare or maker in MAKERS:
+            bare[bare_name] = rate
+    resolved.update(bare)
+    return resolved
+
+
+def index_text(document: dict) -> str:
+    compact = {"separators": (",", ":"), "ensure_ascii": False}
+    lines = [json.dumps({"version": 1, "fetchedAtMs": int(time.time() * 1000)}, **compact)]
+    for model, (input_cost, output_cost, cache_read) in resolved_rates(document).items():
+        lines.append(json.dumps({"model": model, "rate": model_rate(input_cost, output_cost, cache_read)}, **compact))
+    return "\n".join(lines) + "\n"
+
+
+def serve_document(document: dict) -> tuple[ThreadingHTTPServer, int, list[int]]:
+    """Serve the raw LiteLLM document from localhost and count requests."""
+    body = json.dumps(document).encode()
+    requests: list[int] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            requests.append(1)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, server.server_address[1], requests
+
+
 class Scenario:
     def __init__(self, binary: Path, prefix: str, width: int, height: int) -> None:
         self.binary = binary
@@ -165,8 +237,7 @@ class Scenario:
         self.transcript = bytearray()
 
     def seed_rates(self, document: dict) -> None:
-        payload = {"fetchedAtMs": int(time.time() * 1000), "document": document}
-        (self.home / "usage-pricing.json").write_text(json.dumps(payload) + "\n")
+        (self.home / "usage-pricing.json").write_text(index_text(document))
 
     def screen(self) -> str:
         parsed = Screen(self.width, self.height)
@@ -347,6 +418,53 @@ def checks_claude(binary: Path, width: int, height: int) -> list[dict]:
     return checks
 
 
+def checks_codex_refresh(binary: Path, width: int, height: int) -> list[dict]:
+    """A fresh home fetches the document in the refresh child and prices the turn from it."""
+    server, port, requests = serve_document(RATE_TABLE)
+    scenario = Scenario(binary, "baton-usage-pricing-refresh-", width, height)
+    checks: list[dict] = []
+    try:
+        scenario.env["BATON_USAGE_PRICING_URL"] = f"http://127.0.0.1:{port}/prices.json"
+        scenario.start()
+        checks.append({"name": "ready", "ok": wait_for(scenario.master, "Ask anything", 20, scenario.transcript)})
+        index_path = scenario.home / "usage-pricing.json"
+        deadline = time.time() + 10
+        while time.time() < deadline and not index_path.exists():
+            pump(scenario.master, 0.1, scenario.transcript)
+        checks.append({"name": "the refresh child writes the index", "ok": index_path.exists()})
+        if index_path.exists():
+            header = json.loads(index_path.read_text().splitlines()[0])
+            checks.append({"name": "the index is versioned with a fetch time", "ok": header.get("version") == 1 and isinstance(header.get("fetchedAtMs"), int)})
+        checks.append({"name": "the document was fetched once", "ok": len(requests) == 1})
+        pump(scenario.master, 1.0, scenario.transcript)
+        walk_switch_flow(scenario.master, "codex", scenario.transcript, effort=True, settle=0.5)
+        os.write(scenario.master, b"hello\r")
+        screen = scenario.wait_screen(lambda text: "done" in text, 12)
+        checks.append({"name": "turn completed", "ok": "done" in screen})
+        pump(scenario.master, 0.6, scenario.transcript)
+        os.write(scenario.master, b"/usage this\r")
+        screen = scenario.wait_screen(lambda text: "usage | this thread" in text and "cache 83%" in text, 8)
+        usage_lines = [line for line in screen.splitlines() if "cache 83%" in line]
+        checks.append({"name": "refreshed index prices the turn at the bare-name maker rate", "ok": bool(usage_lines) and any("~$0.03" in line for line in usage_lines)})
+        scenario.quit()
+        rows = scenario.usage_rows()
+        checks.append({"name": "one usage row is stored", "ok": len(rows) == 1})
+        if rows:
+            _provider, _model, _input, _cache, _output, cost_usd, cost_source = rows[0]
+            checks.append({"name": "refreshed estimate is stored", "ok": cost_usd is not None and abs(cost_usd - 0.03) < 1e-9})
+            checks.append({"name": "refreshed source is model_priced", "ok": cost_source == "model_priced"})
+    except Exception as error:  # noqa: BLE001
+        checks.append({"name": f"scenario error: {error}", "ok": False})
+        try:
+            scenario.quit()
+        except Exception:  # noqa: BLE001
+            pass
+    finally:
+        server.shutdown()
+        scenario.cleanup()
+    return checks
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", default="target/debug/baton")
@@ -359,6 +477,7 @@ def main() -> int:
     checks += checks_codex(binary, args.width, args.height, RATE_TABLE, "~$0.03")
     checks += checks_codex(binary, args.width, args.height, OTHER_TABLE, None)
     checks += checks_claude(binary, args.width, args.height)
+    checks += checks_codex_refresh(binary, args.width, args.height)
     passed = sum(1 for check in checks if check["ok"])
     summary = {
         "probe": "usage_pricing",

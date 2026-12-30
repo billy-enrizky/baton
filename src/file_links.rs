@@ -39,6 +39,42 @@ fn suffix_regex() -> &'static Regex {
     })
 }
 
+fn timestamp_path_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(
+            r"(?P<path>[A-Za-z0-9_.~@+/-]*[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt_][0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]+)?)?[+-][0-9]{2}:?[0-9]{2})(?::(?P<line>[0-9]+)(?::(?P<column>[0-9]+))?)?",
+        )
+        .expect("timestamp path regex")
+    })
+}
+
+fn node_stack_frame_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(
+            r"^\s*at\s+[^\r\n(]+\((?P<path>[^\r\n]+):(?P<line>[0-9]+):(?P<column>[0-9]+)\)\s*$",
+        )
+        .expect("node stack frame regex")
+    })
+}
+
+fn pip_requirement_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(r"\(from line (?P<line>[0-9]+) of (?P<path>[^()\r\n]+)\)")
+            .expect("pip requirement regex")
+    })
+}
+
+fn git_config_line_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(r"fatal: bad config line (?P<line>[0-9]+) in file (?P<path>[^\r\n]+)")
+            .expect("git config line regex")
+    })
+}
+
 fn line_column_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
     REGEX.get_or_init(|| {
@@ -190,6 +226,14 @@ impl LinkContext<'_> {
         resolved_in(raw, None, None, self.repo_root, source).or_else(|| {
             (self.repo_root != self.cwd)
                 .then(|| resolved_in(raw, None, None, self.cwd, source))
+                .flatten()
+        })
+    }
+
+    fn resolved_in_repo_exact(&self, raw: &str, source: &str) -> Option<FileLink> {
+        resolved_exact_in(raw, None, None, self.repo_root, source).or_else(|| {
+            (self.repo_root != self.cwd)
+                .then(|| resolved_exact_in(raw, None, None, self.cwd, source))
                 .flatten()
         })
     }
@@ -607,16 +651,18 @@ fn printed_path_start(line: &str, start: usize) -> bool {
 fn filename_word_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
     REGEX.get_or_init(|| {
-        Regex::new(r"\.[\p{L}\p{N}][\p{L}\p{N}\p{M}_+-]*(?::[0-9]+)?(?::[0-9]+)?[.,;:!?]*$")
-            .expect("filename word regex")
+        Regex::new(
+            r"\.[\p{L}\p{N}][\p{L}\p{N}\p{M}_+-]*(?::[0-9]+(?:-[0-9]+(?::[0-9]+)?|:[0-9]+(?:-[0-9]+(?::[0-9]+)?)?)?)?[.,;:!?]*$",
+        )
+        .expect("filename word regex")
     })
 }
 
 /// rg, grep, and git grep print a relative path with an unquoted spaced first
 /// folder (`My Docs/a.txt:1:hello`), so the path regex starts at its second
 /// word. Walk the words to the left back to where the tool printed the path.
-/// A sibling file (a word with a path separator or a file name) or a flag
-/// ends the walk. Every guess costs a file check, so no other start is offered.
+/// A sibling file or a flag ends the walk. Every guess costs a file check, so
+/// no other start is offered.
 fn grow_left_spaced_path(line: &str, start: usize) -> Option<usize> {
     let mut start_index = start;
     for _ in 0..=MAX_SPACED_WORDS {
@@ -640,8 +686,7 @@ fn grow_left_spaced_path(line: &str, start: usize) -> Option<usize> {
         }
         let word = &line[word_start..word_end];
         if word.is_empty()
-            || word.contains('/')
-            || word.contains('\\')
+            || word.contains("://")
             || word.starts_with('-')
             || filename_word_regex().is_match(word)
         {
@@ -1902,6 +1947,45 @@ fn windows_suffix_at(line: &str, end: usize) -> (Option<u64>, Option<u64>) {
     (None, None)
 }
 
+fn zh_cn_powershell_column(rest_after_path: &str) -> Option<u64> {
+    let bytes = rest_after_path.as_bytes();
+    if bytes.first() != Some(&b':') {
+        return None;
+    }
+    let mut index = 1;
+    while bytes.get(index).is_some_and(|byte| byte.is_ascii_digit()) {
+        index += 1;
+    }
+    if index == 1 {
+        return None;
+    }
+    let tail = rest_after_path[index..].strip_prefix(" 字符: ")?;
+    let digits_len = tail
+        .as_bytes()
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    if digits_len == 0
+        || tail[digits_len..]
+            .chars()
+            .next()
+            .is_some_and(|ch| !ch.is_whitespace())
+    {
+        return None;
+    }
+    parse_positive_position(&tail[..digits_len]).flatten()
+}
+
+fn is_absolute_node_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path.starts_with('/')
+        || path.starts_with("\\\\")
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'/' | b'\\'))
+}
+
 /// Local-path scanning can start inside a URL (`https://host/C:\repo\a.cs`).
 /// Skip any Windows candidate that belongs to a URI scheme.
 fn is_inside_uri_scheme(line: &str, start: usize, candidate: &str) -> bool {
@@ -1931,6 +2015,105 @@ fn is_inside_uri_scheme(line: &str, start: usize, candidate: &str) -> bool {
         .chars()
         .next_back()
         .is_some_and(|ch| ch.is_ascii_alphabetic())
+}
+
+#[derive(Debug)]
+struct TimestampPathCandidate {
+    path: String,
+    line: Option<u64>,
+    column: Option<u64>,
+    start: usize,
+    end: usize,
+}
+
+fn timestamp_path_candidates(line: &str) -> Vec<TimestampPathCandidate> {
+    timestamp_path_regex()
+        .captures_iter(line)
+        .filter_map(|caps| {
+            let matched = caps.get(0)?;
+            let path_match = caps.name("path")?;
+            let path = path_match.as_str();
+            if is_inside_uri_scheme(line, matched.start(), path) {
+                return None;
+            }
+            Some(TimestampPathCandidate {
+                path: path.to_string(),
+                line: caps.name("line").and_then(|m| m.as_str().parse().ok()),
+                column: caps.name("column").and_then(|m| m.as_str().parse().ok()),
+                start: matched.start(),
+                end: matched.end(),
+            })
+        })
+        .collect()
+}
+
+fn strip_matching_quotes(text: &str) -> Option<&str> {
+    let first = text.chars().next()?;
+    let last = text.chars().next_back()?;
+    if text.len() < 2 || first != last || !matches!(first, '"' | '\'' | '`') {
+        return None;
+    }
+    Some(&text[first.len_utf8()..text.len() - last.len_utf8()])
+}
+
+fn explicit_location_suffix(raw: &str) -> Option<(&str, Option<u64>, Option<u64>)> {
+    let trimmed = raw.trim().trim_end_matches(':');
+    if let Some((path, line_number, column)) = split_trailing_paren_location(trimmed) {
+        return Some((path, line_number, column));
+    }
+    for (index, ch) in trimmed.char_indices().rev() {
+        if ch != ':' {
+            continue;
+        }
+        let Some((line_number, column, consumed)) = colon_location_at(&trimmed[index..]) else {
+            continue;
+        };
+        if line_number.is_some() && index + consumed == trimmed.len() {
+            return Some((&trimmed[..index], line_number, column));
+        }
+    }
+    None
+}
+
+fn resolve_path_with_line(
+    context: &LinkContext<'_>,
+    raw: &str,
+    line_number: Option<u64>,
+    source: &str,
+) -> Option<FileLink> {
+    let candidate = raw.trim();
+    if candidate.is_empty() {
+        return None;
+    }
+    for attempt in [strip_matching_quotes(candidate), Some(candidate)]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(link) = context.resolved(attempt, line_number, None, source) {
+            return Some(link);
+        }
+    }
+    let mut end = candidate.len();
+    while end > 0 {
+        let ch = candidate[..end].chars().next_back()?;
+        if !matches!(ch, ':' | ',' | ';' | '.' | ')' | ']' | '}' | '"' | '\'') {
+            break;
+        }
+        end -= ch.len_utf8();
+        let trimmed = candidate[..end].trim_end();
+        if trimmed.is_empty() {
+            break;
+        }
+        for attempt in [strip_matching_quotes(trimmed), Some(trimmed)]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(link) = context.resolved(attempt, line_number, None, source) {
+                return Some(link);
+            }
+        }
+    }
+    None
 }
 
 fn windows_path_groups(line: &str) -> Vec<Vec<RawPathLink>> {
@@ -2003,7 +2186,12 @@ fn windows_path_groups(line: &str) -> Vec<Vec<RawPathLink>> {
                     start: index,
                 });
             } else {
-                let (line_number, column) = windows_suffix_at(line, index + raw.len());
+                let suffix_start = index + raw.len();
+                let (line_number, mut column) = windows_suffix_at(line, suffix_start);
+                if column.is_none() && line_number.is_some() && line[..index].ends_with("所在位置 ")
+                {
+                    column = zh_cn_powershell_column(&line[suffix_start..]);
+                }
                 group.push(RawPathLink {
                     path: raw.to_string(),
                     line: line_number,
@@ -2050,6 +2238,10 @@ fn git_stat_suffix_regex() -> &'static Regex {
 }
 
 fn read_git_path_field(line_text: &str) -> Option<(usize, &str)> {
+    if let Some(prefix) = git_numstat_prefix_regex().find(line_text) {
+        let start = prefix.end();
+        return (start < line_text.len()).then_some((start, &line_text[start..]));
+    }
     let line = line_text.trim_end();
     if let Some(prefix) = [" rename ", " copy "]
         .into_iter()
@@ -2058,10 +2250,7 @@ fn read_git_path_field(line_text: &str) -> Option<(usize, &str)> {
         let similarity = git_summary_similarity_regex().find(line)?;
         return Some((prefix.len(), &line[prefix.len()..similarity.start()]));
     }
-    let prefix = git_numstat_prefix_regex()
-        .find(line)
-        .or_else(|| git_summary_mode_prefix_regex().find(line));
-    if let Some(prefix) = prefix {
+    if let Some(prefix) = git_summary_mode_prefix_regex().find(line) {
         return Some((prefix.end(), &line[prefix.end()..]));
     }
     let bar = line.rfind(" | ")?;
@@ -2238,13 +2427,103 @@ fn line_links(line: &str, context: &LinkContext<'_>) -> Vec<FileLink> {
             }
         }
     }
-    let scan_line = markdown.masked_line.as_deref().unwrap_or(line);
-    let remote = remote_target_ranges(scan_line);
+    let original_scan_line = markdown.masked_line.as_deref().unwrap_or(line);
+    let timestamp_candidates = timestamp_path_candidates(original_scan_line);
+    let masked_timestamp_line = (!timestamp_candidates.is_empty()).then(|| {
+        let ranges: Vec<(usize, usize)> = timestamp_candidates
+            .iter()
+            .map(|candidate| (candidate.start, candidate.end))
+            .collect();
+        mask_ranges(original_scan_line, &ranges)
+    });
+    let scan_line = masked_timestamp_line
+        .as_deref()
+        .unwrap_or(original_scan_line);
+    let remote = remote_target_ranges(original_scan_line);
     let blocked = |start: usize| {
         remote
             .iter()
             .any(|(from, to)| start >= *from && start < *to)
     };
+    for candidate in &timestamp_candidates {
+        if blocked(candidate.start) {
+            continue;
+        }
+        if let Some(link) =
+            context.resolved(&candidate.path, candidate.line, candidate.column, line)
+        {
+            links.push(link);
+        }
+    }
+    let mut prefix_paths: HashSet<String> = HashSet::new();
+    for caps in pip_requirement_regex().captures_iter(scan_line) {
+        let Some(matched) = caps.get(0) else {
+            continue;
+        };
+        if blocked(matched.start()) {
+            continue;
+        }
+        let Some(path_match) = caps.name("path") else {
+            continue;
+        };
+        let line_number = caps
+            .name("line")
+            .and_then(|m| m.as_str().parse::<u64>().ok());
+        if let Some(link) = context.resolved(path_match.as_str(), line_number, None, line) {
+            prefix_paths.insert(link.path.clone());
+            links.push(link);
+        }
+    }
+    for caps in git_config_line_regex().captures_iter(scan_line) {
+        let Some(matched) = caps.get(0) else {
+            continue;
+        };
+        if blocked(matched.start()) {
+            continue;
+        }
+        let Some(path_match) = caps.name("path") else {
+            continue;
+        };
+        let raw_path = path_match.as_str().trim_end();
+        if let Some((base, line_number, column)) = explicit_location_suffix(raw_path) {
+            if let Some(link) = context.resolved(base, line_number, column, line) {
+                prefix_paths.insert(link.path.clone());
+                links.push(link);
+            }
+            continue;
+        }
+        let line_number = caps
+            .name("line")
+            .and_then(|m| m.as_str().parse::<u64>().ok());
+        if let Some(link) = resolve_path_with_line(context, raw_path, line_number, line) {
+            prefix_paths.insert(link.path.clone());
+            links.push(link);
+        }
+    }
+    for caps in node_stack_frame_regex().captures_iter(scan_line) {
+        let Some(matched) = caps.get(0) else {
+            continue;
+        };
+        if blocked(matched.start()) {
+            continue;
+        }
+        let Some(path_match) = caps.name("path") else {
+            continue;
+        };
+        let path = path_match.as_str();
+        if !is_absolute_node_path(path) || path.contains("://") {
+            continue;
+        }
+        let line_number = caps
+            .name("line")
+            .and_then(|m| m.as_str().parse::<u64>().ok());
+        let column = caps
+            .name("column")
+            .and_then(|m| m.as_str().parse::<u64>().ok());
+        if let Some(link) = context.resolved(path, line_number, column, line) {
+            links.push(link);
+        }
+    }
     // A compiler can print a path with spaces without quoting it. Try the
     // words before a `line:column` from the left, so the longest suffix that
     // names a real file wins and a leading tool name is dropped.
@@ -2471,7 +2750,7 @@ fn line_links(line: &str, context: &LinkContext<'_>) -> Vec<FileLink> {
         {
             continue;
         }
-        if !quoted_name_is_path_candidate(&span.text) {
+        if prefix_paths.contains(&span.text) || !quoted_name_is_path_candidate(&span.text) {
             continue;
         }
         if let Some(link) = context.resolved(&span.text, None, None, line) {
@@ -2497,7 +2776,7 @@ fn line_links(line: &str, context: &LinkContext<'_>) -> Vec<FileLink> {
         }
     }
     for path in git_single_path_candidates(scan_line) {
-        if let Some(link) = context.resolved_in_repo(&path, line) {
+        if let Some(link) = context.resolved_in_repo_exact(&path, line) {
             links.push(link);
         }
     }
@@ -2516,7 +2795,26 @@ fn resolved_in(
     base: &Path,
     source: &str,
 ) -> Option<FileLink> {
-    let path = raw.trim();
+    resolved_path_in(raw.trim(), line, column, base, source)
+}
+
+fn resolved_exact_in(
+    raw: &str,
+    line: Option<u64>,
+    column: Option<u64>,
+    base: &Path,
+    source: &str,
+) -> Option<FileLink> {
+    resolved_path_in(raw, line, column, base, source)
+}
+
+fn resolved_path_in(
+    path: &str,
+    line: Option<u64>,
+    column: Option<u64>,
+    base: &Path,
+    source: &str,
+) -> Option<FileLink> {
     if path.is_empty() || path.contains("://") || path.starts_with("http") {
         return None;
     }
@@ -2620,6 +2918,192 @@ mod tests {
                 && link.column == Some(3)),
             "{links:?}"
         );
+    }
+
+    #[test]
+    fn line_ranges_open_at_the_first_position_and_stop_at_name_characters() {
+        let root = project();
+        std::fs::write(root.path().join("src/a.ts"), "x\n").unwrap();
+        std::fs::create_dir_all(root.path().join("logs")).unwrap();
+        std::fs::write(root.path().join("logs/app.log"), "x\n").unwrap();
+
+        let line_range = scan(["see src/a.ts:12-20"], root.path());
+        assert_eq!(line_range.len(), 1, "{line_range:?}");
+        assert_eq!(
+            (
+                line_range[0].path.as_str(),
+                line_range[0].line,
+                line_range[0].column
+            ),
+            ("src/a.ts", Some(12), None)
+        );
+
+        let full_range = scan(["src/a.ts:12:5-18:10"], root.path());
+        assert_eq!(full_range.len(), 1, "{full_range:?}");
+        assert_eq!(
+            (
+                full_range[0].path.as_str(),
+                full_range[0].line,
+                full_range[0].column
+            ),
+            ("src/a.ts", Some(12), Some(5))
+        );
+
+        let date_name = scan(["logs/app.log:2026-12-29 started"], root.path());
+        assert_eq!(date_name.len(), 1, "{date_name:?}");
+        assert_eq!(
+            (
+                date_name[0].path.as_str(),
+                date_name[0].line,
+                date_name[0].column
+            ),
+            ("logs/app.log", Some(2026), None)
+        );
+
+        let bounded = scan(["src/a.ts:12:5-18:10text src/a.ts:12-20.txt"], root.path());
+        assert_eq!(bounded.len(), 2, "{bounded:?}");
+        assert!(bounded.iter().any(|link| link.path == "src/a.ts"
+            && link.line == Some(12)
+            && link.column == Some(5)));
+        assert!(bounded
+            .iter()
+            .any(|link| link.path == "src/a.ts" && link.line == Some(12) && link.column.is_none()));
+        assert!(!bounded
+            .iter()
+            .any(|link| link.path.ends_with(".txt") || link.path.ends_with("text")));
+    }
+
+    #[test]
+    fn a_spaced_filename_with_a_line_range_keeps_its_first_line() {
+        let root = project();
+        std::fs::write(root.path().join("src/my file.ts"), "x\n").unwrap();
+        let links = scan(
+            [
+                "src/my file.ts:12-20",
+                "src/my file.ts:12:5-18:10",
+                "modified:   src/my file.ts:30-40",
+            ],
+            root.path(),
+        );
+        assert_eq!(links.len(), 3, "{links:?}");
+        assert!(links.iter().any(|link| link.path == "src/my file.ts"
+            && link.line == Some(12)
+            && link.column.is_none()));
+        assert!(links.iter().any(|link| link.path == "src/my file.ts"
+            && link.line == Some(12)
+            && link.column == Some(5)));
+        assert!(links.iter().any(|link| link.path == "src/my file.ts"
+            && link.line == Some(30)
+            && link.column.is_none()));
+    }
+
+    #[test]
+    fn line_prefix_diagnostics_open_at_their_printed_line() {
+        let root = project();
+        std::fs::create_dir_all(root.path().join(".git")).unwrap();
+        std::fs::write(root.path().join(".git/config"), "[core]\n").unwrap();
+        std::fs::write(root.path().join("requirements.txt"), "demo==1\n").unwrap();
+        let links = scan(
+            [
+                "    ^ (from line 3 of requirements.txt)",
+                "fatal: bad config line 4 in file .git/config",
+                "fatal: bad config line 4 in file src/a.rs(9):",
+                "fatal: bad config line 4 in file \"src/a.rs\"",
+                "fatal: bad config line 4 in file src/a.rs.",
+            ],
+            root.path(),
+        );
+        assert_eq!(links.len(), 4, "{links:?}");
+        let find = |path: &str, line: Option<u64>| {
+            links
+                .iter()
+                .find(|link| link.path == path && link.line == line)
+                .unwrap_or_else(|| panic!("missing {path}:{line:?} in {links:?}"))
+        };
+        assert_eq!(
+            (
+                find("requirements.txt", Some(3)).line,
+                find("requirements.txt", Some(3)).column
+            ),
+            (Some(3), None)
+        );
+        assert_eq!(find(".git/config", Some(4)).column, None);
+        assert_eq!(
+            (
+                find("src/a.rs", Some(9)).line,
+                find("src/a.rs", Some(9)).column
+            ),
+            (Some(9), None)
+        );
+        assert_eq!(find("src/a.rs", Some(4)).column, None);
+    }
+
+    #[test]
+    fn timestamp_paths_keep_fractional_seconds_and_offsets_whole() {
+        let line = concat!(
+            "/tmp/2026-12-28T10:30:00.123-05:00 ",
+            "/tmp/2026-12-28T10:30:00.123+05:30 ",
+            "/tmp/2026-12-28T10:30:00.123456-05:30:12 ",
+            "file:///tmp/2026-12-28T10:30:00.123-05:00",
+        );
+        let candidates = timestamp_path_candidates(line);
+        assert_eq!(candidates.len(), 3, "{candidates:?}");
+        assert_eq!(candidates[0].path, "/tmp/2026-12-28T10:30:00.123-05:00");
+        assert_eq!((candidates[0].line, candidates[0].column), (None, None));
+        assert_eq!(candidates[1].path, "/tmp/2026-12-28T10:30:00.123+05:30");
+        assert_eq!((candidates[1].line, candidates[1].column), (None, None));
+        assert_eq!(candidates[2].path, "/tmp/2026-12-28T10:30:00.123456-05:30");
+        assert_eq!((candidates[2].line, candidates[2].column), (Some(12), None));
+
+        #[cfg(unix)]
+        {
+            let root = tempfile::tempdir().unwrap();
+            let first = root.path().join("2026-12-28T10:30:00.123-05:00");
+            let second = root.path().join("2026-12-28T10:30:00.123456-05:30");
+            std::fs::write(&first, "x\n").unwrap();
+            std::fs::write(&second, "x\n").unwrap();
+            let line = format!("{} {}:12", first.display(), second.display());
+            let links = scan([line.as_str()], root.path());
+            assert_eq!(links.len(), 2, "{links:?}");
+            assert!(links
+                .iter()
+                .any(|link| link.path == first.display().to_string()
+                    && link.line.is_none()
+                    && link.column.is_none()));
+            assert!(links
+                .iter()
+                .any(|link| link.path == second.display().to_string()
+                    && link.line == Some(12)
+                    && link.column.is_none()));
+        }
+    }
+
+    #[test]
+    fn node_stack_frames_keep_punctuation_in_folder_names() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("R&D")).unwrap();
+        let first = root.path().join("R&D/start.cjs");
+        let second = root.path().join("R&D/a?b.cjs");
+        std::fs::write(&first, "x\n").unwrap();
+        std::fs::write(&second, "x\n").unwrap();
+        let line_one = format!("    at run ({}:2:9)      ", first.display());
+        let line_two = format!("    at run ({}:3:4)", second.display());
+        let links = scan([line_one.as_str(), line_two.as_str()], root.path());
+        assert_eq!(links.len(), 2, "{links:?}");
+        assert!(links
+            .iter()
+            .any(|link| link.path == first.display().to_string()
+                && link.line == Some(2)
+                && link.column == Some(9)));
+        assert!(links
+            .iter()
+            .any(|link| link.path == second.display().to_string()
+                && link.line == Some(3)
+                && link.column == Some(4)));
+        assert!(is_absolute_node_path(r"C:\repo\a.cjs"));
+        assert!(!is_absolute_node_path("src/a.rs"));
+        let prose = format!("I looked at run ({}:2:9)", first.display());
+        assert!(scan([prose.as_str()], root.path()).is_empty());
     }
 
     #[test]
@@ -3111,6 +3595,23 @@ mod tests {
     }
 
     #[test]
+    fn zh_cn_powershell_columns_require_the_location_label() {
+        let path = r"D:\demo\check.ps1";
+        assert_eq!(
+            windows_candidates(&format!("所在位置 {path}:3 字符: 5")),
+            vec![(path.to_string(), Some(3), Some(5))]
+        );
+        assert_eq!(
+            windows_candidates(&format!("{path}:3 字符: 5")),
+            vec![(path.to_string(), Some(3), None)]
+        );
+        assert_eq!(
+            windows_candidates(&format!("所在位置 {path}:3:7 字符: 5")),
+            vec![(path.to_string(), Some(3), Some(7))]
+        );
+    }
+
+    #[test]
     fn plain_windows_drive_paths_keep_compiler_line_and_column_shapes() {
         let cases: [(&str, &str, Option<u64>, Option<u64>); 11] = [
             (
@@ -3432,6 +3933,21 @@ mod tests {
         );
         assert!(single(" a => b => c.ts | 0").is_empty());
         assert!(single(" create mode 100644 a => b.ts").is_empty());
+        assert_eq!(
+            single("0\t0\tdocs/start.md => guide.md "),
+            vec!["docs/start.md => guide.md ", "guide.md "]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_numstat_links_keep_a_trailing_space_in_the_printed_name() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("guide.md "), "x\n").unwrap();
+        let links = scan(["0\t0\tdocs/start.md => guide.md "], root.path());
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert_eq!(links[0].path, "guide.md ");
+        assert!(links[0].line.is_none());
     }
 
     #[test]

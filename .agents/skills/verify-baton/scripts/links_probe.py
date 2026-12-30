@@ -8,10 +8,10 @@ curly-quoted paths (also inside curly prose), a route-folder path with a
 parenthesized or colon line, an R traceback `path.R#line` reference, Erlang
 stack-trace frames, Git stat/numstat/mode/brace-rename lines, Markdown
 destinations, line-prefix diagnostics, a Node stack frame with punctuation in
-the folder, a timestamp filename, spaced filenames with line ranges, and a
-cksum decoy. The probe opens `/links`, scrolls past the first window, filters
-it, opens one link in a stub editor, and asserts the picker rows and the editor
-argument.
+the folder, a timestamp filename, spaced filenames with line ranges, bare
+extensionless filenames and path locations, and a cksum decoy. The probe opens
+`/links`, scrolls past the first window, filters it, opens one link in a stub
+editor, and asserts the picker rows and the editor argument.
 
 No model tokens are spent and the real store is never touched.
 """
@@ -70,10 +70,17 @@ TRANSCRIPT = "\n".join(
         "fatal: bad config line 4 in file .git/config",
         "    at run (__REPO__/R&D/start.cjs:2:9)",
         "logs/2026-12-28T10:30:00.123-05:00",
+        "open Podfile:12 and Podfile, Brewfile, Vagrantfile, Dangerfile, CODEOWNERS, ios/Podfile",
+        "prose notPodfile Customfile Fastfile",
+        'File "Gemfile", line 3',
+        "fatal: bad config line 4 in file Rakefile",
+        "(from line 3 of Justfile)",
+        'quoted fragment "My Dir/Podfile"',
+        "url paren https://example.com/(Procfile)",
     ]
 )
 
-EXPECTED_LINKS = 29
+EXPECTED_LINKS = 40
 EXPECTED_SRC_MATCHES = 10
 
 FAKE_CODEX = r'''#!/usr/bin/env python3
@@ -197,6 +204,22 @@ def prepare() -> tuple[str, str, str, Path]:
     (repo / "R&D/start.cjs").write_text("x\n")
     (repo / "logs").mkdir()
     (repo / "logs/2026-12-28T10:30:00.123-05:00").write_text("x\n")
+    (repo / "Podfile").write_text("".join(f"line {n}\n" for n in range(1, 20)))
+    (repo / "Brewfile").write_text("brew 'jq'\n")
+    (repo / "Vagrantfile").write_text("# vagrant\n")
+    (repo / "Dangerfile").write_text("# danger\n")
+    (repo / "CODEOWNERS").write_text("* @team\n")
+    (repo / "Customfile").write_text("not a known extensionless name\n")
+    (repo / "ios").mkdir()
+    (repo / "ios/Podfile").write_text("platform :ios\n")
+    (repo / "Gemfile").write_text("source 'https://rubygems.org'\n")
+    (repo / "Rakefile").write_text("task :default\n")
+    (repo / "Justfile").write_text("default:\n")
+    (repo / "Procfile").write_text("web: bin/run\n")
+    (repo / "My Dir").mkdir()
+    (repo / "My Dir/Podfile").write_text("platform :ios\n")
+    (repo / "Dir").mkdir()
+    (repo / "Dir/Podfile").write_text("platform :ios\n")
     (repo / "src/my dir").mkdir()
     for name in ("a.txt", "b.txt", "c.txt", "d.txt"):
         (repo / "src/my dir" / name).write_text("# curly\n")
@@ -276,11 +299,11 @@ def main() -> int:
         screen = screen_text(transcript, args.width, args.height)
         picker = picker_text(screen)
         screens["all"] = screen
-        checks["twenty-nine links"] = f"1/{EXPECTED_LINKS}" in picker
+        checks["forty links"] = f"1/{EXPECTED_LINKS}" in picker
         checks["spaced folder line 1 hidden"] = "My Docs/a.txt:1" not in picker
 
         views = [picker]
-        for _ in range(5):
+        for _ in range(8):
             os.write(master, b"j" * 5)
             probe.pump(master, 0.4, transcript)
             views.append(picker_text(screen_text(transcript, args.width, args.height)))
@@ -327,6 +350,29 @@ def main() -> int:
         )
         checks["r glued letter ignored"] = "sales.R#4" not in combined
         checks["erlang prose line ignored"] = "notes.txt" not in combined
+        checks["bare extensionless filenames"] = {
+            "Podfile",
+            "Podfile:12",
+            "Brewfile",
+            "Vagrantfile",
+            "Dangerfile",
+            "CODEOWNERS",
+            "ios/Podfile",
+        } <= labels
+        checks["unknown or missing bare names ignored"] = not (
+            {"Customfile", "Fastfile", "notPodfile"} & labels
+        )
+        checks["bare extensionless diagnostics keep one link"] = {
+            "Gemfile:3",
+            "Rakefile:4",
+            "Justfile:3",
+        } <= labels and not ({"Gemfile", "Rakefile", "Justfile"} & labels)
+        checks["bare extensionless quoted fragment single link"] = (
+            "My Dir/Podfile" in labels and "Dir/Podfile" not in labels
+        )
+        checks["bare extensionless url parentheses ignored"] = (
+            "Procfile" not in labels
+        )
         checks["cksum decoy ignored"] = "checksums.txt" not in combined
         checks["remote target filtered"] = "docs/readme.md" not in combined
         checks["picker scrolls to the last link"] = f"{EXPECTED_LINKS}/{EXPECTED_LINKS}" in scrolled

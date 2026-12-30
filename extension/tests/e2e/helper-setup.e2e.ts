@@ -465,7 +465,10 @@ try {
         | undefined;
       const command =
         payload?.type === "baton-request" ? payload.request?.command : undefined;
-      if (command && command !== "ping" && command !== "status" && timeouts.length > 0) {
+      // Boot requests still in flight after the chooser lands (project list,
+      // profiles, models, local-import) must not drain the sequence: only the
+      // folder picker timeout is under test.
+      if (command === "project-pick-folder" && timeouts.length > 0) {
         return { ok: false, error: timeouts.shift() };
       }
       return original(...args);

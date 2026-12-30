@@ -1000,10 +1000,12 @@ export function App() {
   const [grepQuery, setGrepQuery] = useState("");
   const [grepResults, setGrepResults] = useState<GrepListing["matches"]>([]);
   const [filePreview, setFilePreview] = useState<FilePreview | null>(null);
+  const [fileOpening, setFileOpening] = useState<string | null>(null);
   const [filesAction, setFilesAction] = useState<
     "list" | "search" | "open" | "grep" | null
   >(null);
   const filesLoadSeq = useRef(0);
+  const fileActionSeq = useRef(0);
   const [promptCursor, setPromptCursor] = useState(0);
   const [mentionFiles, setMentionFiles] = useState<string[]>([]);
   const [mentionTabs, setMentionTabs] = useState<TabInfo[]>([]);
@@ -3524,6 +3526,7 @@ export function App() {
     const query = fileQuery.trim();
     const scope = fileScopeArgs();
     if (!query || !scope || filesAction !== null) return;
+    const seq = ++fileActionSeq.current;
     setFilesAction("search");
     setFilesError(null);
     try {
@@ -3532,31 +3535,49 @@ export function App() {
         query,
         limit: FILE_LIST_LIMIT,
       });
+      if (fileActionSeq.current !== seq) return;
       setFileSearch({ query, files: result.files, truncated: result.truncated });
     } catch (caught) {
+      if (fileActionSeq.current !== seq) return;
       setFilesError(String(caught));
     } finally {
-      setFilesAction(null);
+      if (fileActionSeq.current === seq) setFilesAction(null);
     }
+  }
+
+  function closeFilePreview() {
+    fileActionSeq.current += 1;
+    setFileOpening(null);
+    setFilesAction((current) => (current === "open" ? null : current));
+    setFilePreview(null);
   }
 
   async function openFile(path: string) {
     const scope = fileScopeArgs();
     if (!scope || filesAction !== null) return;
+    const seq = ++fileActionSeq.current;
     setFilesAction("open");
+    setFileOpening(path);
     setFilesError(null);
     try {
-      setFilePreview(await request<FilePreview>("file-read", { ...scope, path }));
+      const preview = await request<FilePreview>("file-read", { ...scope, path });
+      if (fileActionSeq.current !== seq) return;
+      setFilePreview(preview);
     } catch (caught) {
+      if (fileActionSeq.current !== seq) return;
       setFilesError(String(caught));
     } finally {
-      setFilesAction(null);
+      if (fileActionSeq.current === seq) {
+        setFileOpening(null);
+        setFilesAction(null);
+      }
     }
   }
 
   async function searchGrep() {
     const scope = fileScopeArgs();
     if (!scope || !grepQuery.trim() || filesAction !== null) return;
+    const seq = ++fileActionSeq.current;
     setFilesAction("grep");
     setFilesError(null);
     try {
@@ -3565,11 +3586,13 @@ export function App() {
         query: grepQuery,
         limit: 100,
       });
+      if (fileActionSeq.current !== seq) return;
       setGrepResults(result.matches);
     } catch (caught) {
+      if (fileActionSeq.current !== seq) return;
       setFilesError(String(caught));
     } finally {
-      setFilesAction(null);
+      if (fileActionSeq.current === seq) setFilesAction(null);
     }
   }
 
@@ -6374,6 +6397,8 @@ export function App() {
 
   useEffect(() => {
     filesLoadSeq.current += 1;
+    fileActionSeq.current += 1;
+    setFilesAction(null);
     setFileListing(null);
     setFilesLoadedKey("");
     setFileSearch(null);
@@ -6381,6 +6406,7 @@ export function App() {
     setCollapsedFolders([]);
     setFilesError(null);
     setFilePreview(null);
+    setFileOpening(null);
     setGrepQuery("");
     setGrepResults([]);
   }, [activeCwd]);
@@ -7621,11 +7647,20 @@ export function App() {
                     data-action="file-open"
                     data-path={row.path}
                     aria-current={filePreview?.path === row.path ? "true" : undefined}
+                    aria-busy={
+                      filesAction === "open" && fileOpening === row.path
+                        ? true
+                        : undefined
+                    }
                     style={{ paddingLeft: `${6 + row.depth * 12}px` }}
                     onClick={() => void openFile(row.path)}
                   >
                     <span className="file-tree__icon" aria-hidden="true">
-                      <FileKindIcon path={row.path} />
+                      {filesAction === "open" && fileOpening === row.path ? (
+                        <Spinner />
+                      ) : (
+                        <FileKindIcon path={row.path} />
+                      )}
                     </span>
                     <span className="file-tree__name">{row.name}</span>
                   </button>
@@ -7639,7 +7674,7 @@ export function App() {
             key={filePreview.path}
             preview={filePreview}
             busy={filesAction === "open"}
-            onClose={() => setFilePreview(null)}
+            onClose={closeFilePreview}
             onReload={() => void openFile(filePreview.path)}
           />
         ) : null}

@@ -1,23 +1,33 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import type { MouseEvent as ReactMouseEvent } from "react";
 import {
   ArrowLeftIcon,
   CheckIcon,
   CodeIcon,
   CopyIcon,
+  EnterFullScreenIcon,
   EyeOpenIcon,
   ReloadIcon,
+  TableIcon,
 } from "@radix-ui/react-icons";
 import type { FilePreview } from "./catalog";
 import {
   buildFileViewHtml,
   fileLineCount,
+  formatFileSize,
   isMarkdownPath,
   languageForPath,
 } from "./fileView";
+import {
+  isDelimitedPath,
+  parseDelimitedFile,
+  type DelimitedPreview,
+} from "./delimitedPreview";
+import { ImageViewer } from "./ImageViewer";
 import { renderMarkdown } from "./markdown";
 import { typesetMathInElement } from "./mathTypeset";
 import { sanitizeHtml } from "./sanitize";
-import { Spinner } from "./Spinner";
+import { LoadingLine, Spinner } from "./Spinner";
 
 type FileViewerProps = {
   preview: FilePreview;
@@ -26,27 +36,89 @@ type FileViewerProps = {
   onReload: () => void;
 };
 
+function tableNotice(
+  preview: FilePreview,
+  parsed: DelimitedPreview | null,
+  formatted: boolean,
+): string | null {
+  if (preview.kind === "image") {
+    if (preview.truncated && !preview.data_url) {
+      const dimensions =
+        preview.width !== undefined && preview.height !== undefined
+          ? ` This image is ${preview.width} × ${preview.height}`
+          : "";
+      const size = preview.bytes !== undefined ? `, ${formatFileSize(preview.bytes)}.` : ".";
+      if (dimensions) return `Preview limited to 512 KB or 64 million pixels.${dimensions}${size}`;
+      if (preview.bytes !== undefined) {
+        return `Preview limited to 512 KB or 64 million pixels. This file is ${formatFileSize(preview.bytes)}.`;
+      }
+      return "Preview limited to 512 KB or 64 million pixels.";
+    }
+    return null;
+  }
+  if (parsed && formatted) {
+    if (preview.truncated && parsed.truncated) {
+      return "Showing the first 256 KiB, up to 100 rows and 30 columns.";
+    }
+    if (preview.truncated) return "Showing the first 256 KiB. The rest of this file is not shown.";
+    if (parsed.truncated) {
+      return "Showing up to 100 rows, 30 columns, and 2,000 characters per cell.";
+    }
+    return null;
+  }
+  if (preview.truncated) return "Showing the first 256 KiB. The rest of this file is not shown.";
+  return null;
+}
+
 export function FileViewer({ preview, busy = false, onClose, onReload }: FileViewerProps) {
+  const image = preview.kind === "image";
+  const text = preview.text ?? "";
+  const markdown = !image && isMarkdownPath(preview.path);
+  const table = !image && isDelimitedPath(preview.path);
   const [wrap, setWrap] = useState(false);
-  const [rendered, setRendered] = useState(false);
+  const [formatted, setFormatted] = useState(table);
   const [copied, setCopied] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [loadedSrc, setLoadedSrc] = useState<string | null>(null);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const [imageGeneration, setImageGeneration] = useState(0);
   const copyTimer = useRef<number | null>(null);
   const markdownRef = useRef<HTMLDivElement>(null);
-  const lineCount = fileLineCount(preview.text);
-  const markdown = isMarkdownPath(preview.path);
+  const imageReturnFocus = useRef<HTMLButtonElement | null>(null);
+  const lineCount = image ? 0 : fileLineCount(text);
+  const tablePreview = useMemo(
+    () => (table ? parseDelimitedFile(preview.path, text) : null),
+    [table, preview.path, text],
+  );
+  const imageSrc = image && preview.data_url ? preview.data_url : null;
+  const imageFailed = imageSrc !== null && failedSrc === imageSrc;
+  const imageLoading = imageSrc !== null && loadedSrc !== imageSrc && !imageFailed;
+  const dimensions =
+    preview.width !== undefined && preview.height !== undefined
+      ? `${preview.width} × ${preview.height}`
+      : null;
+  const meta = image
+    ? dimensions ?? (preview.bytes !== undefined ? formatFileSize(preview.bytes) : "")
+    : table && tablePreview
+      ? `${tablePreview.rowCount} ${tablePreview.rowCount === 1 ? "row" : "rows"}`
+      : `${lineCount} ${lineCount === 1 ? "line" : "lines"}`;
+  const notice = tableNotice(preview, tablePreview, formatted);
   const html = useMemo(
-    () => sanitizeHtml(buildFileViewHtml(preview.text, languageForPath(preview.path))),
-    [preview.text, preview.path],
+    () =>
+      image
+        ? ""
+        : sanitizeHtml(buildFileViewHtml(text, languageForPath(preview.path))),
+    [image, text, preview.path],
   );
   const markdownHtml = useMemo(
-    () => (markdown && rendered ? renderMarkdown(preview.text, sanitizeHtml) : ""),
-    [markdown, rendered, preview.text],
+    () => (markdown && formatted ? renderMarkdown(text, sanitizeHtml) : ""),
+    [markdown, formatted, text],
   );
 
   useEffect(() => {
-    if (!markdown || !rendered) return;
+    if (!markdown || !formatted) return;
     void typesetMathInElement(markdownRef.current);
-  }, [markdown, markdownHtml, rendered]);
+  }, [markdown, markdownHtml, formatted]);
 
   useEffect(
     () => () => {
@@ -56,7 +128,7 @@ export function FileViewer({ preview, busy = false, onClose, onReload }: FileVie
   );
 
   async function copyContents() {
-    if (!navigator.clipboard) return;
+    if (!preview.text || !navigator.clipboard) return;
     try {
       await navigator.clipboard.writeText(preview.text);
       setCopied(true);
@@ -66,6 +138,28 @@ export function FileViewer({ preview, busy = false, onClose, onReload }: FileVie
       setCopied(false);
     }
   }
+
+  function reload() {
+    if (imageFailed) {
+      setFailedSrc(null);
+      setLoadedSrc(null);
+      setImageGeneration((current) => current + 1);
+    }
+    onReload();
+  }
+
+  function openImageViewer(event: ReactMouseEvent<HTMLButtonElement>) {
+    imageReturnFocus.current = event.currentTarget;
+    setExpanded(true);
+  }
+
+  function closeImageViewer() {
+    setExpanded(false);
+    imageReturnFocus.current?.focus({ preventScroll: true });
+  }
+
+  const showWrap = !(formatted && (markdown || table));
+  const showCopy = !image && preview.text !== undefined;
 
   return (
     <div className="file-viewer" data-file-preview data-file-path={preview.path}>
@@ -83,50 +177,84 @@ export function FileViewer({ preview, busy = false, onClose, onReload }: FileVie
         <span className="file-viewer__path" title={preview.path}>
           {preview.path}
         </span>
-        <span className="file-viewer__meta">
-          {lineCount} {lineCount === 1 ? "line" : "lines"}
+        <span className="file-viewer__meta" data-file-meta>
+          {meta}
         </span>
         {markdown ? (
           <button
             type="button"
             className="file-viewer__button"
             data-action="file-markdown-toggle"
-            aria-label={rendered ? "View Markdown source" : "Preview Markdown"}
-            aria-pressed={rendered}
-            title={rendered ? "View Markdown source" : "Preview Markdown"}
-            onClick={() => setRendered((current) => !current)}
+            aria-label={formatted ? "View Markdown source" : "Preview Markdown"}
+            aria-pressed={formatted}
+            title={formatted ? "View Markdown source" : "Preview Markdown"}
+            onClick={() => setFormatted((current) => !current)}
           >
-            {rendered ? (
+            {formatted ? (
               <CodeIcon aria-hidden width={14} height={14} />
             ) : (
               <EyeOpenIcon aria-hidden width={14} height={14} />
             )}
           </button>
         ) : null}
-        <button
-          type="button"
-          className="file-viewer__button file-viewer__button--text"
-          data-action="file-wrap-toggle"
-          aria-pressed={wrap}
-          title="Toggle word wrap"
-          onClick={() => setWrap((current) => !current)}
-        >
-          Wrap
-        </button>
-        <button
-          type="button"
-          className="file-viewer__button"
-          data-action="file-copy"
-          aria-label={copied ? "Copied" : "Copy file contents"}
-          title={copied ? "Copied" : "Copy file contents"}
-          onClick={() => void copyContents()}
-        >
-          {copied ? (
-            <CheckIcon aria-hidden width={14} height={14} />
-          ) : (
-            <CopyIcon aria-hidden width={14} height={14} />
-          )}
-        </button>
+        {table ? (
+          <button
+            type="button"
+            className="file-viewer__button"
+            data-action="file-table-toggle"
+            aria-label={formatted ? "View raw source" : "Preview table"}
+            aria-pressed={formatted}
+            title={formatted ? "View raw source" : "Preview table"}
+            onClick={() => setFormatted((current) => !current)}
+          >
+            {formatted ? (
+              <CodeIcon aria-hidden width={14} height={14} />
+            ) : (
+              <TableIcon aria-hidden width={14} height={14} />
+            )}
+          </button>
+        ) : null}
+        {imageSrc && !imageFailed ? (
+          <button
+            type="button"
+            className="file-viewer__button"
+            data-action="file-image-expand"
+            aria-label="Open full-window image viewer"
+            title="Open full-window image viewer"
+            disabled={busy}
+            onClick={openImageViewer}
+          >
+            <EnterFullScreenIcon aria-hidden width={14} height={14} />
+          </button>
+        ) : null}
+        {showWrap ? (
+          <button
+            type="button"
+            className="file-viewer__button file-viewer__button--text"
+            data-action="file-wrap-toggle"
+            aria-pressed={wrap}
+            title="Toggle word wrap"
+            onClick={() => setWrap((current) => !current)}
+          >
+            Wrap
+          </button>
+        ) : null}
+        {showCopy ? (
+          <button
+            type="button"
+            className="file-viewer__button"
+            data-action="file-copy"
+            aria-label={copied ? "Copied" : "Copy file contents"}
+            title={copied ? "Copied" : "Copy file contents"}
+            onClick={() => void copyContents()}
+          >
+            {copied ? (
+              <CheckIcon aria-hidden width={14} height={14} />
+            ) : (
+              <CopyIcon aria-hidden width={14} height={14} />
+            )}
+          </button>
+        ) : null}
         <button
           type="button"
           className="file-viewer__button"
@@ -135,27 +263,114 @@ export function FileViewer({ preview, busy = false, onClose, onReload }: FileVie
           title="Reload file"
           disabled={busy}
           aria-busy={busy || undefined}
-          onClick={onReload}
+          onClick={reload}
         >
-          {busy ? (
-            <Spinner />
-          ) : (
-            <ReloadIcon aria-hidden width={14} height={14} />
-          )}
+          {busy ? <Spinner /> : <ReloadIcon aria-hidden width={14} height={14} />}
         </button>
       </div>
-      {preview.truncated ? (
-        <p className="file-viewer__notice" role="note">
-          Showing the first 256 KiB. The rest of this file is not shown.
+      {notice ? (
+        <p className="file-viewer__notice" role="note" data-file-notice>
+          {notice}
         </p>
       ) : null}
-      {markdown && rendered ? (
+      {image ? (
+        imageSrc ? (
+          imageFailed ? (
+            <p className="file-viewer__state" role="status">
+              Couldn't load this image.
+            </p>
+          ) : (
+            <div className="file-viewer__image-stage" data-file-image>
+              <button
+                type="button"
+                className="file-viewer__image-button"
+                data-action="file-image-open"
+                aria-label="Open full-window image viewer"
+                title="Open full-window image viewer"
+                disabled={busy}
+                onClick={openImageViewer}
+              >
+                <img
+                  key={`${imageSrc}:${imageGeneration}`}
+                  className={
+                    imageLoading
+                      ? "file-viewer__image file-viewer__image--loading"
+                      : "file-viewer__image"
+                  }
+                  src={imageSrc}
+                  alt={preview.path}
+                  width={preview.width}
+                  height={preview.height}
+                  draggable={false}
+                  onLoad={() => setLoadedSrc(imageSrc)}
+                  onError={() => setFailedSrc(imageSrc)}
+                />
+              </button>
+              {imageLoading ? (
+                <LoadingLine className="file-viewer__image-loading">
+                  Loading image...
+                </LoadingLine>
+              ) : null}
+            </div>
+          )
+        ) : (
+          <p className="file-viewer__state" role="status">
+            No preview available.
+          </p>
+        )
+      ) : markdown && formatted ? (
         <div
           ref={markdownRef}
           className="file-viewer__markdown message-body__markdown"
           data-file-markdown
           dangerouslySetInnerHTML={{ __html: markdownHtml }}
         />
+      ) : table && formatted && tablePreview ? (
+        tablePreview.rows.length === 0 ? (
+          <p className="file-viewer__state" role="status">
+            This file has no rows.
+          </p>
+        ) : (
+          <div
+            className="file-viewer__table-wrap"
+            data-file-table
+            data-delimiter={tablePreview.delimiter}
+          >
+            <table className="file-viewer__table" aria-label={preview.path}>
+              <thead>
+                <tr>
+                  <th scope="col" className="file-viewer__table-num">
+                    #
+                  </th>
+                  {Array.from({ length: tablePreview.columnCount }, (_, column) => {
+                    const label = tablePreview.rows[0]?.[column];
+                    return (
+                      <th key={column} scope="col">
+                        {label !== undefined && label !== ""
+                          ? label
+                          : `Column ${column + 1}`}
+                      </th>
+                    );
+                  })}
+                </tr>
+              </thead>
+              <tbody>
+                {tablePreview.rows.slice(1).map((row, rowIndex) => (
+                  <tr key={rowIndex} data-file-row={rowIndex + 1}>
+                    <th scope="row" className="file-viewer__table-num">
+                      {rowIndex + 1}
+                    </th>
+                    {Array.from({ length: tablePreview.columnCount }, (_, column) => (
+                      <td key={column} data-file-cell>
+                        {row[column] ?? ""}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )
       ) : (
         <div
           className={`file-viewer__lines${wrap ? " file-viewer__lines--wrap" : ""}`}
@@ -163,6 +378,15 @@ export function FileViewer({ preview, busy = false, onClose, onReload }: FileVie
           dangerouslySetInnerHTML={{ __html: html }}
         />
       )}
+      {expanded && imageSrc && !imageFailed ? (
+        <ImageViewer
+          path={preview.path}
+          src={imageSrc}
+          width={preview.width ?? 1}
+          height={preview.height ?? 1}
+          onClose={closeImageViewer}
+        />
+      ) : null}
     </div>
   );
 }

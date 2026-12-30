@@ -200,6 +200,29 @@ A machine administrator can cap the permission mode and lock global settings. Pu
 
 `maxPermissionMode` accepts `plan`, `default`, `acceptEdits`, or `bypassPermissions`. `settings` manages `defaultMode`, `notificationsBell`, and `scheduleMissedRun`. `"locked": true` enforces the value: `/settings` marks the row, refuses a change, and names the locked value. `"locked": false` supplies a default the user can override, and a user write then wins. New sessions created without an explicit mode and `/new` use the locked value first, then the user config, then an unlocked policy default. The terminal bell and host schedule scan follow the same order. `baton new --mode <mode>` keeps its explicit mode, and `/task` starts single-harness unless the user config or policy supplies a different default mode. `limits.allowedProviders` lists the built-in harnesses that may start a turn; absent means every harness. When it is set, configured ACP agents are denied unless `limits.allowConfiguredAgents` is true. `/switch` and `/multi` mark and refuse a denied harness, the planner sees only allowed harnesses, and every turn path, including exec, attach, MCP send, and orchestration workers, refuses a denied thread before the harness starts. `limits.allowRemote: false` refuses `serve`, `attach`, grants, MCP HTTP, detached host start, and every `--ssh` command; the local TUI and local CLI stay available. `limits.updates.mode: "off"` refuses `baton update`; `"auto"` or an absent mode leaves the updater available. `limits.updates.feedUrl` points at a JSON manifest with one archive for this target. `baton update` verifies the manifest URL, archive SHA-256, and the new binary's `--version` before replacing the Unix executable; Windows keeps using the installer. Without a feed, the updater keeps using Homebrew or Cargo. An invalid, unknown-key, symlinked, empty, or duplicate provider allowlist stops Baton instead of running without it. `BATON_POLICY_FILE` is used only when no platform policy is installed; if both are present, Baton refuses to start. `baton policy check <file>` validates a policy; `baton policy show` prints the installed organization, fingerprint, cap, locked settings, allowed providers, configured-agent state, remote-access state, and update mode and feed. The policy file is readable by local users, so do not put secrets in it.
 
+### Host the policy remotely
+
+Deploy a pointer once, then change the policy by replacing one file on a web server.
+
+1. Create a signing key: `openssl genpkey -algorithm ed25519 -out key.pem`, then `openssl pkey -in key.pem -pubout`. Keep `key.pem` private.
+2. Sign the policy and publish the token at an `https` URL that needs no sign-in and does not redirect: `baton policy sign policy.json --key key.pem --url https://it.example.com/baton.jwt > baton.jwt`.
+3. Put the pointer in the policy file, or point `BATON_POLICY_FILE` at it. It has `remote` instead of `settings` or `limits`, and `baton policy check` on the pointer confirms the published policy works without reading or writing the saved copy.
+
+```json
+{
+  "schemaVersion": 1,
+  "organization": "Example Corp",
+  "remote": {
+    "url": "https://it.example.com/baton.jwt",
+    "publicKeys": ["-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----"]
+  }
+}
+```
+
+Baton downloads the policy at every start, verifies its type, Ed25519 signature, and `aud` against the pointer URL, and applies its claims. If it cannot download or use the policy, it applies the last copy that worked from `BATON_HOME/managed-policy.jwt`. With no such copy, it refuses to start, so make sure each machine can reach the URL the first time. To start without restrictions in that case instead, add `"required": false` to `remote`; the saved copy is in the user's home folder, so a user who deletes it and blocks the URL gets around the policy.
+
+To change the signing key, deploy both public keys in `publicKeys`, publish a policy signed with the new key, then remove the old one. A key that does not parse is skipped while another pinned key still works. An earlier policy you signed for the same URL is still accepted because its audience and signature still match.
+
 The update manifest has one asset for the running target:
 
 ```json

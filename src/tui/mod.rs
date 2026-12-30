@@ -4009,8 +4009,9 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         let locked = policy
             .policy
             .settings
-            .values()
-            .filter(|setting| setting.locked)
+            .iter()
+            .flatten()
+            .filter(|(_, setting)| setting.locked)
             .count();
         if locked > 0 {
             startup_notes.push(format!(

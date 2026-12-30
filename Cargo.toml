@@ -53,6 +53,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 tempfile = "3"
 rsa = { version = "0.9", features = ["sha2"] }
 rand = "0.8"
+ring = "0.17"
 
 # Ship smaller binaries. Panic messages keep their source location; release
 # backtraces lose function names.

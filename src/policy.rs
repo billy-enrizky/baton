@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 
 use crate::types::{PermissionMode, ProviderId, ProviderKey};
 
+pub use crate::policy_remote::RemotePolicy;
+
 pub const POLICY_ENV: &str = "BATON_POLICY_FILE";
 pub const MAX_POLICY_BYTES: u64 = 64 * 1024;
 const MAX_ORGANIZATION_CHARS: usize = 120;
@@ -34,10 +36,14 @@ pub struct Policy {
     pub organization: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub support_url: Option<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub settings: BTreeMap<String, ManagedSetting>,
-    #[serde(default)]
-    pub limits: Limits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<BTreeMap<String, ManagedSetting>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<Limits>,
+    /// Replaces this document with the policy at the named signed remote URL,
+    /// so a pointer has no settings or limits of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemotePolicy>,
 }
 
 /// One setting managed by the policy. `locked: true` enforces the value and
@@ -137,7 +143,7 @@ pub struct KeymapPolicy {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedPolicy {
-    pub source: PathBuf,
+    pub source: String,
     pub fingerprint: String,
     pub policy: Policy,
     pub allowed_providers: Option<Vec<ProviderId>>,
@@ -152,8 +158,8 @@ impl LoadedPolicy {
     pub fn max_permission_mode(&self) -> Option<PermissionMode> {
         self.policy
             .limits
-            .max_permission_mode
-            .as_deref()
+            .as_ref()
+            .and_then(|limits| limits.max_permission_mode.as_deref())
             .and_then(PermissionMode::parse)
     }
 
@@ -209,7 +215,11 @@ impl LoadedPolicy {
     }
 
     pub fn allow_remote(&self) -> bool {
-        self.policy.limits.allow_remote.unwrap_or(true)
+        self.policy
+            .limits
+            .as_ref()
+            .and_then(|limits| limits.allow_remote)
+            .unwrap_or(true)
     }
 
     pub fn remote_denial(&self) -> Option<String> {
@@ -224,8 +234,8 @@ impl LoadedPolicy {
     pub fn update_mode(&self) -> &str {
         self.policy
             .limits
-            .updates
             .as_ref()
+            .and_then(|limits| limits.updates.as_ref())
             .and_then(|updates| updates.mode.as_deref())
             .unwrap_or("auto")
     }
@@ -242,14 +252,17 @@ impl LoadedPolicy {
     pub fn update_feed_url(&self) -> Option<&str> {
         self.policy
             .limits
-            .updates
             .as_ref()
+            .and_then(|limits| limits.updates.as_ref())
             .and_then(|updates| updates.feed_url.as_deref())
             .filter(|url| !url.trim().is_empty())
     }
 
     pub fn keymap_policy(&self) -> Option<&KeymapPolicy> {
-        self.policy.limits.keymap.as_ref()
+        self.policy
+            .limits
+            .as_ref()
+            .and_then(|limits| limits.keymap.as_ref())
     }
 
     pub fn keymap_locked(&self) -> bool {
@@ -275,7 +288,10 @@ impl LoadedPolicy {
 
     /// Any managed value, locked or a default.
     pub fn setting(&self, key: &str) -> Option<&ManagedSetting> {
-        self.policy.settings.get(key)
+        self.policy
+            .settings
+            .as_ref()
+            .and_then(|settings| settings.get(key))
     }
 
     pub fn setting_string(&self, key: &str) -> Option<&str> {
@@ -316,7 +332,7 @@ impl LoadedPolicy {
 
     pub fn summary_json(&self) -> serde_json::Value {
         serde_json::json!({
-            "source": self.source.to_string_lossy(),
+            "source": self.source,
             "fingerprint": self.fingerprint,
             "organization": self.organization(),
             "supportUrl": self.policy.support_url,
@@ -344,6 +360,7 @@ impl LoadedPolicy {
                 .policy
                 .settings
                 .iter()
+                .flatten()
                 .map(|(key, setting)| {
                     (
                         key.clone(),
@@ -399,10 +416,42 @@ pub fn load() -> Result<Option<LoadedPolicy>> {
     load_with(&platform_path(), override_path.as_deref())
 }
 
+/// Loads the machine policy off the async executor. A remote pointer can
+/// download its document, so async callers use this instead of `load`.
+pub async fn load_async() -> Result<Option<LoadedPolicy>> {
+    load_with_async(
+        platform_path(),
+        env_path()?,
+        Some(crate::policy_remote::cache_path()),
+    )
+    .await
+}
+
+pub(crate) async fn load_with_async(
+    platform: PathBuf,
+    override_path: Option<PathBuf>,
+    cache: Option<PathBuf>,
+) -> Result<Option<LoadedPolicy>> {
+    tokio::task::spawn_blocking(move || {
+        load_with_cache(&platform, override_path.as_deref(), cache.as_deref())
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!("the policy loader did not finish: {error}"))?
+}
+
 /// Loads one policy source. The platform file is authoritative when it exists;
 /// an override is used only when no platform file is installed. Two sources are
 /// refused so a user cannot shadow an administrator file with a weaker one.
 fn load_with(platform: &Path, override_path: Option<&Path>) -> Result<Option<LoadedPolicy>> {
+    let cache = crate::policy_remote::cache_path();
+    load_with_cache(platform, override_path, Some(cache.as_path()))
+}
+
+fn load_with_cache(
+    platform: &Path,
+    override_path: Option<&Path>,
+    cache: Option<&Path>,
+) -> Result<Option<LoadedPolicy>> {
     let platform_exists = match std::fs::symlink_metadata(platform) {
         Ok(_) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
@@ -415,15 +464,20 @@ fn load_with(platform: &Path, override_path: Option<&Path>) -> Result<Option<Loa
             "both {} and {POLICY_ENV} are installed; use one policy source",
             platform.display()
         ),
-        (true, None) => load_from(platform).map(Some),
-        (false, Some(path)) => load_from(path).map(Some),
+        (true, None) => load_installed_from(platform, cache).map(Some),
+        (false, Some(path)) => load_installed_from(path, cache).map(Some),
         (false, None) => Ok(None),
     }
 }
 
-/// Reads and validates one policy file. `baton policy check` uses this for an
-/// arbitrary path; `load` uses it for the installed source.
-pub fn load_from(path: &Path) -> Result<LoadedPolicy> {
+/// Reads and validates one policy file's document without resolving a remote
+/// pointer. `baton policy sign` uses this for a policy to publish.
+pub fn load_document(path: &Path) -> Result<Policy> {
+    let (policy, _) = read_policy_file(path)?;
+    Ok(policy)
+}
+
+fn read_policy_file(path: &Path) -> Result<(Policy, Vec<u8>)> {
     let metadata = std::fs::symlink_metadata(path)
         .with_context(|| format!("policy file not found: {}", path.display()))?;
     if metadata.file_type().is_symlink() {
@@ -445,27 +499,98 @@ pub fn load_from(path: &Path) -> Result<LoadedPolicy> {
     let policy: Policy = serde_json::from_str(&text)
         .with_context(|| format!("invalid policy JSON in {}", path.display()))?;
     validate(&policy)?;
-    let fingerprint = Sha256::digest(&bytes)
+    Ok((policy, bytes))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    let allowed_providers = policy.limits.allowed_providers.as_ref().map(|names| {
-        names
-            .iter()
-            .filter_map(|name| ProviderId::parse(name))
-            .collect::<Vec<_>>()
-    });
-    let allow_configured_agents = policy.limits.allow_configured_agents.unwrap_or(false);
-    Ok(LoadedPolicy {
-        source: path.to_path_buf(),
+        .collect()
+}
+
+fn loaded_policy(source: String, fingerprint: String, policy: Policy) -> LoadedPolicy {
+    let allowed_providers = policy
+        .limits
+        .as_ref()
+        .and_then(|limits| limits.allowed_providers.as_ref())
+        .map(|names| {
+            names
+                .iter()
+                .filter_map(|name| ProviderId::parse(name))
+                .collect::<Vec<_>>()
+        });
+    let allow_configured_agents = policy
+        .limits
+        .as_ref()
+        .and_then(|limits| limits.allow_configured_agents)
+        .unwrap_or(false);
+    LoadedPolicy {
+        source,
         fingerprint,
         policy,
         allowed_providers,
         allow_configured_agents,
-    })
+    }
+}
+
+fn loaded_local(path: &Path, bytes: &[u8], policy: Policy) -> LoadedPolicy {
+    loaded_policy(path.display().to_string(), sha256_hex(bytes), policy)
+}
+
+fn loaded_remote(resolved: crate::policy_remote::ResolvedRemotePolicy) -> LoadedPolicy {
+    loaded_policy(resolved.source, resolved.fingerprint, resolved.policy)
+}
+
+/// Reads and validates one policy file for `baton policy check`. A remote
+/// pointer is resolved as a draft: its URL is fetched and verified, without
+/// reading or writing the installed policy's saved copy.
+pub fn load_from(path: &Path) -> Result<LoadedPolicy> {
+    let (policy, bytes) = read_policy_file(path)?;
+    if let Some(remote) = policy.remote.as_ref() {
+        return match crate::policy_remote::resolve_remote_policy(remote, false, None)
+            .map_err(|error| anyhow::anyhow!("remote policy {}: {error:#}", remote.url.trim()))?
+        {
+            crate::policy_remote::RemoteResolution::Resolved(resolved) => {
+                Ok(loaded_remote(*resolved))
+            }
+            crate::policy_remote::RemoteResolution::Unrestricted => {
+                bail!(
+                    "remote policy {} is not required and cannot be checked as a draft",
+                    remote.url.trim()
+                )
+            }
+        };
+    }
+    Ok(loaded_local(path, &bytes, policy))
+}
+
+/// Reads a policy file for the machine policy. A remote pointer downloads and
+/// verifies its document, saves the verified token, and falls back to the
+/// saved copy when the URL is unusable. A pointer that is not required applies
+/// itself when nothing usable is available; any other unresolvable pointer
+/// refuses to load.
+pub(crate) fn load_installed_from(path: &Path, cache: Option<&Path>) -> Result<LoadedPolicy> {
+    let (policy, bytes) = read_policy_file(path)?;
+    if let Some(remote) = policy.remote.as_ref() {
+        return match crate::policy_remote::resolve_installed_remote_policy(remote, cache)
+            .map_err(|error| anyhow::anyhow!("remote policy {}: {error:#}", remote.url.trim()))?
+        {
+            crate::policy_remote::RemoteResolution::Resolved(resolved) => {
+                Ok(loaded_remote(*resolved))
+            }
+            crate::policy_remote::RemoteResolution::Unrestricted => {
+                Ok(loaded_local(path, &bytes, policy))
+            }
+        };
+    }
+    Ok(loaded_local(path, &bytes, policy))
 }
 
 pub fn validate(policy: &Policy) -> Result<()> {
+    if policy.remote.is_some() && (policy.settings.is_some() || policy.limits.is_some()) {
+        bail!("a policy has either remote or its own settings and limits, not both");
+    }
     if policy.schema_version != 1 {
         bail!(
             "unsupported policy schemaVersion {}; this Baton reads 1",
@@ -492,68 +617,72 @@ pub fn validate(policy: &Policy) -> Result<()> {
             bail!("policy supportUrl must be an http or https URL");
         }
     }
-    if let Some(mode) = policy.limits.max_permission_mode.as_deref() {
-        if PermissionMode::parse(mode.trim()).is_none() {
-            bail!(
-                "policy maxPermissionMode {mode:?} is unknown; use plan, default, acceptEdits, or bypassPermissions"
-            );
-        }
+    if let Some(remote) = policy.remote.as_ref() {
+        remote.validate()?;
+        return Ok(());
     }
-    if let Some(names) = policy.limits.allowed_providers.as_ref() {
-        if names.is_empty() {
-            bail!("policy allowedProviders must name at least one provider");
-        }
-        if names.len() > 6 {
-            bail!("policy allowedProviders has more than 6 entries");
-        }
-        let mut seen = BTreeMap::new();
-        for name in names {
-            let provider = ProviderId::parse(name).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "policy allowedProviders has unknown provider {name:?}; use claude, codex, cursor, grok, opencode, or antigravity"
-                )
-            })?;
-            if seen.insert(provider, ()).is_some() {
-                bail!("policy allowedProviders repeats {name:?}");
-            }
-        }
-    } else if policy.limits.allow_configured_agents.is_some() {
-        bail!("policy allowConfiguredAgents requires allowedProviders");
-    }
-    if let Some(mode) = policy
-        .limits
-        .updates
-        .as_ref()
-        .and_then(|updates| updates.mode.as_deref())
-    {
-        if !matches!(mode, "auto" | "off") {
-            bail!("policy updates.mode must be auto or off");
-        }
-    }
-    if let Some(feed_url) = policy
-        .limits
-        .updates
-        .as_ref()
-        .and_then(|updates| updates.feed_url.as_deref())
-    {
-        crate::updater::validate_feed_url(feed_url.trim())
-            .map_err(|error| anyhow::anyhow!("policy updates.feedUrl is invalid: {error}"))?;
-    }
-    if let Some(keymap) = policy.limits.keymap.as_ref() {
-        if !keymap.locked && keymap.bindings.is_empty() {
-            bail!("policy keymap must set locked or bindings");
-        }
-        for action in keymap.bindings.keys() {
-            if !crate::keymap::ACTIONS.contains(&action.as_str()) {
+    if let Some(limits) = policy.limits.as_ref() {
+        if let Some(mode) = limits.max_permission_mode.as_deref() {
+            if PermissionMode::parse(mode.trim()).is_none() {
                 bail!(
-                    "policy keymap binding {action:?} is unknown; use expand_diffs, command_palette, open_terminal, open_model, open_switch, open_threads, or new_thread"
+                    "policy maxPermissionMode {mode:?} is unknown; use plan, default, acceptEdits, or bypassPermissions"
                 );
             }
         }
-        crate::keymap::from_config(&keymap.bindings)
-            .map_err(|error| anyhow::anyhow!("policy keymap bindings are invalid: {error}"))?;
+        if let Some(names) = limits.allowed_providers.as_ref() {
+            if names.is_empty() {
+                bail!("policy allowedProviders must name at least one provider");
+            }
+            if names.len() > 6 {
+                bail!("policy allowedProviders has more than 6 entries");
+            }
+            let mut seen = BTreeMap::new();
+            for name in names {
+                let provider = ProviderId::parse(name).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "policy allowedProviders has unknown provider {name:?}; use claude, codex, cursor, grok, opencode, or antigravity"
+                    )
+                })?;
+                if seen.insert(provider, ()).is_some() {
+                    bail!("policy allowedProviders repeats {name:?}");
+                }
+            }
+        } else if limits.allow_configured_agents.is_some() {
+            bail!("policy allowConfiguredAgents requires allowedProviders");
+        }
+        if let Some(mode) = limits
+            .updates
+            .as_ref()
+            .and_then(|updates| updates.mode.as_deref())
+        {
+            if !matches!(mode, "auto" | "off") {
+                bail!("policy updates.mode must be auto or off");
+            }
+        }
+        if let Some(feed_url) = limits
+            .updates
+            .as_ref()
+            .and_then(|updates| updates.feed_url.as_deref())
+        {
+            crate::updater::validate_feed_url(feed_url.trim())
+                .map_err(|error| anyhow::anyhow!("policy updates.feedUrl is invalid: {error}"))?;
+        }
+        if let Some(keymap) = limits.keymap.as_ref() {
+            if !keymap.locked && keymap.bindings.is_empty() {
+                bail!("policy keymap must set locked or bindings");
+            }
+            for action in keymap.bindings.keys() {
+                if !crate::keymap::ACTIONS.contains(&action.as_str()) {
+                    bail!(
+                        "policy keymap binding {action:?} is unknown; use expand_diffs, command_palette, open_terminal, open_model, open_switch, open_threads, or new_thread"
+                    );
+                }
+            }
+            crate::keymap::from_config(&keymap.bindings)
+                .map_err(|error| anyhow::anyhow!("policy keymap bindings are invalid: {error}"))?;
+        }
     }
-    for (key, setting) in &policy.settings {
+    for (key, setting) in policy.settings.iter().flatten() {
         if !MANAGED_SETTINGS.contains(&key.as_str()) {
             bail!(
                 "policy setting {key:?} is unknown; use defaultMode, notificationsBell, scheduleMissedRun, or autoMemory"
@@ -1071,6 +1200,70 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("auto or off"));
+    }
+
+    #[test]
+    fn policy_refuses_a_pointer_with_its_own_document_or_a_bad_remote() {
+        let root = tempfile::tempdir().unwrap();
+        let remote = r#"{"url":"https://it.example.com/baton.jwt","publicKeys":["pem"]}"#;
+        let both = write(
+            root.path(),
+            "both.json",
+            &format!(
+                r#"{{"schemaVersion":1,"organization":"Example Corp","limits":{{}},"remote":{remote}}}"#
+            ),
+        );
+        assert!(load_from(&both)
+            .unwrap_err()
+            .to_string()
+            .contains("either remote or its own settings and limits"));
+        let settings = write(
+            root.path(),
+            "settings.json",
+            &format!(
+                r#"{{"schemaVersion":1,"organization":"Example Corp","settings":{{"autoMemory":{{"value":true}}}},"remote":{remote}}}"#
+            ),
+        );
+        assert!(load_from(&settings)
+            .unwrap_err()
+            .to_string()
+            .contains("either remote or its own settings and limits"));
+        let insecure = write(
+            root.path(),
+            "http.json",
+            r#"{"schemaVersion":1,"organization":"Example Corp","remote":{"url":"http://it.example.com/baton.jwt","publicKeys":["pem"]}}"#,
+        );
+        assert!(load_from(&insecure)
+            .unwrap_err()
+            .to_string()
+            .contains("https"));
+        let empty = write(
+            root.path(),
+            "empty-keys.json",
+            r#"{"schemaVersion":1,"organization":"Example Corp","remote":{"url":"https://it.example.com/baton.jwt","publicKeys":[]}}"#,
+        );
+        assert!(load_from(&empty)
+            .unwrap_err()
+            .to_string()
+            .contains("at least one Ed25519 public key"));
+        let blank = write(
+            root.path(),
+            "blank-key.json",
+            r#"{"schemaVersion":1,"organization":"Example Corp","remote":{"url":"https://it.example.com/baton.jwt","publicKeys":["  "]}}"#,
+        );
+        assert!(load_from(&blank)
+            .unwrap_err()
+            .to_string()
+            .contains("empty entry"));
+        let unknown = write(
+            root.path(),
+            "unknown.json",
+            r#"{"schemaVersion":1,"organization":"Example Corp","remote":{"url":"https://it.example.com/baton.jwt","publicKeys":["pem"],"extra":true}}"#,
+        );
+        assert!(load_from(&unknown)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid policy JSON"));
     }
 
     #[test]

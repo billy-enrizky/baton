@@ -7,6 +7,7 @@ import {
   PING_TIMEOUT_MS,
   createNativeTransport,
   timeoutForCommand,
+  timeoutResetDisposition,
   type NativePort,
 } from "../src/background/transport";
 
@@ -269,6 +270,142 @@ describe("native transport timing", () => {
     await flush();
     expect(ping.status).toBe("rejected");
     expect(String(ping.value)).toBe(`Error: ${NATIVE_HOST_UNAVAILABLE}`);
+    expect(fake.disconnects()).toBe(1);
+  });
+
+  it("assigns resets only to a readiness probe or an idle cold port", () => {
+    expect(timeoutResetDisposition("profiles", false, 1)).toBe("defer-reset");
+    expect(timeoutResetDisposition("profiles", false, 0)).toBe("reset");
+    expect(timeoutResetDisposition("profiles", true, 0)).toBe("keep");
+    expect(timeoutResetDisposition("status", true, 1)).toBe("defer-reset");
+    expect(timeoutResetDisposition("status", true, 0)).toBe("reset");
+  });
+
+  it("keeps a cold sibling waiter alive when another request times out", async () => {
+    const fake = fakePort();
+    const timers = manualTimers();
+    let connects = 0;
+    const transport = createNativeTransport({
+      connect: () => {
+        connects += 1;
+        return fake.port;
+      },
+      schedule: timers.schedule,
+      cancel: timers.cancel,
+    });
+    transport.connectNative();
+    const profiles = settle(transport.request({ command: "profiles" }));
+    timers.advance(1_000);
+    const pick = settle(transport.request({ command: "project-pick-folder" }));
+
+    timers.advance(COLD_START_TIMEOUT_MS - 1_000);
+    await flush();
+    expect(profiles.status).toBe("rejected");
+    expect(String(profiles.value)).toBe(
+      "Error: native host timed out (profiles)",
+    );
+    expect(pick.status).toBe("pending");
+    expect(fake.disconnects()).toBe(0);
+
+    // The sibling reply still lands on the same port and cancels the deferred
+    // reset, so a healthy answer never tears the port down.
+    fake.receive({ id: fake.sent[1]?.id, ok: true });
+    await flush();
+    expect(pick.status).toBe("resolved");
+    expect(fake.disconnects()).toBe(0);
+    expect(connects).toBe(1);
+  });
+
+  it("resets a cold port after the last timed-out sibling drains", async () => {
+    const fake = fakePort();
+    const timers = manualTimers();
+    let connects = 0;
+    const transport = createNativeTransport({
+      connect: () => {
+        connects += 1;
+        return fake.port;
+      },
+      schedule: timers.schedule,
+      cancel: timers.cancel,
+    });
+    transport.connectNative();
+    const profiles = settle(transport.request({ command: "profiles" }));
+    timers.advance(1_000);
+    const pick = settle(transport.request({ command: "project-pick-folder" }));
+
+    timers.advance(COLD_START_TIMEOUT_MS - 1_000);
+    await flush();
+    expect(profiles.status).toBe("rejected");
+    expect(pick.status).toBe("pending");
+    expect(fake.disconnects()).toBe(0);
+
+    timers.advance(1_000);
+    await flush();
+    expect(pick.status).toBe("rejected");
+    expect(String(pick.value)).toBe(
+      "Error: native host timed out (project-pick-folder)",
+    );
+    expect(fake.disconnects()).toBe(1);
+
+    const next = settle(transport.request({ command: "status" }));
+    expect(connects).toBe(2);
+    fake.receive({ id: fake.sent.at(-1)?.id, ok: true });
+    await flush();
+    expect(next.status).toBe("resolved");
+  });
+
+  it("cancels a deferred status reset when a sibling answers", async () => {
+    const fake = fakePort();
+    const timers = manualTimers();
+    const transport = createNativeTransport({
+      connect: () => fake.port,
+      schedule: timers.schedule,
+      cancel: timers.cancel,
+    });
+    transport.connectNative();
+    fake.receive({});
+    const status = settle(transport.request({ command: "status" }));
+    timers.advance(1_000);
+    const pick = settle(transport.request({ command: "project-pick-folder" }));
+
+    timers.advance(DEFAULT_TIMEOUT_MS - 1_000);
+    await flush();
+    expect(status.status).toBe("rejected");
+    expect(String(status.value)).toBe("Error: native host timed out (status)");
+    expect(pick.status).toBe("pending");
+    expect(fake.disconnects()).toBe(0);
+
+    fake.receive({ id: fake.sent[1]?.id, ok: true });
+    await flush();
+    expect(pick.status).toBe("resolved");
+    expect(fake.disconnects()).toBe(0);
+  });
+
+  it("resets after a deferred status timeout once the sibling times out", async () => {
+    const fake = fakePort();
+    const timers = manualTimers();
+    const transport = createNativeTransport({
+      connect: () => fake.port,
+      schedule: timers.schedule,
+      cancel: timers.cancel,
+    });
+    transport.connectNative();
+    fake.receive({});
+    const status = settle(transport.request({ command: "status" }));
+    timers.advance(1_000);
+    const pick = settle(transport.request({ command: "project-pick-folder" }));
+
+    timers.advance(DEFAULT_TIMEOUT_MS - 1_000);
+    await flush();
+    expect(status.status).toBe("rejected");
+    expect(pick.status).toBe("pending");
+
+    timers.advance(1_000);
+    await flush();
+    expect(pick.status).toBe("rejected");
+    expect(String(pick.value)).toBe(
+      "Error: native host timed out (project-pick-folder)",
+    );
     expect(fake.disconnects()).toBe(1);
   });
 

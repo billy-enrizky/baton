@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { extensionIdForDir } from "./extensionId";
 import { HELPER_INSTALLERS_PUBLISHED } from "../../src/workspace/helperInstall";
+import { assertBusyStatesHaveSpinners, installBusyAudit } from "./busyAudit";
 
 // Cold-start helper install e2e: a clean Chrome profile with no native host
 // manifest must show the friendly setup screen, then transition to the project
@@ -132,6 +133,7 @@ const context = await chromium.launchPersistentContext(profile, {
   ],
   ignoreDefaultArgs: ["--disable-extensions"],
 });
+await installBusyAudit(context);
 
 function screenHistoryInit() {
   const screens: string[] = [];
@@ -571,6 +573,7 @@ try {
   if (chooserText.includes("Loading projects...")) {
     throw new Error("recent project loading never settled after the timeouts");
   }
+  await assertBusyStatesHaveSpinners(workspace);
   const timeoutScreens = await screenHistory(workspace);
   if (!matchesSurfaceTail(timeoutScreens, ["helper", "chooser"])) {
     throw new Error(`timeouts flickered through: ${timeoutScreens.join(" -> ")}`);
@@ -730,6 +733,7 @@ try {
     ignoreDefaultArgs: ["--disable-extensions"],
   });
   await savedContext.addInitScript(screenHistoryInit);
+  await installBusyAudit(savedContext);
   const savedWorker =
     savedContext.serviceWorkers()[0] ??
     (await savedContext.waitForEvent("serviceworker", { timeout: 15000 }));

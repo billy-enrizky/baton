@@ -69,6 +69,21 @@ export function timeoutForCommand(command: string, portWarmed: boolean): number 
   return DEFAULT_TIMEOUT_MS;
 }
 
+export type TimeoutResetDisposition = "keep" | "reset" | "defer-reset";
+
+/// One timed-out command fails alone. A readiness probe or a cold port that
+/// never answered asks for a reset; when other waiters are still pending the
+/// reset waits until they settle so they never receive this command's timeout
+/// detail. A warmed ordinary command keeps the port.
+export function timeoutResetDisposition(
+  command: string,
+  portWarmed: boolean,
+  otherPending: number,
+): TimeoutResetDisposition {
+  if (command !== "status" && portWarmed) return "keep";
+  return otherPending > 0 ? "defer-reset" : "reset";
+}
+
 type Waiter = {
   command: string;
   resolve: (value: unknown) => void;
@@ -91,9 +106,17 @@ export function createNativeTransport(options: NativeTransportOptions) {
   let nativePort: NativePort | null = null;
   let portWarmed = false;
   let lastError: string | null = null;
+  let resetWhenIdle = false;
+  let resetReason: string | null = null;
   let nextId = 1;
 
+  function clearDeferredReset() {
+    resetWhenIdle = false;
+    resetReason = null;
+  }
+
   function resetNativePort(reason: string) {
+    clearDeferredReset();
     const port = nativePort;
     nativePort = null;
     portWarmed = false;
@@ -119,8 +142,10 @@ export function createNativeTransport(options: NativeTransportOptions) {
       nativePort = port;
       portWarmed = false;
       lastError = null;
+      clearDeferredReset();
       port.onMessage.addListener((message) => {
         portWarmed = true;
+        clearDeferredReset();
         if (typeof message?.id !== "number") return;
         const waiter = pending.get(message.id);
         if (!waiter) return;
@@ -160,7 +185,13 @@ export function createNativeTransport(options: NativeTransportOptions) {
 
   function fail(id: number, waiter: Waiter, detail: string, reset: boolean) {
     pending.delete(id);
-    if (reset) resetNativePort(detail);
+    if (reset) {
+      resetNativePort(detail);
+    } else if (resetWhenIdle && pending.size === 0 && nativePort) {
+      // The last waiter settled after a deferred reset, so no in-flight
+      // sibling can be rejected by the disconnect.
+      resetNativePort(resetReason ?? NATIVE_HOST_UNAVAILABLE);
+    }
     waiter.reject(new Error(detail));
   }
 
@@ -174,8 +205,16 @@ export function createNativeTransport(options: NativeTransportOptions) {
     const detail = waiter.command
       ? `native host timed out (${waiter.command})`
       : "native host timed out";
-    // Tear down a wedged port so the next call respawns the native host.
-    fail(id, waiter, detail, !portWarmed || waiter.command === "status");
+    const disposition = timeoutResetDisposition(
+      waiter.command,
+      portWarmed,
+      pending.size - 1,
+    );
+    if (disposition === "defer-reset") {
+      resetWhenIdle = true;
+      resetReason = detail;
+    }
+    fail(id, waiter, detail, disposition === "reset");
   }
 
   function resendPing(id: number, waiter: Waiter) {

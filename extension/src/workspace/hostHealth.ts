@@ -41,6 +41,16 @@ const TRANSPORT_ERROR_PATTERNS = [
   "receiving end does not exist",
   "extension context invalidated",
   "message port closed",
+  "message channel closed",
+];
+
+/// Chrome suspends an MV3 service worker mid-request and rejects that message
+/// with "message channel closed before a response was received". The next
+/// message wakes a fresh worker, so this is a worker restart, not a host
+/// disconnect, and it must never flip the workspace to unreachable.
+const WORKER_SUSPEND_PATTERNS = [
+  "message channel closed before a response was received",
+  "a listener indicated an asynchronous response by returning true",
 ];
 
 const DISCONNECT_ERROR_PATTERNS = [
@@ -72,6 +82,11 @@ export function isHelperMissingError(detail: string): boolean {
     lower.includes("specified native messaging host not found") ||
     lower.includes("native messaging host not found")
   );
+}
+
+export function isWorkerSuspendError(detail: string): boolean {
+  const lower = detail.trim().toLowerCase();
+  return WORKER_SUSPEND_PATTERNS.some((pattern) => lower.includes(pattern));
 }
 
 /// A closed port or gone native host is an explicit disconnect. Timeouts need
@@ -139,6 +154,7 @@ export function reduceHostHealth(
           ? state
           : { ...state, transportFailures: 0 };
       }
+      if (isWorkerSuspendError(action.detail)) return state;
       if (isHostDisconnectError(action.detail)) {
         return {
           bridge: {

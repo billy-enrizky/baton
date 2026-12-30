@@ -497,9 +497,21 @@ try {
   if (!pingReply.ok) {
     throw new Error(`ping after service worker suspension failed: ${pingReply.raw}`);
   }
-  await workspace.locator('.workspace__status[data-state="connected"]').waitFor({
-    timeout: 15000,
-  });
+  try {
+    await workspace.locator('.workspace__status[data-state="connected"]').waitFor({
+      timeout: 15000,
+    });
+  } catch (error) {
+    const statusState = await workspace.evaluate(() => ({
+      state: document.querySelector(".workspace__status")?.getAttribute("data-state"),
+      statusText: document.querySelector(".workspace__status")?.textContent?.trim(),
+      errorText: document.querySelector(".workspace__error")?.textContent?.trim(),
+      bodyText: document.body.innerText.slice(0, 500),
+    }));
+    throw new Error(
+      `status did not recover after service worker suspension: ${JSON.stringify(statusState)} (${String(error)})`,
+    );
+  }
   await Bun.sleep(300);
   if (
     (await workspace.locator(".workspace__status").getAttribute("data-state")) !==
@@ -541,6 +553,9 @@ try {
     }),
   );
   satisfied = true;
+} catch (error) {
+  console.error(error instanceof Error ? (error.stack ?? error.message) : String(error));
+  if (errors.length > 0) console.error(`console errors: ${errors.join("; ")}`);
 } finally {
   if (!satisfied) {
     // Leave the diagnostics visible on failure.

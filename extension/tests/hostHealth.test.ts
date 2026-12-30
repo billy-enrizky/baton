@@ -6,6 +6,7 @@ import {
   isHelperMissingError,
   isHostDisconnectError,
   isTransportError,
+  isWorkerSuspendError,
   reduceHostHealth,
   shouldRetryBootProbe,
   transportDetailMessage,
@@ -45,6 +46,24 @@ describe("host health helpers", () => {
     expect(globalErrorBanner("Error: native host timed out (profiles)")).toBeNull();
     expect(globalErrorBanner("no thread matches abc")).toBe("no thread matches abc");
     expect(globalErrorBanner(null)).toBeNull();
+  });
+
+  it("treats a suspended service worker rejection as transient, not a disconnect", () => {
+    const suspendError =
+      "Error: A listener indicated an asynchronous response by returning true, but the message channel closed before a response was received";
+    expect(isTransportError(suspendError)).toBe(true);
+    expect(isWorkerSuspendError(suspendError)).toBe(true);
+    expect(isWorkerSuspendError("Error: native host timed out")).toBe(false);
+    expect(isHostDisconnectError(suspendError)).toBe(false);
+    const connected = reduceHostHealth(initialHostHealth, { type: "boot-connected" });
+    const afterSuspend = reduceHostHealth(connected, {
+      type: "transport-failed",
+      detail: suspendError,
+    });
+    expect(afterSuspend).toBe(connected);
+    expect(afterSuspend.bridge.kind).toBe("connected");
+    expect(afterSuspend.transportFailures).toBe(0);
+    expect(transportDetailMessage(suspendError)).toBe("Baton Helper is not responding.");
   });
 
   it("separates a missing helper manifest from ordinary transport failures", () => {

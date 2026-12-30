@@ -827,6 +827,7 @@ try {
   ) {
     throw new Error(`saved-thread recovery leaked raw transport wording: ${savedText}`);
   }
+  await assertBusyStatesHaveSpinners(savedWorkspace);
 
   if (errors.length > 0) throw new Error(`console errors: ${errors.join("; ")}`);
   const userAgent = await workspace.evaluate(() => navigator.userAgent);

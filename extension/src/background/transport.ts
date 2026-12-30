@@ -103,16 +103,62 @@ export function createNativeTransport(options: NativeTransportOptions) {
   const disconnectDetail = options.disconnectDetail ?? (() => "native host disconnected");
 
   const pending = new Map<number, Waiter>();
+  const queuedWaiters = new Map<number, Waiter>();
   let nativePort: NativePort | null = null;
   let portWarmed = false;
   let lastError: string | null = null;
   let resetWhenIdle = false;
   let resetReason: string | null = null;
+  let flushingQueued = false;
   let nextId = 1;
 
   function clearDeferredReset() {
     resetWhenIdle = false;
     resetReason = null;
+  }
+
+  function rejectQueued(detail: string) {
+    const waiting = [...queuedWaiters.values()];
+    queuedWaiters.clear();
+    for (const waiter of waiting) waiter.reject(new Error(detail));
+  }
+
+  /// Requests that arrive while a reset is deferred wait outside the draining
+  /// port. Once the port is replaced (or a reply cancels the deferred reset),
+  /// they are posted together on the live port so later polling cannot keep
+  /// pushing the reset back.
+  function flushQueued() {
+    if (queuedWaiters.size === 0 || flushingQueued) return;
+    flushingQueued = true;
+    try {
+      connectNative();
+      if (!nativePort) {
+        rejectQueued(lastError ?? NATIVE_HOST_UNAVAILABLE);
+        return;
+      }
+      while (queuedWaiters.size > 0) {
+        const next = queuedWaiters.entries().next();
+        if (next.done) break;
+        const [id, waiter] = next.value;
+        queuedWaiters.delete(id);
+        if (waiter.command === "ping") waiter.pingWaitsFor = pendingWorkIds();
+        waiter.timer = schedule(() => onTimeout(id), timeoutForCommand(waiter.command, portWarmed));
+        pending.set(id, waiter);
+        try {
+          nativePort.postMessage(waiter.message);
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          cancel(waiter.timer);
+          pending.delete(id);
+          waiter.reject(new Error(detail));
+          rejectQueued(detail);
+          resetNativePort(detail);
+          return;
+        }
+      }
+    } finally {
+      flushingQueued = false;
+    }
   }
 
   function resetNativePort(reason: string) {
@@ -133,6 +179,7 @@ export function createNativeTransport(options: NativeTransportOptions) {
       waiter.reject(new Error(reason));
     }
     pending.clear();
+    if (queuedWaiters.size > 0) flushQueued();
   }
 
   function connectNative() {
@@ -145,13 +192,19 @@ export function createNativeTransport(options: NativeTransportOptions) {
       clearDeferredReset();
       port.onMessage.addListener((message) => {
         portWarmed = true;
+        const deferredReset = resetWhenIdle;
         clearDeferredReset();
-        if (typeof message?.id !== "number") return;
-        const waiter = pending.get(message.id);
-        if (!waiter) return;
-        pending.delete(message.id);
-        cancel(waiter.timer);
-        waiter.resolve(message);
+        if (typeof message?.id === "number") {
+          const waiter = pending.get(message.id);
+          if (waiter) {
+            pending.delete(message.id);
+            cancel(waiter.timer);
+            waiter.resolve(message);
+          }
+        }
+        // A live answer cancels the deferred reset and lets queued requests
+        // use the now-warm port.
+        if (deferredReset) flushQueued();
       });
       port.onDisconnect.addListener(() => {
         if (nativePort !== port) return;
@@ -244,14 +297,29 @@ export function createNativeTransport(options: NativeTransportOptions) {
   }
 
   function request(payload: Record<string, unknown>) {
+    const command = typeof payload.command === "string" ? payload.command : "";
+    // Pages number their own requests, so two workspaces can reuse an id.
+    // The worker owns correlation and must assign a unique id per port.
+    if (resetWhenIdle && nativePort) {
+      const id = nextId++;
+      const message = { ...payload, id };
+      return new Promise((resolve, reject) => {
+        queuedWaiters.set(id, {
+          command,
+          resolve,
+          reject,
+          timer: null,
+          pingAttempts: 0,
+          message,
+          pingWaitsFor: null,
+        });
+      });
+    }
     connectNative();
     if (!nativePort) {
       return Promise.reject(new Error(lastError ?? NATIVE_HOST_UNAVAILABLE));
     }
-    // Pages number their own requests, so two workspaces can reuse an id.
-    // The worker owns correlation and must assign a unique id per port.
     const id = nextId++;
-    const command = typeof payload.command === "string" ? payload.command : "";
     const message = { ...payload, id };
     return new Promise((resolve, reject) => {
       const waiter: Waiter = {

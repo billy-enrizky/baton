@@ -7959,6 +7959,7 @@ try {
   if (!activeSnapshot?.includes("[redacted]") || activeSnapshot.includes("test-key")) {
     throw new Error(`active tab snapshot was not redacted: ${activeSnapshot}`);
   }
+  await assertBusyStatesHaveSpinners(activeWorkspace);
   await activeWorkspace.close();
 
   await workspace.bringToFront();

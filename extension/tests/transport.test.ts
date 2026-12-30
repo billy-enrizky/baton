@@ -354,6 +354,113 @@ describe("native transport timing", () => {
     expect(next.status).toBe("resolved");
   });
 
+  it("queues later requests behind a deferred reset so polling cannot postpone it", async () => {
+    const connections: ReturnType<typeof fakePort>[] = [];
+    const timers = manualTimers();
+    const transport = createNativeTransport({
+      connect: () => {
+        const next = fakePort();
+        connections.push(next);
+        return next.port;
+      },
+      schedule: timers.schedule,
+      cancel: timers.cancel,
+    });
+    transport.connectNative();
+    const first = connections[0]!;
+    first.receive({});
+
+    const status = settle(transport.request({ command: "status" }));
+    timers.advance(1_000);
+    const pick = settle(transport.request({ command: "project-pick-folder" }));
+    timers.advance(DEFAULT_TIMEOUT_MS - 1_000);
+    await flush();
+    expect(status.status).toBe("rejected");
+    expect(pick.status).toBe("pending");
+    expect(first.disconnects()).toBe(0);
+    expect(first.sent.map((entry) => entry.command)).toEqual([
+      "status",
+      "project-pick-folder",
+    ]);
+
+    // Polling arrives while the reset is deferred. It must wait outside the
+    // draining port instead of joining pending and pushing the reset back.
+    const pollOne = settle(transport.request({ command: "profiles" }));
+    timers.advance(500);
+    const pollTwo = settle(transport.request({ command: "profiles" }));
+    expect(first.sent).toHaveLength(2);
+    expect(pollOne.status).toBe("pending");
+    expect(pollTwo.status).toBe("pending");
+
+    timers.advance(500);
+    await flush();
+    expect(pick.status).toBe("rejected");
+    expect(String(pick.value)).toBe(
+      "Error: native host timed out (project-pick-folder)",
+    );
+    expect(first.disconnects()).toBe(1);
+    expect(connections).toHaveLength(2);
+    const second = connections[1]!;
+    expect(second.sent.map((entry) => entry.command)).toEqual([
+      "profiles",
+      "profiles",
+    ]);
+    expect(pollOne.status).toBe("pending");
+    expect(pollTwo.status).toBe("pending");
+
+    // The queued requests start a fresh cold-port timer after the reset.
+    timers.advance(DEFAULT_TIMEOUT_MS - 500);
+    await flush();
+    expect(pollOne.status).toBe("pending");
+    expect(pollTwo.status).toBe("pending");
+
+    second.receive({ id: second.sent[0]?.id, ok: true });
+    second.receive({ id: second.sent[1]?.id, ok: true });
+    await flush();
+    expect(pollOne.status).toBe("resolved");
+    expect(pollTwo.status).toBe("resolved");
+  });
+
+  it("flushes queued requests onto the warm port when a reply cancels the reset", async () => {
+    const fake = fakePort();
+    const timers = manualTimers();
+    const transport = createNativeTransport({
+      connect: () => fake.port,
+      schedule: timers.schedule,
+      cancel: timers.cancel,
+    });
+    transport.connectNative();
+    fake.receive({});
+    const status = settle(transport.request({ command: "status" }));
+    timers.advance(1_000);
+    const pick = settle(transport.request({ command: "project-pick-folder" }));
+    timers.advance(DEFAULT_TIMEOUT_MS - 1_000);
+    await flush();
+    expect(status.status).toBe("rejected");
+    expect(pick.status).toBe("pending");
+
+    const poll = settle(transport.request({ command: "profiles" }));
+    expect(fake.sent.map((entry) => entry.command)).toEqual([
+      "status",
+      "project-pick-folder",
+    ]);
+
+    fake.receive({ id: fake.sent[1]?.id, ok: true });
+    await flush();
+    expect(pick.status).toBe("resolved");
+    expect(fake.disconnects()).toBe(0);
+    expect(fake.sent.map((entry) => entry.command)).toEqual([
+      "status",
+      "project-pick-folder",
+      "profiles",
+    ]);
+
+    fake.receive({ id: fake.sent[2]?.id, ok: true });
+    await flush();
+    expect(poll.status).toBe("resolved");
+    expect(fake.disconnects()).toBe(0);
+  });
+
   it("cancels a deferred status reset when a sibling answers", async () => {
     const fake = fakePort();
     const timers = manualTimers();

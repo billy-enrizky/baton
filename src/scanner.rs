@@ -112,6 +112,63 @@ fn read_bounded_lines(path: &Path) -> Option<Vec<String>> {
     read_bounded_lines_from(&mut *reader)
 }
 
+fn codex_record_is_relevant(record: &Value) -> bool {
+    let record_type = record.get("type").and_then(Value::as_str).unwrap_or("");
+    let payload = record.get("payload");
+    let payload_type = payload
+        .and_then(|payload| payload.get("type"))
+        .and_then(Value::as_str);
+    match record_type {
+        "session_meta" | "turn_context" => true,
+        "event_msg" => payload_type == Some("user_message"),
+        "response_item" => {
+            payload_type == Some("message")
+                && matches!(
+                    payload
+                        .and_then(|payload| payload.get("role"))
+                        .and_then(Value::as_str),
+                    Some("user" | "assistant")
+                )
+        }
+        _ => false,
+    }
+}
+
+/// Streams non-empty transcript lines, stopping at `MAX_RECORDS + 1`, and keeps
+/// only the Codex records the parser reads. Tool output and reasoning records
+/// can dominate a rollout without affecting the imported thread.
+fn read_codex_records_from(reader: impl BufRead) -> Option<Vec<Value>> {
+    let mut records = Vec::new();
+    let mut non_empty = 0usize;
+    for line in reader.lines() {
+        let line = line.ok()?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if non_empty >= MAX_RECORDS {
+            return None;
+        }
+        non_empty += 1;
+        if let Ok(value) = serde_json::from_str::<Value>(&line) {
+            if codex_record_is_relevant(&value) {
+                records.push(value);
+            }
+        }
+    }
+    if non_empty == 0 {
+        None
+    } else {
+        Some(records)
+    }
+}
+
+fn read_codex_records(path: &Path) -> Option<Vec<Value>> {
+    #[cfg(test)]
+    counters::read();
+    let mut reader = transcript_reader(path)?;
+    read_codex_records_from(&mut *reader)
+}
+
 fn is_transcript_path(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
@@ -509,6 +566,18 @@ fn parse_codex_lines<'a>(
     path: &Path,
     last_active_ms: i64,
 ) -> Option<DiscoveredSession> {
+    let records = lines
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(codex_record_is_relevant)
+        .collect();
+    parse_codex_records(records, path, last_active_ms)
+}
+
+fn parse_codex_records(
+    records: Vec<Value>,
+    path: &Path,
+    last_active_ms: i64,
+) -> Option<DiscoveredSession> {
     let fallback_timestamp = chrono::DateTime::from_timestamp_millis(last_active_ms)
         .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
         .unwrap_or_default();
@@ -517,13 +586,6 @@ fn parse_codex_lines<'a>(
     let mut model: Option<String> = None;
     let mut cwd: Option<String> = None;
     let mut messages: Vec<(String, String, String, bool)> = Vec::new();
-
-    let mut records: Vec<Value> = Vec::new();
-    for line in lines {
-        if let Ok(value) = serde_json::from_str::<Value>(line) {
-            records.push(value);
-        }
-    }
 
     let mut canonical_response_user_turns: HashSet<String> = HashSet::new();
     {
@@ -572,12 +634,13 @@ fn parse_codex_lines<'a>(
         canonical_response_user_turns.extend(canonical_turn_ids);
     }
 
+    let null = Value::Null;
     for record in &records {
         let record_type = record.get("type").and_then(Value::as_str).unwrap_or("");
-        let payload = record.get("payload").cloned().unwrap_or(Value::Null);
+        let payload = record.get("payload").unwrap_or(&null);
         let payload_type = payload.get("type").and_then(Value::as_str);
         if record_type == "session_meta" {
-            if let Some(session_id) = codex_meta_session_id(&payload) {
+            if let Some(session_id) = codex_meta_session_id(payload) {
                 if !has_session_id {
                     provider_session_id = session_id.to_string();
                     has_session_id = true;
@@ -1242,12 +1305,13 @@ fn parse_transcript_file(
 ) -> Option<DiscoveredSession> {
     #[cfg(test)]
     counters::parse();
-    let lines = read_bounded_lines(path)?;
     match kind {
         TranscriptKind::Codex => {
-            parse_codex_lines(lines.iter().map(String::as_str), path, last_active_ms)
+            let records = read_codex_records(path)?;
+            parse_codex_records(records, path, last_active_ms)
         }
         TranscriptKind::Claude => {
+            let lines = read_bounded_lines(path)?;
             let fallback = path
                 .file_stem()
                 .and_then(|stem| stem.to_str())
@@ -3264,6 +3328,84 @@ fi
         std::fs::write(&over, "{}\n".repeat(MAX_RECORDS + 1)).unwrap();
         assert_eq!(read_bounded_lines(&exact).unwrap().len(), MAX_RECORDS);
         assert!(read_bounded_lines(&over).is_none());
+    }
+
+    #[test]
+    fn codex_record_reader_skips_tool_output_and_reasoning() {
+        let large = "x".repeat(256 * 1024);
+        let contents = [
+            json!({"type": "session_meta", "payload": {"id": "codex-memory", "cwd": "/tmp"}}),
+            json!({"type": "turn_context", "payload": {"model": "gpt-5", "cwd": "/tmp"}}),
+            json!({
+                "type": "response_item",
+                "payload": {"type": "function_call_output", "call_id": "c1", "output": large}
+            }),
+            json!({
+                "type": "event_msg",
+                "payload": {"type": "user_message", "message": "keep this"}
+            }),
+            json!({"type": "response_item", "payload": {"type": "reasoning", "summary": []}}),
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "done"}]
+                }
+            }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let records = read_codex_records_from(std::io::Cursor::new(contents.into_bytes())).unwrap();
+        assert_eq!(records.len(), 4);
+        let session = parse_codex_records(records, Path::new("/tmp/codex.jsonl"), 1_000).unwrap();
+        assert_eq!(session.native_session_id, "codex-memory");
+        assert_eq!(session.model.as_deref(), Some("gpt-5"));
+        assert_eq!(session.messages.len(), 2);
+        assert_eq!(session.messages[0].text, "keep this");
+        assert_eq!(session.messages[1].text, "done");
+    }
+
+    #[test]
+    fn codex_record_reader_stops_at_the_cap_without_reading_the_rest() {
+        struct CountingReader {
+            inner: std::io::Cursor<Vec<u8>>,
+            lines_read: usize,
+        }
+        impl std::io::Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                std::io::Read::read(&mut self.inner, buf)
+            }
+        }
+        impl std::io::BufRead for CountingReader {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                std::io::BufRead::fill_buf(&mut self.inner)
+            }
+            fn consume(&mut self, amount: usize) {
+                std::io::BufRead::consume(&mut self.inner, amount);
+            }
+            fn read_line(&mut self, buf: &mut String) -> std::io::Result<usize> {
+                self.lines_read += 1;
+                std::io::BufRead::read_line(&mut self.inner, buf)
+            }
+        }
+        let line = json!({"type": "session_meta", "payload": {"id": "cap"}}).to_string();
+        let mut exact = CountingReader {
+            inner: std::io::Cursor::new(format!("{line}\n").repeat(MAX_RECORDS).into_bytes()),
+            lines_read: 0,
+        };
+        assert_eq!(
+            read_codex_records_from(&mut exact).unwrap().len(),
+            MAX_RECORDS
+        );
+        let mut over = CountingReader {
+            inner: std::io::Cursor::new(format!("{line}\n").repeat(MAX_RECORDS + 500).into_bytes()),
+            lines_read: 0,
+        };
+        assert!(read_codex_records_from(&mut over).is_none());
+        assert_eq!(over.lines_read, MAX_RECORDS + 1);
     }
 
     #[test]

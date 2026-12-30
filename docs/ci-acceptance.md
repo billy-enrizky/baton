@@ -1,3 +1,13 @@
+## 2026-12-30 Codex transcript import memory
+
+`baton import --dry-run --limit 10` on a deterministic 316 MB Codex fixture (10 sessions, 4,000 records each, 8 KiB tool output per record) measured 3.08 s and 1.98 s (112.9 MB and 111.6 MB max RSS; 96.7 MB and 95.6 MB peak footprint) on main `6c8a40bde`, and 1.90 s and 2.01 s (23.3 MB and 23.5 MB max RSS; 7.2 MB and 7.4 MB peak footprint) after the Codex record filter. That is 79 percent lower max RSS, 92 percent lower peak footprint, and 22 percent lower median wall time.
+
+On the real 19 GB Codex store with a fresh `BATON_HOME`, the same command dropped from 3.62 s and 89.9 MB peak footprint (210.0 MB max RSS) to 2.39 to 2.79 s and 65.3 to 66.6 MB peak footprint (232.3 to 232.9 MB max RSS). The store changed during measurement, so wall time and footprint are the useful comparison.
+
+Verification: `cargo test --locked --lib scanner` 51 passed, including `codex_record_reader_skips_tool_output_and_reasoning` and `codex_record_reader_stops_at_the_cap_without_reading_the_rest`; format debt 71 <= 73; clippy debt 0 <= 0; gate integrity; doc links 20/0; `ci/selftest.sh --quick`.
+
+Cost: local debug builds and probes only; no paid runner and nothing new that needs an account, secret, or increased spend.
+
 ## 2026-12-30 v0.4.417 release
 
 v0.4.417 is released at `6c8a40bde`, tag `v0.4.417`, an annotated tag ("Baton v0.4.417", object `249f87c807f02a2060d83b99ac4e4c8d30912983`) verified by the guard job. Release run `52768977164` passed on its first attempt: created 14:21:57Z and published 14:47:22Z, 25 minutes 25 seconds (run 25m29s). Job times: guard 9 seconds, x86_64-unknown-linux-gnu 5m36s, aarch64-apple-darwin 9m06s, x86_64-pc-windows-msvc 24m41s, x86_64-apple-darwin 7m36s, aarch64-unknown-linux-gnu 5m22s, Publish release 32 seconds. The release is published, not a draft and not a prerelease. It carries all five archives, `update-manifest.json`, and `SHA256SUMS`. Archive SHA-256: `53627352` (arm mac, 9,969,161 B), `f7fc1ff8` (intel mac, 10,673,730 B), `ba265ca1` (arm linux, 10,387,886 B), `bed567bb` (intel linux, 11,025,965 B), `e535b255` (Windows, 12,100,739 B), all matching the release `SHA256SUMS` (`68a2468f`, 594 B); `update-manifest.json` is `9ccd8b53` (1,265 B).

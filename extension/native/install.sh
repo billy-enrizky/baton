@@ -192,7 +192,9 @@ IFS="$OLD_IFS"
 
 STORE_URL="https://chromewebstore.google.com/detail/$EXTENSION_ID"
 echo "Chrome Web Store: $STORE_URL"
-if [ "$OPEN_STORE" -eq 1 ]; then
+# BATON_NO_STORE_OPEN=1 prints the URL without launching a browser, so
+# automation and tests never open the Chrome Web Store.
+if [ "$OPEN_STORE" -eq 1 ] && [ -z "${BATON_NO_STORE_OPEN:-}" ]; then
   if command -v open >/dev/null 2>&1; then
     open "$STORE_URL" >/dev/null 2>&1 || true
   elif command -v xdg-open >/dev/null 2>&1; then

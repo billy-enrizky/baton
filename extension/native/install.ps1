@@ -77,6 +77,7 @@ foreach ($key in $keys) {
 
 $storeUrl = "https://chromewebstore.google.com/detail/$ExtensionId"
 Write-Output "Chrome Web Store: $storeUrl"
-if ($OpenStore) {
+# $env:BATON_NO_STORE_OPEN=1 prints the URL without launching a browser.
+if ($OpenStore -and -not $env:BATON_NO_STORE_OPEN) {
   Start-Process $storeUrl
 }

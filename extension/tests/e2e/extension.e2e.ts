@@ -11132,12 +11132,6 @@ try {
   if (bannerAfterRecovery !== 0) {
     throw new Error("a recovered transport error stayed in the page banner");
   }
-  const activityTimeoutMessage = (
-    await workspace.locator("[data-activity-error]").textContent()
-  )?.trim();
-  if (activityTimeoutMessage !== "Baton Helper is not responding.") {
-    throw new Error(`activity timeout message is wrong: ${activityTimeoutMessage}`);
-  }
 
   await workspace.evaluate(() => {
     const runtime = chrome.runtime as unknown as {
@@ -11163,6 +11157,12 @@ try {
     }
     if ((await workspace.locator(".workspace__status-recovery").count()) !== 0) {
       throw new Error("repeated command timeouts painted the recovery strip");
+    }
+    const activityTimeoutMessage = (
+      await workspace.locator("[data-activity-error]").textContent()
+    )?.trim();
+    if (activityTimeoutMessage !== "Baton Helper is not responding.") {
+      throw new Error(`activity timeout message is wrong: ${activityTimeoutMessage}`);
     }
   }
 

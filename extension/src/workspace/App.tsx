@@ -257,6 +257,19 @@ import {
 import { BootSurface } from "./BootSurface";
 import { workspaceSurface } from "./surfaceModel";
 import {
+  INITIAL_PANEL_LOAD,
+  beginPanelLoad,
+  cancelPanelLoad,
+  clearPanelLoadError,
+  isPanelLoadCurrent,
+  panelLoadFail,
+  panelLoadKey,
+  panelLoadOk,
+  panelLoadView,
+  resetPanelLoad,
+  type PanelLoadState,
+} from "./panelLoad";
+import {
   INITIAL_TURN_POLL,
   beginTurnPoll,
   ensureTurnPoll,
@@ -844,6 +857,47 @@ async function sendDirectRequest<T>(
   return reply.response.result as T;
 }
 
+/// Owns one panel load state in a ref and publishes its projection to React.
+/// The ref is the source of truth for async reply checks, so a reply can be
+/// validated as the newest request before it touches state or the UI.
+function usePanelLoadController() {
+  const stateRef = useRef<PanelLoadState>(INITIAL_PANEL_LOAD);
+  const [state, setState] = useState<PanelLoadState>(INITIAL_PANEL_LOAD);
+  function commit(next: PanelLoadState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    begin(key: string) {
+      const next = beginPanelLoad(stateRef.current, key);
+      commit(next.state);
+      return next.requestId;
+    },
+    ok(requestId: number) {
+      commit(panelLoadOk(stateRef.current, requestId));
+    },
+    fail(requestId: number, error: string) {
+      commit(panelLoadFail(stateRef.current, requestId, error));
+    },
+    cancel(requestId: number) {
+      commit(cancelPanelLoad(stateRef.current, requestId));
+    },
+    reset() {
+      commit(resetPanelLoad(stateRef.current));
+    },
+    clearErrorIf(predicate: (error: string) => boolean) {
+      const current = stateRef.current;
+      if (current.phase !== "error" || !current.error || !predicate(current.error)) return;
+      commit(clearPanelLoadError(current));
+    },
+    isCurrent(requestId: number) {
+      return isPanelLoadCurrent(stateRef.current, requestId);
+    },
+  };
+}
+
 export function App() {
   const version = chrome.runtime.getManifest().version;
   const [hostHealth, dispatchHostHealth] = useReducer(
@@ -907,6 +961,23 @@ export function App() {
   const [composerExpanded, setComposerExpanded] = useState(false);
   const [sessionSettingsOpen, setSessionSettingsOpen] = useState(false);
   const [thread, setThread] = useState<Thread | null>(null);
+  // The displayed thread and project cwd as of the latest render, updated
+  // synchronously by openThread and resetThread so async callbacks and effects
+  // address the panel that is on screen instead of a stale closure.
+  const viewRef = useRef<{ threadId: string | null; cwd: string }>({
+    threadId: thread?.id ?? null,
+    cwd: (thread?.cwd ?? cwd).trim(),
+  });
+  viewRef.current = {
+    threadId: thread?.id ?? null,
+    cwd: (thread?.cwd ?? cwd).trim(),
+  };
+  function isCurrentPanelKey(key: string) {
+    return key === panelLoadKey(viewRef.current.threadId, viewRef.current.cwd);
+  }
+  function isCurrentThreadTarget(threadId: string | null | undefined) {
+    return (threadId ?? null) === (viewRef.current.threadId ?? null);
+  }
   const [messages, setMessages] = useState<Message[]>([]);
   const [transcriptLoading, setTranscriptLoading] = useState(false);
   const [live, setLive] = useState("");
@@ -961,8 +1032,7 @@ export function App() {
   const [subagents, setSubagents] = useState<Subagent[]>([]);
   const [runs, setRuns] = useState<OrchestrationRun[]>([]);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
-  const [activityBusy, setActivityBusy] = useState(false);
-  const [activityError, setActivityError] = useState<string | null>(null);
+  const activityLoad = usePanelLoadController();
   const [latestDiff, setLatestDiff] = useState<LatestDiff | null>(null);
   const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
   const [checkpointDiff, setCheckpointDiff] = useState<CheckpointDiff | null>(null);
@@ -970,10 +1040,9 @@ export function App() {
   const [reviewBusy, setReviewBusy] = useState(false);
   const [reviewNoteBusyId, setReviewNoteBusyId] = useState<number | null>(null);
   const [reviewNotice, setReviewNotice] = useState<string | null>(null);
-  const [changesBusy, setChangesBusy] = useState(false);
+  const changesLoad = usePanelLoadController();
   const [checksReport, setChecksReport] = useState<GitChecksReport | null>(null);
-  const [checksBusy, setChecksBusy] = useState(false);
-  const [checksLoadedKey, setChecksLoadedKey] = useState<string | null>(null);
+  const checksLoad = usePanelLoadController();
   const [commitMessage, setCommitMessage] = useState("");
   const [commitMode, setCommitMode] = useState<"all" | "staged">("all");
   const [commitConfirmOpen, setCommitConfirmOpen] = useState(false);
@@ -981,8 +1050,7 @@ export function App() {
   const [commitNotice, setCommitNotice] = useState<string | null>(null);
   const [commitError, setCommitError] = useState<string | null>(null);
   const [gitWorkflowStatus, setGitWorkflowStatus] = useState<GitWorkflowStatus | null>(null);
-  const [gitWorkflowLoadedKey, setGitWorkflowLoadedKey] = useState<string | null>(null);
-  const [gitWorkflowBusy, setGitWorkflowBusy] = useState(false);
+  const gitWorkflowLoad = usePanelLoadController();
   const [pushRemote, setPushRemote] = useState("origin");
   const [pushConfirmOpen, setPushConfirmOpen] = useState(false);
   const [pushBusy, setPushBusy] = useState(false);
@@ -1047,10 +1115,10 @@ export function App() {
   const composerDragDepth = useRef(0);
   const promptRef = useRef<HTMLTextAreaElement | null>(null);
   const [usage, setUsage] = useState<UsageReport | null>(null);
-  const [usageBusy, setUsageBusy] = useState(false);
+  const usageLoad = usePanelLoadController();
   const [hostUsage, setHostUsage] = useState<HostUsage | null>(null);
   const [worktrees, setWorktrees] = useState<Worktree[]>([]);
-  const [worktreesBusy, setWorktreesBusy] = useState(false);
+  const worktreesLoad = usePanelLoadController();
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [pinnedThreads, setPinnedThreads] = useState<string[]>([]);
   const [findOpen, setFindOpen] = useState(false);
@@ -1273,7 +1341,6 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const rightTabListRef = useRef<HTMLDivElement>(null);
   const workerRun = runs.find((run) => run.id === workerRunId) ?? null;
-  const checksTabTone = overallChecksTone(checksReport?.checks);
   const rightTabs = [
     ...RIGHT_TABS,
     ...(sideThread
@@ -1281,6 +1348,52 @@ export function App() {
       : []),
     ...(workerRun ? [{ id: "worker" as const, label: "Workers", badge: "W" }] : []),
   ];
+  const threadPanelKey = panelLoadKey(thread?.id, "");
+  const cwdPanelKey = panelLoadKey(thread?.id, (thread?.cwd ?? cwd).trim());
+  const changesView = panelLoadView(changesLoad.state, threadPanelKey);
+  const usageView = panelLoadView(usageLoad.state, threadPanelKey);
+  const worktreesView = panelLoadView(worktreesLoad.state, threadPanelKey);
+  const activityView = panelLoadView(activityLoad.state, threadPanelKey);
+  const checksView = panelLoadView(checksLoad.state, cwdPanelKey);
+  const gitWorkflowView = panelLoadView(gitWorkflowLoad.state, cwdPanelKey);
+  const checksTabTone = checksView.ready ? overallChecksTone(checksReport?.checks) : null;
+
+  function setViewTarget(threadId: string | null, targetCwd: string) {
+    viewRef.current = { threadId, cwd: targetCwd.trim() };
+  }
+
+  /// Drops every thread-scoped panel payload before a thread switch so no
+  /// consumer outside the panel (composer branch, diff stats, worker dock,
+  /// checks tab dot) can read the previous thread's data while the next load
+  /// is still in flight.
+  function resetPanelData() {
+    changesLoad.reset();
+    checksLoad.reset();
+    gitWorkflowLoad.reset();
+    usageLoad.reset();
+    worktreesLoad.reset();
+    activityLoad.reset();
+    setLatestDiff(null);
+    setCheckpoints([]);
+    setCheckpointDiff(null);
+    setReviewNotes([]);
+    setReviewNotice(null);
+    setChecksReport(null);
+    setGitWorkflowStatus(null);
+    setUsage(null);
+    setWorktrees([]);
+    setAuditEvents([]);
+    setCommitNotice(null);
+    setCommitError(null);
+    setPushNotice(null);
+    setPushError(null);
+    setPrCreateResult(null);
+    setPrCreateError(null);
+    setPrReviewNotice(null);
+    setPrReviewError(null);
+    setPrMergeNotice(null);
+    setPrMergeError(null);
+  }
   const cursor = useRef(0);
   const interactionSignature = useRef("");
   const harnessSelections = useRef<Record<string, HarnessSelection>>({});
@@ -2134,6 +2247,7 @@ export function App() {
         }
         const savedThread = stored.thread as Thread | undefined;
         if (active && savedThread?.id) {
+          setViewTarget(savedThread.id, savedThread.cwd ?? "");
           setThread(savedThread);
           setTranscriptLoading(true);
           startTurnPoll(false, false);
@@ -2851,7 +2965,16 @@ export function App() {
     clear(setPrMergeError);
     clear(setThreadsError);
     clear(setThreadDeleteError);
-    clear(setActivityError);
+    for (const load of [
+      activityLoad,
+      changesLoad,
+      checksLoad,
+      gitWorkflowLoad,
+      usageLoad,
+      worktreesLoad,
+    ]) {
+      load.clearErrorIf(isTransportError);
+    }
     clear(setProfileMessage);
     clear(setUpdateNotice);
   }
@@ -3747,18 +3870,29 @@ export function App() {
     }
   }
 
-  async function refreshWorktrees(threadId = thread?.id) {
+  async function refreshWorktrees(threadId = viewRef.current.threadId ?? undefined) {
     if (!threadId) return;
-    setWorktreesBusy(true);
+    if (!isCurrentThreadTarget(threadId)) return;
+    const key = panelLoadKey(threadId, "");
+    const requestId = worktreesLoad.begin(key);
     try {
       const result = await request<{ worktrees: Worktree[] }>("worktrees", {
         thread: threadId,
       });
+      if (!worktreesLoad.isCurrent(requestId)) return;
+      if (!isCurrentThreadTarget(threadId)) {
+        worktreesLoad.cancel(requestId);
+        return;
+      }
       setWorktrees(result.worktrees);
+      worktreesLoad.ok(requestId);
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setWorktreesBusy(false);
+      if (!worktreesLoad.isCurrent(requestId)) return;
+      if (!isCurrentThreadTarget(threadId)) {
+        worktreesLoad.cancel(requestId);
+        return;
+      }
+      worktreesLoad.fail(requestId, String(caught));
     }
   }
 
@@ -3821,36 +3955,59 @@ export function App() {
     }
   }
 
-  async function refreshUsage(threadId = thread?.id) {
+  async function refreshUsage(threadId = viewRef.current.threadId ?? undefined) {
     if (!threadId) return;
-    setUsageBusy(true);
+    if (!isCurrentThreadTarget(threadId)) return;
+    const key = panelLoadKey(threadId, "");
+    const requestId = usageLoad.begin(key);
     try {
-      setUsage(await request<UsageReport>("usage", { thread: threadId }));
+      const report = await request<UsageReport>("usage", { thread: threadId });
+      if (!usageLoad.isCurrent(requestId)) return;
+      if (!isCurrentThreadTarget(threadId)) {
+        usageLoad.cancel(requestId);
+        return;
+      }
+      setUsage(report);
+      usageLoad.ok(requestId);
       void refreshHostUsage();
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setUsageBusy(false);
+      if (!usageLoad.isCurrent(requestId)) return;
+      if (!isCurrentThreadTarget(threadId)) {
+        usageLoad.cancel(requestId);
+        return;
+      }
+      usageLoad.fail(requestId, String(caught));
     }
   }
 
-  async function refreshChanges(threadId = thread?.id) {
+  async function refreshChanges(threadId = viewRef.current.threadId ?? undefined) {
     if (!threadId) return;
-    setChangesBusy(true);
+    if (!isCurrentThreadTarget(threadId)) return;
+    const key = panelLoadKey(threadId, "");
+    const requestId = changesLoad.begin(key);
     try {
       const [diff, checkpointPage, reviewPage] = await Promise.all([
         request<LatestDiff>("latest-diff", { thread: threadId }),
         request<{ checkpoints: Checkpoint[] }>("checkpoints", { thread: threadId }),
         request<ReviewNotesPage>("review-notes", { thread: threadId }),
       ]);
+      if (!changesLoad.isCurrent(requestId)) return;
+      if (!isCurrentThreadTarget(threadId)) {
+        changesLoad.cancel(requestId);
+        return;
+      }
       setLatestDiff(diff);
       setCheckpoints(checkpointPage.checkpoints);
       setReviewNotes(reviewPage.notes);
-      void refreshGitWorkflowStatus();
+      changesLoad.ok(requestId);
+      void refreshGitWorkflowStatus(viewRef.current.cwd, threadId);
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setChangesBusy(false);
+      if (!changesLoad.isCurrent(requestId)) return;
+      if (!isCurrentThreadTarget(threadId)) {
+        changesLoad.cancel(requestId);
+        return;
+      }
+      changesLoad.fail(requestId, String(caught));
     }
   }
 
@@ -3965,38 +4122,53 @@ export function App() {
   // Only the newest read applies: a poll that started before a row settled
   // must not overwrite the settle read.
   async function refreshSubagents(threadId: string) {
+    if (!isCurrentThreadTarget(threadId)) return;
     const seq = ++subagentRequestSeq.current;
     try {
       const page = await request<{ subagents: Subagent[] }>("subagents", {
         thread: threadId,
       });
       if (seq !== subagentRequestSeq.current) return;
+      if (!isCurrentThreadTarget(threadId)) return;
       applySubagents(page.subagents);
     } catch {
       // Keep the last roster on screen.
     }
   }
 
-  async function refreshActivity() {
-    setActivityBusy(true);
-    setActivityError(null);
-    const seq = ++subagentRequestSeq.current;
+  async function refreshActivity(
+    threadId: string | null | undefined = viewRef.current.threadId,
+  ) {
+    const targetId = threadId ?? null;
+    if (!isCurrentThreadTarget(targetId)) return;
+    const key = panelLoadKey(targetId, "");
+    const subagentSeq = ++subagentRequestSeq.current;
+    const requestId = activityLoad.begin(key);
     try {
-      const threadArgs = thread ? { thread: thread.id } : {};
+      const threadArgs = targetId ? { thread: targetId } : {};
       const [subagentPage, runPage, auditPage] = await Promise.all([
         request<{ subagents: Subagent[] }>("subagents", threadArgs),
         request<{ runs: OrchestrationRun[] }>("orchestration-runs", { limit: 10 }),
         request<{ events: AuditEvent[] }>("audit", { limit: 50, ...threadArgs }),
       ]);
-      if (seq === subagentRequestSeq.current) {
+      if (!activityLoad.isCurrent(requestId)) return;
+      if (!isCurrentThreadTarget(targetId)) {
+        activityLoad.cancel(requestId);
+        return;
+      }
+      if (subagentSeq === subagentRequestSeq.current) {
         applySubagents(subagentPage.subagents);
       }
       setRuns(runPage.runs);
       setAuditEvents(auditPage.events);
+      activityLoad.ok(requestId);
     } catch (caught) {
-      setActivityError(String(caught));
-    } finally {
-      setActivityBusy(false);
+      if (!activityLoad.isCurrent(requestId)) return;
+      if (!isCurrentThreadTarget(targetId)) {
+        activityLoad.cancel(requestId);
+        return;
+      }
+      activityLoad.fail(requestId, String(caught));
     }
   }
 
@@ -4214,28 +4386,33 @@ export function App() {
     }
   }
 
-  async function refreshChecks(targetCwd = thread?.cwd ?? cwd) {
+  async function refreshChecks(
+    targetCwd = viewRef.current.cwd,
+    targetThreadId = viewRef.current.threadId,
+  ) {
     const cleanCwd = targetCwd.trim();
-    const targetKey = thread?.id ? `thread:${thread.id}` : cleanCwd ? `cwd:${cleanCwd}` : "default";
-    setChecksBusy(true);
+    const key = panelLoadKey(targetThreadId, cleanCwd);
+    if (!isCurrentPanelKey(key)) return;
+    const requestId = checksLoad.begin(key);
     try {
       const args: Record<string, unknown> = {};
-      if (thread?.id) args.thread = thread.id;
+      if (targetThreadId) args.thread = targetThreadId;
       else if (cleanCwd) args.cwd = cleanCwd;
       const report = await request<GitChecksReport>("git-checks", args);
+      if (!checksLoad.isCurrent(requestId)) return;
+      if (!isCurrentPanelKey(key)) {
+        checksLoad.cancel(requestId);
+        return;
+      }
       setChecksReport(report);
-      setChecksLoadedKey(targetKey);
+      checksLoad.ok(requestId);
     } catch (caught) {
-      setChecksReport({
-        cwd: cleanCwd,
-        forge: null,
-        pr: null,
-        checks: [],
-        error: String(caught),
-      });
-      setChecksLoadedKey(targetKey);
-    } finally {
-      setChecksBusy(false);
+      if (!checksLoad.isCurrent(requestId)) return;
+      if (!isCurrentPanelKey(key)) {
+        checksLoad.cancel(requestId);
+        return;
+      }
+      checksLoad.fail(requestId, String(caught));
     }
   }
 
@@ -4269,27 +4446,39 @@ export function App() {
     }
   }
 
-  async function refreshGitWorkflowStatus(targetCwd = thread?.cwd ?? cwd) {
+  async function refreshGitWorkflowStatus(
+    targetCwd = viewRef.current.cwd,
+    targetThreadId = viewRef.current.threadId,
+  ) {
     const cleanCwd = targetCwd.trim();
-    const targetKey = thread?.id ? `thread:${thread.id}` : cleanCwd ? `cwd:${cleanCwd}` : "default";
-    setGitWorkflowBusy(true);
+    const key = panelLoadKey(targetThreadId, cleanCwd);
+    if (!isCurrentPanelKey(key)) return;
+    const requestId = gitWorkflowLoad.begin(key);
     try {
       const args: Record<string, unknown> = {};
-      if (thread?.id) args.thread = thread.id;
+      if (targetThreadId) args.thread = targetThreadId;
       else if (cleanCwd) args.cwd = cleanCwd;
       const status = await request<GitWorkflowStatus>("git-workflow-status", args);
+      if (!gitWorkflowLoad.isCurrent(requestId)) return;
+      if (!isCurrentPanelKey(key)) {
+        gitWorkflowLoad.cancel(requestId);
+        return;
+      }
       setGitWorkflowStatus(status);
-      setGitWorkflowLoadedKey(targetKey);
+      gitWorkflowLoad.ok(requestId);
       if (
         status.push_targets.length > 0 &&
         !status.push_targets.some((entry) => entry.remote === pushRemote)
       ) {
         setPushRemote(status.push_targets[0]!.remote);
       }
-    } catch {
-      setGitWorkflowLoadedKey(targetKey);
-    } finally {
-      setGitWorkflowBusy(false);
+    } catch (caught) {
+      if (!gitWorkflowLoad.isCurrent(requestId)) return;
+      if (!isCurrentPanelKey(key)) {
+        gitWorkflowLoad.cancel(requestId);
+        return;
+      }
+      gitWorkflowLoad.fail(requestId, String(caught));
     }
   }
 
@@ -4722,10 +4911,12 @@ export function App() {
     }
   }
 
-  function resetThread(projectOverride?: string) {
+  function resetThread(projectOverride?: string, cwdOverride?: string) {
     clearSubagentRoster();
     rejectionSeq.current = 0;
     pendingSubmit.current = null;
+    setViewTarget(null, cwdOverride ?? cwd);
+    resetPanelData();
     setThread(null);
     setDraftPermission("default");
     setAttachments([]);
@@ -4980,7 +5171,7 @@ export function App() {
     setCwd(next);
     setDefaultCwd(next);
     void chrome.storage.local.set({ defaultCwd: next });
-    resetThread(root);
+    resetThread(root, next);
     window.history.pushState({ batonThread: null }, "");
     void refreshThreads();
   }
@@ -5403,6 +5594,8 @@ export function App() {
     setTurnStartedAt(null);
     setTurnNotice(null);
     clearSubagentRoster();
+    setViewTarget(next.id, next.cwd ?? cwd);
+    resetPanelData();
     setThread(next);
     void chrome.storage.local.set({ thread: next });
     void refreshQueue(summary.id);
@@ -6418,6 +6611,8 @@ export function App() {
       setLive("");
       setLiveReasoning("");
       clearSubagentRoster();
+      setViewTarget(target.id, target.cwd ?? cwd);
+      resetPanelData();
       setThread(target);
       void chrome.storage.local.set({ thread: target });
       clearDraft("new");
@@ -6729,11 +6924,18 @@ export function App() {
 
   useEffect(() => {
     if (!workspaceReady || !rightPanelOpen || rightPanelTab !== "checks") return;
+    if (!checksView.needsLoad) return;
     const cleanCwd = (thread?.cwd ?? cwd).trim();
-    const targetKey = thread?.id ? `thread:${thread.id}` : cleanCwd ? `cwd:${cleanCwd}` : "default";
-    if (checksLoadedKey === targetKey || checksBusy) return;
-    void refreshChecks(cleanCwd);
-  }, [workspaceReady, rightPanelOpen, rightPanelTab, thread?.id, thread?.cwd, cwd, checksLoadedKey, checksBusy]);
+    void refreshChecks(cleanCwd, thread?.id ?? null);
+  }, [
+    workspaceReady,
+    rightPanelOpen,
+    rightPanelTab,
+    thread?.id,
+    thread?.cwd,
+    cwd,
+    checksView.needsLoad,
+  ]);
 
   useEffect(() => {
     const viewingFiles =
@@ -6763,11 +6965,9 @@ export function App() {
       (workspaceSection === "changes" ||
         (rightPanelOpen &&
           (rightPanelTab === "changes" || rightPanelTab === "checks")));
-    if (!viewingChanges) return;
+    if (!viewingChanges || !gitWorkflowView.needsLoad) return;
     const cleanCwd = (thread?.cwd ?? cwd).trim();
-    const targetKey = thread?.id ? `thread:${thread.id}` : cleanCwd ? `cwd:${cleanCwd}` : "default";
-    if (gitWorkflowLoadedKey === targetKey || gitWorkflowBusy) return;
-    void refreshGitWorkflowStatus(cleanCwd);
+    void refreshGitWorkflowStatus(cleanCwd, thread?.id ?? null);
   }, [
     workspaceReady,
     workspaceSection,
@@ -6776,8 +6976,7 @@ export function App() {
     thread?.id,
     thread?.cwd,
     cwd,
-    gitWorkflowLoadedKey,
-    gitWorkflowBusy,
+    gitWorkflowView.needsLoad,
   ]);
 
   useEffect(() => {
@@ -7961,16 +8160,17 @@ export function App() {
             type="button"
             data-action="refresh-changes"
             onClick={() => void refreshChanges()}
-            disabled={changesBusy}
-            aria-busy={changesBusy || undefined}
+            disabled={changesView.busy}
+            aria-busy={changesView.busy || undefined}
           >
-            {changesBusy ? <BusyLabel>Refreshing...</BusyLabel> : "Refresh"}
+            {changesView.busy ? <BusyLabel>Refreshing...</BusyLabel> : "Refresh"}
           </button>
         </div>
-        {!gitWorkflowStatus && gitWorkflowBusy ? (
+        {!gitWorkflowView.ready &&
+        (gitWorkflowView.loading || gitWorkflowView.needsLoad) ? (
           <LoadingLine>Checking repository...</LoadingLine>
         ) : null}
-        {gitWorkflowStatus ? (
+        {gitWorkflowView.ready && gitWorkflowStatus ? (
           <div className="git-workflow-bar" data-git-workflow-status>
             {gitWorkflowStatus.branch ? (
               <span className="git-workflow-bar__branch">{gitWorkflowStatus.branch}</span>
@@ -7990,75 +8190,88 @@ export function App() {
             >
               {formatGhAuthSummary(gitWorkflowStatus.gh_auth)}
             </span>
-            {gitWorkflowBusy ? <Spinner label="Refreshing repository status" /> : null}
+            {gitWorkflowView.busy ? <Spinner label="Refreshing repository status" /> : null}
           </div>
         ) : null}
         <h3>Latest diff</h3>
-        {changesBusy && !latestDiff ? (
+        {changesView.error ? (
+          <p className="workspace__error" role="alert" data-changes-error>
+            {transportDetailMessage(changesView.error)}
+          </p>
+        ) : null}
+        {changesView.ready ? (
+          latestDiff?.diff ? (
+            <>
+              <div className="review-bar" data-review-bar>
+                <span>
+                  Review notes: {reviewNotes.length}
+                  {latestDiff.turn ? ` on turn ${latestDiff.turn}` : ""}
+                </span>
+                <button
+                  type="button"
+                  data-action="send-review-notes"
+                  onClick={() => void sendReviewNotes()}
+                  disabled={reviewNotes.length === 0 || reviewBusy}
+                  aria-busy={reviewBusy || undefined}
+                >
+                  {reviewBusy ? (
+                    <BusyLabel>Sending...</BusyLabel>
+                  ) : (
+                    "Send review notes"
+                  )}
+                </button>
+              </div>
+              <DiffView
+                diff={latestDiff.diff}
+                notes={reviewNotes}
+                busy={reviewBusy}
+                deletingId={reviewNoteBusyId}
+                onAddNote={(anchor, body) => addReviewNote(anchor, body)}
+                onDeleteNote={(id) => void deleteReviewNote(id)}
+              />
+              {reviewNotice ? (
+                <p className="workspace__detail" role="status" data-review-notice>
+                  {reviewNotice}
+                </p>
+              ) : null}
+            </>
+          ) : (
+            <p className="workspace__detail">No diff recorded.</p>
+          )
+        ) : changesView.loading ? (
           <LoadingLine>Loading changes...</LoadingLine>
-        ) : latestDiff?.diff ? (
-          <>
-            <div className="review-bar" data-review-bar>
-              <span>
-                Review notes: {reviewNotes.length}
-                {latestDiff.turn ? ` on turn ${latestDiff.turn}` : ""}
-              </span>
-              <button
-                type="button"
-                data-action="send-review-notes"
-                onClick={() => void sendReviewNotes()}
-                disabled={reviewNotes.length === 0 || reviewBusy}
-                aria-busy={reviewBusy || undefined}
-              >
-                {reviewBusy ? (
-                  <BusyLabel>Sending...</BusyLabel>
-                ) : (
-                  "Send review notes"
-                )}
-              </button>
-            </div>
-            <DiffView
-              diff={latestDiff.diff}
-              notes={reviewNotes}
-              busy={reviewBusy}
-              deletingId={reviewNoteBusyId}
-              onAddNote={(anchor, body) => addReviewNote(anchor, body)}
-              onDeleteNote={(id) => void deleteReviewNote(id)}
-            />
-            {reviewNotice ? (
-              <p className="workspace__detail" role="status" data-review-notice>
-                {reviewNotice}
-              </p>
-            ) : null}
-          </>
-        ) : (
+        ) : changesView.error ? null : (
           <p className="workspace__detail">No diff recorded.</p>
         )}
         <h3>Checkpoints</h3>
-        {changesBusy && !latestDiff ? null : checkpoints.length === 0 ? (
+        {changesView.ready ? (
+          checkpoints.length === 0 ? (
+            <p className="workspace__detail">No checkpoints recorded.</p>
+          ) : (
+            <ul className="grant-list" data-checkpoints>
+              {checkpoints.map((checkpoint) => (
+                <li key={checkpoint.turn}>
+                  <span>Turn {checkpoint.turn}</span>
+                  <button
+                    type="button"
+                    data-action="view-checkpoint"
+                    data-turn={checkpoint.turn}
+                    onClick={() => void viewCheckpoint(checkpoint.turn)}
+                    disabled={checkpointBusyTurn !== null}
+                    aria-busy={checkpointBusyTurn === checkpoint.turn || undefined}
+                  >
+                    {checkpointBusyTurn === checkpoint.turn ? (
+                      <BusyLabel>Loading...</BusyLabel>
+                    ) : (
+                      "View diff"
+                    )}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )
+        ) : changesView.loading || changesView.error ? null : (
           <p className="workspace__detail">No checkpoints recorded.</p>
-        ) : (
-          <ul className="grant-list" data-checkpoints>
-            {checkpoints.map((checkpoint) => (
-              <li key={checkpoint.turn}>
-                <span>Turn {checkpoint.turn}</span>
-                <button
-                  type="button"
-                  data-action="view-checkpoint"
-                  data-turn={checkpoint.turn}
-                  onClick={() => void viewCheckpoint(checkpoint.turn)}
-                  disabled={checkpointBusyTurn !== null}
-                  aria-busy={checkpointBusyTurn === checkpoint.turn || undefined}
-                >
-                  {checkpointBusyTurn === checkpoint.turn ? (
-                    <BusyLabel>Loading...</BusyLabel>
-                  ) : (
-                    "View diff"
-                  )}
-                </button>
-              </li>
-            ))}
-          </ul>
         )}
         {checkpointDiff ? (
           <pre data-checkpoint-diff>{checkpointDiff.diff || "No changes."}</pre>
@@ -8310,13 +8523,18 @@ export function App() {
             type="button"
             data-action="refresh-checks"
             onClick={() => void refreshChecks()}
-            disabled={checksBusy}
-            aria-busy={checksBusy || undefined}
+            disabled={checksView.busy}
+            aria-busy={checksView.busy || undefined}
           >
-            {checksBusy ? <BusyLabel>Refreshing...</BusyLabel> : "Refresh"}
+            {checksView.busy ? <BusyLabel>Refreshing...</BusyLabel> : "Refresh"}
           </button>
         </div>
-        {checksReport?.pr ? (
+        {checksView.error ? (
+          <p className="workspace__error" role="alert" data-checks-error>
+            {transportDetailMessage(checksView.error)}
+          </p>
+        ) : null}
+        {checksView.ready && checksReport?.pr ? (
           <div className="checks__pr" data-checks-pr>
             <div className="checks__pr-head">
               <span className="checks__pr-number">#{checksReport.pr.number}</span>
@@ -8344,74 +8562,80 @@ export function App() {
             </p>
           </div>
         ) : null}
-        {checksReport && checksReport.checks.length > 0 ? (() => {
-          const summary = summarizeChecks(checksReport.checks);
-          return (
-            <>
-              <div className="checks__summary" data-checks-summary>
-                <span data-check-count="total">
-                  {summary.total} {summary.total === 1 ? "check" : "checks"}
-                </span>
-                {summary.passed > 0 ? (
-                  <span data-check-count="passed">{summary.passed} passing</span>
-                ) : null}
-                {summary.failed > 0 ? (
-                  <span data-check-count="failed">{summary.failed} failing</span>
-                ) : null}
-                {summary.cancelled > 0 ? (
-                  <span data-check-count="cancelled">{summary.cancelled} cancelled</span>
-                ) : null}
-                {summary.actionRequired > 0 ? (
-                  <span data-check-count="action-required">
-                    {summary.actionRequired} action required
+        {checksView.ready ? (
+          checksReport && checksReport.checks.length > 0 ? (() => {
+            const summary = summarizeChecks(checksReport.checks);
+            return (
+              <>
+                <div className="checks__summary" data-checks-summary>
+                  <span data-check-count="total">
+                    {summary.total} {summary.total === 1 ? "check" : "checks"}
                   </span>
-                ) : null}
-                {summary.pending > 0 ? (
-                  <span data-check-count="pending">{summary.pending} pending</span>
-                ) : null}
-                {summary.neutral > 0 ? (
-                  <span data-check-count="neutral">{summary.neutral} unresolved</span>
-                ) : null}
-              </div>
-              <ul className="checks__list" data-check-rows>
-                {checksReport.checks.map((check) => {
-                  const tone = checkStatusTone(check);
-                  return (
-                    <li
-                      key={`${check.name}-${check.state}`}
-                      className="checks__row"
-                      data-check-status={tone}
-                    >
-                      <span className="checks__name">
-                        {check.link ? (
-                          <a href={check.link} target="_blank" rel="noreferrer">
-                            {check.name}
-                          </a>
-                        ) : (
-                          check.name
-                        )}
-                      </span>
-                      <span className={`checks__pill checks__pill--${tone}`}>
-                        {checkStatusLabel(check)}
-                      </span>
-                    </li>
-                  );
-                })}
-              </ul>
-            </>
-          );
-        })() : checksReport?.error ? (
-          <p className="workspace__detail" data-checks-empty>
-            {checksReport.error}
-          </p>
-        ) : checksBusy ? (
+                  {summary.passed > 0 ? (
+                    <span data-check-count="passed">{summary.passed} passing</span>
+                  ) : null}
+                  {summary.failed > 0 ? (
+                    <span data-check-count="failed">{summary.failed} failing</span>
+                  ) : null}
+                  {summary.cancelled > 0 ? (
+                    <span data-check-count="cancelled">{summary.cancelled} cancelled</span>
+                  ) : null}
+                  {summary.actionRequired > 0 ? (
+                    <span data-check-count="action-required">
+                      {summary.actionRequired} action required
+                    </span>
+                  ) : null}
+                  {summary.pending > 0 ? (
+                    <span data-check-count="pending">{summary.pending} pending</span>
+                  ) : null}
+                  {summary.neutral > 0 ? (
+                    <span data-check-count="neutral">{summary.neutral} unresolved</span>
+                  ) : null}
+                </div>
+                <ul className="checks__list" data-check-rows>
+                  {checksReport.checks.map((check) => {
+                    const tone = checkStatusTone(check);
+                    return (
+                      <li
+                        key={`${check.name}-${check.state}`}
+                        className="checks__row"
+                        data-check-status={tone}
+                      >
+                        <span className="checks__name">
+                          {check.link ? (
+                            <a href={check.link} target="_blank" rel="noreferrer">
+                              {check.name}
+                            </a>
+                          ) : (
+                            check.name
+                          )}
+                        </span>
+                        <span className={`checks__pill checks__pill--${tone}`}>
+                          {checkStatusLabel(check)}
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </>
+            );
+          })() : checksReport?.error ? (
+            <p className="workspace__detail" data-checks-empty>
+              {checksReport.error}
+            </p>
+          ) : (
+            <p className="workspace__detail" data-checks-empty>
+              No checks recorded for this branch.
+            </p>
+          )
+        ) : checksView.loading || checksView.needsLoad ? (
           <LoadingLine>Checking pull request status...</LoadingLine>
-        ) : (
+        ) : checksView.error ? null : (
           <p className="workspace__detail" data-checks-empty>
             No checks recorded for this branch.
           </p>
         )}
-        {checksReport?.pr ? (
+        {checksView.ready && checksReport?.pr ? (
           <div className="checks__actions">
             <details className="commit-box" data-pr-review-section>
               <summary>
@@ -8599,29 +8823,38 @@ export function App() {
             type="button"
             data-action="refresh-worktrees"
             onClick={() => void refreshWorktrees()}
-            disabled={worktreesBusy}
-            aria-busy={worktreesBusy || undefined}
+            disabled={worktreesView.busy}
+            aria-busy={worktreesView.busy || undefined}
           >
-            {worktreesBusy ? <BusyLabel>Refreshing...</BusyLabel> : "Refresh"}
+            {worktreesView.busy ? <BusyLabel>Refreshing...</BusyLabel> : "Refresh"}
           </button>
         </div>
-        {worktreesBusy && worktrees.length === 0 ? (
+        {worktreesView.error ? (
+          <p className="workspace__error" role="alert" data-worktrees-error>
+            {transportDetailMessage(worktreesView.error)}
+          </p>
+        ) : null}
+        {worktreesView.ready ? (
+          worktrees.length === 0 ? (
+            <p className="workspace__detail">No worktrees found.</p>
+          ) : (
+            <ul className="grant-list" data-worktree-rows>
+              {worktrees.map((worktree) => (
+                <li key={worktree.path}>
+                  <span>{worktree.path}</span>
+                  <span className="tab-origin">
+                    {[worktree.branch, worktree.detached ? "detached" : null]
+                      .filter(Boolean)
+                      .join(", ")}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )
+        ) : worktreesView.loading ? (
           <LoadingLine>Loading worktrees...</LoadingLine>
-        ) : worktrees.length === 0 ? (
+        ) : worktreesView.error ? null : (
           <p className="workspace__detail">No worktrees found.</p>
-        ) : (
-          <ul className="grant-list" data-worktree-rows>
-            {worktrees.map((worktree) => (
-              <li key={worktree.path}>
-                <span>{worktree.path}</span>
-                <span className="tab-origin">
-                  {[worktree.branch, worktree.detached ? "detached" : null]
-                    .filter(Boolean)
-                    .join(", ")}
-                </span>
-              </li>
-            ))}
-          </ul>
         )}
       </section>
       <section className="usage" aria-labelledby="usage-heading" data-usage data-surface="usage">
@@ -8631,49 +8864,58 @@ export function App() {
             type="button"
             data-action="refresh-usage"
             onClick={() => void refreshUsage()}
-            disabled={usageBusy}
-            aria-busy={usageBusy || undefined}
+            disabled={usageView.busy}
+            aria-busy={usageView.busy || undefined}
           >
-            {usageBusy ? <BusyLabel>Refreshing...</BusyLabel> : "Refresh"}
+            {usageView.busy ? <BusyLabel>Refreshing...</BusyLabel> : "Refresh"}
           </button>
         </div>
-        {usageBusy && !usage ? (
-          <LoadingLine>Loading usage...</LoadingLine>
-        ) : !usage || usage.rows.length === 0 ? (
-          <p className="workspace__detail">No usage recorded.</p>
-        ) : (
-          <ul className="grant-list" data-usage-rows>
-            <li>
-              <span>Input tokens</span>
-              <span>{usage.totals.input_tokens}</span>
-            </li>
-            <li>
-              <span>Output tokens</span>
-              <span>{usage.totals.output_tokens}</span>
-            </li>
-            <li>
-              <span>Cache read</span>
-              <span>{usage.totals.cache_read_tokens}</span>
-            </li>
-            <li>
-              <span>Cache creation</span>
-              <span>{usage.totals.cache_creation_tokens}</span>
-            </li>
-            <li>
-              <span>Cost (USD)</span>
-              <span>{usage.totals.cost_usd.toFixed(4)}</span>
-            </li>
-            {usage.rows.map((row) => (
-              <li key={`${row.turn}:${row.created_at}`}>
-                <span>Turn {row.turn}</span>
-                <span className="tab-origin">
-                  {[row.provider, row.model, `${row.input_tokens} in`, `${row.output_tokens} out`]
-                    .filter(Boolean)
-                    .join(", ")}
-                </span>
+        {usageView.error ? (
+          <p className="workspace__error" role="alert" data-usage-error>
+            {transportDetailMessage(usageView.error)}
+          </p>
+        ) : null}
+        {usageView.ready ? (
+          !usage || usage.rows.length === 0 ? (
+            <p className="workspace__detail">No usage recorded.</p>
+          ) : (
+            <ul className="grant-list" data-usage-rows>
+              <li>
+                <span>Input tokens</span>
+                <span>{usage.totals.input_tokens}</span>
               </li>
-            ))}
-          </ul>
+              <li>
+                <span>Output tokens</span>
+                <span>{usage.totals.output_tokens}</span>
+              </li>
+              <li>
+                <span>Cache read</span>
+                <span>{usage.totals.cache_read_tokens}</span>
+              </li>
+              <li>
+                <span>Cache creation</span>
+                <span>{usage.totals.cache_creation_tokens}</span>
+              </li>
+              <li>
+                <span>Cost (USD)</span>
+                <span>{usage.totals.cost_usd.toFixed(4)}</span>
+              </li>
+              {usage.rows.map((row) => (
+                <li key={`${row.turn}:${row.created_at}`}>
+                  <span>Turn {row.turn}</span>
+                  <span className="tab-origin">
+                    {[row.provider, row.model, `${row.input_tokens} in`, `${row.output_tokens} out`]
+                      .filter(Boolean)
+                      .join(", ")}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )
+        ) : usageView.loading ? (
+          <LoadingLine>Loading usage...</LoadingLine>
+        ) : usageView.error ? null : (
+          <p className="workspace__detail">No usage recorded.</p>
         )}
       </section>
       <section className="activity" aria-labelledby="activity-heading" data-activity data-surface="activity">
@@ -8683,18 +8925,19 @@ export function App() {
             type="button"
             data-action="refresh-activity"
             onClick={() => void refreshActivity()}
-            disabled={activityBusy}
-            aria-busy={activityBusy || undefined}
+            disabled={activityView.busy}
+            aria-busy={activityView.busy || undefined}
           >
-            {activityBusy ? <BusyLabel>Refreshing...</BusyLabel> : "Refresh"}
+            {activityView.busy ? <BusyLabel>Refreshing...</BusyLabel> : "Refresh"}
           </button>
         </div>
-        {activityError ? (
+        {activityView.error ? (
           <p className="workspace__error" role="alert" data-activity-error>
-            {transportDetailMessage(activityError)}
+            {transportDetailMessage(activityView.error)}
           </p>
         ) : null}
-        {activityBusy &&
+        {activityView.loading &&
+        !activityView.ready &&
         subagents.length === 0 &&
         runs.length === 0 &&
         auditEvents.length === 0 ? (

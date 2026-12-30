@@ -11546,6 +11546,259 @@ try {
     .locator('.workspace__status[data-state="connected"]')
     .waitFor({ timeout: 15000 });
 
+  // Panel load race: a reply from the previous thread's Changes load must
+  // never paint into the newly selected thread, clear its spinner, or
+  // re-enable its Refresh button. Hold thread A's diff, checkpoints, and
+  // review-notes replies, switch to thread B, release A first, and assert the
+  // panel stays busy and blank until B's own replies land.
+  const raceThreads = await workspace.evaluate(async (projectRoot) => {
+    const create = async (title: string, id: number) => {
+      const reply = await chrome.runtime.sendMessage({
+        type: "baton-request",
+        request: {
+          v: 1,
+          kind: "request",
+          id,
+          command: "thread-create",
+          args: { cwd: projectRoot, provider: "claude", title },
+        },
+      });
+      if (!reply?.ok || !reply.response?.ok) throw new Error(JSON.stringify(reply));
+      return (reply.response.result as { thread: { id: string } }).thread.id;
+    };
+    return {
+      a: await create("Panel race A", 7701),
+      b: await create("Panel race B", 7702),
+    };
+  }, projectDir);
+  const raceDb = openWriteDb();
+  const seedRaceDiff = (threadId: string, fileName: string, marker: string) => {
+    raceDb
+      .query(
+        "insert into messages (thread_id, turn, role, provider, model, text, created_at) values (?, 1, 'diff', NULL, NULL, ?, ?)",
+      )
+      .run(
+        threadId,
+        [
+          `diff --git a/${fileName} b/${fileName}`,
+          `--- a/${fileName}`,
+          `+++ b/${fileName}`,
+          "@@ -1 +1 @@",
+          `-old ${marker}`,
+          `+new ${marker}`,
+        ].join("\n"),
+        new Date().toISOString(),
+      );
+  };
+  seedRaceDiff(raceThreads.a, "panel-race-a.txt", "panel-race-a");
+  seedRaceDiff(raceThreads.b, "panel-race-b.txt", "panel-race-b");
+  raceDb.close();
+  await Promise.all([
+    workspace.waitForNavigation({ waitUntil: "domcontentloaded" }),
+    workspace.evaluate(async () => {
+      sessionStorage.setItem("batonWorkspaceOpen", "1");
+      await chrome.storage.local.set({
+        providerOnboardingDismissed: true,
+        sidebarOpen: true,
+        rightPanelOpen: true,
+        rightPanelTab: "changes",
+      });
+      await chrome.storage.local.remove(["thread"]);
+      location.reload();
+    }),
+  ]);
+  await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  const raceRowA = workspace.locator(
+    `.sidebar .thread-row[data-thread-id="${raceThreads.a}"]`,
+  );
+  const raceRowB = workspace.locator(
+    `.sidebar .thread-row[data-thread-id="${raceThreads.b}"]`,
+  );
+  await raceRowA.waitFor({ timeout: 15000 });
+  await raceRowB.waitFor({ timeout: 15000 });
+  await workspace.evaluate(
+    ({ threadA, threadB }) => {
+      const runtime = chrome.runtime as unknown as {
+        sendMessage: (...args: unknown[]) => Promise<unknown>;
+      };
+      const original = runtime.sendMessage.bind(chrome.runtime);
+      const heldCommands = new Set(["latest-diff", "checkpoints", "review-notes"]);
+      type Held = { thread: string; command: string; release: () => void };
+      const gate: {
+        original: typeof original;
+        held: Held[];
+        released: Record<string, number>;
+      } = { original, held: [], released: {} };
+      (
+        window as unknown as { __batonPanelRaceGate?: typeof gate }
+      ).__batonPanelRaceGate = gate;
+      runtime.sendMessage = (async (message: unknown) => {
+        const request = (
+          message as { request?: { command?: string; args?: { thread?: string } } }
+        ).request;
+        const command = request?.command ?? "";
+        const thread = request?.args?.thread ?? "";
+        if (heldCommands.has(command) && (thread === threadA || thread === threadB)) {
+          const pending = original(message);
+          return await new Promise((resolve, reject) => {
+            gate.held.push({
+              thread,
+              command,
+              release: () => {
+                const key = `${thread}:${command}`;
+                gate.released[key] = (gate.released[key] ?? 0) + 1;
+                pending.then(resolve, reject);
+              },
+            });
+          });
+        }
+        return original(message);
+      }) as typeof runtime.sendMessage;
+    },
+    { threadA: raceThreads.a, threadB: raceThreads.b },
+  );
+  await raceRowA.click();
+  await workspace.waitForFunction(
+    (threadA) => {
+      const gate = (
+        window as unknown as {
+          __batonPanelRaceGate?: { held: Array<{ thread: string }> };
+        }
+      ).__batonPanelRaceGate;
+      return (gate?.held.filter((entry) => entry.thread === threadA).length ?? 0) >= 3;
+    },
+    raceThreads.a,
+    { timeout: 15000 },
+  );
+  await raceRowB.click();
+  await workspace.waitForFunction(
+    (threadB) => {
+      const gate = (
+        window as unknown as {
+          __batonPanelRaceGate?: { held: Array<{ thread: string }> };
+        }
+      ).__batonPanelRaceGate;
+      return (gate?.held.filter((entry) => entry.thread === threadB).length ?? 0) >= 3;
+    },
+    raceThreads.b,
+    { timeout: 15000 },
+  );
+  await workspace.evaluate((threadA) => {
+    const gate = (
+      window as unknown as {
+        __batonPanelRaceGate?: { held: Array<{ thread: string; release: () => void }> };
+      }
+    ).__batonPanelRaceGate;
+    if (!gate) throw new Error("panel race gate missing");
+    for (const entry of gate.held) {
+      if (entry.thread === threadA) entry.release();
+    }
+  }, raceThreads.a);
+  await workspace.waitForTimeout(150);
+  const raceBusy = await workspace.evaluate((threadB) => {
+    const changes = document.querySelector("[data-changes]");
+    const text = changes?.textContent ?? "";
+    const button = document.querySelector<HTMLButtonElement>(
+      '[data-action="refresh-changes"]',
+    );
+    return {
+      current:
+        document
+          .querySelector(".sidebar .thread-row[aria-current='true']")
+          ?.getAttribute("data-thread-id") ?? null,
+      expected: threadB,
+      paintedA: text.includes("panel-race-a"),
+      paintedB: text.includes("panel-race-b"),
+      error: document.querySelector("[data-changes-error]")?.textContent?.trim() ?? null,
+      busy: button?.getAttribute("aria-busy") ?? null,
+      disabled: button?.disabled ?? null,
+      spinner: button?.querySelector("[data-spinner]") !== null,
+      loadingSpinner:
+        document.querySelector("[data-changes] .loading-line [data-spinner]") !== null,
+      rawTimeout: /native host timed out|ping timed out/i.test(document.body.innerText),
+    };
+  }, raceThreads.b);
+  if (raceBusy.current !== raceBusy.expected) {
+    throw new Error(`panel race did not switch to thread B: ${JSON.stringify(raceBusy)}`);
+  }
+  if (raceBusy.paintedA || raceBusy.paintedB) {
+    throw new Error(
+      `a held panel reply painted before thread B loaded: ${JSON.stringify(raceBusy)}`,
+    );
+  }
+  if (raceBusy.error) {
+    throw new Error(`a stale panel error painted in thread B: ${raceBusy.error}`);
+  }
+  if (raceBusy.busy !== "true" || !raceBusy.disabled || !raceBusy.spinner) {
+    throw new Error(
+      `a stale reply cleared thread B's Changes refresh spinner: ${JSON.stringify(raceBusy)}`,
+    );
+  }
+  if (!raceBusy.loadingSpinner) {
+    throw new Error(
+      `thread B's Changes loading line lost its spinner: ${JSON.stringify(raceBusy)}`,
+    );
+  }
+  if (raceBusy.rawTimeout) {
+    throw new Error("the panel load race leaked raw transport wording into the page");
+  }
+  if (process.env.BATON_E2E_PANEL_RACE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({ path: process.env.BATON_E2E_PANEL_RACE_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace.evaluate((threadB) => {
+    const gate = (
+      window as unknown as {
+        __batonPanelRaceGate?: { held: Array<{ thread: string; release: () => void }> };
+      }
+    ).__batonPanelRaceGate;
+    if (!gate) throw new Error("panel race gate missing");
+    for (const entry of gate.held) {
+      if (entry.thread === threadB) entry.release();
+    }
+  }, raceThreads.b);
+  await workspace
+    .locator("[data-changes]")
+    .getByText("new panel-race-b")
+    .first()
+    .waitFor({ timeout: 15000 });
+  await workspace
+    .locator('[data-action="refresh-changes"]:not([aria-busy])')
+    .waitFor({ timeout: 15000 });
+  const raceSettled = await workspace.evaluate(() => {
+    const changes = document.querySelector("[data-changes]");
+    const button = document.querySelector<HTMLButtonElement>(
+      '[data-action="refresh-changes"]',
+    );
+    return {
+      text: changes?.textContent ?? "",
+      spinner: button?.querySelector("[data-spinner]") !== null,
+    };
+  });
+  if (!raceSettled.text.includes("new panel-race-b")) {
+    throw new Error(
+      `thread B's diff did not paint after its replies landed: ${raceSettled.text}`,
+    );
+  }
+  if (raceSettled.text.includes("panel-race-a")) {
+    throw new Error(`thread A's diff painted in thread B after settling: ${raceSettled.text}`);
+  }
+  if (raceSettled.spinner) {
+    throw new Error("the Changes refresh spinner stayed after thread B settled");
+  }
+  await workspace.evaluate(async () => {
+    const runtime = chrome.runtime as unknown as { sendMessage: unknown };
+    const gate = (
+      window as unknown as { __batonPanelRaceGate?: { original?: unknown } }
+    ).__batonPanelRaceGate;
+    if (gate?.original) runtime.sendMessage = gate.original;
+    delete (window as unknown as { __batonPanelRaceGate?: unknown }).__batonPanelRaceGate;
+    await chrome.storage.local.set({ rightPanelOpen: false });
+  });
+
   // Start without a folder: reset to the chooser, then open the host-managed
   // scratch workspace. It lands on the new-thread composer with the Connect
   // AI sheet, stays private, and is registered with the host.

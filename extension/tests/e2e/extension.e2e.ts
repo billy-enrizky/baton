@@ -14,6 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { extensionIdForDir } from "./extensionId";
+import { assertBusyStatesHaveSpinners, installBusyAudit } from "./busyAudit";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -744,6 +745,7 @@ const context = await chromium.launchPersistentContext(profile, {
   ],
   ignoreDefaultArgs: ["--disable-extensions"],
 });
+await installBusyAudit(context);
 
 async function assertComposerContained(page: import("playwright").Page) {
   const result = await page.evaluate(() => {
@@ -7957,6 +7959,7 @@ try {
   if (!activeSnapshot?.includes("[redacted]") || activeSnapshot.includes("test-key")) {
     throw new Error(`active tab snapshot was not redacted: ${activeSnapshot}`);
   }
+  await assertBusyStatesHaveSpinners(activeWorkspace);
   await activeWorkspace.close();
 
   await workspace.bringToFront();
@@ -11675,6 +11678,7 @@ try {
     { timeout: 15000 },
   );
 
+  await assertBusyStatesHaveSpinners(workspace);
   if (errors.length > 0) throw new Error(`console errors: ${errors.join("; ")}`);
   const userAgent = await workspace.evaluate(() => navigator.userAgent);
   console.log(

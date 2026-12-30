@@ -1,10 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import {
+  CHOOSER_HELPER_UNRESPONSIVE,
+  chooserGateLock,
   filterProjects,
+  initialChooserGate,
   projectChoiceView,
   projectFolderName,
   projectInitials,
   projectParentPath,
+  reduceChooserGate,
 } from "../src/workspace/projects";
 
 const entries = [
@@ -83,15 +87,147 @@ describe("project choice view", () => {
     expect(view.state).toBe("error");
     expect(view.message).toBe("Baton Helper is not responding.");
   });
+
+  test("shows the blocked view with the plain helper message", () => {
+    const view = projectChoiceView(
+      null,
+      null,
+      false,
+      "Error: native host timed out (project-pick-folder)",
+    );
+    expect(view.state).toBe("blocked");
+    expect(view.canSubmit).toBe(false);
+    expect(view.message).toBe(CHOOSER_HELPER_UNRESPONSIVE);
+    const idle = projectChoiceView(
+      { path: "/work/app", name: "app", exists: true, will_create: false, is_git: true },
+      null,
+      false,
+      "native host disconnected",
+    );
+    expect(idle.state).toBe("blocked");
+    expect(idle.canSubmit).toBe(false);
+  });
+});
+
+describe("chooser helper gate", () => {
+  const failure = "Error: native host timed out (project-pick-folder)";
+
+  test("locks on a current-epoch failure and unlocks only through a probe", () => {
+    const blocked = reduceChooserGate(initialChooserGate, {
+      type: "chooser-failed",
+      detail: failure,
+      epoch: 0,
+    });
+    expect(blocked.phase).toBe("blocked");
+    expect(blocked.detail).toBe(failure);
+    const lock = chooserGateLock(blocked, { kind: "connected" });
+    expect(lock.locked).toBe(true);
+    expect(lock.detail).toBe(failure);
+
+    const probing = reduceChooserGate(blocked, { type: "retry-start" });
+    expect(probing.phase).toBe("probing");
+    const ready = reduceChooserGate(probing, { type: "retry-ok" });
+    expect(ready.phase).toBe("ready");
+    expect(ready.epoch).toBe(1);
+    expect(chooserGateLock(ready, { kind: "connected" })).toEqual({
+      locked: false,
+      detail: null,
+    });
+  });
+
+  test("keeps the block through every event that is not a probe", () => {
+    const blocked = reduceChooserGate(initialChooserGate, {
+      type: "chooser-failed",
+      detail: failure,
+      epoch: 0,
+    });
+    expect(
+      reduceChooserGate(blocked, {
+        type: "chooser-failed",
+        detail: failure,
+        epoch: 0,
+      }),
+    ).toEqual(blocked);
+    expect(
+      reduceChooserGate(blocked, { type: "retry-failed", detail: failure }),
+    ).toBe(blocked);
+    expect(reduceChooserGate(blocked, { type: "retry-ok" })).toBe(blocked);
+    expect(chooserGateLock(blocked, { kind: "connected" }).locked).toBe(true);
+  });
+
+  test("a stale timeout never re-locks the chooser", () => {
+    const blocked = reduceChooserGate(initialChooserGate, {
+      type: "chooser-failed",
+      detail: failure,
+      epoch: 0,
+    });
+    const probing = reduceChooserGate(blocked, { type: "retry-start" });
+    expect(probing.phase).toBe("probing");
+    const ready = reduceChooserGate(probing, { type: "retry-ok" });
+    expect(ready.phase).toBe("ready");
+    expect(ready.epoch).toBe(1);
+
+    expect(
+      reduceChooserGate(ready, { type: "chooser-failed", detail: failure, epoch: 0 }),
+    ).toBe(ready);
+    const fresh = reduceChooserGate(ready, {
+      type: "chooser-failed",
+      detail: failure,
+      epoch: 1,
+    });
+    expect(fresh.phase).toBe("blocked");
+  });
+
+  test("one probe decides the outcome while it is in flight", () => {
+    const blocked = reduceChooserGate(initialChooserGate, {
+      type: "chooser-failed",
+      detail: failure,
+      epoch: 0,
+    });
+    const probing = reduceChooserGate(blocked, { type: "retry-start" });
+    expect(reduceChooserGate(probing, { type: "retry-start" })).toBe(probing);
+    expect(
+      reduceChooserGate(probing, { type: "chooser-failed", detail: failure, epoch: 0 }),
+    ).toBe(probing);
+
+    const failed = reduceChooserGate(probing, {
+      type: "retry-failed",
+      detail: "Error: native host timed out (status)",
+    });
+    expect(failed.phase).toBe("blocked");
+    expect(failed.epoch).toBe(0);
+    expect(reduceChooserGate(failed, { type: "retry-ok" })).toBe(failed);
+    expect(reduceChooserGate(failed, { type: "retry-start" }).phase).toBe("probing");
+  });
+
+  test("an unreachable or connecting bridge locks the chooser", () => {
+    expect(chooserGateLock(initialChooserGate, { kind: "connected" })).toEqual({
+      locked: false,
+      detail: null,
+    });
+    const unavailable = chooserGateLock(initialChooserGate, {
+      kind: "unavailable",
+      detail: "native host disconnected",
+      helperMissing: false,
+    });
+    expect(unavailable).toEqual({
+      locked: true,
+      detail: "native host disconnected",
+    });
+    expect(chooserGateLock(initialChooserGate, { kind: "connecting" })).toEqual({
+      locked: true,
+      detail: null,
+    });
+  });
 });
 
 describe("project parent path", () => {
   test("returns the containing folder for a root", () => {
-    expect(projectParentPath("/Users/billy/Documents/aecon")).toBe(
-      "/Users/billy/Documents",
+    expect(projectParentPath("/Users/me/Documents/site")).toBe(
+      "/Users/me/Documents",
     );
-    expect(projectParentPath("/Users/billy/Documents/aecon/")).toBe(
-      "/Users/billy/Documents",
+    expect(projectParentPath("/Users/me/Documents/site/")).toBe(
+      "/Users/me/Documents",
     );
     expect(projectParentPath("/")).toBe("/");
   });
@@ -99,7 +235,7 @@ describe("project parent path", () => {
 
 describe("project helpers", () => {
   test("reads the folder name and builds a compact mark", () => {
-    expect(projectFolderName("/Users/billy/Documents/aecon/")).toBe("aecon");
+    expect(projectFolderName("/Users/me/Documents/site/")).toBe("site");
     expect(projectFolderName("C:\\work\\app")).toBe("app");
     expect(projectFolderName("")).toBe("");
     expect(projectInitials("Baton site")).toBe("BS");

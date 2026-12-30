@@ -194,6 +194,9 @@ pub(crate) struct JobRecord {
     pub(crate) snapshot: JobSnapshot,
     pub(crate) cancel: Arc<AtomicBool>,
     pub(crate) finalized: bool,
+    /// True while one caller is writing the terminal audit row. Concurrent
+    /// status polls and the start response must not write it twice.
+    pub(crate) finalizing: bool,
     pub(crate) grant_id: String,
     pub(crate) environment: String,
 }
@@ -342,11 +345,12 @@ pub(crate) fn cancel(handle: &JobHandle) -> JobSnapshot {
     record.snapshot.clone()
 }
 
-pub(crate) fn pending_finalization(handle: &JobHandle) -> Option<TerminalJob> {
-    let record = handle.lock().unwrap();
-    if !record.snapshot.state.is_terminal() || record.finalized {
+pub(crate) fn begin_finalization(handle: &JobHandle) -> Option<TerminalJob> {
+    let mut record = handle.lock().unwrap();
+    if !record.snapshot.state.is_terminal() || record.finalized || record.finalizing {
         return None;
     }
+    record.finalizing = true;
     Some(TerminalJob {
         snapshot: record.snapshot.clone(),
         grant_id: record.grant_id.clone(),
@@ -354,8 +358,14 @@ pub(crate) fn pending_finalization(handle: &JobHandle) -> Option<TerminalJob> {
     })
 }
 
+pub(crate) fn abort_finalization(handle: &JobHandle) {
+    handle.lock().unwrap().finalizing = false;
+}
+
 pub(crate) fn mark_finalized(handle: &JobHandle) {
-    handle.lock().unwrap().finalized = true;
+    let mut record = handle.lock().unwrap();
+    record.finalized = true;
+    record.finalizing = false;
 }
 
 fn finish_job(
@@ -1454,6 +1464,7 @@ fn new_login_record(
         },
         cancel: Arc::new(AtomicBool::new(false)),
         finalized: false,
+        finalizing: false,
         grant_id: grant_id.to_string(),
         environment: environment.to_string(),
     }
@@ -1497,6 +1508,7 @@ fn new_install_record(
         },
         cancel: Arc::new(AtomicBool::new(false)),
         finalized: false,
+        finalizing: false,
         grant_id: grant_id.to_string(),
         environment: environment.to_string(),
     }
@@ -1947,6 +1959,7 @@ mod tests {
             snapshot,
             cancel: Arc::new(AtomicBool::new(false)),
             finalized: false,
+            finalizing: false,
             grant_id: "grant-test".to_string(),
             environment: "test".to_string(),
         }))
@@ -2089,9 +2102,30 @@ mod tests {
         let snapshot = super::snapshot(&handle);
         assert_eq!(snapshot.state, JobState::Cancelled);
         assert_eq!(snapshot.oauth_url, None);
-        assert!(pending_finalization(&handle).is_some());
+        assert!(begin_finalization(&handle).is_some());
         mark_finalized(&handle);
-        assert!(pending_finalization(&handle).is_none());
+        assert!(begin_finalization(&handle).is_none());
+    }
+
+    #[test]
+    fn only_one_caller_finalizes_a_terminal_job() {
+        let handle = fake_handle(JobKind::Install, ProviderId::Codex);
+        assert!(finish_job(
+            &handle,
+            JobState::Succeeded,
+            "Installed.",
+            "",
+            Some(0)
+        ));
+        assert!(begin_finalization(&handle).is_some());
+        assert!(
+            begin_finalization(&handle).is_none(),
+            "a concurrent poll must not write a second audit row"
+        );
+        abort_finalization(&handle);
+        assert!(begin_finalization(&handle).is_some());
+        mark_finalized(&handle);
+        assert!(begin_finalization(&handle).is_none());
     }
 
     #[test]

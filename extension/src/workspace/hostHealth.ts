@@ -102,7 +102,12 @@ export function isHostDisconnectError(detail: string): boolean {
   return DISCONNECT_ERROR_PATTERNS.some((pattern) => lower.includes(pattern));
 }
 
-export const TRANSPORT_FAILURE_THRESHOLD = 2;
+/// Ordinary command timeouts are recorded for diagnostics only. They never
+/// flip a reachable host to unreachable: only an explicit native-port
+/// disconnect, a missing manifest, or a failed readiness probe can change the
+/// bridge. A slow `profiles` or `project-pick-folder` request must leave the
+/// current page, its loading state, and its workspace intact.
+export const TRANSPORT_FAILURE_LIMIT = 2;
 export const BOOT_PROBE_ATTEMPTS = 12;
 
 /// A missing manifest is terminal. A real timeout already exhausted the
@@ -170,6 +175,17 @@ export function reduceHostHealth(
           : { ...state, transportFailures: 0 };
       }
       if (isWorkerSuspendError(action.detail)) return state;
+      if (isHelperMissingError(action.detail)) {
+        return {
+          bridge: {
+            kind: "unavailable",
+            detail: action.detail,
+            helperMissing: true,
+          },
+          transportFailures: 0,
+          booted: state.booted,
+        };
+      }
       if (isHostDisconnectError(action.detail)) {
         return {
           bridge: {
@@ -181,18 +197,15 @@ export function reduceHostHealth(
           booted: state.booted,
         };
       }
-      const transportFailures = state.transportFailures + 1;
-      if (transportFailures < TRANSPORT_FAILURE_THRESHOLD) {
-        return { ...state, transportFailures };
-      }
+      // A command timeout is not a disconnect. Keep the bridge connected
+      // while recording that a request ran long; the command's own surface
+      // shows a plain-language retry message.
       return {
-        bridge: {
-          kind: "unavailable",
-          detail: action.detail,
-          helperMissing: false,
-        },
-        transportFailures: 0,
-        booted: state.booted,
+        ...state,
+        transportFailures: Math.min(
+          state.transportFailures + 1,
+          TRANSPORT_FAILURE_LIMIT,
+        ),
       };
     }
   }

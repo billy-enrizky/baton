@@ -66,6 +66,7 @@ export type Thread = {
   id: string;
   title: string;
   cwd: string;
+  project_root?: string | null;
   provider: string;
   model: string | null;
   effort: string | null;

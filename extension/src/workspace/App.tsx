@@ -2864,6 +2864,7 @@ export function App() {
         const pausedAt = summary.goal_paused_at ?? null;
         const checks = summary.goal_checks ?? 0;
         const lastCheck = summary.goal_last_check ?? null;
+        const projectRoot = summary.project_root ?? current.project_root ?? null;
         if (
           (current.goal ?? null) === goal &&
           Boolean(current.goal_paused) === paused &&
@@ -2871,12 +2872,14 @@ export function App() {
           (current.goal_started_at ?? null) === startedAt &&
           (current.goal_paused_at ?? null) === pausedAt &&
           (current.goal_checks ?? 0) === checks &&
-          (current.goal_last_check ?? null) === lastCheck
+          (current.goal_last_check ?? null) === lastCheck &&
+          (current.project_root ?? null) === projectRoot
         ) {
           return current;
         }
         const next = {
           ...current,
+          project_root: projectRoot,
           goal,
           goal_paused: paused,
           goal_status: status,
@@ -5111,6 +5114,7 @@ export function App() {
       id: summary.id,
       title: summary.title,
       cwd: summary.cwd,
+      project_root: summary.project_root ?? null,
       provider: summary.provider,
       model: summary.model ?? null,
       effort: summary.effort ?? null,

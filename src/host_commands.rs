@@ -23,10 +23,16 @@ fn args(value: &Value) -> Result<&serde_json::Map<String, Value>, Value> {
 }
 
 pub fn thread_json(thread: &ThreadRow) -> Value {
+    let project_root = thread.project_root.clone().unwrap_or_else(|| {
+        crate::worktree::project_identity_root(std::path::Path::new(&thread.cwd))
+            .map(|path| path.to_string_lossy().to_string())
+            .unwrap_or_else(|| thread.cwd.clone())
+    });
     json!({
         "id": thread.id,
         "title": thread.title,
         "cwd": thread.cwd,
+        "project_root": project_root,
         "provider": thread.provider_key.as_str(),
         "model": thread.current_model,
         "effort": thread.reasoning_effort,
@@ -3492,6 +3498,40 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn thread_json_names_the_project_root_for_a_worktree_thread() {
+        let repo = tempfile::tempdir().unwrap();
+        git(repo.path(), &["init", "-q"]);
+        git(repo.path(), &["config", "user.email", "test@example.com"]);
+        git(repo.path(), &["config", "user.name", "Test"]);
+        std::fs::write(repo.path().join("README.md"), "fixture\n").unwrap();
+        git(repo.path(), &["add", "README.md"]);
+        git(repo.path(), &["commit", "-q", "-m", "fixture"]);
+        let root = crate::worktree::repo_root(repo.path()).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let created = crate::worktree::create_named(home.path(), &root, "feature/json").unwrap();
+        let store = BatonStore::memory().unwrap();
+        let row = store
+            .create_thread(NewThread {
+                title: "worktree thread".into(),
+                cwd: created.path.to_string_lossy().to_string(),
+                current_provider: ProviderId::Claude,
+                provider_key: None,
+                current_model: None,
+            })
+            .unwrap();
+        let payload = thread_json(&row);
+        let expected = std::fs::canonicalize(&root).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(payload["project_root"].as_str().unwrap()).unwrap(),
+            expected
+        );
+        assert_ne!(
+            std::fs::canonicalize(payload["cwd"].as_str().unwrap()).unwrap(),
+            expected
+        );
     }
 
     #[test]

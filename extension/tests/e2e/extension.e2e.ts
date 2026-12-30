@@ -85,6 +85,12 @@ const tabServer = Bun.serve({
     );
   },
 });
+function openWriteDb() {
+  const db = new Database(join(batonHome, "baton.sqlite"));
+  db.exec("PRAGMA busy_timeout = 5000");
+  return db;
+}
+
 const tabUrl = `http://127.0.0.1:${tabServer.port}/fixture`;
 // The rich UI button opens this URL; the gated response keeps the tab in
 // Chrome's loading state until the test releases it.
@@ -9454,7 +9460,7 @@ try {
   // worker panes in the right panel with a live elapsed clock, the worker
   // thread's transcript, a real composer, and a status line. The follow-up
   // turn and the reload both read host state.
-  const workerDb = new Database(join(batonHome, "baton.sqlite"));
+  const workerDb = openWriteDb();
   const workerNow = Date.now();
   const workerIso = (offsetMs: number) => new Date(workerNow + offsetMs).toISOString();
   const workerTaxThread = crypto.randomUUID();
@@ -10179,7 +10185,7 @@ try {
     .waitFor({ state: "detached", timeout: 15000 });
   // Settled threads stay out of the default sidebar and return through the
   // Settled disclosure, including after a reload.
-  const archiveDb = new Database(join(batonHome, "baton.sqlite"));
+  const archiveDb = openWriteDb();
   const archiveTarget = archiveDb
     .query("select id from threads where archived_at is null limit 1")
     .get() as { id: string } | null;
@@ -10245,7 +10251,7 @@ try {
 
   // Review notes: a turn diff renders as rows, a note anchors to a line, and
   // sending it clears the notes and records the audit rows.
-  const reviewDb = new Database(join(batonHome, "baton.sqlite"));
+  const reviewDb = openWriteDb();
   const reviewDiff = [
     "diff --git a/demo.txt b/demo.txt",
     "--- a/demo.txt",
@@ -10647,8 +10653,7 @@ try {
   // Auth banner: a signed-out harness shows the Orca-style banner above the
   // composer, its action opens Settings accounts, and clearing the marker
   // hides the banner.
-  const authDb = new Database(join(batonHome, "baton.sqlite"));
-  authDb.exec("PRAGMA busy_timeout = 5000");
+  const authDb = openWriteDb();
   authDb
     .query(
       "insert or replace into profile_sign_outs (provider, profile, signed_out_at) values ('codex', '', ?)",
@@ -10696,8 +10701,7 @@ try {
   }
   await authBanner.locator('[data-action="auth-banner-action"]').click();
   await workspace.locator("#settings-accounts").waitFor({ timeout: 15000 });
-  const clearAuthDb = new Database(join(batonHome, "baton.sqlite"));
-  clearAuthDb.exec("PRAGMA busy_timeout = 5000");
+  const clearAuthDb = openWriteDb();
   clearAuthDb.query("delete from profile_sign_outs").run();
   clearAuthDb.close();
   await workspace.reload();

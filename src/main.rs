@@ -3126,6 +3126,10 @@ fn main_result(started: Instant) -> Result<()> {
             println!("restored {} to {}", thread.cwd, checkpoint.git_ref);
             Ok(())
         }
+        cli::Commands::UsagePricingRefresh => {
+            baton::usage_pricing::refresh_if_stale(&home);
+            Ok(())
+        }
         cli::Commands::Usage {
             thread_id,
             by,

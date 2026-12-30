@@ -625,6 +625,9 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Refresh the cached usage pricing index from LiteLLM
+    #[command(hide = true)]
+    UsagePricingRefresh,
     /// Inspect orchestrator, planner, implementor, and reviewer roles
     Roles {
         /// Emit JSON

@@ -1,11 +1,12 @@
 use crate::types::TurnUsage;
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TokenRates {
     pub input_cost_per_token: f64,
     pub output_cost_per_token: f64,
@@ -16,20 +17,20 @@ pub struct TokenRates {
     pub cache_creation_1h_cost_per_token: f64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SpeedRates {
     pub standard: TokenRates,
     pub fast: Option<TokenRates>,
     pub ultrafast: Option<TokenRates>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ContextTier {
     pub threshold_tokens: i64,
     pub rate: SpeedRates,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ModelRate {
     pub rates: SpeedRates,
     /// Sorted by descending threshold.
@@ -768,14 +769,35 @@ pub const RATES_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 pub const RATES_REFRESH_FLOOR_MS: u64 = 60 * 1000;
 const MAX_PRICING_BYTES: usize = 16 * 1024 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+const FAILED_FILE: &str = "usage-pricing.failed";
+const REFRESH_COMMAND: &str = "usage-pricing-refresh";
+const INDEX_VERSION: u32 = 1;
 
-struct CachedRates {
+#[derive(serde::Serialize, serde::Deserialize)]
+struct IndexHeader {
+    version: u32,
+    #[serde(rename = "fetchedAtMs")]
     fetched_at_ms: u64,
-    document: Value,
+}
+
+#[derive(serde::Serialize)]
+struct IndexedRateRef<'a> {
+    model: &'a str,
+    rate: &'a ModelRate,
+}
+
+#[derive(serde::Deserialize)]
+struct IndexedRate {
+    model: String,
+    rate: ModelRate,
 }
 
 fn cache_path(home: &Path) -> PathBuf {
     home.join(USAGE_PRICING_FILE)
+}
+
+fn failed_path(home: &Path) -> PathBuf {
+    home.join(FAILED_FILE)
 }
 
 fn now_ms() -> u64 {
@@ -785,64 +807,110 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn read_cache(path: &Path) -> Option<CachedRates> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    let parsed: Value = serde_json::from_str(&raw).ok()?;
-    let fetched_at_ms = parsed.get("fetchedAtMs")?.as_u64()?;
-    let document = parsed.get("document")?.clone();
-    Some(CachedRates {
-        fetched_at_ms,
-        document,
-    })
+/// Reads only the header line, so a fresh cache never loads the whole table.
+fn index_fetched_at(path: &Path) -> Option<u64> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut line = String::new();
+    std::io::BufReader::new(file).read_line(&mut line).ok()?;
+    let header: IndexHeader = serde_json::from_str(line.trim_end()).ok()?;
+    (header.version == INDEX_VERSION).then_some(header.fetched_at_ms)
 }
 
-fn write_cache(path: &Path, cached: &CachedRates) -> std::io::Result<()> {
+fn failed_at(home: &Path) -> Option<u64> {
+    std::fs::read_to_string(failed_path(home))
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
+
+fn remember_failure(home: &Path, now: u64) {
+    let path = failed_path(home);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, now.to_string());
+}
+
+/// Writes the resolved table as a JSON-lines index: one header line, then one model per line.
+fn write_index(path: &Path, fetched_at_ms: u64, table: &RateTable) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let body = serde_json::json!({
-        "fetchedAtMs": cached.fetched_at_ms,
-        "document": cached.document,
-    });
-    let bytes = serde_json::to_vec(&body).map_err(std::io::Error::other)?;
     let temporary = path.with_extension(format!("json.tmp-{}", std::process::id()));
-    std::fs::write(&temporary, bytes)?;
-    std::fs::rename(&temporary, path)
-}
-
-fn tables() -> &'static RwLock<HashMap<PathBuf, Arc<RateTable>>> {
-    static TABLES: OnceLock<RwLock<HashMap<PathBuf, Arc<RateTable>>>> = OnceLock::new();
-    TABLES.get_or_init(|| RwLock::new(HashMap::new()))
-}
-
-fn last_failed() -> &'static Mutex<HashMap<PathBuf, u64>> {
-    static FAILED: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
-    FAILED.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn remember_table(home: &Path, table: Arc<RateTable>) {
-    tables()
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(home.to_path_buf(), table);
-}
-
-fn table_for_home(home: &Path) -> Option<Arc<RateTable>> {
-    if let Some(table) = tables()
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(home)
-    {
-        return Some(Arc::clone(table));
+    let written = (|| {
+        let mut writer = std::io::BufWriter::new(std::fs::File::create(&temporary)?);
+        serde_json::to_writer(
+            &mut writer,
+            &IndexHeader {
+                version: INDEX_VERSION,
+                fetched_at_ms,
+            },
+        )
+        .map_err(std::io::Error::other)?;
+        writer.write_all(b"\n")?;
+        for (model, rate) in table {
+            serde_json::to_writer(&mut writer, &IndexedRateRef { model, rate })
+                .map_err(std::io::Error::other)?;
+            writer.write_all(b"\n")?;
+        }
+        writer.flush()
+    })();
+    match written {
+        Ok(()) => std::fs::rename(&temporary, path),
+        Err(error) => {
+            let _ = std::fs::remove_file(&temporary);
+            Err(error)
+        }
     }
-    let cached = read_cache(&cache_path(home))?;
-    let table = parse_rate_table(&cached.document);
-    if table.is_empty() {
+}
+
+#[cfg(test)]
+fn read_index(path: &Path) -> Option<(u64, RateTable)> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = String::new();
+    reader.read_line(&mut line).ok()?;
+    let header: IndexHeader = serde_json::from_str(line.trim_end()).ok()?;
+    if header.version != INDEX_VERSION {
         return None;
     }
-    let table = Arc::new(table);
-    remember_table(home, Arc::clone(&table));
-    Some(table)
+    let mut table = RateTable::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).ok()? == 0 {
+            break;
+        }
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indexed: IndexedRate = serde_json::from_str(trimmed).ok()?;
+        table.insert(indexed.model, indexed.rate);
+    }
+    Some((header.fetched_at_ms, table))
+}
+
+/// Scans the index for one model and parses only its line.
+fn lookup_index(path: &Path, key: &str) -> Option<ModelRate> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = String::new();
+    reader.read_line(&mut line).ok()?;
+    let needle = serde_json::to_string(key).ok()?;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        if !line.contains(&needle) {
+            continue;
+        }
+        let indexed: IndexedRate = serde_json::from_str(line.trim_end()).ok()?;
+        if indexed.model == key {
+            return Some(indexed.rate);
+        }
+    }
 }
 
 fn cache_needs_refresh(fetched_at_ms: Option<u64>, now: u64, last_failed_ms: Option<u64>) -> bool {
@@ -896,57 +964,29 @@ fn refresh_with(
     fetch: impl FnOnce(&str) -> Option<Value>,
 ) -> bool {
     let path = cache_path(home);
-    let cached = read_cache(&path);
-    if let Some(cached) = &cached {
-        let table = parse_rate_table(&cached.document);
-        if !table.is_empty() {
-            remember_table(home, Arc::new(table));
-        }
-    }
-    let fetched_at = cached.as_ref().map(|cached| cached.fetched_at_ms);
-    let failed_at = last_failed()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(home)
-        .copied();
-    if !cache_needs_refresh(fetched_at, now, failed_at) {
+    if !cache_needs_refresh(index_fetched_at(&path), now, failed_at(home)) {
         return false;
     }
     let Some(document) = fetch(url) else {
-        last_failed()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(home.to_path_buf(), now);
+        remember_failure(home, now);
         return false;
     };
     let table = parse_rate_table(&document);
-    if table.is_empty() {
-        last_failed()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(home.to_path_buf(), now);
+    if table.is_empty() || write_index(&path, now, &table).is_err() {
+        remember_failure(home, now);
         return false;
     }
-    let _ = write_cache(
-        &path,
-        &CachedRates {
-            fetched_at_ms: now,
-            document,
-        },
-    );
-    remember_table(home, Arc::new(table));
-    last_failed()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(home);
+    let _ = std::fs::remove_file(failed_path(home));
     true
 }
 
+/// Fetches the document and rewrites the cached index when it is missing or older than a day.
 pub fn refresh_if_stale(home: &Path) -> bool {
     refresh_with(home, &pricing_url(), now_ms(), fetch_document)
 }
 
-/// Loads the cached rate table and refreshes it on a background thread when missing or older than a day.
+/// Refreshes the cached index in a short-lived child process so the TUI process never holds the
+/// table or a parse spike in its own heap.
 pub fn spawn_refresh(home: &Path) {
     static STARTED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
     let started = STARTED.get_or_init(|| Mutex::new(HashSet::new()));
@@ -958,15 +998,46 @@ pub fn spawn_refresh(home: &Path) {
     {
         return;
     }
+    if !cache_needs_refresh(
+        index_fetched_at(&cache_path(&key)),
+        now_ms(),
+        failed_at(&key),
+    ) {
+        return;
+    }
+    let Ok(executable) = std::env::current_exe() else {
+        return;
+    };
     let _ = std::thread::Builder::new()
         .name("baton-usage-pricing".to_string())
         .spawn(move || {
-            refresh_if_stale(&key);
+            let _ = std::process::Command::new(executable)
+                .arg(REFRESH_COMMAND)
+                .env("BATON_HOME", &key)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
         });
 }
 
-/// Prices a finished turn. A valid provider-reported cost always wins; otherwise the cached table
-/// estimates a listed model, and an unlisted or unpriceable model stays unpriced.
+/// Reads only the matching index line into a one-entry table, so a finished turn never loads the
+/// whole rate table.
+fn priced_model_table(home: &Path, model: &str) -> Option<RateTable> {
+    let normalized = normalize_rate_key(model);
+    let key = strip_variant_suffix(&normalized);
+    let bare_name = bare_model_name(key);
+    if bare_name.is_empty() || is_unpriceable(bare_name) {
+        return None;
+    }
+    let rate = lookup_index(&cache_path(home), key)?;
+    let mut table = RateTable::new();
+    table.insert(key.to_string(), rate);
+    Some(table)
+}
+
+/// Prices a finished turn. A valid provider-reported cost always wins; otherwise the cached index
+/// prices a listed model, and an unlisted or unpriceable model stays unpriced.
 pub fn price_turn(home: &Path, model: &str, usage: &TurnUsage) -> (Option<f64>, CostSource) {
     if let Some(cost) = usage
         .cost_usd
@@ -981,7 +1052,7 @@ pub fn price_turn(home: &Path, model: &str, usage: &TurnUsage) -> (Option<f64>, 
     if total_tokens <= 0 {
         return (None, CostSource::Unpriced);
     }
-    let Some(table) = table_for_home(home) else {
+    let Some(table) = priced_model_table(home, model) else {
         return (None, CostSource::Unpriced);
     };
     let record = PricedRecord {
@@ -1618,12 +1689,10 @@ mod tests {
                 "output_cost_per_token": 2.5e-4,
             },
         });
-        write_cache(
+        write_index(
             &cache_path(home.path()),
-            &CachedRates {
-                fetched_at_ms: now_ms(),
-                document: document.clone(),
-            },
+            now_ms(),
+            &parse_rate_table(&document),
         )
         .unwrap();
 
@@ -1699,8 +1768,7 @@ mod tests {
             fetched_at,
             |_| { Some(document.clone()) }
         ));
-        let cached = read_cache(&cache_path(home.path())).unwrap();
-        assert_eq!(cached.fetched_at_ms, fetched_at);
+        assert_eq!(index_fetched_at(&cache_path(home.path())), Some(fetched_at));
 
         let mut fetched = false;
         assert!(!refresh_with(
@@ -1721,7 +1789,7 @@ mod tests {
             stale_now,
             |_| None
         ));
-        let table = table_for_home(home.path()).unwrap();
+        let (_, table) = read_index(&cache_path(home.path())).unwrap();
         assert!(lookup_rate(&table, "example-model").is_some());
 
         let mut refetch = false;
@@ -1742,8 +1810,87 @@ mod tests {
             |_| Some(document.clone())
         ));
         assert_eq!(
-            read_cache(&cache_path(home.path())).unwrap().fetched_at_ms,
-            stale_now + RATES_REFRESH_FLOOR_MS
+            index_fetched_at(&cache_path(home.path())),
+            Some(stale_now + RATES_REFRESH_FLOOR_MS)
+        );
+    }
+
+    #[test]
+    fn index_round_trip_keeps_every_rate_tier_and_speed() {
+        let home = tempfile::tempdir().unwrap();
+        let document = json!({
+            "openai/gpt-6.3-astra": {
+                "input_cost_per_token": 1e-5,
+                "output_cost_per_token": 5e-5,
+                "cache_read_input_token_cost": 1e-6,
+                "cache_creation_input_token_cost": 1.25e-5,
+                "cache_creation_input_token_cost_above_1hr": 2e-5,
+                "provider_specific_entry": {"fast": 2.0},
+                "input_cost_per_token_above_200k_tokens": 2e-5,
+                "output_cost_per_token_above_200k_tokens": 1e-4,
+                "cache_read_input_token_cost_above_200k_tokens": 2e-6,
+            },
+            "openai/gpt-6.3-astra_priority": {
+                "input_cost_per_token": 2e-5,
+                "output_cost_per_token": 1e-4,
+            },
+            "kyma/gpt-6.3-astra": {
+                "input_cost_per_token": 5e-5,
+                "output_cost_per_token": 2.5e-4,
+            },
+            "zz/only-ultrafast_ultrafast": {
+                "input_cost_per_token": 3e-5,
+                "output_cost_per_token": 1.5e-4,
+            },
+        });
+        let table = parse_rate_table(&document);
+        let path = cache_path(home.path());
+        write_index(&path, 42, &table).unwrap();
+
+        let (fetched_at, restored) = read_index(&path).unwrap();
+        assert_eq!(fetched_at, 42);
+        assert!(same_rate_table(&table, &restored));
+        assert_eq!(index_fetched_at(&path), Some(42));
+    }
+
+    #[test]
+    fn lookup_index_reads_only_the_matching_model() {
+        let home = tempfile::tempdir().unwrap();
+        let document = json!({
+            "openai/gpt-6.3-astra": {
+                "input_cost_per_token": 1e-5,
+                "output_cost_per_token": 5e-5,
+                "cache_read_input_token_cost": 1e-6,
+            },
+            "openai/gpt-6.3-astra-mini": {
+                "input_cost_per_token": 3e-6,
+                "output_cost_per_token": 1.5e-5,
+            },
+        });
+        let path = cache_path(home.path());
+        write_index(&path, 42, &parse_rate_table(&document)).unwrap();
+
+        let astra = lookup_index(&path, "openai/gpt-6.3-astra").unwrap();
+        assert!(close(astra.rates.standard.input_cost_per_token, 1e-5));
+        let mini = lookup_index(&path, "openai/gpt-6.3-astra-mini").unwrap();
+        assert!(close(mini.rates.standard.input_cost_per_token, 3e-6));
+        assert!(lookup_index(&path, "openai/gpt-6.3").is_none());
+        assert!(lookup_index(&path, "unknown").is_none());
+
+        let usage = TurnUsage {
+            input_tokens: 1_000,
+            output_tokens: 300,
+            cache_read_tokens: 5_000,
+            cache_creation_tokens: 0,
+            cost_usd: None,
+        };
+        assert_eq!(
+            price_turn(home.path(), "gpt-6.3-astra", &usage),
+            (Some(0.03), CostSource::ModelPriced)
+        );
+        assert_eq!(
+            price_turn(home.path(), "gpt-6.3", &usage),
+            (None, CostSource::Unpriced)
         );
     }
 }

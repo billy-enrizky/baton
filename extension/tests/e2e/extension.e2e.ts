@@ -769,6 +769,38 @@ async function assertComposerContained(page: import("playwright").Page) {
   }
 }
 
+async function readTranscriptAnchorState(
+  page: import("playwright").Page,
+  anchor: { key: string; top: number; scrollY: number },
+) {
+  return page.evaluate((target) => {
+    const rows = Array.from(
+      document.querySelectorAll<HTMLElement>(".transcript > [data-anchor-key]"),
+    );
+    const row = rows.find((entry) => entry.dataset.anchorKey === target.key);
+    const groups = Array.from(
+      document.querySelectorAll<HTMLElement>("[data-tool-group]"),
+    );
+    const active = document.activeElement as HTMLElement | null;
+    return {
+      groups: groups.map((group) =>
+        group.getAttribute("data-tool-group-expanded"),
+      ),
+      rowTop: row?.getBoundingClientRect().top ?? null,
+      anchorTop: target.top,
+      scrollY: window.scrollY,
+      anchorScrollY: target.scrollY,
+      scrollHeight: document.documentElement.scrollHeight,
+      following: document
+        .querySelector("[data-transcript-follow]")
+        ?.getAttribute("data-following"),
+      activeElement: active
+        ? `${active.tagName}${active.getAttribute("name") ? `:${active.getAttribute("name")}` : ""}`
+        : null,
+    };
+  }, anchor);
+}
+
 async function settleTransitions(page: import("playwright").Page) {
   await page.evaluate(() =>
     Promise.all(
@@ -5834,24 +5866,39 @@ try {
     throw new Error(`native scroll anchoring was not disabled: ${JSON.stringify(anchoring)}`);
   }
   await workspace.keyboard.press("Alt+Shift+T");
-  await workspace.waitForFunction(
-    (anchor) => {
-      const rows = Array.from(
-        document.querySelectorAll<HTMLElement>(".transcript > [data-anchor-key]"),
-      );
-      const row = rows.find((entry) => entry.dataset.anchorKey === anchor.key);
-      return (
-        Array.from(document.querySelectorAll("[data-tool-group]")).every(
-          (group) => group.getAttribute("data-tool-group-expanded") === "true",
-        ) &&
-        row !== undefined &&
-        Math.abs(row.getBoundingClientRect().top - anchor.top) <= 1.5 &&
-        window.scrollY > anchor.scrollY + 20
-      );
-    },
-    anchoredRow,
-    { timeout: 5000 },
-  );
+  try {
+    await workspace.waitForFunction(
+      () => {
+        const groups = Array.from(document.querySelectorAll("[data-tool-group]"));
+        return (
+          groups.length > 0 &&
+          groups.every(
+            (group) => group.getAttribute("data-tool-group-expanded") === "true",
+          )
+        );
+      },
+      undefined,
+      { timeout: 5000 },
+    );
+    await workspace.waitForFunction(
+      (anchor) => {
+        const rows = Array.from(
+          document.querySelectorAll<HTMLElement>(".transcript > [data-anchor-key]"),
+        );
+        const row = rows.find((entry) => entry.dataset.anchorKey === anchor.key);
+        return (
+          row !== undefined &&
+          Math.abs(row.getBoundingClientRect().top - anchor.top) <= 1.5 &&
+          window.scrollY > anchor.scrollY + 20
+        );
+      },
+      anchoredRow,
+      { timeout: 5000 },
+    );
+  } catch (error) {
+    const state = await readTranscriptAnchorState(workspace, anchoredRow);
+    throw new Error(`anchor expand failed: ${JSON.stringify(state)} (${String(error)})`);
+  }
   await workspace.keyboard.press("Alt+Shift+T");
   try {
     await workspace.waitForFunction(
@@ -5872,24 +5919,7 @@ try {
       { timeout: 5000 },
     );
   } catch (error) {
-    const state = await workspace.evaluate((anchor) => {
-      const rows = Array.from(
-        document.querySelectorAll<HTMLElement>(".transcript > [data-anchor-key]"),
-      );
-      const row = rows.find((entry) => entry.dataset.anchorKey === anchor.key);
-      return {
-        groups: Array.from(document.querySelectorAll("[data-tool-group]")).map(
-          (group) => group.getAttribute("data-tool-group-expanded"),
-        ),
-        rowTop: row?.getBoundingClientRect().top ?? null,
-        anchorTop: anchor.top,
-        scrollY: window.scrollY,
-        anchorScrollY: anchor.scrollY,
-        following: document
-          .querySelector("[data-transcript-follow]")
-          ?.getAttribute("data-following"),
-      };
-    }, anchoredRow);
+    const state = await readTranscriptAnchorState(workspace, anchoredRow);
     throw new Error(`anchor collapse failed: ${JSON.stringify(state)} (${String(error)})`);
   }
   // Workspace rail, status bar, and thread switcher.
@@ -9797,6 +9827,9 @@ try {
   }
 
   const pageCdp = await context.newCDPSession(workspace);
+  // Measure retained heap, not garbage Chromium has not collected yet.
+  await pageCdp.send("HeapProfiler.enable");
+  await pageCdp.send("HeapProfiler.collectGarbage");
   await pageCdp.send("Performance.enable");
   const metrics = await pageCdp.send("Performance.getMetrics");
   budgets.jsHeapBytes = Math.round(
@@ -10927,9 +10960,10 @@ try {
     .locator("[data-composer-picker]")
     .waitFor({ state: "detached", timeout: 15000 });
 
-  // Host reachability truth check: a transport timeout flips the status to
-  // unavailable instead of claiming reachable, and Reconnect runs a real ping
-  // + status check against the host to restore connected state.
+  // Host reachability truth check: one transport timeout keeps the workspace
+  // connected instead of flickering, and consecutive timeouts flip the status
+  // to unavailable instead of claiming reachable. Reconnect then runs a real
+  // ping + status check against the host to restore connected state.
   await workspace.evaluate(() => {
     const runtime = chrome.runtime as unknown as {
       sendMessage: (...args: unknown[]) => Promise<unknown>;
@@ -10938,13 +10972,54 @@ try {
     (
       window as unknown as { __batonOrigTransport?: typeof original }
     ).__batonOrigTransport = original;
+    const probe = window as unknown as { __batonTimeoutFailures?: number };
+    probe.__batonTimeoutFailures = 0;
+    let failuresLeft = 1;
+    runtime.sendMessage = (async (...args: unknown[]) => {
+      if (failuresLeft > 0) {
+        failuresLeft -= 1;
+        probe.__batonTimeoutFailures = (probe.__batonTimeoutFailures ?? 0) + 1;
+        return { ok: false, error: "Error: native host timed out" };
+      }
+      return original(...args);
+    }) as typeof runtime.sendMessage;
+  });
+  await workspace.locator('[data-rail="activity"]').click();
+  const refreshActivityButton = workspace.locator('[data-action="refresh-activity"]');
+  await refreshActivityButton.click();
+  await workspace.waitForFunction(
+    () =>
+      ((window as unknown as { __batonTimeoutFailures?: number }).__batonTimeoutFailures ??
+        0) >= 1,
+    undefined,
+    { timeout: 10000 },
+  );
+  await workspace
+    .locator('[data-action="refresh-activity"]:not([aria-busy])')
+    .waitFor({ timeout: 10000 });
+  const stateAfterOneTimeout = await workspace
+    .locator(".workspace__status")
+    .getAttribute("data-state");
+  if (stateAfterOneTimeout !== "connected") {
+    throw new Error(
+      `one transport timeout must not flip the host state: ${stateAfterOneTimeout}`,
+    );
+  }
+  const bannerAfterRecovery = await workspace.locator(".workspace__error").count();
+  if (bannerAfterRecovery !== 0) {
+    throw new Error("a recovered transport error stayed in the page banner");
+  }
+
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
     runtime.sendMessage = (async () => ({
       ok: false,
       error: "Error: native host timed out",
     })) as typeof runtime.sendMessage;
   });
-  await workspace.locator('[data-rail="activity"]').click();
-  await workspace.locator('[data-action="refresh-activity"]').click();
+  await refreshActivityButton.click();
   await workspace
     .locator('.workspace__status[data-state="unavailable"]')
     .waitFor({ timeout: 10000 });

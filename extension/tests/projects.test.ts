@@ -73,6 +73,16 @@ describe("project choice view", () => {
     expect(view.canSubmit).toBe(false);
     expect(view.message).toContain("..");
   });
+
+  test("turns raw transport timeouts into plain helper copy", () => {
+    const view = projectChoiceView(
+      null,
+      "Error: native host timed out (project-pick-folder)",
+      false,
+    );
+    expect(view.state).toBe("error");
+    expect(view.message).toBe("Baton Helper is not responding.");
+  });
 });
 
 describe("project parent path", () => {

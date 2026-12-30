@@ -508,64 +508,78 @@ fn run_bridge<S: BridgeStream>(home: &Path, mut stream: S) -> Result<()> {
         None => stream.bootstrap(home)?,
     };
     let mut socket_writer = stream.duplicate().context("clone host socket")?;
+    let mut socket_shutdown = stream.duplicate().context("clone host socket")?;
     let mut socket_reader = io::BufReader::new(stream);
     let credentials_file = credentials_path(home);
+    // A native host is a short-lived bridge, not the server. When either side
+    // closes, return from `run` so main exits and Chrome sees the port go away
+    // instead of talking to a process whose host reader already stopped.
+    let (done_sender, done_receiver) = std::sync::mpsc::channel::<Result<()>>();
 
-    let reader_thread = std::thread::spawn(move || -> Result<()> {
-        let mut stdout = io::stdout().lock();
-        let mut line = String::new();
-        loop {
-            line.clear();
-            if socket_reader.read_line(&mut line)? == 0 {
-                return Ok(());
+    let host_done = done_sender.clone();
+    std::thread::spawn(move || {
+        let result = (|| -> Result<()> {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if socket_reader.read_line(&mut line)? == 0 {
+                    return Ok(());
+                }
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let value: Value =
+                    serde_json::from_str(line.trim()).context("host sent invalid JSON")?;
+                if matches!(
+                    value.pointer("/error/code").and_then(Value::as_str),
+                    Some("revoked" | "expired" | "bad_secret")
+                ) {
+                    let _ = std::fs::remove_file(&credentials_file);
+                    return Ok(());
+                }
+                write_frame(&mut io::stdout().lock(), &value)?;
             }
-            if line.trim().is_empty() {
-                continue;
-            }
-            let value: Value =
-                serde_json::from_str(line.trim()).context("host sent invalid JSON")?;
-            if matches!(
-                value.pointer("/error/code").and_then(Value::as_str),
-                Some("revoked" | "expired" | "bad_secret")
-            ) {
-                let _ = std::fs::remove_file(&credentials_file);
-                return Ok(());
-            }
-            write_frame(&mut stdout, &value)?;
-        }
+        })();
+        let _ = host_done.send(result);
     });
 
-    let stdin = io::stdin();
-    let mut reader = io::BufReader::new(stdin.lock());
-    while let Some(mut message) = read_frame(&mut reader)? {
-        if message.get("command").and_then(Value::as_str) == Some("native-bootstrap") {
-            let id = message.get("id").cloned().unwrap_or(Value::Null);
-            let refusal = json!({
-                "v": 1,
-                "kind": "response",
-                "id": id,
-                "ok": false,
-                "error": {"code": "not_permitted", "message": "native bootstrap is host-only"},
-            });
-            let mut stdout = io::stdout().lock();
-            write_frame(&mut stdout, &refusal)?;
-            continue;
-        }
-        inject_credentials(&mut message, &credentials);
-        let bytes = serde_json::to_vec(&message).context("encode native message")?;
-        socket_writer.write_all(&bytes)?;
-        socket_writer.write_all(b"\n")?;
-        socket_writer.flush()?;
-    }
-    // Chrome closed the native port. Shut down the server side so the reader
-    // thread can finish even when the auto-started server stays alive.
-    socket_writer.shutdown_both();
-    drop(socket_writer);
-    #[cfg(unix)]
-    let _ = reader_thread.join();
-    #[cfg(windows)]
-    drop(reader_thread);
-    Ok(())
+    let stdin_done = done_sender;
+    std::thread::spawn(move || {
+        let result = (|| -> Result<()> {
+            let stdin = io::stdin();
+            let mut reader = io::BufReader::new(stdin.lock());
+            while let Some(mut message) = read_frame(&mut reader)? {
+                if message.get("command").and_then(Value::as_str) == Some("native-bootstrap") {
+                    let id = message.get("id").cloned().unwrap_or(Value::Null);
+                    let refusal = json!({
+                        "v": 1,
+                        "kind": "response",
+                        "id": id,
+                        "ok": false,
+                        "error": {"code": "not_permitted", "message": "native bootstrap is host-only"},
+                    });
+                    write_frame(&mut io::stdout().lock(), &refusal)?;
+                    continue;
+                }
+                inject_credentials(&mut message, &credentials);
+                let bytes = serde_json::to_vec(&message).context("encode native message")?;
+                socket_writer.write_all(&bytes)?;
+                socket_writer.write_all(b"\n")?;
+                socket_writer.flush()?;
+            }
+            // Chrome closed the native port. Wake the host reader so the
+            // server stays alive for other native hosts or reconnects.
+            socket_writer.shutdown_both();
+            Ok(())
+        })();
+        let _ = stdin_done.send(result);
+    });
+
+    let result = done_receiver
+        .recv()
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("native host bridge stopped unexpectedly")));
+    socket_shutdown.shutdown_both();
+    result
 }
 
 fn read_frame(reader: &mut impl Read) -> Result<Option<Value>> {

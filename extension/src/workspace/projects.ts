@@ -1,4 +1,5 @@
 import type { ProjectChoice } from "./catalog";
+import { transportDetailMessage } from "./hostHealth";
 
 export type ProjectOption = {
   cwd: string;
@@ -37,7 +38,12 @@ export function projectChoiceView(
   checking: boolean,
 ): ProjectChoiceView {
   if (error) {
-    return { state: "error", message: error, canSubmit: false, actionLabel: "Open project" };
+    return {
+      state: "error",
+      message: transportDetailMessage(error),
+      canSubmit: false,
+      actionLabel: "Open project",
+    };
   }
   if (checking) {
     return { state: "checking", message: "Checking folder...", canSubmit: false, actionLabel: "Open project" };

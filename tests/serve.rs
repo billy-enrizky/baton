@@ -2519,6 +2519,166 @@ fn native_host_replaces_an_outdated_server_when_the_store_schema_is_older() {
 }
 
 #[cfg(unix)]
+fn write_native_host_credentials(home: &std::path::Path) -> std::path::PathBuf {
+    let dir = home.join("native-host");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("credentials.json");
+    std::fs::write(
+        &path,
+        serde_json::json!({
+            "grant_id": "native-test-grant",
+            "secret": "native-test-secret",
+            "scopes": ["read", "operate", "approve", "settings"],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    path
+}
+
+#[cfg(unix)]
+#[test]
+fn native_host_exits_when_the_host_socket_closes() {
+    use std::os::unix::net::UnixListener;
+
+    let home = tempfile::tempdir().unwrap();
+    let socket = home.path().join("serve.sock");
+    write_native_host_credentials(home.path());
+    let listener = UnixListener::bind(&socket).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let request: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        let response = serde_json::json!({
+            "v": 1,
+            "kind": "response",
+            "id": request["id"],
+            "ok": true,
+            "result": {"pong": true},
+        });
+        stream
+            .write_all(format!("{response}\n").as_bytes())
+            .unwrap();
+        stream.flush().unwrap();
+        // Closing this stream must end the native host even while Chrome
+        // keeps stdin open.
+    });
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .arg("native-host")
+        .arg("--socket")
+        .arg(&socket)
+        .env("BATON_HOME", home.path())
+        .env("BATON_NATIVE_HOST_NO_AUTOSTART", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(read_native_frame(&mut stdout));
+    });
+    write_native_frame(
+        &mut stdin,
+        &serde_json::json!({"v": 1, "kind": "request", "id": 1, "command": "ping"}),
+    );
+    let response = receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("native host answered ping");
+    assert_eq!(response["result"]["pong"], true, "{response}");
+    server.join().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("native host stayed alive after its host socket closed");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success(), "native host exit status: {status:?}");
+    drop(stdin);
+}
+
+#[cfg(unix)]
+#[test]
+fn native_host_exits_and_removes_credentials_when_revoked() {
+    use std::os::unix::net::UnixListener;
+
+    let home = tempfile::tempdir().unwrap();
+    let socket = home.path().join("serve.sock");
+    let credentials = write_native_host_credentials(home.path());
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (release_sender, release_receiver) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let request: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        let response = serde_json::json!({
+            "v": 1,
+            "kind": "response",
+            "id": request["id"],
+            "ok": false,
+            "error": {"code": "revoked", "message": "grant revoked"},
+        });
+        stream
+            .write_all(format!("{response}\n").as_bytes())
+            .unwrap();
+        stream.flush().unwrap();
+        // Keep the stream open so exit is caused by revocation, not EOF.
+        let _ = release_receiver.recv_timeout(Duration::from_secs(5));
+    });
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .arg("native-host")
+        .arg("--socket")
+        .arg(&socket)
+        .env("BATON_HOME", home.path())
+        .env("BATON_NATIVE_HOST_NO_AUTOSTART", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    write_native_frame(
+        &mut stdin,
+        &serde_json::json!({"v": 1, "kind": "request", "id": 1, "command": "ping"}),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = release_sender.send(());
+            let _ = server.join();
+            panic!("native host stayed alive after its grant was revoked");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let _ = release_sender.send(());
+    let _ = server.join();
+    assert!(!credentials.exists(), "revoked credentials must be removed");
+    assert!(status.success(), "native host exit status: {status:?}");
+    drop(stdin);
+}
+
+#[cfg(unix)]
 #[test]
 fn native_host_starts_a_missing_server_on_demand() {
     let home = tempfile::tempdir().unwrap();

@@ -1,7 +1,14 @@
 import { describe, expect, it } from "bun:test";
 import {
+  globalErrorBanner,
   harnessPreviewModel,
+  initialHostHealth,
+  isHelperMissingError,
+  isHostDisconnectError,
   isTransportError,
+  isWorkerSuspendError,
+  reduceHostHealth,
+  shouldRetryBootProbe,
   transportDetailMessage,
 } from "../src/workspace/hostHealth";
 
@@ -32,6 +39,152 @@ describe("host health helpers", () => {
       "Baton Helper is not responding.",
     );
     expect(transportDetailMessage("no thread matches abc")).toBe("no thread matches abc");
+  });
+
+  it("keeps transport failures out of the page-level error banner", () => {
+    expect(globalErrorBanner("Error: native host timed out")).toBeNull();
+    expect(globalErrorBanner("Error: native host timed out (profiles)")).toBeNull();
+    expect(globalErrorBanner("no thread matches abc")).toBe("no thread matches abc");
+    expect(globalErrorBanner(null)).toBeNull();
+  });
+
+  it("treats a suspended service worker rejection as transient, not a disconnect", () => {
+    const suspendError =
+      "Error: A listener indicated an asynchronous response by returning true, but the message channel closed before a response was received";
+    expect(isTransportError(suspendError)).toBe(true);
+    expect(isWorkerSuspendError(suspendError)).toBe(true);
+    expect(
+      isWorkerSuspendError(
+        "Error: The message port closed before a response was received.",
+      ),
+    ).toBe(true);
+    expect(isWorkerSuspendError("Error: native host timed out")).toBe(false);
+    expect(isHostDisconnectError(suspendError)).toBe(false);
+    expect(
+      isHostDisconnectError(
+        "Error: The message port closed before a response was received.",
+      ),
+    ).toBe(false);
+    const connected = reduceHostHealth(initialHostHealth, { type: "boot-connected" });
+    const afterSuspend = reduceHostHealth(connected, {
+      type: "transport-failed",
+      detail: suspendError,
+    });
+    expect(afterSuspend).toBe(connected);
+    expect(afterSuspend.bridge.kind).toBe("connected");
+    expect(afterSuspend.transportFailures).toBe(0);
+    expect(transportDetailMessage(suspendError)).toBe("Baton Helper is not responding.");
+  });
+
+  it("separates a missing helper manifest from ordinary transport failures", () => {
+    expect(isHelperMissingError("Specified native messaging host not found.")).toBe(true);
+    expect(isHelperMissingError("Error: native host timed out (profiles)")).toBe(false);
+    expect(isHelperMissingError("native host unavailable")).toBe(false);
+    expect(isHostDisconnectError("native host disconnected")).toBe(true);
+    expect(isHostDisconnectError("native host unavailable")).toBe(true);
+    expect(isHostDisconnectError("Native host has exited.")).toBe(true);
+    expect(isHostDisconnectError("Error: native host timed out (profiles)")).toBe(false);
+  });
+
+  it("keeps the workspace stable on one timeout and only flips after a confirmed disconnect", () => {
+    expect(initialHostHealth.booted).toBe(false);
+    let state = reduceHostHealth(initialHostHealth, {
+      type: "boot-failed",
+      detail: "Specified native messaging host not found.",
+    });
+    expect(state.booted).toBe(true);
+    expect(state.bridge).toEqual({
+      kind: "unavailable",
+      detail: "Specified native messaging host not found.",
+      helperMissing: true,
+    });
+
+    // A stray successful command never leaves helper setup; only the helper
+    // recovery action does.
+    state = reduceHostHealth(state, { type: "transport-ok" });
+    expect(state.bridge.kind).toBe("unavailable");
+    state = reduceHostHealth(state, { type: "helper-probe-succeeded" });
+    expect(state.bridge.kind).toBe("connected");
+
+    state = reduceHostHealth(state, {
+      type: "transport-failed",
+      detail: "Error: native host timed out (profiles)",
+    });
+    expect(state.bridge.kind).toBe("connected");
+    expect(state.transportFailures).toBe(1);
+    state = reduceHostHealth(state, { type: "transport-ok" });
+    expect(state.bridge.kind).toBe("connected");
+    expect(state.transportFailures).toBe(0);
+
+    state = reduceHostHealth(state, {
+      type: "transport-failed",
+      detail: "Error: native host timed out (projects)",
+    });
+    state = reduceHostHealth(state, {
+      type: "transport-failed",
+      detail: "Error: native host timed out (project-pick-folder)",
+    });
+    expect(state.bridge.kind).toBe("unavailable");
+    if (state.bridge.kind === "unavailable") {
+      expect(state.bridge.helperMissing).toBe(false);
+    }
+
+    state = reduceHostHealth(state, { type: "boot-connected" });
+    state = reduceHostHealth(state, {
+      type: "transport-failed",
+      detail: "Native host has exited.",
+    });
+    expect(state.bridge.kind).toBe("unavailable");
+    if (state.bridge.kind === "unavailable") {
+      expect(state.bridge.helperMissing).toBe(false);
+    }
+    state = reduceHostHealth(state, { type: "reconnect-start" });
+    expect(state.bridge.kind).toBe("connecting");
+    expect(state.booted).toBe(true);
+
+    // The transport has already reset its port when it reports the host as
+    // unavailable, so that counts as a disconnect rather than a slow command.
+    state = reduceHostHealth(state, { type: "boot-connected" });
+    state = reduceHostHealth(state, {
+      type: "transport-failed",
+      detail: "native host unavailable",
+    });
+    expect(state.bridge.kind).toBe("unavailable");
+  });
+
+  it("keeps the host state object stable while already healthy", () => {
+    const connected = reduceHostHealth(initialHostHealth, { type: "boot-connected" });
+    expect(connected.booted).toBe(true);
+    expect(reduceHostHealth(connected, { type: "transport-ok" })).toBe(connected);
+    const failedOnce = reduceHostHealth(connected, {
+      type: "transport-failed",
+      detail: "Error: native host timed out (profiles)",
+    });
+    expect(failedOnce.transportFailures).toBe(1);
+    const recovered = reduceHostHealth(failedOnce, { type: "transport-ok" });
+    expect(recovered.transportFailures).toBe(0);
+    expect(recovered.bridge.kind).toBe("connected");
+    expect(reduceHostHealth(recovered, { type: "transport-ok" })).toBe(recovered);
+    const helperMissing = reduceHostHealth(initialHostHealth, {
+      type: "boot-failed",
+      detail: "Specified native messaging host not found.",
+    });
+    expect(reduceHostHealth(helperMissing, { type: "transport-ok" })).toBe(helperMissing);
+  });
+
+  it("bounds boot retries and stops as soon as the manifest is missing", () => {
+    expect(shouldRetryBootProbe("Specified native messaging host not found.", 0)).toBe(false);
+    expect(shouldRetryBootProbe("Error: native host timed out (status)", 0)).toBe(false);
+    expect(shouldRetryBootProbe("native host unavailable", 0)).toBe(false);
+    expect(shouldRetryBootProbe("native host disconnected", 0)).toBe(true);
+    expect(
+      shouldRetryBootProbe(
+        "Error: The message port closed before a response was received.",
+        0,
+      ),
+    ).toBe(true);
+    expect(shouldRetryBootProbe("native host disconnected", 10)).toBe(true);
+    expect(shouldRetryBootProbe("native host disconnected", 11)).toBe(false);
   });
 
   it("picks remembered or target harness model immediately on harness switch", () => {

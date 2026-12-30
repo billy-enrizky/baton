@@ -133,6 +133,33 @@ const context = await chromium.launchPersistentContext(profile, {
   ignoreDefaultArgs: ["--disable-extensions"],
 });
 
+await context.addInitScript(() => {
+  const screens: string[] = [];
+  (
+    globalThis as unknown as { __batonScreenHistory?: string[] }
+  ).__batonScreenHistory = screens;
+  const sample = () => {
+    const screen = document.querySelector("[data-helper-setup]")
+      ? "helper"
+      : document.querySelector(".project-chooser")
+        ? "chooser"
+        : document.querySelector("[data-onboarding-landing]")
+          ? "landing"
+          : null;
+    if (screen && screens[screens.length - 1] !== screen) screens.push(screen);
+  };
+  new MutationObserver(sample).observe(document, { childList: true, subtree: true });
+});
+
+async function screenHistory(page: Page): Promise<string[]> {
+  return page.evaluate(
+    () =>
+      (
+        globalThis as unknown as { __batonScreenHistory?: string[] }
+      ).__batonScreenHistory ?? [],
+  );
+}
+
 function watch(page: Page) {
   page.on("console", (message) => {
     if (message.type() === "error") errors.push(message.text());
@@ -267,6 +294,12 @@ try {
   const helper = workspace.locator("[data-helper-setup]");
   await helper.waitFor({ timeout: 20000 });
   const helperVisibleMs = Date.now() - actionStart;
+  const firstScreens = await screenHistory(workspace);
+  if (firstScreens.join(" -> ") !== "helper") {
+    throw new Error(
+      `helper first paint flickered through: ${firstScreens.join(" -> ") || "nothing"}`,
+    );
+  }
   if ((await workspace.locator("h1").textContent()) !== "Baton") {
     throw new Error("unexpected workspace heading");
   }
@@ -393,6 +426,12 @@ try {
   if ((await workspace.locator('[data-choose-project="true"]').count()) !== 1) {
     throw new Error("auto transition did not land on the project chooser");
   }
+  const transitionScreens = await screenHistory(workspace);
+  if (transitionScreens.join(" -> ") !== "helper -> chooser") {
+    throw new Error(
+      `helper transition flickered through: ${transitionScreens.join(" -> ")}`,
+    );
+  }
   await workspace.locator('.workspace__status[data-state="connected"]').waitFor({
     timeout: 15000,
   });
@@ -402,6 +441,59 @@ try {
   if (!existsSync(join(batonHome, "native-host", "credentials.json"))) {
     throw new Error("native host did not bootstrap its grant after install");
   }
+
+  // Flicker regression: a slow `project-pick-folder` request that times out
+  // while the chooser is visible must keep the chooser on screen, keep the
+  // host strip connected, and show plain recovery copy instead of raw
+  // transport wording or a jump back to helper setup.
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    (
+      window as unknown as { __batonOrigTransport?: typeof original }
+    ).__batonOrigTransport = original;
+    let failuresLeft = 1;
+    runtime.sendMessage = (async (...args: unknown[]) => {
+      if (failuresLeft > 0) {
+        failuresLeft -= 1;
+        return { ok: false, error: "Error: native host timed out (project-pick-folder)" };
+      }
+      return original(...args);
+    }) as typeof runtime.sendMessage;
+  });
+  await workspace.locator('[data-action="pick-project-folder"]').click();
+  await workspace
+    .locator("[data-project-preview][data-state='error']")
+    .waitFor({ timeout: 10000 });
+  if ((await workspace.locator("[data-helper-setup]").count()) !== 0) {
+    throw new Error("a single timeout pushed the page back to helper setup");
+  }
+  if ((await workspace.locator('[data-choose-project="true"]').count()) !== 1) {
+    throw new Error("a single timeout dropped the project chooser");
+  }
+  if (
+    (await workspace.locator(".workspace__status").getAttribute("data-state")) !==
+    "connected"
+  ) {
+    throw new Error("a single timeout flipped the host strip to unavailable");
+  }
+  const chooserErrorCopy = (
+    await workspace.locator("[data-project-preview]").textContent()
+  )?.trim();
+  if (chooserErrorCopy !== "Baton Helper is not responding.") {
+    throw new Error(`chooser error copy is wrong: ${chooserErrorCopy}`);
+  }
+  const chooserText = await workspace.evaluate(() => document.body.innerText);
+  if (/native host timed out/i.test(chooserText)) {
+    throw new Error(`raw transport wording leaked into the chooser: ${chooserText}`);
+  }
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as { sendMessage: unknown };
+    const saved = (window as unknown as { __batonOrigTransport?: unknown }).__batonOrigTransport;
+    if (saved) runtime.sendMessage = saved;
+  });
 
   // Service-worker suspension: stop the MV3 worker, then prove a page request
   // respawns it, the host stays connected, and a real host request succeeds.
@@ -444,9 +536,21 @@ try {
   if (!pingReply.ok) {
     throw new Error(`ping after service worker suspension failed: ${pingReply.raw}`);
   }
-  await workspace.locator('.workspace__status[data-state="connected"]').waitFor({
-    timeout: 15000,
-  });
+  try {
+    await workspace.locator('.workspace__status[data-state="connected"]').waitFor({
+      timeout: 15000,
+    });
+  } catch (error) {
+    const statusState = await workspace.evaluate(() => ({
+      state: document.querySelector(".workspace__status")?.getAttribute("data-state"),
+      statusText: document.querySelector(".workspace__status")?.textContent?.trim(),
+      errorText: document.querySelector(".workspace__error")?.textContent?.trim(),
+      bodyText: document.body.innerText.slice(0, 500),
+    }));
+    throw new Error(
+      `status did not recover after service worker suspension: ${JSON.stringify(statusState)} (${String(error)})`,
+    );
+  }
   await Bun.sleep(300);
   if (
     (await workspace.locator(".workspace__status").getAttribute("data-state")) !==
@@ -488,6 +592,9 @@ try {
     }),
   );
   satisfied = true;
+} catch (error) {
+  console.error(error instanceof Error ? (error.stack ?? error.message) : String(error));
+  if (errors.length > 0) console.error(`console errors: ${errors.join("; ")}`);
 } finally {
   if (!satisfied) {
     // Leave the diagnostics visible on failure.

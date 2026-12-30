@@ -8848,6 +8848,24 @@ fn set_terminal_text(streaming_text: &mut String, final_text: String) {
     }
 }
 
+/// A completion whose text was already flushed into a pre-tool block (a
+/// compaction row closed the message) must not render the same reply again
+/// when no new text streamed after that boundary.
+fn terminal_text_already_shown(
+    blocks: &[(usize, String)],
+    streaming_text: &str,
+    final_text: &str,
+) -> bool {
+    if !streaming_text.is_empty() {
+        return false;
+    }
+    let final_text = crate::sanitize::sanitize_for_markdown(final_text);
+    let Some((_, block)) = blocks.last() else {
+        return false;
+    };
+    !final_text.is_empty() && crate::sanitize::sanitize_for_markdown(block) == final_text
+}
+
 /// A worker that sends no text delta can still send more than one whole
 /// assistant message. Keep each message separate in the live fallback.
 fn push_worker_message(streaming_text: &mut String, text: &str) {
@@ -9444,7 +9462,13 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
         TurnEvent::TurnCompleted { final_text, .. } => {
             state.retry_by_thread.remove(&state.thread.id);
             if state.running {
-                set_terminal_text(&mut state.streaming_text, final_text);
+                if !terminal_text_already_shown(
+                    &state.pre_tool_blocks,
+                    &state.streaming_text,
+                    &final_text,
+                ) {
+                    set_terminal_text(&mut state.streaming_text, final_text);
+                }
                 state.provider_finished = true;
             }
             stop_running_tools(&mut state.tool_lines);
@@ -9668,7 +9692,10 @@ fn apply_background_turn_event(state: &mut TuiState, thread_id: &str, event: Tur
         } => track_subagent_finished(&mut run.live_subagents, id, name, status, detail, effort),
         TurnEvent::TurnCompleted { final_text, .. } => {
             run.provider_finished = true;
-            set_terminal_text(&mut run.streaming_text, final_text);
+            if !terminal_text_already_shown(&run.pre_tool_blocks, &run.streaming_text, &final_text)
+            {
+                set_terminal_text(&mut run.streaming_text, final_text);
+            }
             stop_running_tools(&mut run.tool_lines);
             run.live_subagents.clear();
             run.reasoning_text.clear();
@@ -65136,6 +65163,55 @@ mod tests {
             .unwrap_or_else(|| panic!("final answer missing: {rendered}"));
         assert!(pre < tool, "{rendered}");
         assert!(tool < final_reply, "{rendered}");
+    }
+
+    #[test]
+    fn a_completion_closed_by_a_compaction_row_renders_once() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.running = true;
+        apply_turn_event(
+            &mut state,
+            TurnEvent::TextDelta {
+                text: "early reply".into(),
+            },
+        );
+        apply_turn_event(
+            &mut state,
+            TurnEvent::ToolStarted {
+                id: Some("compaction:c1".into()),
+                tool: "compact".into(),
+                detail: Some("compacting context".into()),
+            },
+        );
+        apply_turn_event(
+            &mut state,
+            TurnEvent::ToolCompleted {
+                id: Some("compaction:c1".into()),
+                tool: "compact".into(),
+                detail: Some("context compacted".into()),
+                exit_code: Some(0),
+                declined: false,
+            },
+        );
+        apply_turn_event(
+            &mut state,
+            TurnEvent::TurnCompleted {
+                final_text: "early reply".into(),
+                usage: None,
+                native_session_id: None,
+                rollout_path: None,
+            },
+        );
+        assert_eq!(state.pre_tool_blocks, vec![(0, "early reply".to_string())]);
+        assert!(
+            state.streaming_text.is_empty(),
+            "the closed reply is not shown a second time: {:?}",
+            state.streaming_text
+        );
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert_eq!(text.matches("early reply").count(), 1, "{text}");
     }
 
     #[test]

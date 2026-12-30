@@ -5470,3 +5470,296 @@ async fn acp_compaction_updates_reach_the_turn_events() {
         "neither the defect trace nor the summary reaches a row: {events:?}"
     );
 }
+
+async fn fake_acp_compaction_boundary_agent(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+    error_on_first_prompt: bool,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    let mut prompts = 0;
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let id = frame.get("id").cloned();
+        match method.as_str() {
+            "initialize" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "protocolVersion": 2, "authMethods": [] }
+                    }),
+                )
+                .await;
+            }
+            "session/new" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "sessionId": "acp-compaction-2" }
+                    }),
+                )
+                .await;
+            }
+            "session/resume"
+            | "session/load"
+            | "session/set_mode"
+            | "session/set_config_option"
+            | "session/set_model" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+            }
+            "session/prompt" => {
+                prompts += 1;
+                if error_on_first_prompt {
+                    send(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "acp-compaction-2",
+                                "update": {
+                                    "sessionUpdate": "compaction_update",
+                                    "compactionId": "c3",
+                                    "status": "failed",
+                                    "error": "quota exceeded"
+                                }
+                            }
+                        }),
+                    )
+                    .await;
+                    send(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32000, "message": "agent failed" }
+                        }),
+                    )
+                    .await;
+                    continue;
+                }
+                let mut updates = vec![
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": "m1",
+                        "content": { "type": "text", "text": "early reply" }
+                    }),
+                    json!({
+                        "sessionUpdate": "compaction_update",
+                        "compactionId": "c1",
+                        "status": "in_progress"
+                    }),
+                ];
+                if prompts > 1 {
+                    updates.push(json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": "m1",
+                        "content": { "type": "text", "text": "after" }
+                    }));
+                }
+                updates.push(json!({
+                    "sessionUpdate": "compaction_update",
+                    "compactionId": "c1",
+                    "status": "completed"
+                }));
+                for update in updates {
+                    send(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "acp-compaction-2",
+                                "update": update
+                            }
+                        }),
+                    )
+                    .await;
+                }
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "stopReason": "end_turn" }
+                    }),
+                )
+                .await;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_compaction_closes_the_reply_streamed_before_it() {
+    let spawner: HalvesSpawner = Arc::new(
+        |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_acp_compaction_boundary_agent(
+                server_read,
+                server_write,
+                false,
+            ));
+            Ok(halves)
+        },
+    );
+    let mut adapter = AcpAdapter::new(ProviderId::Grok, spawner);
+    let input = |turn: i64| baton::adapters::TurnStartInput {
+        turn,
+        thread_id: "bt".into(),
+        cwd: "/work".into(),
+        model: "grok-build".into(),
+        effort: None,
+        prompt: "hello".into(),
+        permission_mode: PermissionMode::Default,
+        auth_env: vec![],
+        prompt_suggestions: false,
+    };
+
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.start_turn(input(1), None, event_sender),
+    )
+    .await
+    .expect("turn one completes within 10s")
+    .expect("turn one should complete");
+    let first: Vec<TurnEvent> = event_receiver.try_iter().collect();
+    assert!(
+        first
+            .iter()
+            .any(|event| matches!(event, TurnEvent::TextDelta { text } if text == "early reply")),
+        "the streamed reply reaches the turn: {first:?}"
+    );
+    assert!(
+        first.iter().any(|event| matches!(
+            event,
+            TurnEvent::ToolStarted { id: Some(id), tool, detail: Some(detail) }
+                if id == "compaction:c1" && tool == "compact" && detail == "compacting context"
+        )),
+        "the compaction start opens its row: {first:?}"
+    );
+    assert!(
+        first.iter().any(|event| matches!(
+            event,
+            TurnEvent::TurnCompleted { final_text, .. } if final_text == "early reply"
+        )),
+        "a turn that ends after the boundary still reports the reply: {first:?}"
+    );
+
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.start_turn(
+            input(2),
+            Some(NativeSessionRef {
+                native_session_id: "acp-compaction-2".into(),
+                rollout_path: None,
+            }),
+            event_sender,
+        ),
+    )
+    .await
+    .expect("turn two completes within 10s")
+    .expect("turn two should complete");
+    let second: Vec<TurnEvent> = event_receiver.try_iter().collect();
+    assert!(
+        second
+            .iter()
+            .any(|event| matches!(event, TurnEvent::TextDelta { text } if text == "after")),
+        "text after the boundary streams as its own message: {second:?}"
+    );
+    assert!(
+        second.iter().any(|event| matches!(
+            event,
+            TurnEvent::TurnCompleted { final_text, .. } if final_text == "after"
+        )),
+        "the final answer is the text after the boundary, not the closed reply: {second:?}"
+    );
+
+    adapter.dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_compaction_report_queued_before_a_prompt_error_reaches_the_turn_events() {
+    let spawner: HalvesSpawner = Arc::new(
+        |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_acp_compaction_boundary_agent(
+                server_read,
+                server_write,
+                true,
+            ));
+            Ok(halves)
+        },
+    );
+    let mut adapter = AcpAdapter::new(ProviderId::Grok, spawner);
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.start_turn(
+            baton::adapters::TurnStartInput {
+                turn: 1,
+                thread_id: "bt".into(),
+                cwd: "/work".into(),
+                model: "grok-build".into(),
+                effort: None,
+                prompt: "hello".into(),
+                permission_mode: PermissionMode::Default,
+                auth_env: vec![],
+                prompt_suggestions: false,
+            },
+            None,
+            event_sender,
+        ),
+    )
+    .await
+    .expect("turn completes within 10s");
+    assert!(
+        result.is_err(),
+        "the prompt error fails the turn: {result:?}"
+    );
+    let events: Vec<TurnEvent> = event_receiver.try_iter().collect();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            TurnEvent::ToolCompleted {
+                id: Some(id),
+                tool,
+                detail: Some(detail),
+                exit_code: Some(1),
+                ..
+            } if id == "compaction:c3" && tool == "compact" && detail == "failed: quota exceeded"
+        )),
+        "a failed compaction queued before the prompt error reaches the turn: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::TurnFailed { .. })),
+        "the prompt error still fails the turn: {events:?}"
+    );
+    adapter.dispose().await.unwrap();
+}

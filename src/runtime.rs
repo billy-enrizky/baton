@@ -3066,6 +3066,7 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
     let tui_sender = turn_event_sender.clone();
     let event_thread_id = thread_id.to_string();
     let outcome_slot: Arc<Mutex<Option<TurnOutcome>>> = Arc::new(Mutex::new(None));
+    let last_flushed_reply_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let failure_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let reasoning_error_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let interrupted_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -3079,6 +3080,7 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
     let codex_profile_digest_for_forwarder = codex_profile_digest.clone();
     let key_for_forwarder = key.clone();
     let outcome_for_thread = outcome_slot.clone();
+    let last_flushed_reply_for_thread = last_flushed_reply_slot.clone();
     let failure_for_thread = failure_slot.clone();
     let reasoning_error_for_thread = reasoning_error_slot.clone();
     let interrupted_for_thread = interrupted_slot.clone();
@@ -3243,6 +3245,9 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                     {
                         record_reasoning_error(&reasoning_error_for_thread, error);
                     }
+                    if !text.is_empty() && saw_tool {
+                        *last_flushed_reply_for_thread.lock().unwrap() = None;
+                    }
                     pre_tool_text.push_str(text);
                     let _ = tui_sender.send((event_thread_id.clone(), event));
                 }
@@ -3264,14 +3269,20 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                     saw_tool = true;
                     if !pre_tool_text.is_empty() {
                         if let Ok(store) = store_for_forwarder.lock() {
-                            let _ = store.add_message(
-                                &event_thread_id,
-                                turn,
-                                "assistant",
-                                Some(key_for_forwarder.as_str()),
-                                Some(&model_for_forwarder),
-                                &pre_tool_text,
-                            );
+                            if store
+                                .add_message(
+                                    &event_thread_id,
+                                    turn,
+                                    "assistant",
+                                    Some(key_for_forwarder.as_str()),
+                                    Some(&model_for_forwarder),
+                                    &pre_tool_text,
+                                )
+                                .is_ok()
+                            {
+                                *last_flushed_reply_for_thread.lock().unwrap() =
+                                    Some(pre_tool_text.clone());
+                            }
                         }
                         pre_tool_text.clear();
                     }
@@ -3468,14 +3479,23 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
     {
         {
             let store = store.lock().unwrap();
-            store.add_message(
-                thread_id,
-                turn,
-                "assistant",
-                Some(key.as_str()),
-                Some(&model),
-                &outcome.final_text,
-            )?;
+            // A tool boundary stores the text streamed before it as a pre-tool
+            // reply. When the turn ends with that same text as its final answer,
+            // storing it again would leave two copies of one reply.
+            let already_stored = last_flushed_reply_slot
+                .lock()
+                .map(|last| last.as_deref() == Some(outcome.final_text.as_str()))
+                .unwrap_or(false);
+            if !already_stored {
+                store.add_message(
+                    thread_id,
+                    turn,
+                    "assistant",
+                    Some(key.as_str()),
+                    Some(&model),
+                    &outcome.final_text,
+                )?;
+            }
             if let Some(usage) = outcome.usage {
                 let (cost_usd, cost_source) =
                     crate::usage_pricing::price_turn(home, &model, &usage);
@@ -4657,6 +4677,8 @@ mod tests {
         Panic,
         Subagents,
         PreTool,
+        PreToolTail,
+        PreToolRepeat,
         Reasoning,
     }
 
@@ -4784,6 +4806,55 @@ mod tests {
                     });
                     let _ = emit.send(TurnEvent::TurnCompleted {
                         final_text: "post-tool".into(),
+                        usage: None,
+                        native_session_id: None,
+                        rollout_path: None,
+                    });
+                }
+                AdapterMode::PreToolTail => {
+                    let _ = emit.send(TurnEvent::TextDelta {
+                        text: "pre-tool".into(),
+                    });
+                    let _ = emit.send(TurnEvent::ToolStarted {
+                        id: Some("t1".into()),
+                        tool: "compact".into(),
+                        detail: Some("compacting context".into()),
+                    });
+                    let _ = emit.send(TurnEvent::ToolCompleted {
+                        id: Some("t1".into()),
+                        tool: "compact".into(),
+                        detail: Some("context compacted".into()),
+                        exit_code: Some(0),
+                        declined: false,
+                    });
+                    let _ = emit.send(TurnEvent::TurnCompleted {
+                        final_text: "pre-tool".into(),
+                        usage: None,
+                        native_session_id: None,
+                        rollout_path: None,
+                    });
+                }
+                AdapterMode::PreToolRepeat => {
+                    let _ = emit.send(TurnEvent::TextDelta {
+                        text: "same reply".into(),
+                    });
+                    let _ = emit.send(TurnEvent::ToolStarted {
+                        id: Some("t1".into()),
+                        tool: "compact".into(),
+                        detail: Some("compacting context".into()),
+                    });
+                    let _ = emit.send(TurnEvent::ToolCompleted {
+                        id: Some("t1".into()),
+                        tool: "compact".into(),
+                        detail: Some("context compacted".into()),
+                        exit_code: Some(0),
+                        declined: false,
+                    });
+                    let _ = emit.send(TurnEvent::TextDelta {
+                        text: "same reply".into(),
+                    });
+                    let _ = emit.send(TurnEvent::TurnCompleted {
+                        final_text: "same reply".into(),
                         usage: None,
                         native_session_id: None,
                         rollout_path: None,
@@ -11165,6 +11236,44 @@ mod tests {
                 .count(),
             1,
             "the pre-tool reply is stored once"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_flushed_at_a_tool_boundary_is_not_stored_twice() {
+        let (store, thread_id, result) = run_scripted_turn(AdapterMode::PreToolTail).await;
+        result.expect("pre-tool turn completes");
+        let messages = store.lock().unwrap().list_messages(&thread_id).unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.text == "pre-tool")
+                .count(),
+            1,
+            "the reply flushed at the tool boundary is stored once: {messages:?}"
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.role == "assistant")
+                .count(),
+            1,
+            "the final answer does not repeat the flushed reply: {messages:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_reply_after_a_tool_boundary_is_stored_even_when_its_text_matches() {
+        let (store, thread_id, result) = run_scripted_turn(AdapterMode::PreToolRepeat).await;
+        result.expect("repeated pre-tool turn completes");
+        let messages = store.lock().unwrap().list_messages(&thread_id).unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.role == "assistant" && message.text == "same reply")
+                .count(),
+            2,
+            "text streamed after the tool boundary is a new message: {messages:?}"
         );
     }
 

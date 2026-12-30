@@ -3046,10 +3046,18 @@ fn acp_compaction_report(update: &Value) -> Option<AcpCompactionReport> {
 /// Render an ACP compaction report as the same `compact` tool row a Codex
 /// context compaction gets. A cancelled or failed compaction is a failed row;
 /// the turn continues and the provider's own error still fails it.
-fn emit_acp_compaction(update: &Value, emit: &TurnEventSender) {
-    let Some(report) = acp_compaction_report(update) else {
-        return;
-    };
+///
+/// A compaction start closes the assistant message streamed before it: the
+/// runtime stores that text before the compact row when the row starts, so the
+/// adapter clears it and returns it. Text streamed after the boundary becomes
+/// the next message, and a turn that ends right after the boundary still
+/// reports the closed text as its final answer.
+fn emit_acp_compaction(
+    update: &Value,
+    emit: &TurnEventSender,
+    final_text: &mut String,
+) -> Option<String> {
+    let report = acp_compaction_report(update)?;
     let id = Some(format!("compaction:{}", report.id));
     match report.status {
         AcpCompactionStatus::InProgress => {
@@ -3060,6 +3068,11 @@ fn emit_acp_compaction(update: &Value, emit: &TurnEventSender) {
                 Some("compacting context".into()),
                 None,
             );
+            if final_text.is_empty() {
+                None
+            } else {
+                Some(std::mem::take(final_text))
+            }
         }
         AcpCompactionStatus::Completed => {
             let _ = emit.send(TurnEvent::ToolCompleted {
@@ -3069,6 +3082,7 @@ fn emit_acp_compaction(update: &Value, emit: &TurnEventSender) {
                 exit_code: Some(0),
                 declined: false,
             });
+            None
         }
         AcpCompactionStatus::Failed { detail } => {
             let detail = match detail {
@@ -3082,6 +3096,7 @@ fn emit_acp_compaction(update: &Value, emit: &TurnEventSender) {
                 exit_code: Some(1),
                 declined: false,
             });
+            None
         }
         AcpCompactionStatus::Cancelled => {
             let _ = emit.send(TurnEvent::ToolCompleted {
@@ -3091,6 +3106,7 @@ fn emit_acp_compaction(update: &Value, emit: &TurnEventSender) {
                 exit_code: Some(1),
                 declined: false,
             });
+            None
         }
     }
 }
@@ -4305,6 +4321,7 @@ impl BatonAdapter for AcpAdapter {
             return Err(error);
         }
         let mut final_text = String::new();
+        let mut closed_at_compaction: Option<String> = None;
         let mut message_id: Option<String> = None;
         let mut usage: Option<TurnUsage> = None;
         let tool_cwd = runtime.session_cwd.lock().await.clone();
@@ -4409,7 +4426,11 @@ impl BatonAdapter for AcpAdapter {
                             }
                         }
                         _ => {
-                            emit_acp_compaction(&update, &emit);
+                            if let Some(closed) =
+                                emit_acp_compaction(&update, &emit, &mut final_text)
+                            {
+                                closed_at_compaction = Some(closed);
+                            }
                             handle_session_update(
                                 &update,
                                 &self.key,
@@ -4473,7 +4494,7 @@ impl BatonAdapter for AcpAdapter {
                 // branch below breaks, so the oneshot is never polled again.
                 prompt_result = &mut prompt_receiver, if prompt_open => {
                     prompt_open = false;
-                    match prompt_result {
+                    let prompt_outcome: Result<()> = match prompt_result {
                         Ok(Ok(result)) => {
                             if let Some(reason) = result.get("stopReason").and_then(Value::as_str) {
                                 stop_reason = Some(reason.to_string());
@@ -4483,76 +4504,85 @@ impl BatonAdapter for AcpAdapter {
                                     usage = Some(parse_usage(result_usage));
                                 }
                             }
-                            // Drain updates the agent sent before the reply
-                            // (usage, trailing message chunks), then end.
-                            while let Ok((method, params)) = receiver.try_recv() {
-                                if method != "session/update" {
-                                    continue;
-                                }
-                                if params.get("sessionId").and_then(Value::as_str)
-                                    != Some(session_id.as_str())
-                                {
-                                    continue;
-                                }
-                                let update = params.get("update").cloned().unwrap_or(Value::Null);
-                                let variant = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or("");
-                                let roster_before = background_tasks.clone();
-                                update_acp_background(
-                                    &update,
-                                    &mut background_terminals,
-                                    &mut background_exited,
-                                    &mut background_tasks,
-                                    &emit,
-                                );
-                                if background_tasks != roster_before
-                                    && background_hold_deadline.is_some()
-                                {
-                                    background_hold_deadline =
-                                        Some(tokio::time::Instant::now() + hold_grace);
-                                }
-                                if variant == "current_mode_update" {
-                                    remember_mode(
-                                        &self.session_modes,
-                                        &session_id,
-                                        update.get("currentModeId").and_then(Value::as_str),
-                                    );
-                                }
-                                if variant == "state_update" {
-                                    if let Some(reason) = update.get("stopReason").and_then(Value::as_str) {
-                                        stop_reason = Some(reason.to_string());
-                                    }
-                                    if let Some(state_usage) = update.get("usage") {
-                                        usage = Some(parse_usage(state_usage));
-                                    }
-                                } else if variant == "prompt_suggestions_update" {
-                                    if self.prompt_suggestions && input.prompt_suggestions {
-                                        emit_prompt_suggestions_update(&update, &input.prompt, &emit);
-                                    }
-                                } else {
-                                    emit_acp_compaction(&update, &emit);
-                                    handle_session_update(
-                                        &update,
-                                        &self.key,
-                                        &emit,
-                                        &mut final_text,
-                                        &mut message_id,
-                                        tool_cwd.as_deref(), &session_id,
-                                    );
-                                }
-                            }
-                            if stop_reason.as_deref() == Some("cancelled") {
-                                break Ok(());
-                            }
-                            if running_background_tasks(&background_tasks) == 0 {
-                                break Ok(());
-                            }
-                            if background_hold_deadline.is_none() {
-                                background_hold_deadline =
-                                    Some(tokio::time::Instant::now() + hold_grace);
-                            }
+                            Ok(())
                         }
-                        Ok(Err(error)) => break Err(anyhow::anyhow!("acp error: {error}")),
-                        Err(_) => break Err(anyhow::anyhow!("acp connection closed")),
+                        Ok(Err(error)) => Err(anyhow::anyhow!("acp error: {error}")),
+                        Err(_) => Err(anyhow::anyhow!("acp connection closed")),
+                    };
+                    // Drain updates the agent sent before the reply (usage,
+                    // trailing message chunks, a failed compaction) even when
+                    // the prompt itself failed, so no queued row is dropped.
+                    while let Ok((method, params)) = receiver.try_recv() {
+                        if method != "session/update" {
+                            continue;
+                        }
+                        if params.get("sessionId").and_then(Value::as_str)
+                            != Some(session_id.as_str())
+                        {
+                            continue;
+                        }
+                        let update = params.get("update").cloned().unwrap_or(Value::Null);
+                        let variant = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or("");
+                        let roster_before = background_tasks.clone();
+                        update_acp_background(
+                            &update,
+                            &mut background_terminals,
+                            &mut background_exited,
+                            &mut background_tasks,
+                            &emit,
+                        );
+                        if background_tasks != roster_before
+                            && background_hold_deadline.is_some()
+                        {
+                            background_hold_deadline =
+                                Some(tokio::time::Instant::now() + hold_grace);
+                        }
+                        if variant == "current_mode_update" {
+                            remember_mode(
+                                &self.session_modes,
+                                &session_id,
+                                update.get("currentModeId").and_then(Value::as_str),
+                            );
+                        }
+                        if variant == "state_update" {
+                            if let Some(reason) = update.get("stopReason").and_then(Value::as_str) {
+                                stop_reason = Some(reason.to_string());
+                            }
+                            if let Some(state_usage) = update.get("usage") {
+                                usage = Some(parse_usage(state_usage));
+                            }
+                        } else if variant == "prompt_suggestions_update" {
+                            if self.prompt_suggestions && input.prompt_suggestions {
+                                emit_prompt_suggestions_update(&update, &input.prompt, &emit);
+                            }
+                        } else {
+                            if let Some(closed) =
+                                emit_acp_compaction(&update, &emit, &mut final_text)
+                            {
+                                closed_at_compaction = Some(closed);
+                            }
+                            handle_session_update(
+                                &update,
+                                &self.key,
+                                &emit,
+                                &mut final_text,
+                                &mut message_id,
+                                tool_cwd.as_deref(), &session_id,
+                            );
+                        }
+                    }
+                    if let Err(error) = prompt_outcome {
+                        break Err(error);
+                    }
+                    if stop_reason.as_deref() == Some("cancelled") {
+                        break Ok(());
+                    }
+                    if running_background_tasks(&background_tasks) == 0 {
+                        break Ok(());
+                    }
+                    if background_hold_deadline.is_none() {
+                        background_hold_deadline =
+                            Some(tokio::time::Instant::now() + hold_grace);
                     }
                 }
             }
@@ -4576,8 +4606,13 @@ impl BatonAdapter for AcpAdapter {
                     });
                     return Ok(());
                 }
+                let completion_text = if final_text.is_empty() {
+                    closed_at_compaction.take().unwrap_or_default()
+                } else {
+                    final_text
+                };
                 if self.builtin == Some(ProviderId::Antigravity) {
-                    if let Some(notice) = antigravity_failure_notice(&final_text) {
+                    if let Some(notice) = antigravity_failure_notice(&completion_text) {
                         if antigravity_session_loss_notice(notice) {
                             retire_runtime(
                                 &runtime,
@@ -4598,7 +4633,7 @@ impl BatonAdapter for AcpAdapter {
                         return Err(error);
                     }
                 }
-                if let Some(notice) = acp_reply_limit_notice(&final_text) {
+                if let Some(notice) = acp_reply_limit_notice(&completion_text) {
                     emit_usage_limit_snapshot(&emit, self.builtin, &self.key, notice);
                     let error = anyhow::anyhow!(notice.to_string());
                     let _ = emit.send(TurnEvent::TurnFailed {
@@ -4607,7 +4642,7 @@ impl BatonAdapter for AcpAdapter {
                     return Err(error);
                 }
                 let _ = emit.send(TurnEvent::TurnCompleted {
-                    final_text,
+                    final_text: completion_text,
                     usage,
                     native_session_id: Some(session_id),
                     rollout_path: None,
@@ -5751,6 +5786,7 @@ mod tests {
     #[test]
     fn acp_compaction_updates_map_to_compact_rows() {
         let (sender, receiver) = std::sync::mpsc::channel();
+        let mut final_text = String::new();
         emit_acp_compaction(
             &json!({
                 "sessionUpdate": "compaction_update",
@@ -5758,6 +5794,7 @@ mod tests {
                 "status": "in_progress",
             }),
             &sender,
+            &mut final_text,
         );
         emit_acp_compaction(
             &json!({
@@ -5766,6 +5803,7 @@ mod tests {
                 "status": "completed",
             }),
             &sender,
+            &mut final_text,
         );
         let events: Vec<TurnEvent> = receiver.try_iter().collect();
         assert!(
@@ -5794,6 +5832,7 @@ mod tests {
     #[test]
     fn acp_compaction_failures_and_cancellations_are_failed_rows() {
         let (sender, receiver) = std::sync::mpsc::channel();
+        let mut final_text = String::new();
         emit_acp_compaction(
             &json!({
                 "sessionUpdate": "compaction_update",
@@ -5802,6 +5841,7 @@ mod tests {
                 "error": "quota exceeded\nretry later",
             }),
             &sender,
+            &mut final_text,
         );
         emit_acp_compaction(
             &json!({
@@ -5810,6 +5850,7 @@ mod tests {
                 "status": "cancelled",
             }),
             &sender,
+            &mut final_text,
         );
         emit_acp_compaction(
             &json!({
@@ -5818,6 +5859,7 @@ mod tests {
                 "status": "failed",
             }),
             &sender,
+            &mut final_text,
         );
         let events: Vec<TurnEvent> = receiver.try_iter().collect();
         assert_eq!(events.len(), 3, "{events:?}");
@@ -5850,6 +5892,7 @@ mod tests {
     #[test]
     fn opencode_compaction_markers_map_statuses_and_hide_defect_causes() {
         let (sender, receiver) = std::sync::mpsc::channel();
+        let mut final_text = String::new();
         for marker in [
             json!({ "status": "started", "messageId": "m1", "reason": "manual" }),
             json!({ "status": "completed", "messageId": "m1", "reason": "manual" }),
@@ -5878,6 +5921,7 @@ mod tests {
                     "_meta": { "opencode/compaction": marker },
                 }),
                 &sender,
+                &mut final_text,
             );
         }
         let events: Vec<TurnEvent> = receiver.try_iter().collect();
@@ -5900,6 +5944,59 @@ mod tests {
         );
         assert!(
             matches!(&events[4], TurnEvent::ToolCompleted { id: Some(id), exit_code: Some(1), detail: Some(detail), .. } if id == "compaction:m4" && detail == "failed: rate limited"),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_compaction_start_closes_the_message_streamed_before_it() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut final_text = "early reply".to_string();
+        let closed = emit_acp_compaction(
+            &json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "c1",
+                "status": "in_progress",
+            }),
+            &sender,
+            &mut final_text,
+        );
+        assert_eq!(closed.as_deref(), Some("early reply"));
+        assert!(
+            final_text.is_empty(),
+            "the streamed text closed at the boundary: {final_text:?}"
+        );
+
+        final_text.push_str("after");
+        let closed = emit_acp_compaction(
+            &json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "c1",
+                "status": "completed",
+            }),
+            &sender,
+            &mut final_text,
+        );
+        assert_eq!(closed, None, "only a row start closes a message");
+        assert_eq!(final_text, "after", "a completion leaves later text alone");
+
+        let closed = emit_acp_compaction(
+            &json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "c2",
+                "status": "failed",
+                "error": "quota exceeded",
+            }),
+            &sender,
+            &mut final_text,
+        );
+        assert_eq!(closed, None);
+        assert_eq!(final_text, "after", "a failed row leaves later text alone");
+        let events: Vec<TurnEvent> = receiver.try_iter().collect();
+        assert!(
+            matches!(&events[0], TurnEvent::ToolStarted { id: Some(id), .. } if id == "compaction:c1")
+                && matches!(&events[1], TurnEvent::ToolCompleted { id: Some(id), exit_code: Some(0), .. } if id == "compaction:c1")
+                && matches!(&events[2], TurnEvent::ToolCompleted { id: Some(id), exit_code: Some(1), .. } if id == "compaction:c2"),
             "{events:?}"
         );
     }

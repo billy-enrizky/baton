@@ -9827,6 +9827,9 @@ try {
   }
 
   const pageCdp = await context.newCDPSession(workspace);
+  // Measure retained heap, not garbage Chromium has not collected yet.
+  await pageCdp.send("HeapProfiler.enable");
+  await pageCdp.send("HeapProfiler.collectGarbage");
   await pageCdp.send("Performance.enable");
   const metrics = await pageCdp.send("Performance.getMetrics");
   budgets.jsHeapBytes = Math.round(

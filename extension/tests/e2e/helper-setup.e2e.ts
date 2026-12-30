@@ -133,6 +133,33 @@ const context = await chromium.launchPersistentContext(profile, {
   ignoreDefaultArgs: ["--disable-extensions"],
 });
 
+await context.addInitScript(() => {
+  const screens: string[] = [];
+  (
+    globalThis as unknown as { __batonScreenHistory?: string[] }
+  ).__batonScreenHistory = screens;
+  const sample = () => {
+    const screen = document.querySelector("[data-helper-setup]")
+      ? "helper"
+      : document.querySelector(".project-chooser")
+        ? "chooser"
+        : document.querySelector("[data-onboarding-landing]")
+          ? "landing"
+          : null;
+    if (screen && screens[screens.length - 1] !== screen) screens.push(screen);
+  };
+  new MutationObserver(sample).observe(document, { childList: true, subtree: true });
+});
+
+async function screenHistory(page: Page): Promise<string[]> {
+  return page.evaluate(
+    () =>
+      (
+        globalThis as unknown as { __batonScreenHistory?: string[] }
+      ).__batonScreenHistory ?? [],
+  );
+}
+
 function watch(page: Page) {
   page.on("console", (message) => {
     if (message.type() === "error") errors.push(message.text());
@@ -267,6 +294,12 @@ try {
   const helper = workspace.locator("[data-helper-setup]");
   await helper.waitFor({ timeout: 20000 });
   const helperVisibleMs = Date.now() - actionStart;
+  const firstScreens = await screenHistory(workspace);
+  if (firstScreens.join(" -> ") !== "helper") {
+    throw new Error(
+      `helper first paint flickered through: ${firstScreens.join(" -> ") || "nothing"}`,
+    );
+  }
   if ((await workspace.locator("h1").textContent()) !== "Baton") {
     throw new Error("unexpected workspace heading");
   }
@@ -392,6 +425,12 @@ try {
   }
   if ((await workspace.locator('[data-choose-project="true"]').count()) !== 1) {
     throw new Error("auto transition did not land on the project chooser");
+  }
+  const transitionScreens = await screenHistory(workspace);
+  if (transitionScreens.join(" -> ") !== "helper -> chooser") {
+    throw new Error(
+      `helper transition flickered through: ${transitionScreens.join(" -> ")}`,
+    );
   }
   await workspace.locator('.workspace__status[data-state="connected"]').waitFor({
     timeout: 15000,

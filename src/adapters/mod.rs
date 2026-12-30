@@ -1191,6 +1191,12 @@ pub enum TurnEvent {
 
 pub type TurnEventSender = std::sync::mpsc::Sender<TurnEvent>;
 
+/// The redacting forwarder for events a provider emits after `start_turn`
+/// returns, such as a next-prompt prediction computed off the turn path. The
+/// runtime rebuilds one per turn, already bound to the thread and secrets, so
+/// a late event reaches the TUI exactly like an in-turn one.
+pub type LateTurnEventSender = std::sync::Arc<dyn Fn(TurnEvent) + Send + Sync>;
+
 /// A tool call's structured input as compact JSON, bounded before it reaches
 /// the event channel. Values keep their JSON escapes, so a string's SGR color
 /// survives the round trip and the TUI can render it in the argument table.
@@ -1592,6 +1598,11 @@ pub trait BatonAdapter: Send {
     async fn warm(&mut self, _input: WarmInput) -> Result<()> {
         Ok(())
     }
+    /// Installs the sender for events that arrive after `start_turn` returns.
+    /// The runtime calls this before each turn with a closure bound to the
+    /// turn's thread and redaction keys. Harnesses without late events keep
+    /// the no-op default.
+    fn set_late_event_sender(&mut self, _sender: LateTurnEventSender) {}
     async fn start_turn(
         &mut self,
         input: TurnStartInput,

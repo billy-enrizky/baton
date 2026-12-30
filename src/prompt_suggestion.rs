@@ -5,6 +5,10 @@
 //! update, and must not repeat the prompt itself or an attachment marker the
 //! composer appended.
 
+/// Instruction for a harness that predicts the next prompt by sampling a
+/// throwaway turn. Kept verbatim so the sample behaves like T3's.
+pub const PROMPT_SUGGESTION_INSTRUCTION: &str = "Predict the human user's next message in their own words, under 20 words. Never mimic automatic notifications. If there's no clear follow-up, reply with nothing. Output only the message. Do not use tools.";
+
 /// The trimmed suggestion, or None when it is not worth offering.
 pub fn offerable_prompt_suggestion(suggestion: &str, prompt: &str) -> Option<String> {
     let text = suggestion.trim();
@@ -129,6 +133,14 @@ mod tests {
         assert_eq!(
             offerable_prompt_suggestion("Fix the build now", "fix the build"),
             Some("Fix the build now".to_string())
+        );
+    }
+
+    #[test]
+    fn the_sample_instruction_matches_t3() {
+        assert_eq!(
+            PROMPT_SUGGESTION_INSTRUCTION,
+            "Predict the human user's next message in their own words, under 20 words. Never mimic automatic notifications. If there's no clear follow-up, reply with nothing. Output only the message. Do not use tools."
         );
     }
 

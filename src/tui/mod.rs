@@ -9845,7 +9845,14 @@ fn apply_turn_event_for_thread(state: &mut TuiState, thread_id: String, event: T
             );
         }
         TurnEvent::PromptSuggestion { text } => {
-            state.prompt_suggestions.insert(thread_id, text);
+            // An empty text withdraws the stored suggestion: ACP replaces its
+            // whole suggestion list with every update, so one with nothing
+            // offerable must clear the last one.
+            if text.is_empty() {
+                state.prompt_suggestions.remove(&thread_id);
+            } else {
+                state.prompt_suggestions.insert(thread_id, text);
+            }
         }
         TurnEvent::ThreadGoal { goal, status } => {
             apply_thread_goal_event(state, &thread_id, goal, status);
@@ -114195,5 +114202,37 @@ exit 1
         assert!(state.prompt_suggestion().is_none());
         assert!(!state.accept_prompt_suggestion());
         assert_eq!(state.input, "draft", "a non-empty draft is never rewritten");
+    }
+
+    #[test]
+    fn an_empty_prompt_suggestion_withdraws_the_stored_one() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        apply_turn_event_for_thread(
+            &mut state,
+            thread_id.clone(),
+            TurnEvent::PromptSuggestion {
+                text: "run the tests".into(),
+            },
+        );
+        assert_eq!(state.prompt_suggestion(), Some("run the tests"));
+
+        apply_turn_event_for_thread(
+            &mut state,
+            thread_id.clone(),
+            TurnEvent::PromptSuggestion {
+                text: String::new(),
+            },
+        );
+        assert!(
+            state.prompt_suggestion().is_none(),
+            "an empty suggestion withdraws the stored one"
+        );
+        assert!(
+            !state.prompt_suggestions.contains_key(&thread_id),
+            "the withdrawn thread keeps no stale suggestion"
+        );
     }
 }

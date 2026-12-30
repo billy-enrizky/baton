@@ -142,6 +142,10 @@ pub struct AcpAdapter {
     grok_usage: Option<crate::grok_usage::GrokUsageProbe>,
     /// Cursor reads plan usage from its dashboard summary.
     cursor_usage: Option<crate::cursor_usage::CursorUsageProbe>,
+    /// Advertise the session promptSuggestions capability at initialize and
+    /// accept prompt_suggestions_update notifications. Fixed when the adapter
+    /// is built, so a config change applies to the next process.
+    prompt_suggestions: bool,
     lifecycle: AdapterLifecycle,
 }
 
@@ -1766,8 +1770,11 @@ fn collect_model_values(value: &Value, models: &mut Vec<String>) {
 /// Client capabilities for the ACP initialize handshake. A configured agent
 /// gets the plan capability so a registry agent that gates plan updates on it
 /// sends them; the built-in harnesses keep the strict shape their schemas
-/// accept.
-fn client_capabilities(builtin: Option<ProviderId>) -> serde_json::Value {
+/// accept. An empty promptSuggestions object advertises text-only support.
+fn client_capabilities(
+    builtin: Option<ProviderId>,
+    prompt_suggestions: bool,
+) -> serde_json::Value {
     let mut capabilities = json!({
         "fs": { "readTextFile": true, "writeTextFile": false },
         "terminal": false,
@@ -1775,6 +1782,9 @@ fn client_capabilities(builtin: Option<ProviderId>) -> serde_json::Value {
     });
     if builtin.is_none() {
         capabilities["plan"] = json!({});
+    }
+    if prompt_suggestions {
+        capabilities["session"] = json!({ "promptSuggestions": {} });
     }
     capabilities
 }
@@ -2747,6 +2757,32 @@ fn acp_turn_activity(variant: &str) -> bool {
     )
 }
 
+/// ACP carries prompt suggestions as content blocks. Accepting one inserts
+/// plain text, so only an all-text candidate can be offered; each update
+/// replaces the list, so a list with nothing offerable withdraws the last
+/// suggestion by sending an empty text.
+fn emit_prompt_suggestions_update(update: &Value, prompt: &str, emit: &TurnEventSender) {
+    let text = update
+        .get("suggestions")
+        .and_then(Value::as_array)
+        .and_then(|suggestions| {
+            suggestions.iter().find_map(|suggestion| {
+                let blocks = suggestion.get("prompt").and_then(Value::as_array)?;
+                let mut joined = String::new();
+                for block in blocks {
+                    if block.get("type").and_then(Value::as_str) != Some("text") {
+                        return None;
+                    }
+                    joined.push_str(block.get("text").and_then(Value::as_str).unwrap_or(""));
+                }
+                Some(joined)
+            })
+        })
+        .and_then(|text| crate::prompt_suggestion::offerable_prompt_suggestion(&text, prompt))
+        .unwrap_or_default();
+    let _ = emit.send(TurnEvent::PromptSuggestion { text });
+}
+
 fn acp_terminal_command(update: &Value, terminals: &mut HashMap<String, String>) -> bool {
     let variant = update
         .get("sessionUpdate")
@@ -3205,6 +3241,7 @@ impl AcpAdapter {
             background_hold_grace: DEFAULT_BACKGROUND_HOLD_GRACE,
             grok_usage: None,
             cursor_usage: None,
+            prompt_suggestions: false,
             lifecycle: AdapterLifecycle::new(),
         }
     }
@@ -3271,8 +3308,16 @@ impl AcpAdapter {
             background_hold_grace: DEFAULT_BACKGROUND_HOLD_GRACE,
             grok_usage: None,
             cursor_usage: None,
+            prompt_suggestions: false,
             lifecycle: AdapterLifecycle::new(),
         }
+    }
+
+    /// Ask the agent to advertise prompt suggestions and accept its
+    /// prompt_suggestions_update notifications.
+    pub fn with_prompt_suggestions(mut self, enabled: bool) -> Self {
+        self.prompt_suggestions = enabled;
+        self
     }
 
     /// Test seam for the background hold grace. Production callers use the
@@ -3390,7 +3435,7 @@ impl AcpAdapter {
         // fields and duplicate info/capabilities blocks with Invalid params.
         let params = json!({
             "protocolVersion": 2,
-            "clientCapabilities": client_capabilities(self.builtin),
+            "clientCapabilities": client_capabilities(self.builtin, self.prompt_suggestions),
             "clientInfo": { "name": "baton", "version": env!("CARGO_PKG_VERSION") }
         });
         self.request(runtime, "initialize", params).await?;
@@ -4218,6 +4263,11 @@ impl BatonAdapter for AcpAdapter {
                             reply_open = true;
                             settle_deadline = None;
                         }
+                        "prompt_suggestions_update" => {
+                            if self.prompt_suggestions && input.prompt_suggestions {
+                                emit_prompt_suggestions_update(&update, &input.prompt, &emit);
+                            }
+                        }
                         _ => {
                             handle_session_update(
                                 &update,
@@ -4332,6 +4382,10 @@ impl BatonAdapter for AcpAdapter {
                                     }
                                     if let Some(state_usage) = update.get("usage") {
                                         usage = Some(parse_usage(state_usage));
+                                    }
+                                } else if variant == "prompt_suggestions_update" {
+                                    if self.prompt_suggestions && input.prompt_suggestions {
+                                        emit_prompt_suggestions_update(&update, &input.prompt, &emit);
                                     }
                                 } else {
                                     handle_session_update(
@@ -4478,10 +4532,18 @@ fn prompt_content(prompt: &str) -> anyhow::Result<Vec<Value>> {
 mod tests {
     #[test]
     fn configured_agents_advertise_plan_capability() {
-        let configured = client_capabilities(None);
+        let configured = client_capabilities(None, false);
         assert_eq!(configured.get("plan"), Some(&json!({})));
-        let builtin = client_capabilities(Some(ProviderId::Cursor));
+        let builtin = client_capabilities(Some(ProviderId::Cursor), false);
         assert!(builtin.get("plan").is_none(), "{builtin}");
+    }
+
+    #[test]
+    fn prompt_suggestions_are_advertised_only_when_enabled() {
+        let off = client_capabilities(Some(ProviderId::Cursor), false);
+        assert!(off.get("session").is_none(), "{off}");
+        let on = client_capabilities(Some(ProviderId::Cursor), true);
+        assert_eq!(on.pointer("/session/promptSuggestions"), Some(&json!({})));
     }
 
     use super::{

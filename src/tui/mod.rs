@@ -2509,6 +2509,7 @@ enum SettingsAction {
     Bell,
     ScheduleMissedRun,
     Theme,
+    DeleteOldToolCalls,
     ReadOnly,
 }
 
@@ -2521,6 +2522,7 @@ impl SettingsAction {
             SettingsAction::Bell => "bell",
             SettingsAction::ScheduleMissedRun => "schedule_missed_run",
             SettingsAction::Theme => "theme",
+            SettingsAction::DeleteOldToolCalls => "delete_old_tool_calls",
             SettingsAction::ReadOnly => "read_only",
         }
     }
@@ -2532,6 +2534,7 @@ impl SettingsAction {
             SettingsAction::Bell => crate::policy::SETTING_NOTIFICATIONS_BELL,
             SettingsAction::ScheduleMissedRun => crate::policy::SETTING_SCHEDULE_MISSED_RUN,
             SettingsAction::Theme => "",
+            SettingsAction::DeleteOldToolCalls => crate::policy::SETTING_DELETE_OLD_TOOL_CALLS,
             SettingsAction::ReadOnly => "",
         }
     }
@@ -2543,6 +2546,7 @@ impl SettingsAction {
             SettingsAction::Bell => "notifications bell",
             SettingsAction::ScheduleMissedRun => "schedule missed run",
             SettingsAction::Theme => "theme",
+            SettingsAction::DeleteOldToolCalls => "delete old tool calls",
             SettingsAction::ReadOnly => "read-only setting",
         }
     }
@@ -29730,6 +29734,17 @@ fn settings_categories(state: &TuiState) -> Vec<SettingsCategory> {
                 background_theme_label(state.detected_background)
             )),
         },
+        SettingsCategory {
+            label: "delete old tool calls".to_string(),
+            values: vec!["off".to_string(), "on".to_string()],
+            current: usize::from(crate::config::delete_old_tool_calls_with(
+                &state.home,
+                state.policy.as_ref(),
+            )),
+            action: SettingsAction::DeleteOldToolCalls,
+            locked: locked_setting_label(state, SettingsAction::DeleteOldToolCalls),
+            hint: Some("labs; runs over 1 GiB".to_string()),
+        },
     ];
     categories.extend(
         sync::settings_for_provider(state.thread.current_provider)
@@ -29802,6 +29817,13 @@ fn write_global_setting(
                 format!("theme set to {}", choice.as_str())
             }
         }
+        SettingsAction::DeleteOldToolCalls => {
+            let enabled = value == "on";
+            format!(
+                "delete old tool calls {}; idle tool calls and reasoning are deleted only when the database is over 1 GiB; messages and answers stay",
+                if enabled { "on" } else { "off" }
+            )
+        }
         SettingsAction::ReadOnly => unreachable!(),
     };
     crate::config::update_config_file(&state.home, true, |file| {
@@ -29823,6 +29845,9 @@ fn write_global_setting(
             SettingsAction::Theme => {
                 let choice = crate::config::ThemeChoice::parse(value).expect("validated above");
                 file.theme = Some(choice.as_str().to_string());
+            }
+            SettingsAction::DeleteOldToolCalls => {
+                file.delete_old_tool_calls = Some(value == "on");
             }
             SettingsAction::ReadOnly => unreachable!(),
         }
@@ -57212,6 +57237,52 @@ mod tests {
     }
 
     #[test]
+    fn settings_picker_writes_the_delete_old_tool_calls_setting() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        assert!(!crate::config::delete_old_tool_calls_with(
+            home.path(),
+            None
+        ));
+        handle_command(&mut state, &store, &engine_command_sender, "/settings");
+        settings_open_on(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            SettingsAction::DeleteOldToolCalls,
+        );
+        let text = buffer_lines(&render_state(&state, 100, 40)).join("\n");
+        assert!(
+            text.contains("delete old tool calls: off, labs; runs over 1 GiB"),
+            "{text}"
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Right),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert!(crate::config::delete_old_tool_calls_with(home.path(), None));
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("delete old tool calls on;"));
+        let events = store.lock().unwrap().list_audit_events(10).unwrap();
+        assert!(events
+            .iter()
+            .any(|event| event.target.as_deref() == Some("delete_old_tool_calls")));
+    }
+
+    #[test]
     fn opening_a_thread_reports_a_failed_notification_read() {
         let home = tempfile::tempdir().unwrap();
         let db = home.path().join("baton.sqlite");
@@ -76847,7 +76918,7 @@ exit 1
         let path = root.path().join("policy.json");
         std::fs::write(
             &path,
-            r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"defaultMode":{"value":"single","locked":true},"notificationsBell":{"value":true,"locked":true},"scheduleMissedRun":{"value":"skip","locked":true}},"limits":{}}"#,
+            r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"defaultMode":{"value":"single","locked":true},"notificationsBell":{"value":true,"locked":true},"scheduleMissedRun":{"value":"skip","locked":true},"deleteOldToolCalls":{"value":true,"locked":true}},"limits":{}}"#,
         )
         .unwrap();
         let policy = crate::policy::load_from(&path).unwrap();
@@ -76868,6 +76939,16 @@ exit 1
             settings_current(&categories, SettingsAction::ScheduleMissedRun),
             1
         );
+        assert_eq!(
+            settings_current(&categories, SettingsAction::DeleteOldToolCalls),
+            1
+        );
+        assert!(categories
+            .iter()
+            .find(|category| category.action == SettingsAction::DeleteOldToolCalls)
+            .and_then(|category| category.locked.as_deref())
+            .unwrap_or("")
+            .contains("locked by Example Corp"));
 
         let error = write_global_setting(
             &mut state,
@@ -76877,6 +76958,17 @@ exit 1
         )
         .unwrap_err();
         assert!(error.contains("Example Corp policy locks default session mode at single"));
+        let error = write_global_setting(
+            &mut state,
+            &store,
+            SettingsAction::DeleteOldToolCalls,
+            "off",
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("Example Corp policy locks delete old tool calls at true"),
+            "{error}"
+        );
 
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         state.overlay = Overlay::SettingsPicker {
@@ -76904,7 +76996,7 @@ exit 1
         let path = root.path().join("defaults.json");
         std::fs::write(
             &path,
-            r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"defaultMode":{"value":"single","locked":false},"notificationsBell":{"value":true,"locked":false},"scheduleMissedRun":{"value":"skip","locked":false}},"limits":{}}"#,
+            r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"defaultMode":{"value":"single","locked":false},"notificationsBell":{"value":true,"locked":false},"scheduleMissedRun":{"value":"skip","locked":false},"deleteOldToolCalls":{"value":true,"locked":false}},"limits":{}}"#,
         )
         .unwrap();
         let policy = crate::policy::load_from(&path).unwrap();
@@ -76921,6 +77013,10 @@ exit 1
         assert_eq!(settings_current(&categories, SettingsAction::Bell), 1);
         assert_eq!(
             settings_current(&categories, SettingsAction::ScheduleMissedRun),
+            1
+        );
+        assert_eq!(
+            settings_current(&categories, SettingsAction::DeleteOldToolCalls),
             1
         );
         assert!(categories.iter().all(|category| category.locked.is_none()));
@@ -76944,6 +77040,13 @@ exit 1
             "coalesce",
         )
         .unwrap();
+        write_global_setting(
+            &mut state,
+            &store,
+            SettingsAction::DeleteOldToolCalls,
+            "off",
+        )
+        .unwrap();
         let file = crate::config::load_config_file(home.path()).unwrap();
         assert_eq!(file.default_mode.as_deref(), Some("orchestrate"));
         assert_eq!(file.notifications.bell, Some(false));
@@ -76958,6 +77061,11 @@ exit 1
             settings_current(&categories, SettingsAction::ScheduleMissedRun),
             0
         );
+        assert_eq!(
+            settings_current(&categories, SettingsAction::DeleteOldToolCalls),
+            0
+        );
+        assert_eq!(file.delete_old_tool_calls, Some(false));
         handle_command(&mut state, &store, &sender, "/new");
         assert_eq!(state.thread.session_mode, SessionMode::Orchestrate);
     }

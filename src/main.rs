@@ -6853,9 +6853,15 @@ fn run_serve(
                     home.to_path_buf(),
                     pool.clone(),
                     policy.cloned(),
-                    scheduler_shutdown,
+                    scheduler_shutdown.clone(),
                 ))
             });
+            let retention = runtime.spawn(serve::retention_loop(
+                shared.clone(),
+                home.to_path_buf(),
+                policy.cloned(),
+                scheduler_shutdown,
+            ));
             let result = runtime.block_on(serve::socket_loop(
                 listener,
                 shared.clone(),
@@ -6863,13 +6869,16 @@ fn run_serve(
                 path,
                 pool,
             ));
+            // A tick runs on a blocking thread that abort cannot cancel, so
+            // new ticks stop and the active tick joins before engines stop.
+            let _ = scheduler_stop.send(true);
             if let Some(scheduler) = scheduler {
-                // A tick runs on a blocking thread that abort cannot cancel, so
-                // new ticks stop and the active tick joins before engines stop.
-                let _ = scheduler_stop.send(true);
                 if let Err(error) = runtime.block_on(scheduler) {
                     eprintln!("baton: scheduler shutdown: {error}");
                 }
+            }
+            if let Err(error) = runtime.block_on(retention) {
+                eprintln!("baton: retention shutdown: {error}");
             }
             if let Some(engine) = engine.as_mut() {
                 engine.stop();

@@ -72,6 +72,7 @@ pub mod question_reply;
 pub mod redact;
 pub mod resources;
 pub mod resume;
+pub mod retention;
 pub mod roles;
 pub mod runtime;
 pub mod sanitize;

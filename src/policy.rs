@@ -22,11 +22,13 @@ pub const SETTING_DEFAULT_MODE: &str = "defaultMode";
 pub const SETTING_NOTIFICATIONS_BELL: &str = "notificationsBell";
 pub const SETTING_SCHEDULE_MISSED_RUN: &str = "scheduleMissedRun";
 pub const SETTING_AUTO_MEMORY: &str = "autoMemory";
-const MANAGED_SETTINGS: [&str; 4] = [
+pub const SETTING_DELETE_OLD_TOOL_CALLS: &str = "deleteOldToolCalls";
+const MANAGED_SETTINGS: [&str; 5] = [
     SETTING_DEFAULT_MODE,
     SETTING_NOTIFICATIONS_BELL,
     SETTING_SCHEDULE_MISSED_RUN,
     SETTING_AUTO_MEMORY,
+    SETTING_DELETE_OLD_TOOL_CALLS,
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -685,7 +687,7 @@ pub fn validate(policy: &Policy) -> Result<()> {
     for (key, setting) in policy.settings.iter().flatten() {
         if !MANAGED_SETTINGS.contains(&key.as_str()) {
             bail!(
-                "policy setting {key:?} is unknown; use defaultMode, notificationsBell, scheduleMissedRun, or autoMemory"
+                "policy setting {key:?} is unknown; use defaultMode, notificationsBell, scheduleMissedRun, autoMemory, or deleteOldToolCalls"
             );
         }
         match key.as_str() {
@@ -714,6 +716,12 @@ pub fn validate(policy: &Policy) -> Result<()> {
                 }
             }
             SETTING_AUTO_MEMORY => {
+                setting
+                    .value
+                    .as_bool()
+                    .ok_or_else(|| anyhow::anyhow!("policy setting {key:?} must be a boolean"))?;
+            }
+            SETTING_DELETE_OLD_TOOL_CALLS => {
                 setting
                     .value
                     .as_bool()
@@ -1126,6 +1134,38 @@ mod tests {
             loaded.summary_json()["settings"]["defaultMode"]["locked"],
             false
         );
+    }
+
+    #[test]
+    fn policy_loads_a_locked_delete_old_tool_calls_setting() {
+        let root = tempfile::tempdir().unwrap();
+        let path = write(
+            root.path(),
+            "policy.json",
+            r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"deleteOldToolCalls":{"value":true,"locked":true}},"limits":{}}"#,
+        );
+        let loaded = load_from(&path).unwrap();
+        assert_eq!(
+            loaded.locked_bool(SETTING_DELETE_OLD_TOOL_CALLS),
+            Some(true)
+        );
+        assert!(loaded.setting_is_locked(SETTING_DELETE_OLD_TOOL_CALLS));
+        assert_eq!(
+            loaded.locked_setting_label(SETTING_DELETE_OLD_TOOL_CALLS, "delete old tool calls"),
+            Some("Example Corp policy locks delete old tool calls at true".to_string())
+        );
+    }
+
+    #[test]
+    fn policy_refuses_a_non_boolean_delete_old_tool_calls() {
+        let root = tempfile::tempdir().unwrap();
+        let path = write(
+            root.path(),
+            "policy.json",
+            r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"deleteOldToolCalls":{"value":"yes"}},"limits":{}}"#,
+        );
+        let error = load_from(&path).unwrap_err();
+        assert!(error.to_string().contains("must be a boolean"), "{error}");
     }
 
     #[test]

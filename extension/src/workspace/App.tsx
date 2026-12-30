@@ -41,7 +41,6 @@ import {
   ArrowUpIcon,
   BarChartIcon,
   ChatBubbleIcon,
-  CheckIcon,
   CheckboxIcon,
   ChevronDownIcon,
   ChevronLeftIcon,
@@ -108,6 +107,8 @@ import { BranchChip } from "./BranchChip";
 import { branchSwitchNotice, type BranchRow } from "./branchModel";
 import { ThreadRowMenu } from "./ThreadRowMenu";
 import { ThreadDeleteDialog } from "./ThreadDeleteDialog";
+import { NewThreadDialog } from "./NewThreadDialog";
+import { projectSettingsRoot } from "./newThreadModel";
 import {
   awaitThreadIdle,
   errorText,
@@ -166,7 +167,7 @@ import {
   parseRailHidden,
   toggleRailHidden,
 } from "./rail";
-import { groupThreadsByProject } from "./sidebarGroups";
+import { groupThreadsByProject, threadProjectRoot } from "./sidebarGroups";
 import { ReplyQuoteChip, ReplyStrip } from "./ReplyStrip";
 import {
   replyExcerpt,
@@ -191,7 +192,6 @@ import { SurfaceIcon } from "./SurfaceIcon";
 import { SurfaceLauncher } from "./SurfaceLauncher";
 import type { PermissionMode } from "./permissions";
 import {
-  filterProjects,
   projectChoiceView,
   projectInitials,
   projectParentPath,
@@ -1186,19 +1186,8 @@ export function App() {
   const [needsYouOffscreen, setNeedsYouOffscreen] = useState(false);
   const [threadQuery, setThreadQuery] = useState("");
   const [settledOpen, setSettledOpen] = useState(false);
-  const [threadStatus, setThreadStatus] = useState<"active" | "archived" | "all">(
-    "active",
-  );
-  const [projectScope, setProjectScope] = useState("");
-  const [projectPopoverOpen, setProjectPopoverOpen] = useState(false);
-  const [projectPopoverPosition, setProjectPopoverPosition] = useState<{
-    left: number;
-    top: number;
-  } | null>(null);
-  const [projectQuery, setProjectQuery] = useState("");
-  const projectPopoverRef = useRef<HTMLDivElement>(null);
-  const projectPopoverMenuRef = useRef<HTMLDivElement>(null);
-  const projectSearchRef = useRef<HTMLInputElement>(null);
+  const [newThreadOpen, setNewThreadOpen] = useState(false);
+  const [projectRootHint, setProjectRootHint] = useState("");
   const [hiddenProjects, setHiddenProjects] = useState<HiddenProject[]>([]);
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
   const [rightPanelTab, setRightPanelTab] = useState<RightTab>("files");
@@ -1589,36 +1578,20 @@ export function App() {
   }
   const tourReturnFocus = useRef<HTMLElement | null>(null);
   const retryFirst = retryable[0];
-  const statusThreads = threads.filter((entry) => {
-    if (threadStatus === "active") return !entry.archived;
-    if (threadStatus === "archived") return entry.archived;
-    return true;
-  });
   const hiddenProjectSet = new Set(hiddenProjects.map((entry) => entry.cwd));
-  const projects = Array.from(new Set(statusThreads.map((entry) => entry.cwd))).sort();
   const projectLabelFor = (cwd: string) =>
     projectSettings[cwd]?.name?.trim() || workspaceName(cwd);
   const sidebarProjectLabels = projectDisplayLabels(
     Array.from(
       new Set([
         ...projectList.map((entry) => entry.root),
-        ...threads.map((entry) => entry.cwd),
+        ...threads.map(threadProjectRoot),
         ...hiddenProjects.map((entry) => entry.cwd),
       ]),
     ).map((cwd) => ({ cwd, label: projectLabelFor(cwd) })),
   );
   const sidebarProjectLabelFor = (cwd: string) =>
     sidebarProjectLabels.get(cwd) ?? projectLabelFor(cwd);
-  const listedProjects = projects.filter((cwd) => !hiddenProjectSet.has(cwd));
-  const projectOptions = listedProjects.map((cwd) => ({
-    cwd,
-    label: sidebarProjectLabelFor(cwd),
-    count: statusThreads.filter((entry) => entry.cwd === cwd).length,
-  }));
-  const visibleProjects = filterProjects(projectOptions, projectQuery);
-  const projectScopeLabel = projectScope
-    ? sidebarProjectLabelFor(projectScope)
-    : "All projects";
   const hiddenProjectViews = sortHiddenProjects(
     hiddenProjects,
     sidebarProjectLabelFor,
@@ -1669,10 +1642,16 @@ export function App() {
   const effortSupported = selectedHarness?.effort.supported ?? true;
   const authNotice = harnessAuthNotice(selectedHarness, activeProviderProfiles);
   const activeCwd = (thread?.cwd ?? cwd).trim();
+  const activeProjectRoot = projectSettingsRoot({
+    threadRoot: thread ? threadProjectRoot(thread) : "",
+    hint: projectRootHint,
+    cwd: activeCwd,
+  });
   const taskCwd = (
-    projectScope ||
     activeCwd ||
-    threads.find((entry) => !entry.archived)?.cwd ||
+    (threads.find((entry) => !entry.archived)
+      ? threadProjectRoot(threads.find((entry) => !entry.archived)!)
+      : "") ||
     ""
   ).trim();
   const currentTaskReport =
@@ -1680,9 +1659,9 @@ export function App() {
   useLayoutEffect(() => {
     taskCwdRef.current = taskCwd;
   }, [taskCwd]);
-  const activeProjectSettings = projectSettings[activeCwd];
+  const activeProjectSettings = projectSettings[activeProjectRoot];
   const projectLabel =
-    activeProjectSettings?.name?.trim() || workspaceName(activeCwd);
+    activeProjectSettings?.name?.trim() || workspaceName(activeProjectRoot);
   const projectMark = projectInitials(projectLabel);
   const activeWorktree =
     worktrees.find((entry) => entry.path === activeCwd) ??
@@ -1744,20 +1723,18 @@ export function App() {
   const visibleSchedules = filterSchedules(schedules, scheduleQuery);
   const scheduleFormError = validateScheduleForm(scheduleForm);
   const matchesSidebarFilter = (entry: ThreadSummary) => {
-    if (hiddenProjectSet.has(entry.cwd)) return false;
-    if (projectScope && entry.cwd !== projectScope) return false;
+    if (hiddenProjectSet.has(threadProjectRoot(entry))) return false;
     const query = threadQuery.trim().toLowerCase();
     if (!query) return true;
     return [entry.title, entry.provider, entry.cwd].some((value) =>
       value.toLowerCase().includes(query),
     );
   };
-  const visibleThreads = statusThreads.filter(matchesSidebarFilter);
+  const visibleThreads = threads.filter(
+    (entry) => !entry.archived && matchesSidebarFilter(entry),
+  );
   const archivedThreads = threads.filter(
-    (entry) =>
-      entry.archived &&
-      matchesSidebarFilter(entry) &&
-      !visibleThreads.includes(entry),
+    (entry) => entry.archived && matchesSidebarFilter(entry),
   );
   const pinned = visibleThreads.filter((entry) => pinnedThreads.includes(entry.id));
   const unpinned = visibleThreads.filter((entry) => !pinnedThreads.includes(entry.id));
@@ -1776,8 +1753,16 @@ export function App() {
     index: number,
     showProject = true,
   ) => {
+    const entryProjectRoot = threadProjectRoot(entry);
     const entryProject =
-      projectSettings[entry.cwd]?.name?.trim() || workspaceName(entry.cwd);
+      projectSettings[entryProjectRoot]?.name?.trim() ||
+      workspaceName(entryProjectRoot);
+    const worktreeLabel =
+      entry.id === thread?.id && branchLabel
+        ? branchLabel
+        : entry.cwd !== entryProjectRoot
+          ? workspaceName(entry.cwd)
+          : "";
     const isPinned = pinnedThreads.includes(entry.id);
     const pendingApprovals = entry.pending_approvals ?? 0;
     const pendingQuestions = entry.pending_questions ?? 0;
@@ -1839,12 +1824,13 @@ export function App() {
           <span className="thread-row__title">{entry.title}</span>
           <span className="thread-row__meta">
             <span className="thread-row__provider">
-              {entry.archived
-                ? `${entry.provider}, archived`
-                : entry.id === thread?.id && branchLabel
-                  ? branchLabel
-                  : entry.provider}
+              {entry.archived ? `${entry.provider}, archived` : entry.provider}
             </span>
+            {worktreeLabel ? (
+              <span className="thread-row__worktree" title={entry.cwd}>
+                {worktreeLabel}
+              </span>
+            ) : null}
             {isPinned ? <span className="thread-row__pinned">Pinned</span> : null}
           </span>
         </button>
@@ -1990,7 +1976,6 @@ export function App() {
           "launchDefaults",
           "harnessSelections",
           "pinnedThreads",
-          "threadStatus",
           "rightPanelOpen",
           "rightPanelTab",
           "rightPanelWidth",
@@ -2011,14 +1996,6 @@ export function App() {
               (entry): entry is string => typeof entry === "string",
             ),
           );
-        }
-        if (
-          active &&
-          (stored.threadStatus === "active" ||
-            stored.threadStatus === "archived" ||
-            stored.threadStatus === "all")
-        ) {
-          setThreadStatus(stored.threadStatus);
         }
         if (active && typeof stored.theme === "string") setTheme(stored.theme);
         if (active && typeof stored.accent === "string") setAccent(stored.accent);
@@ -2550,80 +2527,6 @@ export function App() {
     threads,
     scheduleForm.thread,
   ]);
-
-  useEffect(() => {
-    if (!projectPopoverOpen) return;
-    const onPointer = (event: globalThis.PointerEvent) => {
-      const target = event.target as Node;
-      if (
-        projectPopoverRef.current &&
-        !projectPopoverRef.current.contains(target) &&
-        !projectPopoverMenuRef.current?.contains(target)
-      ) {
-        setProjectPopoverOpen(false);
-        setProjectQuery("");
-      }
-    };
-    const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      setProjectPopoverOpen(false);
-      setProjectQuery("");
-      projectPopoverRef.current
-        ?.querySelector<HTMLButtonElement>('[data-action="open-project-scope"]')
-        ?.focus();
-    };
-    document.addEventListener("pointerdown", onPointer);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", onPointer);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [projectPopoverOpen]);
-
-  // The project menu is portaled, so hiding the sidebar has to close it too.
-  useEffect(() => {
-    if (sidebarOpen && !minimalShell) return;
-    setProjectPopoverOpen(false);
-    setProjectQuery("");
-  }, [sidebarOpen, minimalShell]);
-
-  // The project popover is portaled to the body and clamped to the viewport
-  // so it cannot push a horizontal scrollbar into the narrow sidebar.
-  useLayoutEffect(() => {
-    if (!projectPopoverOpen) {
-      setProjectPopoverPosition(null);
-      return;
-    }
-    const place = () => {
-      const trigger = projectPopoverRef.current?.querySelector<HTMLElement>(
-        '[data-action="open-project-scope"]',
-      );
-      const menu = projectPopoverMenuRef.current;
-      if (!trigger || !menu) return;
-      const triggerRect = trigger.getBoundingClientRect();
-      const menuRect = menu.getBoundingClientRect();
-      const margin = 12;
-      const maxLeft = Math.max(margin, window.innerWidth - menuRect.width - margin);
-      const left = Math.min(Math.max(triggerRect.left, margin), maxLeft);
-      const below = triggerRect.bottom + 6;
-      const maxTop = Math.max(margin, window.innerHeight - menuRect.height - margin);
-      const top = Math.min(Math.max(below, margin), maxTop);
-      setProjectPopoverPosition((current) =>
-        current && current.left === left && current.top === top ? current : { left, top },
-      );
-    };
-    place();
-    window.addEventListener("resize", place);
-    window.addEventListener("scroll", place, true);
-    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(place);
-    if (projectPopoverMenuRef.current) observer?.observe(projectPopoverMenuRef.current);
-    return () => {
-      observer?.disconnect();
-      window.removeEventListener("resize", place);
-      window.removeEventListener("scroll", place, true);
-    };
-  }, [projectPopoverOpen]);
 
   useEffect(() => {
     if (chooseProjectView || workspaceSection !== "tasks" || !taskCwd) return;
@@ -4369,9 +4272,6 @@ export function App() {
       void chrome.storage.local.set({ hiddenProjects: next });
       return next;
     });
-    setProjectScope((current) => (current === cwd ? "" : current));
-    setProjectPopoverOpen(false);
-    setProjectQuery("");
   }
 
   function showProjectInSidebar(cwd: string) {
@@ -4419,12 +4319,6 @@ export function App() {
     });
   }
 
-  function chooseProjectScope(cwd: string) {
-    setProjectScope(cwd);
-    setProjectPopoverOpen(false);
-    setProjectQuery("");
-  }
-
   async function setThreadArchived(entry: ThreadSummary, archived: boolean) {
     if (archiveBusyId !== null) return;
     setArchiveBusyId(entry.id);
@@ -4433,7 +4327,9 @@ export function App() {
       await request(archived ? "thread-archive" : "thread-unarchive", {
         thread: entry.id,
       });
-      if (archived && thread?.id === entry.id) resetThread();
+      if (archived && thread?.id === entry.id) {
+        resetThread(thread ? threadProjectRoot(thread) : undefined);
+      }
       if (archived) setSettledOpen(true);
       await refreshThreads();
     } catch (caught) {
@@ -4554,7 +4450,7 @@ export function App() {
         openThread(neighbor, false);
         window.history.replaceState({ batonThread: neighbor.id }, "");
       } else {
-        resetThread();
+        resetThread(threadProjectRoot(thread));
         window.history.replaceState({ batonThread: null }, "");
       }
     }
@@ -4628,7 +4524,7 @@ export function App() {
     }
   }
 
-  function resetThread() {
+  function resetThread(projectOverride?: string) {
     clearSubagentRoster();
     rejectionSeq.current = 0;
     pendingSubmit.current = null;
@@ -4649,7 +4545,8 @@ export function App() {
     setTurnStartedAt(null);
     setTurnNotice(null);
     setPolling(false);
-    const settings = projectSettings[projectKey];
+    if (projectOverride) setProjectRootHint(projectOverride);
+    const settings = projectSettings[(projectOverride ?? projectKey).trim()];
     const harnessId =
       launchDefaults.harness &&
       harnesses.some((harness) => harness.id === launchDefaults.harness)
@@ -4874,8 +4771,21 @@ export function App() {
     } catch {
       // Session storage can be unavailable in a restricted extension context.
     }
-    resetThread();
+    setNewThreadOpen(true);
+  }
+
+  function startThreadIn(targetCwd: string, projectRoot?: string) {
+    const next = targetCwd.trim();
+    if (!next) return;
+    const root = (projectRoot ?? next).trim();
+    setNewThreadOpen(false);
+    revealWorkspace("threads");
+    setCwd(next);
+    setDefaultCwd(next);
+    void chrome.storage.local.set({ defaultCwd: next });
+    resetThread(root);
     window.history.pushState({ batonThread: null }, "");
+    void refreshThreads();
   }
 
   async function pickProjectFolder(apply: (path: string) => void = setProjectInput) {
@@ -4936,8 +4846,8 @@ export function App() {
       const created = await request<ProjectCreateResult>("project-create", { input });
       setCwd(created.path);
       setDefaultCwd(created.path);
+      setProjectRootHint(created.path);
       void chrome.storage.local.set({ defaultCwd: created.path });
-      setProjectScope("");
       setProjectInput("");
       setProjectChoice(null);
       setProjectChoiceChecking(false);
@@ -4964,8 +4874,8 @@ export function App() {
       const created = await request<ProjectCreateResult>("project-scratch", {});
       setCwd(created.path);
       setDefaultCwd(created.path);
+      setProjectRootHint(created.path);
       void chrome.storage.local.set({ defaultCwd: created.path });
-      setProjectScope("");
       setProjectInput("");
       setProjectChoice(null);
       setProjectChoiceChecking(false);
@@ -6438,7 +6348,7 @@ export function App() {
     );
   }
 
-  const projectKey = (thread?.cwd ?? cwd).trim();
+  const projectKey = activeProjectRoot || activeCwd;
   const gitCwd = cwd.trim() || thread?.cwd || "";
 
   useEffect(() => {
@@ -6452,7 +6362,7 @@ export function App() {
     setFilePreview(null);
     setGrepQuery("");
     setGrepResults([]);
-  }, [projectKey]);
+  }, [activeCwd]);
 
   const fileFilterActive = fileQuery.trim().length > 0;
   const fileTree = useMemo(() => {
@@ -8960,124 +8870,6 @@ export function App() {
             }}
           />
         </label>
-        <div className="sidebar__scopes" ref={projectPopoverRef}>
-          <div className="sidebar__scope sidebar__scope--project">
-            <button
-              type="button"
-              className="sidebar__scope-button"
-              data-action="open-project-scope"
-              data-scope={projectScope}
-              aria-haspopup="dialog"
-              aria-expanded={projectPopoverOpen}
-              aria-controls="project-popover"
-              title={`Project scope: ${projectScopeLabel}`}
-              onClick={() => {
-                setProjectPopoverOpen((open) => {
-                  const next = !open;
-                  setProjectQuery("");
-                  if (next) window.setTimeout(() => projectSearchRef.current?.focus(), 0);
-                  return next;
-                });
-              }}
-            >
-              <span>{projectScopeLabel}</span>
-              <ChevronDownIcon aria-hidden width={12} height={12} />
-            </button>
-            {projectPopoverOpen && sidebarOpen && !minimalShell
-              ? createPortal(
-                  <div
-                    ref={projectPopoverMenuRef}
-                    id="project-popover"
-                    className="project-popover"
-                    role="dialog"
-                    aria-label="Projects"
-                    data-project-popover
-                    style={
-                      projectPopoverPosition
-                        ? {
-                            left: projectPopoverPosition.left,
-                            top: projectPopoverPosition.top,
-                          }
-                        : undefined
-                    }
-                  >
-                    <label className="project-popover__search">
-                      <MagnifyingGlassIcon aria-hidden width={13} height={13} />
-                      <input
-                        ref={projectSearchRef}
-                        type="search"
-                        name="projectQuery"
-                        placeholder="Search projects..."
-                        aria-label="Search projects"
-                        value={projectQuery}
-                        onChange={(event) => setProjectQuery(event.target.value)}
-                        onKeyDown={(event) => {
-                          const first = visibleProjects[0];
-                          if (event.key === "Enter" && first) {
-                            event.preventDefault();
-                            chooseProjectScope(first.cwd);
-                          }
-                        }}
-                      />
-                    </label>
-                    <button
-                      type="button"
-                      className="project-popover__row"
-                      data-project-option="all"
-                      aria-current={projectScope === "" ? "true" : undefined}
-                      onClick={() => chooseProjectScope("")}
-                    >
-                      <span>All projects</span>
-                      {projectScope === "" ? (
-                        <CheckIcon aria-hidden width={12} height={12} />
-                      ) : null}
-                    </button>
-                    {visibleProjects.length === 0 ? (
-                      <p className="project-popover__empty">
-                        No projects match this search.
-                      </p>
-                    ) : (
-                      visibleProjects.map((entry) => (
-                        <button
-                          key={entry.cwd}
-                          type="button"
-                          className="project-popover__row"
-                          data-project-option={entry.cwd}
-                          aria-current={projectScope === entry.cwd ? "true" : undefined}
-                          onClick={() => chooseProjectScope(entry.cwd)}
-                        >
-                          <span className="project-popover__label">{entry.label}</span>
-                          <span className="project-popover__count">{entry.count}</span>
-                          {projectScope === entry.cwd ? (
-                            <CheckIcon aria-hidden width={12} height={12} />
-                          ) : null}
-                        </button>
-                      ))
-                    )}
-                  </div>,
-                  document.body,
-                )
-              : null}
-          </div>
-          <label className="sidebar__scope">
-            <span className="sr-only">Status</span>
-            <select
-              name="threadStatus"
-              aria-label="Thread status"
-              title="Thread status"
-              value={threadStatus}
-              onChange={(event) => {
-                const next = event.target.value as "active" | "archived" | "all";
-                setThreadStatus(next);
-                void chrome.storage.local.set({ threadStatus: next });
-              }}
-            >
-              <option value="active">Active</option>
-              <option value="archived">Archived</option>
-              <option value="all">All</option>
-            </select>
-          </label>
-        </div>
         {Object.keys(drafts).length > 0 ? (
           <section className="drafts" aria-label="Drafts" data-drafts>
             <h3>Drafts</h3>
@@ -9110,11 +8902,7 @@ export function App() {
         {!threadsLoaded ? <SidebarSkeleton /> : null}
         {threadsLoaded && visibleThreads.length === 0 ? (
           <p className="sidebar__empty">
-            {threadStatus === "archived"
-              ? "No archived threads."
-              : threadStatus === "active"
-                ? "No active threads."
-                : "No threads found."}
+            {threadQuery.trim() ? "No threads match." : "No threads yet."}
           </p>
         ) : null}
         {pinned.length > 0 ? (
@@ -11137,6 +10925,7 @@ export function App() {
             data-action="save-default-cwd"
             onClick={() => {
               void chrome.storage.local.set({ defaultCwd });
+              setProjectRootHint("");
               setCwd(defaultCwd);
             }}
           >
@@ -13157,7 +12946,10 @@ export function App() {
                       name="cwd"
                       type="text"
                       value={cwd}
-                      onChange={(event) => setCwd(event.target.value)}
+                      onChange={(event) => {
+                        setCwd(event.target.value);
+                        setProjectRootHint("");
+                      }}
                       placeholder="Host current directory"
                     />
                   </label>
@@ -13501,12 +13293,24 @@ export function App() {
           </Command>
         </div>
       ) : null}
+      {newThreadOpen && !minimalShell ? (
+        <NewThreadDialog
+          initialProject={
+            thread
+              ? threadProjectRoot(thread)
+              : projectRootHint.trim() || cwd.trim() || defaultCwd.trim()
+          }
+          recentProjects={projectList}
+          onClose={() => setNewThreadOpen(false)}
+          onStart={startThreadIn}
+        />
+      ) : null}
       {threadDeleteTarget ? (
         <ThreadDeleteDialog
           target={{
             id: threadDeleteTarget.id,
             title: threadDeleteTarget.title,
-            project: projectLabelFor(threadDeleteTarget.cwd),
+            project: projectLabelFor(threadProjectRoot(threadDeleteTarget)),
             running:
               (threads.find((entry) => entry.id === threadDeleteTarget.id)
                 ?.running_turns ?? 0) > 0 ||

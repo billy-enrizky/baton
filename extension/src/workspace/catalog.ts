@@ -83,6 +83,7 @@ export type ThreadSummary = {
   id: string;
   title: string;
   cwd: string;
+  project_root?: string | null;
   provider: string;
   model?: string | null;
   effort?: string | null;
@@ -412,6 +413,11 @@ export type Worktree = {
   branch?: string;
   bare?: boolean;
   detached?: boolean;
+};
+
+export type WorktreeCreateResult = {
+  path: string;
+  branch: string;
 };
 
 export type InterruptResult = {

@@ -6,18 +6,28 @@ export type ProjectThreadGroup<T> = {
   threads: T[];
 };
 
+/// A thread's worktree is part of its project: the host names the repository
+/// identity root, so a thread started in a linked worktree joins the same
+/// group as the main checkout.
+export function threadProjectRoot(thread: {
+  cwd: string;
+  project_root?: string | null;
+}): string {
+  return thread.project_root?.trim() || thread.cwd;
+}
+
 /// Group order follows the first thread seen, which is the host's recency
 /// order, and the working threads of each project rise to the top of it.
-export function groupThreadsByProject<T extends { cwd: string; running_turns: number }>(
-  threads: T[],
-  labelFor: (cwd: string) => string,
-): ProjectThreadGroup<T>[] {
+export function groupThreadsByProject<
+  T extends { cwd: string; project_root?: string | null; running_turns: number },
+>(threads: T[], labelFor: (cwd: string) => string): ProjectThreadGroup<T>[] {
   const groups = new Map<string, ProjectThreadGroup<T>>();
   for (const thread of threads) {
-    let group = groups.get(thread.cwd);
+    const root = threadProjectRoot(thread);
+    let group = groups.get(root);
     if (!group) {
-      group = { cwd: thread.cwd, label: labelFor(thread.cwd), threads: [] };
-      groups.set(thread.cwd, group);
+      group = { cwd: root, label: labelFor(root), threads: [] };
+      groups.set(root, group);
     }
     group.threads.push(thread);
   }

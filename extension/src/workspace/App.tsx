@@ -281,6 +281,24 @@ import {
   type ReviewActionState,
 } from "./reviewNotes";
 import {
+  INITIAL_GIT_ACTION,
+  beginGitAction,
+  clearGitActionTransportErrors,
+  closeGitAction,
+  editGitAction,
+  gitActionDone,
+  gitActionFailed,
+  gitActionNoticeText,
+  gitActionRetryPayload,
+  gitActionView,
+  isGitActionCurrent,
+  openGitAction,
+  type GitActionKind,
+  type GitActionNotice,
+  type GitActionPayload,
+  type GitActionState,
+} from "./gitAction";
+import {
   INITIAL_SKILL_PUBLISH,
   beginSkillPublish,
   closeSkillPublish,
@@ -1503,6 +1521,54 @@ function useReviewActionController() {
   };
 }
 
+/// Owns the Changes and Checks git workflow actions and their confirmation
+/// forms in a ref so each action keeps its own form, spinner, failure, and
+/// notice.
+function useGitActionController() {
+  const stateRef = useRef<GitActionState>(INITIAL_GIT_ACTION);
+  const [state, setState] = useState<GitActionState>(INITIAL_GIT_ACTION);
+  function commit(next: GitActionState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    open(kind: GitActionKind) {
+      commit(openGitAction(stateRef.current, kind));
+    },
+    close(kind: GitActionKind) {
+      commit(closeGitAction(stateRef.current, kind));
+    },
+    edit(kind: GitActionKind) {
+      commit(editGitAction(stateRef.current, kind));
+    },
+    begin(payload: GitActionPayload) {
+      const next = beginGitAction(stateRef.current, payload);
+      commit(next.state);
+      return next.started ? next.requestId : null;
+    },
+    done(kind: GitActionKind, requestId: number, notice: GitActionNotice) {
+      commit(gitActionDone(stateRef.current, kind, requestId, notice));
+    },
+    fail(kind: GitActionKind, requestId: number, message: string) {
+      commit(gitActionFailed(stateRef.current, kind, requestId, message));
+    },
+    isCurrent(kind: GitActionKind, requestId: number) {
+      return isGitActionCurrent(stateRef.current, kind, requestId);
+    },
+    retryPayload(kind: GitActionKind) {
+      return gitActionRetryPayload(stateRef.current, kind);
+    },
+    clearTransportErrors(isTransport: (message: string) => boolean) {
+      commit(clearGitActionTransportErrors(stateRef.current, isTransport));
+    },
+    reset() {
+      commit(INITIAL_GIT_ACTION);
+    },
+  };
+}
+
 /// Owns the Skills & MCP bulk MCP actions and their confirmation forms in a
 /// ref so each action keeps its own form, spinner, failure, and notice.
 function useMcpActionController() {
@@ -1875,33 +1941,25 @@ export function App() {
   const checksLoad = usePanelLoadController();
   const [commitMessage, setCommitMessage] = useState("");
   const [commitMode, setCommitMode] = useState<"all" | "staged">("all");
-  const [commitConfirmOpen, setCommitConfirmOpen] = useState(false);
-  const [commitBusy, setCommitBusy] = useState(false);
-  const [commitNotice, setCommitNotice] = useState<string | null>(null);
-  const [commitError, setCommitError] = useState<string | null>(null);
+  const gitActions = useGitActionController();
+  const commitView = gitActionView(gitActions.state, "commit");
+  const pushView = gitActionView(gitActions.state, "push");
+  const prCreateView = gitActionView(gitActions.state, "pr-create");
+  const prReviewView = gitActionView(gitActions.state, "pr-review");
+  const prMergeView = gitActionView(gitActions.state, "pr-merge");
+  const commitNotice = gitActionNoticeText(commitView);
+  const pushNotice = gitActionNoticeText(pushView);
+  const prCreateResult =
+    prCreateView.notice?.kind === "pr" ? prCreateView.notice.result : null;
+  const prReviewNotice = gitActionNoticeText(prReviewView);
+  const prMergeNotice = gitActionNoticeText(prMergeView);
   const [gitWorkflowStatus, setGitWorkflowStatus] = useState<GitWorkflowStatus | null>(null);
   const gitWorkflowLoad = usePanelLoadController();
   const [pushRemote, setPushRemote] = useState("origin");
-  const [pushConfirmOpen, setPushConfirmOpen] = useState(false);
-  const [pushBusy, setPushBusy] = useState(false);
-  const [pushNotice, setPushNotice] = useState<string | null>(null);
-  const [pushError, setPushError] = useState<string | null>(null);
   const [prTitle, setPrTitle] = useState("");
-  const [prCreateConfirmOpen, setPrCreateConfirmOpen] = useState(false);
-  const [prCreateBusy, setPrCreateBusy] = useState(false);
-  const [prCreateResult, setPrCreateResult] = useState<GitPrCreateResult | null>(null);
-  const [prCreateError, setPrCreateError] = useState<string | null>(null);
   const [prReviewAction, setPrReviewAction] = useState<GitPrReviewAction>("approve");
   const [prReviewBody, setPrReviewBody] = useState("");
-  const [prReviewConfirmOpen, setPrReviewConfirmOpen] = useState(false);
-  const [prReviewBusy, setPrReviewBusy] = useState(false);
-  const [prReviewNotice, setPrReviewNotice] = useState<string | null>(null);
-  const [prReviewError, setPrReviewError] = useState<string | null>(null);
   const [prMergeMethod, setPrMergeMethod] = useState<GitPrMergeMethod>("squash");
-  const [prMergeConfirmOpen, setPrMergeConfirmOpen] = useState(false);
-  const [prMergeBusy, setPrMergeBusy] = useState(false);
-  const [prMergeNotice, setPrMergeNotice] = useState<string | null>(null);
-  const [prMergeError, setPrMergeError] = useState<string | null>(null);
   const [editingQueueId, setEditingQueueId] = useState<number | null>(null);
   const [editingQueueText, setEditingQueueText] = useState("");
   const queueActions = useQueueActionController();
@@ -2193,16 +2251,7 @@ export function App() {
     setUsage(null);
     setWorktrees([]);
     setAuditEvents([]);
-    setCommitNotice(null);
-    setCommitError(null);
-    setPushNotice(null);
-    setPushError(null);
-    setPrCreateResult(null);
-    setPrCreateError(null);
-    setPrReviewNotice(null);
-    setPrReviewError(null);
-    setPrMergeNotice(null);
-    setPrMergeError(null);
+    gitActions.reset();
   }
   const cursor = useRef(0);
   const interactionSignature = useRef("");
@@ -3826,11 +3875,7 @@ export function App() {
     clear(setFilesError);
     clear(setOpenBrowserMessage);
     clear(setBranchError);
-    clear(setCommitError);
-    clear(setPushError);
-    clear(setPrCreateError);
-    clear(setPrReviewError);
-    clear(setPrMergeError);
+    gitActions.clearTransportErrors(isTransportError);
     threadsLoad.clearErrorIf(isTransportError);
     clear(setThreadDeleteError);
     for (const load of [
@@ -5528,33 +5573,40 @@ export function App() {
     }
   }
 
-  async function runGitCommit() {
-    if (commitBusy || !commitMessage.trim()) return;
-    setCommitBusy(true);
-    setCommitError(null);
-    setCommitNotice(null);
+  async function runGitCommit(
+    replay?: Extract<GitActionPayload, { kind: "commit" }>,
+  ) {
+    const payload = replay ?? {
+      kind: "commit" as const,
+      message: commitMessage.trim(),
+      mode: commitMode,
+    };
+    if (!payload.message.trim()) return;
+    const requestId = gitActions.begin(payload);
+    if (requestId === null) return;
     try {
       const args: Record<string, unknown> = {
-        message: commitMessage.trim(),
-        mode: commitMode,
+        message: payload.message,
+        mode: payload.mode,
       };
       if (thread?.id) args.thread = thread.id;
       else if (cwd.trim()) args.cwd = cwd.trim();
       const outcome = await request<GitCommitResult>("git-commit", args);
+      if (!gitActions.isCurrent("commit", requestId)) return;
       const shortSha = outcome.sha.slice(0, 7);
       const noun = outcome.files === 1 ? "file" : "files";
-      setCommitNotice(
-        `Committed ${shortSha} on ${outcome.branch} (${outcome.files} ${noun})`,
-      );
+      gitActions.done("commit", requestId, {
+        kind: "text",
+        message: `Committed ${shortSha} on ${outcome.branch} (${outcome.files} ${noun})`,
+      });
       setCommitMessage("");
-      setCommitConfirmOpen(false);
       if (thread?.id) void refreshChanges(thread.id);
       void refreshGitWorkflowStatus();
       if (rightPanelOpen && rightPanelTab === "checks") void refreshChecks();
     } catch (caught) {
-      setCommitError(String(caught));
-    } finally {
-      setCommitBusy(false);
+      if (gitActions.isCurrent("commit", requestId)) {
+        gitActions.fail("commit", requestId, String(caught));
+      }
     }
   }
 
@@ -5642,89 +5694,139 @@ export function App() {
     }
   }
 
-  async function runGitPush() {
-    if (pushBusy) return;
-    setPushBusy(true);
-    setPushError(null);
-    setPushNotice(null);
+  async function runGitPush(replay?: Extract<GitActionPayload, { kind: "push" }>) {
+    const payload = replay ?? {
+      kind: "push" as const,
+      remote: pushRemote.trim() || "origin",
+    };
+    const requestId = gitActions.begin(payload);
+    if (requestId === null) return;
     try {
-      const args: Record<string, unknown> = { remote: pushRemote.trim() || "origin" };
+      const args: Record<string, unknown> = { remote: payload.remote };
       if (thread?.id) args.thread = thread.id;
       else if (cwd.trim()) args.cwd = cwd.trim();
       const outcome = await request<GitPushResult>("git-push", args);
-      setPushNotice(`Pushed ${outcome.branch} to ${outcome.remote}/${outcome.remote_branch}`);
-      setPushConfirmOpen(false);
+      if (!gitActions.isCurrent("push", requestId)) return;
+      gitActions.done("push", requestId, {
+        kind: "text",
+        message: `Pushed ${outcome.branch} to ${outcome.remote}/${outcome.remote_branch}`,
+      });
       void refreshGitWorkflowStatus();
     } catch (caught) {
-      setPushError(String(caught));
-    } finally {
-      setPushBusy(false);
+      if (gitActions.isCurrent("push", requestId)) {
+        gitActions.fail("push", requestId, String(caught));
+      }
     }
   }
 
-  async function runGitPrCreate() {
-    if (prCreateBusy) return;
-    setPrCreateBusy(true);
-    setPrCreateError(null);
-    setPrCreateResult(null);
+  async function runGitPrCreate(
+    replay?: Extract<GitActionPayload, { kind: "pr-create" }>,
+  ) {
+    const payload = replay ?? {
+      kind: "pr-create" as const,
+      title: prTitle.trim(),
+    };
+    const requestId = gitActions.begin(payload);
+    if (requestId === null) return;
     try {
       const args: Record<string, unknown> = {};
-      if (prTitle.trim()) args.title = prTitle.trim();
+      if (payload.title) args.title = payload.title;
       if (thread?.id) args.thread = thread.id;
       else if (cwd.trim()) args.cwd = cwd.trim();
       const outcome = await request<GitPrCreateResult>("git-pr-create", args);
-      setPrCreateResult(outcome);
+      if (!gitActions.isCurrent("pr-create", requestId)) return;
+      gitActions.done("pr-create", requestId, { kind: "pr", result: outcome });
       setPrTitle("");
-      setPrCreateConfirmOpen(false);
       void refreshGitWorkflowStatus();
       void refreshChecks();
     } catch (caught) {
-      setPrCreateError(String(caught));
-    } finally {
-      setPrCreateBusy(false);
+      if (gitActions.isCurrent("pr-create", requestId)) {
+        gitActions.fail("pr-create", requestId, String(caught));
+      }
     }
   }
 
-  async function runGitPrReview() {
-    if (!canSubmitPrReview(prReviewAction, prReviewBody, prReviewBusy)) return;
-    setPrReviewBusy(true);
-    setPrReviewError(null);
-    setPrReviewNotice(null);
+  async function runGitPrReview(
+    replay?: Extract<GitActionPayload, { kind: "pr-review" }>,
+  ) {
+    const payload = replay ?? {
+      kind: "pr-review" as const,
+      action: prReviewAction,
+      body: prReviewBody.trim(),
+    };
+    if (!canSubmitPrReview(payload.action, payload.body, false)) return;
+    const requestId = gitActions.begin(payload);
+    if (requestId === null) return;
     try {
-      const args: Record<string, unknown> = { action: prReviewAction };
-      if (prReviewBody.trim()) args.body = prReviewBody.trim();
+      const args: Record<string, unknown> = { action: payload.action };
+      if (payload.body) args.body = payload.body;
       if (thread?.id) args.thread = thread.id;
       else if (cwd.trim()) args.cwd = cwd.trim();
       const outcome = await request<GitPrReviewResult>("git-pr-review", args);
-      setPrReviewNotice(`Submitted ${outcome.action} review on #${outcome.number}`);
+      if (!gitActions.isCurrent("pr-review", requestId)) return;
+      gitActions.done("pr-review", requestId, {
+        kind: "text",
+        message: `Submitted ${outcome.action} review on #${outcome.number}`,
+      });
       setPrReviewBody("");
-      setPrReviewConfirmOpen(false);
       void refreshChecks();
     } catch (caught) {
-      setPrReviewError(String(caught));
-    } finally {
-      setPrReviewBusy(false);
+      if (gitActions.isCurrent("pr-review", requestId)) {
+        gitActions.fail("pr-review", requestId, String(caught));
+      }
     }
   }
 
-  async function runGitPrMerge() {
-    if (!canMergePr(checksReport?.pr ?? null, prMergeBusy)) return;
-    setPrMergeBusy(true);
-    setPrMergeError(null);
-    setPrMergeNotice(null);
+  async function runGitPrMerge(
+    replay?: Extract<GitActionPayload, { kind: "pr-merge" }>,
+  ) {
+    const payload = replay ?? {
+      kind: "pr-merge" as const,
+      method: prMergeMethod,
+    };
+    if (!canMergePr(checksReport?.pr ?? null, false)) return;
+    const requestId = gitActions.begin(payload);
+    if (requestId === null) return;
     try {
-      const args: Record<string, unknown> = { method: prMergeMethod };
+      const args: Record<string, unknown> = { method: payload.method };
       if (thread?.id) args.thread = thread.id;
       else if (cwd.trim()) args.cwd = cwd.trim();
       const outcome = await request<GitPrMergeResult>("git-pr-merge", args);
-      setPrMergeNotice(`Merged #${outcome.number} (${outcome.method})`);
-      setPrMergeConfirmOpen(false);
+      if (!gitActions.isCurrent("pr-merge", requestId)) return;
+      gitActions.done("pr-merge", requestId, {
+        kind: "text",
+        message: `Merged #${outcome.number} (${outcome.method})`,
+      });
       void refreshChecks();
       void refreshGitWorkflowStatus();
     } catch (caught) {
-      setPrMergeError(String(caught));
-    } finally {
-      setPrMergeBusy(false);
+      if (gitActions.isCurrent("pr-merge", requestId)) {
+        gitActions.fail("pr-merge", requestId, String(caught));
+      }
+    }
+  }
+
+  /// Replays the exact payload of a failed git workflow action so Try again
+  /// sends what the user confirmed rather than whatever the form shows now.
+  function retryGitAction(kind: GitActionKind) {
+    const payload = gitActions.retryPayload(kind);
+    if (!payload) return;
+    switch (payload.kind) {
+      case "commit":
+        void runGitCommit(payload);
+        return;
+      case "push":
+        void runGitPush(payload);
+        return;
+      case "pr-create":
+        void runGitPrCreate(payload);
+        return;
+      case "pr-review":
+        void runGitPrReview(payload);
+        return;
+      case "pr-merge":
+        void runGitPrMerge(payload);
+        return;
     }
   }
 
@@ -9605,8 +9707,7 @@ export function App() {
                 value={commitMessage}
                 onChange={(event) => {
                   setCommitMessage(event.target.value);
-                  setCommitConfirmOpen(false);
-                  setCommitError(null);
+                  gitActions.edit("commit");
                 }}
                 placeholder="Describe this commit"
               />
@@ -9616,15 +9717,16 @@ export function App() {
               <select
                 name="commitMode"
                 value={commitMode}
-                onChange={(event) =>
-                  setCommitMode(event.target.value === "staged" ? "staged" : "all")
-                }
+                onChange={(event) => {
+                  setCommitMode(event.target.value === "staged" ? "staged" : "all");
+                  gitActions.edit("commit");
+                }}
               >
                 <option value="all">Stage all changes</option>
                 <option value="staged">Staged changes only</option>
               </select>
             </label>
-            {commitConfirmOpen ? (
+            {commitView.formOpen ? (
               <div className="commit-box__confirm" data-commit-confirm>
                 <p className="workspace__detail">
                   Create a local git commit on the active workspace?
@@ -9634,10 +9736,10 @@ export function App() {
                     type="button"
                     data-action="confirm-git-commit"
                     onClick={() => void runGitCommit()}
-                    disabled={!canSubmitCommit(commitMessage, commitBusy)}
-                    aria-busy={commitBusy || undefined}
+                    disabled={!canSubmitCommit(commitMessage, commitView.busy)}
+                    aria-busy={commitView.busy || undefined}
                   >
-                    {commitBusy ? (
+                    {commitView.busy ? (
                       <BusyLabel>Committing...</BusyLabel>
                     ) : (
                       "Confirm commit"
@@ -9646,8 +9748,8 @@ export function App() {
                   <button
                     type="button"
                     data-action="cancel-git-commit"
-                    onClick={() => setCommitConfirmOpen(false)}
-                    disabled={commitBusy}
+                    onClick={() => gitActions.close("commit")}
+                    disabled={commitView.busy}
                   >
                     Cancel
                   </button>
@@ -9658,8 +9760,8 @@ export function App() {
                 <button
                   type="button"
                   data-action="review-git-commit"
-                  onClick={() => setCommitConfirmOpen(true)}
-                  disabled={!canSubmitCommit(commitMessage, commitBusy)}
+                  onClick={() => gitActions.open("commit")}
+                  disabled={!canSubmitCommit(commitMessage, commitView.busy)}
                 >
                   Commit changes
                 </button>
@@ -9670,10 +9772,18 @@ export function App() {
                 {commitNotice}
               </p>
             ) : null}
-            {commitError ? (
-              <p className="workspace__error" role="alert" data-commit-error>
-                {transportDetailMessage(commitError)}
-              </p>
+            {commitView.failure ? (
+              <div className="session-error" role="alert" data-commit-error>
+                <span>{transportDetailMessage(commitView.failure.message)}</span>
+                <button
+                  type="button"
+                  className="session-error__retry"
+                  data-action="retry-git-commit"
+                  onClick={() => retryGitAction("commit")}
+                >
+                  Try again
+                </button>
+              </div>
             ) : null}
           </div>
         </details>
@@ -9690,8 +9800,7 @@ export function App() {
                 value={pushRemote}
                 onChange={(event) => {
                   setPushRemote(event.target.value);
-                  setPushConfirmOpen(false);
-                  setPushError(null);
+                  gitActions.edit("push");
                 }}
               >
                 {gitWorkflowStatus && gitWorkflowStatus.push_targets.length > 0 ? (
@@ -9705,7 +9814,7 @@ export function App() {
                 )}
               </select>
             </label>
-            {pushConfirmOpen ? (
+            {pushView.formOpen ? (
               <div className="commit-box__confirm" data-push-confirm>
                 <p className="workspace__detail">
                   Push the current branch to {pushRemote || "origin"}?
@@ -9715,16 +9824,16 @@ export function App() {
                     type="button"
                     data-action="confirm-git-push"
                     onClick={() => void runGitPush()}
-                    disabled={pushBusy}
-                    aria-busy={pushBusy || undefined}
+                    disabled={pushView.busy}
+                    aria-busy={pushView.busy || undefined}
                   >
-                    {pushBusy ? <BusyLabel>Pushing...</BusyLabel> : "Confirm push"}
+                    {pushView.busy ? <BusyLabel>Pushing...</BusyLabel> : "Confirm push"}
                   </button>
                   <button
                     type="button"
                     data-action="cancel-git-push"
-                    onClick={() => setPushConfirmOpen(false)}
-                    disabled={pushBusy}
+                    onClick={() => gitActions.close("push")}
+                    disabled={pushView.busy}
                   >
                     Cancel
                   </button>
@@ -9735,8 +9844,8 @@ export function App() {
                 <button
                   type="button"
                   data-action="review-git-push"
-                  onClick={() => setPushConfirmOpen(true)}
-                  disabled={pushBusy}
+                  onClick={() => gitActions.open("push")}
+                  disabled={pushView.busy}
                 >
                   Push branch
                 </button>
@@ -9747,10 +9856,18 @@ export function App() {
                 {pushNotice}
               </p>
             ) : null}
-            {pushError ? (
-              <p className="workspace__error" role="alert" data-push-error>
-                {transportDetailMessage(pushError)}
-              </p>
+            {pushView.failure ? (
+              <div className="session-error" role="alert" data-push-error>
+                <span>{transportDetailMessage(pushView.failure.message)}</span>
+                <button
+                  type="button"
+                  className="session-error__retry"
+                  data-action="retry-git-push"
+                  onClick={() => retryGitAction("push")}
+                >
+                  Try again
+                </button>
+              </div>
             ) : null}
             <hr className="commit-box__divider" />
             <label>
@@ -9761,13 +9878,12 @@ export function App() {
                 value={prTitle}
                 onChange={(event) => {
                   setPrTitle(event.target.value);
-                  setPrCreateConfirmOpen(false);
-                  setPrCreateError(null);
+                  gitActions.edit("pr-create");
                 }}
                 placeholder="Defaults to latest commit subject"
               />
             </label>
-            {prCreateConfirmOpen ? (
+            {prCreateView.formOpen ? (
               <div className="commit-box__confirm" data-pr-create-confirm>
                 <p className="workspace__detail">
                   Open a pull request from the current branch on{" "}
@@ -9778,10 +9894,10 @@ export function App() {
                     type="button"
                     data-action="confirm-git-pr"
                     onClick={() => void runGitPrCreate()}
-                    disabled={prCreateBusy}
-                    aria-busy={prCreateBusy || undefined}
+                    disabled={prCreateView.busy}
+                    aria-busy={prCreateView.busy || undefined}
                   >
-                    {prCreateBusy ? (
+                    {prCreateView.busy ? (
                       <BusyLabel>Creating...</BusyLabel>
                     ) : (
                       "Confirm create PR"
@@ -9790,8 +9906,8 @@ export function App() {
                   <button
                     type="button"
                     data-action="cancel-git-pr"
-                    onClick={() => setPrCreateConfirmOpen(false)}
-                    disabled={prCreateBusy}
+                    onClick={() => gitActions.close("pr-create")}
+                    disabled={prCreateView.busy}
                   >
                     Cancel
                   </button>
@@ -9802,8 +9918,8 @@ export function App() {
                 <button
                   type="button"
                   data-action="review-git-pr"
-                  onClick={() => setPrCreateConfirmOpen(true)}
-                  disabled={prCreateBusy}
+                  onClick={() => gitActions.open("pr-create")}
+                  disabled={prCreateView.busy}
                 >
                   Create PR
                 </button>
@@ -9818,10 +9934,18 @@ export function App() {
                 ({prCreateResult.title})
               </p>
             ) : null}
-            {prCreateError ? (
-              <p className="workspace__error" role="alert" data-pr-create-error>
-                {transportDetailMessage(prCreateError)}
-              </p>
+            {prCreateView.failure ? (
+              <div className="session-error" role="alert" data-pr-create-error>
+                <span>{transportDetailMessage(prCreateView.failure.message)}</span>
+                <button
+                  type="button"
+                  className="session-error__retry"
+                  data-action="retry-git-pr"
+                  onClick={() => retryGitAction("pr-create")}
+                >
+                  Try again
+                </button>
+              </div>
             ) : null}
           </div>
         </details>
@@ -9970,8 +10094,7 @@ export function App() {
                           ? next
                           : "approve",
                       );
-                      setPrReviewConfirmOpen(false);
-                      setPrReviewError(null);
+                      gitActions.edit("pr-review");
                     }}
                   >
                     <option value="approve">Approve</option>
@@ -9987,8 +10110,7 @@ export function App() {
                     value={prReviewBody}
                     onChange={(event) => {
                       setPrReviewBody(event.target.value);
-                      setPrReviewConfirmOpen(false);
-                      setPrReviewError(null);
+                      gitActions.edit("pr-review");
                     }}
                     placeholder={
                       prReviewAction === "approve"
@@ -9997,7 +10119,7 @@ export function App() {
                     }
                   />
                 </label>
-                {prReviewConfirmOpen ? (
+                {prReviewView.formOpen ? (
                   <div className="commit-box__confirm" data-pr-review-confirm>
                     <p className="workspace__detail">
                       Submit {prReviewAction} review on #{checksReport.pr.number}?
@@ -10007,10 +10129,10 @@ export function App() {
                         type="button"
                         data-action="confirm-git-pr-review"
                         onClick={() => void runGitPrReview()}
-                        disabled={!canSubmitPrReview(prReviewAction, prReviewBody, prReviewBusy)}
-                        aria-busy={prReviewBusy || undefined}
+                        disabled={!canSubmitPrReview(prReviewAction, prReviewBody, prReviewView.busy)}
+                        aria-busy={prReviewView.busy || undefined}
                       >
-                        {prReviewBusy ? (
+                        {prReviewView.busy ? (
                           <BusyLabel>Submitting...</BusyLabel>
                         ) : (
                           "Confirm review"
@@ -10019,8 +10141,8 @@ export function App() {
                       <button
                         type="button"
                         data-action="cancel-git-pr-review"
-                        onClick={() => setPrReviewConfirmOpen(false)}
-                        disabled={prReviewBusy}
+                        onClick={() => gitActions.close("pr-review")}
+                        disabled={prReviewView.busy}
                       >
                         Cancel
                       </button>
@@ -10031,8 +10153,8 @@ export function App() {
                     <button
                       type="button"
                       data-action="review-git-pr-review"
-                      onClick={() => setPrReviewConfirmOpen(true)}
-                      disabled={!canSubmitPrReview(prReviewAction, prReviewBody, prReviewBusy)}
+                      onClick={() => gitActions.open("pr-review")}
+                      disabled={!canSubmitPrReview(prReviewAction, prReviewBody, prReviewView.busy)}
                     >
                       Review PR
                     </button>
@@ -10043,10 +10165,18 @@ export function App() {
                     {prReviewNotice}
                   </p>
                 ) : null}
-                {prReviewError ? (
-                  <p className="workspace__error" role="alert" data-pr-review-error>
-                    {transportDetailMessage(prReviewError)}
-                  </p>
+                {prReviewView.failure ? (
+                  <div className="session-error" role="alert" data-pr-review-error>
+                    <span>{transportDetailMessage(prReviewView.failure.message)}</span>
+                    <button
+                      type="button"
+                      className="session-error__retry"
+                      data-action="retry-git-pr-review"
+                      onClick={() => retryGitAction("pr-review")}
+                    >
+                      Try again
+                    </button>
+                  </div>
                 ) : null}
               </div>
             </details>
@@ -10066,8 +10196,7 @@ export function App() {
                       setPrMergeMethod(
                         next === "merge" || next === "rebase" ? next : "squash",
                       );
-                      setPrMergeConfirmOpen(false);
-                      setPrMergeError(null);
+                      gitActions.edit("pr-merge");
                     }}
                   >
                     <option value="squash">Squash and merge</option>
@@ -10075,7 +10204,7 @@ export function App() {
                     <option value="rebase">Rebase and merge</option>
                   </select>
                 </label>
-                {prMergeConfirmOpen ? (
+                {prMergeView.formOpen ? (
                   <div className="commit-box__confirm" data-pr-merge-confirm>
                     <p className="workspace__detail">
                       Merge #{checksReport.pr.number} with {prMergeMethod}?
@@ -10085,10 +10214,10 @@ export function App() {
                         type="button"
                         data-action="confirm-git-pr-merge"
                         onClick={() => void runGitPrMerge()}
-                        disabled={!canMergePr(checksReport.pr, prMergeBusy)}
-                        aria-busy={prMergeBusy || undefined}
+                        disabled={!canMergePr(checksReport.pr, prMergeView.busy)}
+                        aria-busy={prMergeView.busy || undefined}
                       >
-                        {prMergeBusy ? (
+                        {prMergeView.busy ? (
                           <BusyLabel>Merging...</BusyLabel>
                         ) : (
                           "Confirm merge"
@@ -10097,8 +10226,8 @@ export function App() {
                       <button
                         type="button"
                         data-action="cancel-git-pr-merge"
-                        onClick={() => setPrMergeConfirmOpen(false)}
-                        disabled={prMergeBusy}
+                        onClick={() => gitActions.close("pr-merge")}
+                        disabled={prMergeView.busy}
                       >
                         Cancel
                       </button>
@@ -10109,8 +10238,8 @@ export function App() {
                     <button
                       type="button"
                       data-action="review-git-pr-merge"
-                      onClick={() => setPrMergeConfirmOpen(true)}
-                      disabled={!canMergePr(checksReport.pr, prMergeBusy)}
+                      onClick={() => gitActions.open("pr-merge")}
+                      disabled={!canMergePr(checksReport.pr, prMergeView.busy)}
                     >
                       Merge PR
                     </button>
@@ -10121,10 +10250,18 @@ export function App() {
                     {prMergeNotice}
                   </p>
                 ) : null}
-                {prMergeError ? (
-                  <p className="workspace__error" role="alert" data-pr-merge-error>
-                    {transportDetailMessage(prMergeError)}
-                  </p>
+                {prMergeView.failure ? (
+                  <div className="session-error" role="alert" data-pr-merge-error>
+                    <span>{transportDetailMessage(prMergeView.failure.message)}</span>
+                    <button
+                      type="button"
+                      className="session-error__retry"
+                      data-action="retry-git-pr-merge"
+                      onClick={() => retryGitAction("pr-merge")}
+                    >
+                      Try again
+                    </button>
+                  </div>
                 ) : null}
               </div>
             </details>

@@ -13110,6 +13110,237 @@ try {
     { timeout: 30000 },
   );
 
+  // Git workflow actions: a held commit keeps its own spinner, failure, and
+  // Try again while the push form stays usable and spins on its own, a failed
+  // push leaves the commit failure alone, and Try again replays the exact
+  // failed commit to a real success.
+  writeFileSync(join(projectDir, "commit-race.txt"), "raced commit\n");
+  const gitRaceCommit = workspace.locator("[data-commit-section]").first();
+  const gitRacePush = workspace.locator("[data-push-pr-section]").first();
+  await gitRaceCommit.locator("summary").click();
+  await gitRaceCommit.locator('input[name="commitMessage"]').fill("e2e race commit");
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    type GitGate = {
+      original: (message: unknown) => Promise<unknown>;
+      mode: "pass" | "holdBefore";
+      commands: Set<string>;
+      held: Array<{ message: unknown; resolve: (value: unknown) => void }>;
+    };
+    const gate: GitGate = {
+      original,
+      mode: "holdBefore",
+      commands: new Set(["git-commit", "git-push"]),
+      held: [],
+    };
+    (window as unknown as { __batonGitGate?: GitGate }).__batonGitGate = gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const command = (message as { request?: { command?: string } } | null)?.request
+        ?.command;
+      if (
+        gate.mode === "holdBefore" &&
+        command !== undefined &&
+        gate.commands.has(command)
+      ) {
+        return await new Promise((resolve) => {
+          gate.held.push({ message, resolve });
+        });
+      }
+      return await original(message);
+    }) as typeof runtime.sendMessage;
+  });
+  await gitRaceCommit.locator('[data-action="review-git-commit"]').click();
+  await gitRaceCommit.locator('[data-action="confirm-git-commit"]').click();
+  await gitRaceCommit
+    .locator('[data-action="confirm-git-commit"][aria-busy="true"]')
+    .waitFor({ timeout: 15000 });
+  const gitCommitHeld = await workspace.evaluate(() => {
+    const section = document.querySelector("[data-commit-section]");
+    const confirm = section?.querySelector<HTMLButtonElement>(
+      '[data-action="confirm-git-commit"]',
+    );
+    const cancel = section?.querySelector<HTMLButtonElement>(
+      '[data-action="cancel-git-commit"]',
+    );
+    const gate = (
+      window as unknown as { __batonGitGate?: { held: unknown[] } }
+    ).__batonGitGate;
+    return {
+      label: confirm?.textContent?.trim() ?? "",
+      spinner: confirm?.querySelector("[data-spinner]") !== null,
+      confirmDisabled: confirm?.disabled ?? null,
+      cancelDisabled: cancel?.disabled ?? null,
+      held: gate?.held.length ?? -1,
+    };
+  });
+  if (
+    !gitCommitHeld.label.includes("Committing...") ||
+    !gitCommitHeld.spinner ||
+    gitCommitHeld.confirmDisabled !== true ||
+    gitCommitHeld.cancelDisabled !== true ||
+    gitCommitHeld.held !== 1
+  ) {
+    throw new Error(
+      `a held git commit lost its spinner: ${JSON.stringify(gitCommitHeld)}`,
+    );
+  }
+  await gitRacePush.locator("summary").click();
+  await gitRacePush.locator('[data-action="review-git-push"]').click();
+  await gitRacePush.locator("[data-push-confirm]").waitFor({ timeout: 10000 });
+  await gitRacePush.locator('[data-action="confirm-git-push"]').click();
+  await gitRacePush
+    .locator('[data-action="confirm-git-push"][aria-busy="true"]')
+    .waitFor({ timeout: 15000 });
+  const gitBothHeld = await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonGitGate?: { held: unknown[] } }
+    ).__batonGitGate;
+    const busy = document.querySelectorAll(
+      '[data-action="confirm-git-commit"][aria-busy="true"], [data-action="confirm-git-push"][aria-busy="true"]',
+    ).length;
+    return { held: gate?.held.length ?? -1, busy };
+  });
+  if (gitBothHeld.held !== 2 || gitBothHeld.busy !== 2) {
+    throw new Error(
+      `commit and push should spin independently: ${JSON.stringify(gitBothHeld)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonGitGate?: { held: Array<{ resolve: (value: unknown) => void }> };
+      }
+    ).__batonGitGate;
+    const item = gate?.held.shift();
+    if (!item) throw new Error("missing held git-commit request");
+    item.resolve({ ok: false, error: "Error: native host timed out (git-commit)" });
+  });
+  await workspace
+    .locator("[data-commit-error]")
+    .waitFor({ timeout: 15000 });
+  const gitCommitFailure = await workspace.evaluate(() => {
+    const error = document.querySelector("[data-commit-error]");
+    const retry = error?.querySelector<HTMLButtonElement>(
+      '[data-action="retry-git-commit"]',
+    );
+    const confirm = document.querySelector<HTMLButtonElement>(
+      '[data-action="confirm-git-commit"]',
+    );
+    const pushConfirm = document.querySelector<HTMLButtonElement>(
+      '[data-action="confirm-git-push"]',
+    );
+    const globalError = document.querySelector("[data-global-error]");
+    return {
+      text: error?.textContent?.trim() ?? "",
+      retryLabel: retry?.textContent?.trim() ?? "",
+      confirmOpen: document.querySelector("[data-commit-confirm]") !== null,
+      confirmBusy: confirm?.getAttribute("aria-busy") ?? null,
+      confirmDisabled: confirm?.disabled ?? null,
+      pushBusy: pushConfirm?.getAttribute("aria-busy") ?? null,
+      pushError: document.querySelector("[data-push-error]") !== null,
+      globalError: globalError?.textContent?.trim() ?? "",
+    };
+  });
+  if (
+    !gitCommitFailure.text.includes("Baton Helper is not responding.") ||
+    gitCommitFailure.text.includes("native host timed out") ||
+    gitCommitFailure.retryLabel !== "Try again" ||
+    !gitCommitFailure.confirmOpen ||
+    gitCommitFailure.confirmBusy !== null ||
+    gitCommitFailure.confirmDisabled !== false ||
+    gitCommitFailure.pushBusy !== "true" ||
+    gitCommitFailure.pushError ||
+    gitCommitFailure.globalError.includes("Baton Helper")
+  ) {
+    throw new Error(
+      `a failed git commit lost its own state: ${JSON.stringify(gitCommitFailure)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonGitGate?: { held: Array<{ resolve: (value: unknown) => void }> };
+      }
+    ).__batonGitGate;
+    const item = gate?.held.shift();
+    if (!item) throw new Error("missing held git-push request");
+    item.resolve({ ok: false, error: "Error: native host timed out (git-push)" });
+  });
+  await workspace.locator("[data-push-error]").waitFor({ timeout: 15000 });
+  const gitPushFailure = await workspace.evaluate(() => {
+    const error = document.querySelector("[data-push-error]");
+    const retry = error?.querySelector<HTMLButtonElement>(
+      '[data-action="retry-git-push"]',
+    );
+    const commitError = document.querySelector("[data-commit-error]");
+    const globalError = document.querySelector("[data-global-error]");
+    return {
+      text: error?.textContent?.trim() ?? "",
+      retryLabel: retry?.textContent?.trim() ?? "",
+      commitError: commitError?.textContent?.trim() ?? "",
+      globalError: globalError?.textContent?.trim() ?? "",
+    };
+  });
+  if (
+    !gitPushFailure.text.includes("Baton Helper is not responding.") ||
+    gitPushFailure.text.includes("native host timed out") ||
+    gitPushFailure.retryLabel !== "Try again" ||
+    !gitPushFailure.commitError.includes("Baton Helper is not responding.") ||
+    gitPushFailure.globalError.includes("Baton Helper")
+  ) {
+    throw new Error(
+      `a failed git push spoke for the commit: ${JSON.stringify(gitPushFailure)}`,
+    );
+  }
+  if (process.env.BATON_E2E_GIT_ACTION_RACE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await gitRacePush.scrollIntoViewIfNeeded();
+    await settleTransitions(workspace);
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_GIT_ACTION_RACE_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonGitGate?: { mode: string } }
+    ).__batonGitGate;
+    if (!gate) throw new Error("git gate missing");
+    gate.mode = "pass";
+  });
+  await workspace.locator('[data-action="retry-git-commit"]').click();
+  await gitRaceCommit.locator("[data-commit-result]").waitFor({ timeout: GIT_RESULT_TIMEOUT_MS });
+  const gitRetryResult = await workspace.evaluate(() => ({
+    result: document.querySelector("[data-commit-result]")?.textContent?.trim() ?? "",
+    commitError: document.querySelector("[data-commit-error]") !== null,
+    pushConfirmOpen: document.querySelector("[data-push-confirm]") !== null,
+    pushError: document.querySelector("[data-push-error]") !== null,
+  }));
+  if (
+    !gitRetryResult.result.includes("Committed") ||
+    gitRetryResult.commitError ||
+    !gitRetryResult.pushConfirmOpen ||
+    gitRetryResult.pushError
+  ) {
+    throw new Error(
+      `git commit Try again did not settle cleanly: ${JSON.stringify(gitRetryResult)}`,
+    );
+  }
+  await gitRacePush.locator('[data-action="cancel-git-push"]').click();
+  await gitRacePush
+    .locator("[data-push-confirm]")
+    .waitFor({ state: "detached", timeout: 10000 });
+  if ((await workspace.locator("[data-push-error]").count()) > 0) {
+    throw new Error("cancelling the failed push left its error behind");
+  }
+  await gitRacePush.locator("summary").click();
+  await gitRaceCommit.locator("summary").click();
+  await gitRaceCommit.locator("[data-commit-confirm]").waitFor({ state: "detached", timeout: 10000 });
+
   // Local commit flow in Changes and Checks tab in the right panel.
   writeFileSync(join(projectDir, "commit-e2e.txt"), "committed from changes panel\n");
   const commitSection = workspace.locator("[data-commit-section]").first();

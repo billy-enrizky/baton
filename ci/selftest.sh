@@ -343,6 +343,32 @@ if ! output=$(bash "$root/check-ci.sh" --bootstrap "$root/fixtures/check-ci/chec
   exit 1
 fi
 
+if ! output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/rustc-parallel-base.yml" "$root/fixtures/check-ci/rustc-parallel-head.yml" 2>&1); then
+  echo "parallel rustc source failed in Build and Check: $output" >&2
+  exit 1
+fi
+
+set +e
+output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/rustc-parallel-base.yml" "$root/fixtures/check-ci/rustc-parallel-test.yml" 2>&1)
+code=$?
+set -e
+if [[ $code -eq 0 ]] || ! grep -q 'ERROR: CI013 ' <<< "$output"; then
+  echo "parallel rustc source was accepted in the Test job" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
+wrapper_root=$(mktemp -d)
+(
+  export RUNNER_TEMP="$wrapper_root"
+  # shellcheck disable=SC1091
+  source "$root/rustc-parallel-env.sh"
+  [[ "$RUSTC_WORKSPACE_WRAPPER" == "$wrapper_root/rustc-parallel" ]]
+  [[ -x "$RUSTC_WORKSPACE_WRAPPER" ]]
+  grep -q 'RUSTC_BOOTSTRAP=1' "$RUSTC_WORKSPACE_WRAPPER"
+  grep -q -- '-Zthreads=' "$RUSTC_WORKSPACE_WRAPPER"
+)
+
 if ! output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/check-debt-parallel.yml" "$root/fixtures/check-ci/check-debt-serial.yml" 2>&1); then
   echo "a serial debt layout was refused" >&2
   printf '%s\n' "$output" >&2

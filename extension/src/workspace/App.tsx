@@ -224,6 +224,15 @@ import {
   type ScheduleAction,
   type ScheduleActionState,
 } from "./scheduleAction";
+import {
+  INITIAL_PROFILE_ACTION,
+  beginProfileAction,
+  isProfileActionCurrent,
+  profileActionDone,
+  profileActionFailed,
+  profileActionRow,
+  type ProfileActionState,
+} from "./profileAction";
 import { BusyLabel, LoadingLine, Spinner } from "./Spinner";
 import { helperPollDelay } from "./helperInstall";
 import {
@@ -1299,6 +1308,39 @@ function useScheduleActionController() {
   };
 }
 
+/// Owns the Settings account profile switches in a ref so each provider keeps
+/// its own spinner and failure: a reply for an older switch never clears a
+/// newer one, and two providers can switch independently.
+function useProfileActionController() {
+  const stateRef = useRef<ProfileActionState>(INITIAL_PROFILE_ACTION);
+  const [state, setState] = useState<ProfileActionState>(INITIAL_PROFILE_ACTION);
+  function commit(next: ProfileActionState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    begin(key: string, profile: string) {
+      const next = beginProfileAction(stateRef.current, key, profile);
+      commit(next.state);
+      return next.started ? next.requestId : null;
+    },
+    done(key: string, requestId: number) {
+      commit(profileActionDone(stateRef.current, key, requestId));
+    },
+    fail(key: string, requestId: number, message: string) {
+      commit(profileActionFailed(stateRef.current, key, requestId, message));
+    },
+    isCurrent(key: string, requestId: number) {
+      return isProfileActionCurrent(stateRef.current, key, requestId);
+    },
+    pendingKeys() {
+      return Object.keys(stateRef.current.pending);
+    },
+  };
+}
+
 /// One row or page level schedule failure with a single Try again button, so a
 /// failed action stays on the control that failed instead of a global banner.
 function ScheduleError({
@@ -1491,6 +1533,7 @@ export function App() {
   const [permissionBusy, setPermissionBusy] = useState(false);
   const goalAction = useGoalActionController();
   const scheduleActions = useScheduleActionController();
+  const profileActions = useProfileActionController();
   const [goalMenuOpen, setGoalMenuOpen] = useState(false);
   const [branchOpen, setBranchOpen] = useState(false);
   const [branchList, setBranchList] = useState<GitBranchList | null>(null);
@@ -1739,7 +1782,6 @@ export function App() {
   const [profilesLoading, setProfilesLoading] = useState(true);
   const profileRefreshSeq = useRef(0);
   const [profileForms, setProfileForms] = useState<Record<string, string>>({});
-  const [profileBusy, setProfileBusy] = useState<string | null>(null);
   const [profileMessage, setProfileMessage] = useState<string | null>(null);
   const [providerOnboardingDismissed, setProviderOnboardingDismissed] = useState(false);
   const [tourStep, setTourStep] = useState<number | null>(null);
@@ -2102,6 +2144,12 @@ export function App() {
   useEffect(() => {
     activeThreadIdRef.current = thread?.id ?? null;
   }, [thread?.id]);
+  // A profile switch reply updates the composer only when the harness it
+  // switched is still the one selected at reply time.
+  const selectedRef = useRef(selected);
+  useEffect(() => {
+    selectedRef.current = selected;
+  }, [selected]);
 
   // A thread switch follows the end again, and entering the transcript
   // resumes the end when follow was on.
@@ -3377,11 +3425,17 @@ export function App() {
 
   function applyProfiles(catalog: ProfileCatalog) {
     setProfileCatalog(catalog);
-    setProfileForms(
-      Object.fromEntries(
+    const pending = profileActions.pendingKeys();
+    setProfileForms((current) => {
+      const next = Object.fromEntries(
         catalog.providers.map((provider) => [provider.id, provider.active]),
-      ),
-    );
+      );
+      for (const key of pending) {
+        const selectedProfile = current[key];
+        if (selectedProfile !== undefined) next[key] = selectedProfile;
+      }
+      return next;
+    });
   }
 
   async function refreshProfiles() {
@@ -3466,10 +3520,11 @@ export function App() {
   }
 
   async function switchProfile(provider: string, profile: string) {
-    setProfileBusy(provider);
+    const requestId = profileActions.begin(provider, profile);
+    if (requestId === null) return;
+    const threadId = thread?.id ?? null;
     setProfileMessage(null);
-    const isCurrentHarness = provider === selected;
-    if (isCurrentHarness) {
+    if (selectedRef.current === provider) {
       setModelsLoading(true);
       setModels([]);
     }
@@ -3479,15 +3534,17 @@ export function App() {
         profile,
         cwd: cwd || undefined,
       });
+      if (!profileActions.isCurrent(provider, requestId)) return;
       applyProfiles(catalog);
       const updatedHarnesses = await refreshHarnesses();
+      if (!profileActions.isCurrent(provider, requestId)) return;
       const targetHarness =
         updatedHarnesses.find((entry) => entry.id === provider) ??
         harnesses.find((entry) => entry.id === provider);
       const selectedProfileRow = catalog.providers
         .find((entry) => entry.id === provider)
         ?.profiles.find((entry) => entry.name === profile);
-      if (isCurrentHarness && targetHarness) {
+      if (selectedRef.current === provider && targetHarness) {
         const key = composerSelectionKey(provider, profile);
         const remembered = harnessSelections.current[key];
         const preview =
@@ -3497,9 +3554,10 @@ export function App() {
           "";
         if (preview) setModel(preview);
         const selection = await loadHarness(targetHarness, remembered, profile);
+        if (!profileActions.isCurrent(provider, requestId)) return;
         if (selection) {
           rememberHarnessSelection(key, selection.model, selection.effort);
-          if (thread) {
+          if (threadId !== null && activeThreadIdRef.current === threadId) {
             await persistThreadConfig({
               provider,
               model: selection.model,
@@ -3508,20 +3566,31 @@ export function App() {
           }
         }
       }
+      if (!profileActions.isCurrent(provider, requestId)) return;
       const codexProfile = selectedProfileRow?.codex_profile;
       setProfileMessage(profileSwitchMessage(provider, profile, codexProfile));
+      profileActions.done(provider, requestId);
     } catch (caught) {
-      setProfileMessage(String(caught));
-      if (isCurrentHarness) setModelsLoading(false);
+      if (profileActions.isCurrent(provider, requestId)) {
+        profileActions.fail(provider, requestId, String(caught));
+      }
     } finally {
-      setProfileBusy(null);
-      if (isCurrentHarness) setModelsLoading(false);
+      if (selectedRef.current === provider) setModelsLoading(false);
     }
   }
 
   async function useProfile(provider: string) {
     const profile = profileForms[provider] ?? "default";
     await switchProfile(provider, profile);
+  }
+
+  /// Replays the profile switch that failed on this provider row, using the
+  /// profile the user asked for rather than whatever the select shows now.
+  function retryProfileAction(provider: string) {
+    const profile = profileActionRow(profileActions.state, provider).retryProfile;
+    if (profile === null) return;
+    setProfileForms((current) => ({ ...current, [provider]: profile }));
+    void switchProfile(provider, profile);
   }
 
   /// Every page-level action error is cleared once a real host request
@@ -12586,6 +12655,7 @@ export function App() {
         {profileCatalog ? (
           profileCatalog.providers.map((provider) => {
             const active = provider.profiles.find((profile) => profile.active);
+            const row = profileActionRow(profileActions.state, provider.id);
             return (
               <div
                 className="picker-row"
@@ -12625,16 +12695,34 @@ export function App() {
                   type="button"
                   data-action="use-profile"
                   data-provider={provider.id}
-                  disabled={profileBusy === provider.id}
-                  aria-busy={profileBusy === provider.id || undefined}
+                  disabled={row.busy}
+                  aria-busy={row.busy || undefined}
                   onClick={() => void useProfile(provider.id)}
                 >
-                  {profileBusy === provider.id ? (
+                  {row.busy ? (
                     <BusyLabel>Switching...</BusyLabel>
                   ) : (
                     "Use account"
                   )}
                 </button>
+                {row.error ? (
+                  <div
+                    className="session-error session-error--row automations__error"
+                    role="alert"
+                    data-profile-action-error={provider.id}
+                  >
+                    <span>{transportDetailMessage(row.error)}</span>
+                    <button
+                      type="button"
+                      className="session-error__retry"
+                      data-action="retry-profile-action"
+                      data-provider={provider.id}
+                      onClick={() => retryProfileAction(provider.id)}
+                    >
+                      Try again
+                    </button>
+                  </div>
+                ) : null}
               </div>
             );
           })
@@ -14460,7 +14548,7 @@ export function App() {
                     harness={selected}
                     profiles={selectedProfiles}
                     profile={activeProfile}
-                    profileBusy={profileBusy === selected}
+                    profileBusy={profileActionRow(profileActions.state, selected).busy}
                     profilesLoading={profilesLoading}
                     model={model}
                     models={models}

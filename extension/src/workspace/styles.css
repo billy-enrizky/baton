@@ -1501,6 +1501,29 @@ body {
   font-size: 12px;
 }
 
+.grant-list li.checkpoint-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.checkpoint-row__head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.checkpoint-row .session-error__retry {
+  border: 0;
+  background: transparent;
+  padding: 2px 4px;
+}
+
+.checkpoint-row .session-error__retry:hover:not(:disabled) {
+  border-color: transparent;
+  background: transparent;
+}
+
 .review-bar {
   display: flex;
   align-items: center;

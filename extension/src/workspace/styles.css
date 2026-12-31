@@ -1821,6 +1821,16 @@ body {
   font-size: 12px;
 }
 
+.queue-list li:has(> .queue__error) {
+  flex-wrap: wrap;
+}
+
+.queue__error {
+  flex: 1 0 100%;
+  padding-top: 2px;
+  font-size: 12px;
+}
+
 .commit-box {
   margin-top: 16px;
   border: 1px solid var(--border);

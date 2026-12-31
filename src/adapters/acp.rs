@@ -12,8 +12,8 @@ use tokio::sync::{oneshot, Mutex as AsyncMutex};
 use crate::adapters::{
     emit_tool_started, running_background_tasks, standard_approval_choices, tool_input_json,
     AdapterLifecycle, AdapterState, AdapterTurnGuard, BackgroundOutcome, BackgroundTask,
-    BackgroundTaskKind, BatonAdapter, LineReader, LineWriter, ModelListInput, RetryKind,
-    TransportHalves, TurnEvent, TurnEventSender, TurnStartInput,
+    BackgroundTaskKind, BatonAdapter, LateTurnEventSender, LineReader, LineWriter, ModelListInput,
+    RetryKind, TransportHalves, TurnEvent, TurnEventSender, TurnStartInput,
 };
 use crate::config::auth_signature;
 use crate::models::{antigravity_model_family, antigravity_model_level};
@@ -111,6 +111,40 @@ impl Drop for EmitScope {
     }
 }
 
+/// What the idle background pump hands back to the next turn: the roster it
+/// kept up to date while no turn was open and the notifications it buffered
+/// for the pre-prompt drain.
+struct IdleBackgroundRestore {
+    terminals: HashMap<String, String>,
+    exited: HashSet<String>,
+    tasks: Vec<BackgroundTask>,
+    deferred: Vec<AcpNotification>,
+}
+
+/// What an idle pump starts with: the notification receiver and the roster the
+/// settled turn left behind.
+struct IdleBackgroundSeed {
+    receiver: tokio::sync::mpsc::UnboundedReceiver<AcpNotification>,
+    session_id: String,
+    terminals: HashMap<String, String>,
+    exited: HashSet<String>,
+    tasks: Vec<BackgroundTask>,
+}
+
+/// The notification receiver and roster an idle pump returns when it stops.
+struct IdleBackgroundState {
+    receiver: tokio::sync::mpsc::UnboundedReceiver<AcpNotification>,
+    terminals: HashMap<String, String>,
+    exited: HashSet<String>,
+    tasks: Vec<BackgroundTask>,
+    deferred: Vec<AcpNotification>,
+}
+
+struct IdleBackgroundPump {
+    stop: tokio::sync::oneshot::Sender<()>,
+    handle: tokio::task::JoinHandle<IdleBackgroundState>,
+}
+
 pub struct AcpAdapter {
     /// The stored name this adapter answers to.
     key: crate::types::ProviderKey,
@@ -154,6 +188,13 @@ pub struct AcpAdapter {
     /// accept prompt_suggestions_update notifications. Fixed when the adapter
     /// is built, so a config change applies to the next process.
     prompt_suggestions: bool,
+    /// The runtime's late event sender for the most recent turn, so a roster
+    /// that outlives the turn can still reach the TUI.
+    late_event_sender: Option<LateTurnEventSender>,
+    /// Watches a background roster after the turn settled with tasks still
+    /// running, so a later terminal exit clears the row and releases the
+    /// background sleep inhibitor.
+    idle_background_pump: Option<IdleBackgroundPump>,
     lifecycle: AdapterLifecycle,
 }
 
@@ -1795,10 +1836,7 @@ fn collect_model_values(value: &Value, models: &mut Vec<String>) {
 /// gets the plan capability so a registry agent that gates plan updates on it
 /// sends them; the built-in harnesses keep the strict shape their schemas
 /// accept. An empty promptSuggestions object advertises text-only support.
-fn client_capabilities(
-    builtin: Option<ProviderId>,
-    prompt_suggestions: bool,
-) -> serde_json::Value {
+fn client_capabilities(builtin: Option<ProviderId>, prompt_suggestions: bool) -> serde_json::Value {
     let mut capabilities = json!({
         "fs": { "readTextFile": true, "writeTextFile": false },
         "terminal": false,
@@ -2979,6 +3017,104 @@ fn update_acp_background(
     }
 }
 
+/// A notification the idle pump cannot apply itself waits here for the next
+/// turn's pre-prompt drain, which keeps only session metadata. The bound
+/// keeps a long idle thread from growing an unbounded buffer.
+const IDLE_DEFERRED_LIMIT: usize = 256;
+
+fn is_acp_background_update(update: &Value) -> bool {
+    let variant = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    variant == "terminal_update"
+        || (variant == "state_update" && update.get("background").is_some())
+}
+
+/// Keeps reading a background roster after its turn settled. The next turn
+/// (or dispose) stops the pump and gets the receiver and roster back; a
+/// terminal exit or a closed connection reaches the TUI through the turn's
+/// late event sender so the rows clear and the background inhibitor releases.
+async fn idle_background_pump(
+    seed: IdleBackgroundSeed,
+    late: LateTurnEventSender,
+    mut exit: tokio::sync::watch::Receiver<bool>,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+) -> IdleBackgroundState {
+    let IdleBackgroundSeed {
+        mut receiver,
+        session_id,
+        mut terminals,
+        mut exited,
+        mut tasks,
+    } = seed;
+    let (emit, emitted) = std::sync::mpsc::channel::<TurnEvent>();
+    let mut deferred = Vec::new();
+    // A connection that is already dead has no running task left.
+    if *exit.borrow() {
+        if !tasks.is_empty() {
+            late(TurnEvent::BackgroundTasks { tasks: Vec::new() });
+        }
+        return IdleBackgroundState {
+            receiver,
+            terminals,
+            exited,
+            tasks: Vec::new(),
+            deferred,
+        };
+    }
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut stop => break,
+            _ = exit.changed() => {
+                // The agent connection closed or the runtime retired, so no
+                // background task can still be running. Release the rows and
+                // the inhibitor before handing the receiver back.
+                if !tasks.is_empty() {
+                    late(TurnEvent::BackgroundTasks { tasks: Vec::new() });
+                }
+                tasks.clear();
+                break;
+            }
+            notification = receiver.recv() => {
+                let Some(notification) = notification else {
+                    if !tasks.is_empty() {
+                        late(TurnEvent::BackgroundTasks { tasks: Vec::new() });
+                    }
+                    tasks.clear();
+                    break;
+                };
+                let AcpNotification::Update { method, params } = notification else {
+                    continue;
+                };
+                let background = method == "session/update"
+                    && params.get("sessionId").and_then(Value::as_str) == Some(session_id.as_str())
+                    && params.get("update").is_some_and(is_acp_background_update);
+                if background {
+                    let update = params.get("update").cloned().unwrap_or(Value::Null);
+                    update_acp_background(&update, &mut terminals, &mut exited, &mut tasks, &emit);
+                    for event in emitted.try_iter() {
+                        late(event);
+                    }
+                    continue;
+                }
+                if deferred.len() == IDLE_DEFERRED_LIMIT {
+                    deferred.remove(0);
+                }
+                deferred.push(AcpNotification::Update { method, params });
+            }
+        }
+    }
+    IdleBackgroundState {
+        receiver,
+        terminals,
+        exited,
+        tasks,
+        deferred,
+    }
+}
+
 /// ACP compaction reports arrive either as the standard `compaction_update`
 /// notification or as OpenCode's `session_info_update` marker, which it sends
 /// when the client did not advertise `session.compaction` (Baton keeps the
@@ -3515,6 +3651,8 @@ impl AcpAdapter {
             grok_usage: None,
             cursor_usage: None,
             prompt_suggestions: false,
+            late_event_sender: None,
+            idle_background_pump: None,
             lifecycle: AdapterLifecycle::new(),
         }
     }
@@ -3582,6 +3720,8 @@ impl AcpAdapter {
             grok_usage: None,
             cursor_usage: None,
             prompt_suggestions: false,
+            late_event_sender: None,
+            idle_background_pump: None,
             lifecycle: AdapterLifecycle::new(),
         }
     }
@@ -3598,6 +3738,55 @@ impl AcpAdapter {
     pub fn with_background_hold_grace(mut self, grace: Duration) -> Self {
         self.background_hold_grace = grace;
         self
+    }
+
+    /// Stops the idle background pump and restores the notification receiver
+    /// it owned, returning the roster it last saw for the next turn.
+    async fn stop_idle_background_pump(&mut self) -> Option<IdleBackgroundRestore> {
+        let pump = self.idle_background_pump.take()?;
+        let _ = pump.stop.send(());
+        let state = pump.handle.await.ok()?;
+        self.notification_receiver = Some(state.receiver);
+        Some(IdleBackgroundRestore {
+            terminals: state.terminals,
+            exited: state.exited,
+            tasks: state.tasks,
+            deferred: state.deferred,
+        })
+    }
+
+    /// Starts the idle pump for a turn that settled with a running roster. It
+    /// needs the runtime's late sender: without one the receiver stays stored
+    /// and the next turn drains it as before.
+    fn spawn_idle_background_pump(
+        &mut self,
+        session_id: &str,
+        terminals: HashMap<String, String>,
+        exited: HashSet<String>,
+        tasks: Vec<BackgroundTask>,
+        exit: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let Some(receiver) = self.notification_receiver.take() else {
+            return;
+        };
+        let Some(late) = self.late_event_sender.clone() else {
+            self.notification_receiver = Some(receiver);
+            return;
+        };
+        let (stop, stop_receiver) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(idle_background_pump(
+            IdleBackgroundSeed {
+                receiver,
+                session_id: session_id.to_string(),
+                terminals,
+                exited,
+                tasks,
+            },
+            late,
+            exit,
+            stop_receiver,
+        ));
+        self.idle_background_pump = Some(IdleBackgroundPump { stop, handle });
     }
 
     async fn ensure_runtime(&mut self, auth_env: &[(String, String)]) -> Result<Arc<AcpRuntime>> {
@@ -4218,6 +4407,10 @@ impl BatonAdapter for AcpAdapter {
         Ok(())
     }
 
+    fn set_late_event_sender(&mut self, sender: LateTurnEventSender) {
+        self.late_event_sender = Some(sender);
+    }
+
     async fn start_turn(
         &mut self,
         input: TurnStartInput,
@@ -4227,6 +4420,7 @@ impl BatonAdapter for AcpAdapter {
         let prompt_content = prompt_content(&input.prompt)?;
         let _turn_guard = AdapterTurnGuard::new(self.lifecycle.clone());
         self.lifecycle.starting(&input.thread_id);
+        let mut idle_background = self.stop_idle_background_pump().await;
         let runtime = self.ensure_runtime(&input.auth_env).await?;
         runtime.tool_calls.lock().unwrap().clear();
         *runtime.session_cwd.lock().await = Some(PathBuf::from(&input.cwd));
@@ -4392,8 +4586,16 @@ impl BatonAdapter for AcpAdapter {
         // before this prompt instead of letting a stale idle settle the turn
         // or a stale chunk join its transcript. Session-scoped state the
         // agent reported between prompts (goal metadata, current mode,
-        // context usage) belongs to no turn and stays applied.
-        while let Ok(notification) = receiver.try_recv() {
+        // context usage) belongs to no turn and stays applied. The idle pump
+        // buffered what it saw first, so its buffer drains before the channel.
+        let deferred = idle_background
+            .as_mut()
+            .map(|state| std::mem::take(&mut state.deferred))
+            .unwrap_or_default();
+        for notification in deferred
+            .into_iter()
+            .chain(std::iter::from_fn(|| receiver.try_recv().ok()))
+        {
             let (method, params) = match notification {
                 AcpNotification::Update { method, params } => (method, params),
                 AcpNotification::PromptReplied(_) => continue,
@@ -4450,9 +4652,18 @@ impl BatonAdapter for AcpAdapter {
         let mut settle_deadline: Option<tokio::time::Instant> = None;
         let mut silent_recovered = false;
         let mut prompt_open = true;
-        let mut background_terminals = HashMap::new();
-        let mut background_exited = std::collections::HashSet::new();
-        let mut background_tasks = Vec::new();
+        let mut background_terminals = idle_background
+            .as_ref()
+            .map(|state| state.terminals.clone())
+            .unwrap_or_default();
+        let mut background_exited = idle_background
+            .as_ref()
+            .map(|state| state.exited.clone())
+            .unwrap_or_default();
+        let mut background_tasks = idle_background
+            .as_ref()
+            .map(|state| state.tasks.clone())
+            .unwrap_or_default();
         let hold_grace = background_hold_grace(self.background_hold_grace);
         let mut background_hold_deadline: Option<tokio::time::Instant> = None;
         let has_retry_log = antigravity_retry_log.is_some();
@@ -4793,9 +5004,18 @@ impl BatonAdapter for AcpAdapter {
                 let _ = emit.send(TurnEvent::TurnCompleted {
                     final_text: completion_text,
                     usage,
-                    native_session_id: Some(session_id),
+                    native_session_id: Some(session_id.clone()),
                     rollout_path: None,
                 });
+                if running_background_tasks(&background_tasks) > 0 {
+                    self.spawn_idle_background_pump(
+                        &session_id,
+                        background_terminals,
+                        background_exited,
+                        background_tasks,
+                        runtime.exit.subscribe(),
+                    );
+                }
                 Ok(())
             }
             Err(error) => {
@@ -4821,6 +5041,7 @@ impl BatonAdapter for AcpAdapter {
 
     async fn dispose(&mut self) -> Result<()> {
         self.lifecycle.disposing();
+        let _ = self.stop_idle_background_pump().await;
         let runtime = self.runtime.lock().await.clone();
         if let Some(runtime) = runtime {
             let mut writer = runtime.writer.lock().await;

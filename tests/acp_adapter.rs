@@ -4788,6 +4788,447 @@ async fn a_roster_change_restarts_the_hold_clock() {
     );
 }
 
+/// Replies with a detached terminal on the background roster, then exits it
+/// after the hold grace has already settled the turn.
+async fn fake_acp_agent_background_late_exit(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+    exit_after: Duration,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = frame.get("id").cloned();
+        let update = |value: Value| {
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": { "sessionId": "idle-exit-session", "update": value }
+            })
+        };
+        match method {
+            "initialize" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": 2,
+                            "authMethods": [ { "id": "cached_token", "name": "Cached token", "type": "oauth" } ]
+                        }
+                    }),
+                )
+                .await;
+            }
+            "session/new" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "sessionId": "idle-exit-session" } }),
+                )
+                .await;
+            }
+            "session/set_mode" | "session/set_config_option" | "session/set_model" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+            }
+            "session/prompt" => {
+                send(
+                    &mut write,
+                    update(json!({
+                        "sessionUpdate": "terminal_update",
+                        "terminalId": "term-1",
+                        "command": "sleep 60"
+                    })),
+                )
+                .await;
+                send(
+                    &mut write,
+                    update(json!({
+                        "sessionUpdate": "state_update",
+                        "state": "idle",
+                        "stopReason": "end_turn",
+                        "background": [ { "type": "terminal", "terminalId": "term-1" } ]
+                    })),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+                )
+                .await;
+                tokio::time::sleep(exit_after).await;
+                send(
+                    &mut write,
+                    update(json!({
+                        "sessionUpdate": "terminal_update",
+                        "terminalId": "term-1",
+                        "exitStatus": { "exitCode": 0 }
+                    })),
+                )
+                .await;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Replies with a detached terminal twice: the second prompt sees the same
+/// roster still running, so the pump handed it back to the next turn.
+async fn fake_acp_agent_background_across_turns(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    let mut prompts = 0u32;
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = frame.get("id").cloned();
+        let update = |value: Value| {
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": { "sessionId": "idle-turns-session", "update": value }
+            })
+        };
+        match method {
+            "initialize" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": 2,
+                            "authMethods": [ { "id": "cached_token", "name": "Cached token", "type": "oauth" } ]
+                        }
+                    }),
+                )
+                .await;
+            }
+            "session/new" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "sessionId": "idle-turns-session" } }),
+                )
+                .await;
+            }
+            "session/set_mode" | "session/set_config_option" | "session/set_model" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+            }
+            "session/prompt" => {
+                prompts += 1;
+                if prompts == 1 {
+                    send(
+                        &mut write,
+                        update(json!({
+                            "sessionUpdate": "terminal_update",
+                            "terminalId": "term-1",
+                            "command": "sleep 60"
+                        })),
+                    )
+                    .await;
+                }
+                send(
+                    &mut write,
+                    update(json!({
+                        "sessionUpdate": "state_update",
+                        "state": "idle",
+                        "stopReason": "end_turn",
+                        "background": [ { "type": "terminal", "terminalId": "term-1" } ]
+                    })),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+                )
+                .await;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Replies with a detached terminal on the roster and then drops the
+/// connection, so the runtime dies while a task is still listed.
+async fn fake_acp_agent_background_then_disconnect(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = frame.get("id").cloned();
+        let update = |value: Value| {
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": { "sessionId": "idle-dead-session", "update": value }
+            })
+        };
+        match method {
+            "initialize" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": 2,
+                            "authMethods": [ { "id": "cached_token", "name": "Cached token", "type": "oauth" } ]
+                        }
+                    }),
+                )
+                .await;
+            }
+            "session/new" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "sessionId": "idle-dead-session" } }),
+                )
+                .await;
+            }
+            "session/set_mode" | "session/set_config_option" | "session/set_model" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+            }
+            "session/prompt" => {
+                send(
+                    &mut write,
+                    update(json!({
+                        "sessionUpdate": "terminal_update",
+                        "terminalId": "term-1",
+                        "command": "sleep 60"
+                    })),
+                )
+                .await;
+                send(
+                    &mut write,
+                    update(json!({
+                        "sessionUpdate": "state_update",
+                        "state": "idle",
+                        "stopReason": "end_turn",
+                        "background": [ { "type": "terminal", "terminalId": "term-1" } ]
+                    })),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+                )
+                .await;
+                return;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn idle_background_adapter(
+    spawner: HalvesSpawner,
+    grace: Duration,
+) -> (AcpAdapter, std::sync::mpsc::Receiver<TurnEvent>) {
+    let mut adapter =
+        AcpAdapter::new(ProviderId::Antigravity, spawner).with_background_hold_grace(grace);
+    let (late_sender, late_receiver) = std::sync::mpsc::channel::<TurnEvent>();
+    adapter.set_late_event_sender(Arc::new(move |event| {
+        let _ = late_sender.send(event);
+    }));
+    (adapter, late_receiver)
+}
+
+fn idle_background_input(prompt: &str) -> baton::adapters::TurnStartInput {
+    baton::adapters::TurnStartInput {
+        turn: 1,
+        thread_id: "thread".into(),
+        cwd: "/work".into(),
+        model: "model".into(),
+        effort: None,
+        prompt: prompt.into(),
+        permission_mode: PermissionMode::Default,
+        auth_env: vec![],
+        prompt_suggestions: false,
+    }
+}
+
+fn wait_for_cleared_roster(late_events: std::sync::mpsc::Receiver<TurnEvent>) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        match late_events.recv_timeout(Duration::from_millis(100)) {
+            Ok(TurnEvent::BackgroundTasks { tasks }) if tasks.is_empty() => return true,
+            Ok(_) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idle_background_pump_clears_the_roster_when_the_terminal_exits_after_settle() {
+    let spawner: HalvesSpawner = Arc::new(|_auth_env: &[(String, String)]| {
+        let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+        tokio::spawn(fake_acp_agent_background_late_exit(
+            server_read,
+            server_write,
+            Duration::from_millis(250),
+        ));
+        Ok(halves)
+    });
+    let (mut adapter, late_events) = idle_background_adapter(spawner, Duration::from_millis(100));
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.start_turn(idle_background_input("start a server"), None, event_sender),
+    )
+    .await
+    .expect("the hold settles the turn")
+    .expect("the settled hold is not a failed turn");
+    let settled: Vec<TurnEvent> = event_receiver.try_iter().collect();
+    assert!(
+        settled.iter().any(|event| matches!(
+            event,
+            TurnEvent::BackgroundTasks { tasks }
+                if tasks.len() == 1 && tasks[0].id == "term-1"
+        )),
+        "the running command stays on the roster after settle: {settled:?}"
+    );
+    let cleared = tokio::task::spawn_blocking(move || wait_for_cleared_roster(late_events))
+        .await
+        .unwrap();
+    assert!(
+        cleared,
+        "the terminal exit after settle must clear the roster through the idle pump"
+    );
+    adapter.dispose().await.expect("dispose");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_idle_background_pump_hands_its_roster_back_to_the_next_turn() {
+    let spawner: HalvesSpawner = Arc::new(|_auth_env: &[(String, String)]| {
+        let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+        tokio::spawn(fake_acp_agent_background_across_turns(
+            server_read,
+            server_write,
+        ));
+        Ok(halves)
+    });
+    let (mut adapter, _late_events) = idle_background_adapter(spawner, Duration::from_millis(100));
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.start_turn(idle_background_input("start a server"), None, event_sender),
+    )
+    .await
+    .expect("the first hold settles the turn")
+    .expect("the first hold is not a failed turn");
+    let first: Vec<TurnEvent> = event_receiver.try_iter().collect();
+    assert!(
+        first.iter().any(|event| matches!(
+            event,
+            TurnEvent::BackgroundTasks { tasks } if tasks.len() == 1
+        )),
+        "the first turn shows the running command: {first:?}"
+    );
+
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.start_turn(
+            idle_background_input("check the server"),
+            None,
+            event_sender,
+        ),
+    )
+    .await
+    .expect("the second hold settles the turn")
+    .expect("the second hold is not a failed turn");
+    let second: Vec<TurnEvent> = event_receiver.try_iter().collect();
+    assert!(
+        second.iter().any(|event| matches!(
+            event,
+            TurnEvent::Notice { text }
+                if text.contains("1 background task") && text.contains("rows stay")
+        )),
+        "the next turn still holds the roster the pump kept: {second:?}"
+    );
+    adapter.dispose().await.expect("dispose");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dead_agent_connection_clears_the_idle_background_roster() {
+    let spawner: HalvesSpawner = Arc::new(|_auth_env: &[(String, String)]| {
+        let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+        tokio::spawn(fake_acp_agent_background_then_disconnect(
+            server_read,
+            server_write,
+        ));
+        Ok(halves)
+    });
+    let (mut adapter, late_events) = idle_background_adapter(spawner, Duration::from_millis(100));
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.start_turn(idle_background_input("start a server"), None, event_sender),
+    )
+    .await;
+    // The connection may die before or after the hold settles the turn; either
+    // way the roster must be cleared through the late sender.
+    if let Ok(Ok(())) = outcome {
+        let settled: Vec<TurnEvent> = event_receiver.try_iter().collect();
+        assert!(
+            settled.iter().any(|event| matches!(
+                event,
+                TurnEvent::BackgroundTasks { tasks } if tasks.len() == 1
+            )),
+            "the running command reached the roster before the death: {settled:?}"
+        );
+    }
+    let cleared = tokio::task::spawn_blocking(move || wait_for_cleared_roster(late_events))
+        .await
+        .unwrap();
+    assert!(cleared, "a dead connection must clear the roster");
+    let _ = adapter.dispose().await;
+}
+
 async fn fake_acp_agent_background_exit(
     read: tokio::io::DuplexStream,
     mut write: tokio::io::DuplexStream,

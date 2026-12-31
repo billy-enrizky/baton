@@ -5,6 +5,7 @@
 - On macOS the guard starts `caffeinate -i`; on Linux it starts `systemd-inhibit --what=idle`; on Windows a dedicated thread sets `ES_CONTINUOUS | ES_SYSTEM_REQUIRED` through `SetThreadExecutionState` and clears it on stop.
 - `BATON_KEEP_AWAKE_COMMAND` names a different executable for the guard. An empty value disables it.
 - The TUI keeps a second inhibitor while any thread reports a live background roster, including a thread that is not the open tab. The last empty roster, a failed or interrupted turn, or quitting Baton releases it.
+- When an ACP turn settles at its hold grace with a running background roster, an idle background pump keeps reading terminal exits: the last running task clears its row and releases the background inhibitor, and a dead connection clears the roster the same way. The next turn stops the pump and takes the roster back.
 
 ## How to get to it (user POV)
 Start any turn that takes longer than the machine's idle-sleep timeout. The guard starts with the turn and stops when the turn completes, fails, or is cancelled. With a background task still running after its turn, the machine stays awake until the roster empties.
@@ -17,6 +18,8 @@ Start any turn that takes longer than the machine's idle-sleep timeout. The guar
 ```
 
 The probe sets `BATON_KEEP_AWAKE_COMMAND` to a script that logs `start <pid>` and `stop <pid>`, drives a fake Claude turn in the real TUI, and requires one start, a matching stop, and a gone process. A second run with an empty override must start no inhibitor. `background_task_probe.py` drives a fake Claude roster with a wait marked `needsUserAction` and requires the turn inhibitor, the second background inhibitor, and the release of both when the roster clears. `tests/windows_runtime.rs` proves the Windows hold on the Windows runner.
+
+`acp_idle_background_probe.py` drives a fake Grok ACP server whose detached terminal exits after the hold grace settled the turn: it requires the row and the background inhibitor held at settle, the late exit clearing the row and releasing the inhibitor, and the next prompt replying (8/8 on the fixed build at `acp-idle-background-1798700470-10974`; installed 0.4.417 fails `row_cleared_after_exit` and `inhibitor_released_after_exit` at `acp-idle-background-1798699999-2596`).
 
 ## Gotchas
 - The guard lives in `src/keep_awake.rs` and is held by RAII, so the unit tests use the override seam rather than a real platform inhibitor.

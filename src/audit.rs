@@ -111,6 +111,9 @@ pub enum AuditAction {
     OpenBrowserInstall,
     HarnessLogin,
     HarnessInstall,
+    FileWrite,
+    FileCreate,
+    FileDelete,
 }
 
 impl AuditAction {
@@ -195,6 +198,9 @@ impl AuditAction {
             AuditAction::OpenBrowserInstall => "openbrowser.install",
             AuditAction::HarnessLogin => "harness.login",
             AuditAction::HarnessInstall => "harness.install",
+            AuditAction::FileWrite => "file.write",
+            AuditAction::FileCreate => "file.create",
+            AuditAction::FileDelete => "file.delete",
         }
     }
 
@@ -278,7 +284,10 @@ impl AuditAction {
             | AuditAction::McpRestore
             | AuditAction::SkillPublish
             | AuditAction::OpenBrowserInstall
-            | AuditAction::HarnessInstall => OPERATE_SCOPE,
+            | AuditAction::HarnessInstall
+            | AuditAction::FileWrite
+            | AuditAction::FileCreate
+            | AuditAction::FileDelete => OPERATE_SCOPE,
         }
     }
 }

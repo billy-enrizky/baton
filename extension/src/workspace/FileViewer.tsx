@@ -7,10 +7,13 @@ import {
   CopyIcon,
   EnterFullScreenIcon,
   EyeOpenIcon,
+  Pencil1Icon,
   ReloadIcon,
   TableIcon,
+  TrashIcon,
 } from "@radix-ui/react-icons";
 import type { FilePreview } from "./catalog";
+import type { FileEditorView } from "./fileEdit";
 import {
   buildFileViewHtml,
   fileLineCount,
@@ -27,13 +30,21 @@ import { ImageViewer } from "./ImageViewer";
 import { renderMarkdown } from "./markdown";
 import { typesetMathInElement } from "./mathTypeset";
 import { sanitizeHtml } from "./sanitize";
-import { LoadingLine, Spinner } from "./Spinner";
+import { BusyLabel, LoadingLine, Spinner } from "./Spinner";
 
 type FileViewerProps = {
   preview: FilePreview;
   busy?: boolean;
+  editor: FileEditorView;
   onClose: () => void;
   onReload: () => void;
+  onEdit: () => void;
+  onDraftChange: (draft: string) => void;
+  onCancelEdit: () => void;
+  onSave: () => void;
+  onPromptDelete: () => void;
+  onCancelDelete: () => void;
+  onConfirmDelete: () => void;
 };
 
 function tableNotice(
@@ -70,11 +81,26 @@ function tableNotice(
   return null;
 }
 
-export function FileViewer({ preview, busy = false, onClose, onReload }: FileViewerProps) {
+export function FileViewer({
+  preview,
+  busy = false,
+  editor,
+  onClose,
+  onReload,
+  onEdit,
+  onDraftChange,
+  onCancelEdit,
+  onSave,
+  onPromptDelete,
+  onCancelDelete,
+  onConfirmDelete,
+}: FileViewerProps) {
   const image = preview.kind === "image";
-  const text = preview.text ?? "";
+  const text = editor.editing ? editor.draft : preview.text ?? "";
   const markdown = !image && isMarkdownPath(preview.path);
   const table = !image && isDelimitedPath(preview.path);
+  const deleteFlow =
+    editor.confirmingDelete || editor.deleting || editor.deleteError;
   const [wrap, setWrap] = useState(false);
   const [formatted, setFormatted] = useState(table);
   const [copied, setCopied] = useState(false);
@@ -164,116 +190,227 @@ export function FileViewer({ preview, busy = false, onClose, onReload }: FileVie
   return (
     <div className="file-viewer" data-file-preview data-file-path={preview.path}>
       <div className="file-viewer__header">
-        <button
-          type="button"
-          className="file-viewer__button"
-          data-action="file-preview-close"
-          aria-label="Close file preview"
-          title="Back to files"
-          onClick={onClose}
-        >
-          <ArrowLeftIcon aria-hidden width={14} height={14} />
-        </button>
+        {editor.editing ? null : (
+          <button
+            type="button"
+            className="file-viewer__button"
+            data-action="file-preview-close"
+            aria-label="Close file preview"
+            title="Back to files"
+            disabled={editor.busy}
+            onClick={onClose}
+          >
+            <ArrowLeftIcon aria-hidden width={14} height={14} />
+          </button>
+        )}
         <span className="file-viewer__path" title={preview.path}>
           {preview.path}
         </span>
         <span className="file-viewer__meta" data-file-meta>
           {meta}
         </span>
-        {markdown ? (
-          <button
-            type="button"
-            className="file-viewer__button"
-            data-action="file-markdown-toggle"
-            aria-label={formatted ? "View Markdown source" : "Preview Markdown"}
-            aria-pressed={formatted}
-            title={formatted ? "View Markdown source" : "Preview Markdown"}
-            onClick={() => setFormatted((current) => !current)}
-          >
-            {formatted ? (
-              <CodeIcon aria-hidden width={14} height={14} />
-            ) : (
-              <EyeOpenIcon aria-hidden width={14} height={14} />
-            )}
-          </button>
-        ) : null}
-        {table ? (
-          <button
-            type="button"
-            className="file-viewer__button"
-            data-action="file-table-toggle"
-            aria-label={formatted ? "View raw source" : "Preview table"}
-            aria-pressed={formatted}
-            title={formatted ? "View raw source" : "Preview table"}
-            onClick={() => setFormatted((current) => !current)}
-          >
-            {formatted ? (
-              <CodeIcon aria-hidden width={14} height={14} />
-            ) : (
-              <TableIcon aria-hidden width={14} height={14} />
-            )}
-          </button>
-        ) : null}
-        {imageSrc && !imageFailed ? (
-          <button
-            type="button"
-            className="file-viewer__button"
-            data-action="file-image-expand"
-            aria-label="Open full-window image viewer"
-            title="Open full-window image viewer"
-            disabled={busy}
-            onClick={openImageViewer}
-          >
-            <EnterFullScreenIcon aria-hidden width={14} height={14} />
-          </button>
-        ) : null}
-        {showWrap ? (
-          <button
-            type="button"
-            className="file-viewer__button file-viewer__button--text"
-            data-action="file-wrap-toggle"
-            aria-pressed={wrap}
-            title="Toggle word wrap"
-            onClick={() => setWrap((current) => !current)}
-          >
-            Wrap
-          </button>
-        ) : null}
-        {showCopy ? (
-          <button
-            type="button"
-            className="file-viewer__button"
-            data-action="file-copy"
-            aria-label={copied ? "Copied" : "Copy file contents"}
-            title={copied ? "Copied" : "Copy file contents"}
-            onClick={() => void copyContents()}
-          >
-            {copied ? (
-              <CheckIcon aria-hidden width={14} height={14} />
-            ) : (
-              <CopyIcon aria-hidden width={14} height={14} />
-            )}
-          </button>
-        ) : null}
-        <button
-          type="button"
-          className="file-viewer__button"
-          data-action="file-reload"
-          aria-label="Reload file"
-          title="Reload file"
-          disabled={busy}
-          aria-busy={busy || undefined}
-          onClick={reload}
-        >
-          {busy ? <Spinner /> : <ReloadIcon aria-hidden width={14} height={14} />}
-        </button>
+        {editor.editing ? (
+          <>
+            <button
+              type="button"
+              className="file-viewer__button file-viewer__button--text"
+              data-action="file-edit-cancel"
+              onClick={onCancelEdit}
+              disabled={editor.saving}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="file-viewer__save"
+              data-action="file-edit-save"
+              onClick={onSave}
+              disabled={editor.saving}
+              aria-busy={editor.saving || undefined}
+            >
+              {editor.saving ? <BusyLabel>Saving...</BusyLabel> : "Save"}
+            </button>
+          </>
+        ) : (
+          <>
+            {!deleteFlow && markdown ? (
+              <button
+                type="button"
+                className="file-viewer__button"
+                data-action="file-markdown-toggle"
+                aria-label={formatted ? "View Markdown source" : "Preview Markdown"}
+                aria-pressed={formatted}
+                title={formatted ? "View Markdown source" : "Preview Markdown"}
+                onClick={() => setFormatted((current) => !current)}
+              >
+                {formatted ? (
+                  <CodeIcon aria-hidden width={14} height={14} />
+                ) : (
+                  <EyeOpenIcon aria-hidden width={14} height={14} />
+                )}
+              </button>
+            ) : null}
+            {!deleteFlow && table ? (
+              <button
+                type="button"
+                className="file-viewer__button"
+                data-action="file-table-toggle"
+                aria-label={formatted ? "View raw source" : "Preview table"}
+                aria-pressed={formatted}
+                title={formatted ? "View raw source" : "Preview table"}
+                onClick={() => setFormatted((current) => !current)}
+              >
+                {formatted ? (
+                  <CodeIcon aria-hidden width={14} height={14} />
+                ) : (
+                  <TableIcon aria-hidden width={14} height={14} />
+                )}
+              </button>
+            ) : null}
+            {!deleteFlow && imageSrc && !imageFailed ? (
+              <button
+                type="button"
+                className="file-viewer__button"
+                data-action="file-image-expand"
+                aria-label="Open full-window image viewer"
+                title="Open full-window image viewer"
+                disabled={busy || editor.busy}
+                onClick={openImageViewer}
+              >
+                <EnterFullScreenIcon aria-hidden width={14} height={14} />
+              </button>
+            ) : null}
+            {!deleteFlow && showWrap ? (
+              <button
+                type="button"
+                className="file-viewer__button file-viewer__button--text"
+                data-action="file-wrap-toggle"
+                aria-pressed={wrap}
+                title="Toggle word wrap"
+                onClick={() => setWrap((current) => !current)}
+              >
+                Wrap
+              </button>
+            ) : null}
+            {!deleteFlow && showCopy ? (
+              <button
+                type="button"
+                className="file-viewer__button"
+                data-action="file-copy"
+                aria-label={copied ? "Copied" : "Copy file contents"}
+                title={copied ? "Copied" : "Copy file contents"}
+                onClick={() => void copyContents()}
+              >
+                {copied ? (
+                  <CheckIcon aria-hidden width={14} height={14} />
+                ) : (
+                  <CopyIcon aria-hidden width={14} height={14} />
+                )}
+              </button>
+            ) : null}
+            {!deleteFlow && editor.editable ? (
+              <button
+                type="button"
+                className="file-viewer__button"
+                data-action="file-edit"
+                aria-label="Edit file"
+                title="Edit file"
+                disabled={busy || editor.busy}
+                onClick={onEdit}
+              >
+                <Pencil1Icon aria-hidden width={14} height={14} />
+              </button>
+            ) : null}
+            {!deleteFlow && editor.deletable ? (
+              <button
+                type="button"
+                className="file-viewer__button"
+                data-action="file-delete"
+                aria-label="Delete file"
+                title="Delete file"
+                disabled={busy || editor.busy}
+                onClick={onPromptDelete}
+              >
+                <TrashIcon aria-hidden width={14} height={14} />
+              </button>
+            ) : null}
+            {!deleteFlow ? (
+              <button
+                type="button"
+                className="file-viewer__button"
+                data-action="file-reload"
+                aria-label="Reload file"
+                title="Reload file"
+                disabled={busy || editor.busy}
+                aria-busy={busy || undefined}
+                onClick={reload}
+              >
+                {busy ? <Spinner /> : <ReloadIcon aria-hidden width={14} height={14} />}
+              </button>
+            ) : null}
+          </>
+        )}
       </div>
-      {notice ? (
+      {deleteFlow ? (
+        <div className="file-viewer__confirm" role="group" aria-label="Delete file">
+          <span className="file-viewer__confirm-text">Delete this file?</span>
+          <button
+            type="button"
+            className="file-viewer__cancel"
+            data-action="file-delete-cancel"
+            onClick={onCancelDelete}
+            disabled={editor.deleting}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="file-viewer__danger"
+            data-action="file-delete-confirm"
+            onClick={onConfirmDelete}
+            disabled={editor.deleting}
+            aria-busy={editor.deleting || undefined}
+          >
+            {editor.deleting ? <BusyLabel>Deleting...</BusyLabel> : "Delete"}
+          </button>
+          {editor.deleteError && editor.error ? (
+            <p className="file-viewer__error" role="alert" data-file-delete-error>
+              {editor.error}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+      {editor.saveError && editor.error ? (
+        <div className="file-viewer__error" role="alert" data-file-edit-error>
+          <span>{editor.error}</span>
+          <button
+            type="button"
+            className="file-viewer__cancel"
+            data-action="file-edit-reload"
+            onClick={onReload}
+            disabled={busy}
+          >
+            Reload file
+          </button>
+        </div>
+      ) : null}
+      {notice && !editor.editing ? (
         <p className="file-viewer__notice" role="note" data-file-notice>
           {notice}
         </p>
       ) : null}
-      {image ? (
+      {editor.editing ? (
+        <textarea
+          className="file-viewer__editor"
+          data-file-editor
+          aria-label={`Edit ${preview.path}`}
+          value={editor.draft}
+          spellCheck={false}
+          disabled={editor.saving}
+          onChange={(event) => onDraftChange(event.target.value)}
+          autoFocus
+        />
+      ) : image ? (
         imageSrc ? (
           imageFailed ? (
             <p className="file-viewer__state" role="status">

@@ -1,8 +1,10 @@
 //! Project file discovery and editor launch for terminal quick-open.
 
 use anyhow::{Context, Result};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use crate::doctor;
@@ -978,6 +980,357 @@ fn shell_quote(value: &str) -> String {
     format!("\"{}\"", value.replace('"', "\\\""))
 }
 
+/// Largest file the extension may write through `file-write` or `file-create`.
+pub const MAX_FILE_WRITE_BYTES: usize = 1024 * 1024;
+/// Largest file whose full content is hashed for edit and delete revisions.
+const MAX_FILE_HASH_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileEditError {
+    /// The request cannot be applied as written (path, size, binary).
+    Invalid(String),
+    /// The target file or folder is missing.
+    NotFound(String),
+    /// The file exists (create) or changed on disk (write or delete).
+    Conflict(String),
+    /// The filesystem failed while applying the change.
+    Io(String),
+}
+
+impl FileEditError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            FileEditError::Invalid(_) => "malformed_line",
+            FileEditError::NotFound(_) => "not_found",
+            FileEditError::Conflict(_) => "conflict",
+            FileEditError::Io(_) => "internal",
+        }
+    }
+}
+
+impl std::fmt::Display for FileEditError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FileEditError::Invalid(message)
+            | FileEditError::NotFound(message)
+            | FileEditError::Conflict(message)
+            | FileEditError::Io(message) => formatter.write_str(message),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileMutation {
+    pub path: String,
+    pub sha256: String,
+    pub bytes: usize,
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Hashes the full file when it is small enough to edit or delete here. A
+/// larger file returns None so the preview stays read-only.
+pub fn file_sha256(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() > MAX_FILE_HASH_BYTES {
+        return None;
+    }
+    let mut reader = file.take(MAX_FILE_HASH_BYTES + 1);
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let read = reader.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        total += read as u64;
+        if total > MAX_FILE_HASH_BYTES {
+            return None;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Some(
+        hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
+}
+
+fn safe_relative_path(path: &str) -> std::result::Result<PathBuf, FileEditError> {
+    if path.is_empty() || path.len() > 4096 || path.contains('\0') {
+        return Err(FileEditError::Invalid(
+            "file path must be a non-empty relative path".into(),
+        ));
+    }
+    if path.ends_with('/') || path.ends_with('\\') {
+        return Err(FileEditError::Invalid("file path must name a file".into()));
+    }
+    let raw = Path::new(path);
+    if raw.is_absolute() {
+        return Err(FileEditError::Invalid(
+            "file path must be relative to the project".into(),
+        ));
+    }
+    let mut clean = PathBuf::new();
+    for component in raw.components() {
+        match component {
+            Component::Normal(part) => {
+                let Some(part) = part.to_str() else {
+                    return Err(FileEditError::Invalid(
+                        "file path must be valid text".into(),
+                    ));
+                };
+                if part == ".git" || part == ".hg" || part == ".svn" {
+                    return Err(FileEditError::Invalid(format!(
+                        "refusing to change repository metadata: {path}"
+                    )));
+                }
+                clean.push(part);
+            }
+            Component::CurDir => {}
+            _ => {
+                return Err(FileEditError::Invalid(format!(
+                    "file path must stay inside the project: {path}"
+                )));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(FileEditError::Invalid("file path must name a file".into()));
+    }
+    Ok(clean)
+}
+
+/// Resolves the parent folder inside the project and joins the new file name.
+/// A symlinked parent that escapes the project is refused.
+fn resolve_parent(
+    root: &Path,
+    relative: &Path,
+) -> std::result::Result<(PathBuf, String), FileEditError> {
+    let root = std::fs::canonicalize(root).map_err(|error| {
+        FileEditError::Io(format!("cannot resolve the project folder: {error}"))
+    })?;
+    let name = relative
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_string)
+        .ok_or_else(|| FileEditError::Invalid("file path must name a file".into()))?;
+    let joined = root.join(relative);
+    let parent_raw = joined.parent().unwrap_or(&root);
+    let parent_label = relative
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| parent.display().to_string())
+        .unwrap_or_else(|| ".".into());
+    let parent = std::fs::canonicalize(parent_raw)
+        .map_err(|_| FileEditError::NotFound(format!("folder does not exist: {parent_label}")))?;
+    if !parent.is_dir() {
+        return Err(FileEditError::NotFound(format!(
+            "folder does not exist: {parent_label}"
+        )));
+    }
+    if !parent.starts_with(&root) {
+        return Err(FileEditError::Invalid(
+            "file path must stay inside the project".into(),
+        ));
+    }
+    Ok((parent.join(&name), name))
+}
+
+fn resolve_existing_file(
+    root: &Path,
+    path: &str,
+) -> std::result::Result<(PathBuf, std::fs::Metadata), FileEditError> {
+    let relative = safe_relative_path(path)?;
+    let (target, _name) = resolve_parent(root, &relative)?;
+    let metadata = std::fs::symlink_metadata(&target)
+        .map_err(|_| FileEditError::NotFound(format!("file does not exist: {path}")))?;
+    if metadata.file_type().is_symlink() {
+        return Err(FileEditError::Invalid(format!(
+            "refusing to change a symlink: {path}"
+        )));
+    }
+    if !metadata.is_file() {
+        return Err(FileEditError::Invalid(format!("not a file: {path}")));
+    }
+    Ok((target, metadata))
+}
+
+fn validate_edit_text(text: &str) -> std::result::Result<(), FileEditError> {
+    if text.len() > MAX_FILE_WRITE_BYTES {
+        return Err(FileEditError::Invalid(format!(
+            "this file is larger than the {} KiB editing limit",
+            MAX_FILE_WRITE_BYTES / 1024
+        )));
+    }
+    if text.contains('\0') {
+        return Err(FileEditError::Invalid(
+            "binary files cannot be edited here".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn normalize_sha(value: &str) -> std::result::Result<String, FileEditError> {
+    let trimmed = value.trim();
+    if trimmed.len() != 64
+        || !trimmed
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+    {
+        return Err(FileEditError::Invalid(
+            "expected_sha256 must be the file's SHA-256".into(),
+        ));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+fn write_file_atomic(
+    target: &Path,
+    bytes: &[u8],
+    metadata: &std::fs::Metadata,
+) -> std::io::Result<()> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file");
+    let temp = parent.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let result = (|| -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        let mut handle = options.open(&temp)?;
+        handle.write_all(bytes)?;
+        handle.sync_all()?;
+        drop(handle);
+        std::fs::rename(&temp, target)?;
+        #[cfg(unix)]
+        {
+            let _ = std::fs::set_permissions(target, metadata.permissions());
+            let _ = std::fs::File::open(parent).and_then(|directory| directory.sync_all());
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+/// Replaces an existing project file with `text` when the file on disk still
+/// has `expected_sha256`, then returns the new revision.
+pub fn write_project_file(
+    root: &Path,
+    path: &str,
+    text: &str,
+    expected_sha256: &str,
+) -> std::result::Result<FileMutation, FileEditError> {
+    validate_edit_text(text)?;
+    let expected = normalize_sha(expected_sha256)?;
+    let (target, metadata) = resolve_existing_file(root, path)?;
+    if metadata.len() > MAX_FILE_WRITE_BYTES as u64 {
+        return Err(FileEditError::Invalid(format!(
+            "this file is larger than the {} KiB editing limit",
+            MAX_FILE_WRITE_BYTES / 1024
+        )));
+    }
+    let current = std::fs::read(&target)
+        .map_err(|error| FileEditError::Io(format!("cannot read {path}: {error}")))?;
+    if sha256_hex(&current) != expected {
+        return Err(FileEditError::Conflict(
+            "this file changed on disk since it was opened".into(),
+        ));
+    }
+    write_file_atomic(&target, text.as_bytes(), &metadata)
+        .map_err(|error| FileEditError::Io(format!("cannot save {path}: {error}")))?;
+    Ok(FileMutation {
+        path: path.to_string(),
+        sha256: sha256_hex(text.as_bytes()),
+        bytes: text.len(),
+    })
+}
+
+/// Creates a new project file and refuses to overwrite an existing path.
+pub fn create_project_file(
+    root: &Path,
+    path: &str,
+    text: &str,
+) -> std::result::Result<FileMutation, FileEditError> {
+    validate_edit_text(text)?;
+    let relative = safe_relative_path(path)?;
+    let (target, _name) = resolve_parent(root, &relative)?;
+    match std::fs::symlink_metadata(&target) {
+        Ok(_) => {
+            return Err(FileEditError::Conflict(format!(
+                "a file already exists at {path}"
+            )))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(FileEditError::Io(format!("cannot inspect {path}: {error}"))),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    let mut handle = options.open(&target).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            FileEditError::Conflict(format!("a file already exists at {path}"))
+        } else {
+            FileEditError::Io(format!("cannot create {path}: {error}"))
+        }
+    })?;
+    if let Err(error) = handle
+        .write_all(text.as_bytes())
+        .and_then(|_| handle.sync_all())
+    {
+        let _ = std::fs::remove_file(&target);
+        return Err(FileEditError::Io(format!("cannot write {path}: {error}")));
+    }
+    Ok(FileMutation {
+        path: path.to_string(),
+        sha256: sha256_hex(text.as_bytes()),
+        bytes: text.len(),
+    })
+}
+
+/// Deletes an existing project file when its content still matches
+/// `expected_sha256`.
+pub fn delete_project_file(
+    root: &Path,
+    path: &str,
+    expected_sha256: &str,
+) -> std::result::Result<FileMutation, FileEditError> {
+    let expected = normalize_sha(expected_sha256)?;
+    let (target, _metadata) = resolve_existing_file(root, path)?;
+    let sha256 = file_sha256(&target)
+        .ok_or_else(|| FileEditError::Invalid("this file is too large to change here".into()))?;
+    if sha256 != expected {
+        return Err(FileEditError::Conflict(
+            "this file changed on disk since it was opened".into(),
+        ));
+    }
+    let bytes = std::fs::metadata(&target)
+        .map(|m| m.len() as usize)
+        .unwrap_or(0);
+    std::fs::remove_file(&target)
+        .map_err(|error| FileEditError::Io(format!("cannot delete {path}: {error}")))?;
+    Ok(FileMutation {
+        path: path.to_string(),
+        sha256,
+        bytes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1675,5 +2028,117 @@ mod tests {
         let all = list_with_git(dir.path(), true, &[]).unwrap();
         let all = all.items;
         assert!(all.contains(&"ignored.log".to_string()));
+    }
+
+    #[test]
+    fn write_create_and_delete_keep_revisions_and_refuse_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let created = create_project_file(dir.path(), "notes.txt", "first\n").unwrap();
+        assert_eq!(created.path, "notes.txt");
+        assert_eq!(created.sha256, sha256_hex(b"first\n"));
+        assert_eq!(created.bytes, 6);
+        assert_eq!(
+            create_project_file(dir.path(), "notes.txt", "again").unwrap_err(),
+            FileEditError::Conflict("a file already exists at notes.txt".into())
+        );
+
+        let mismatched =
+            write_project_file(dir.path(), "notes.txt", "second\n", &"0".repeat(64)).unwrap_err();
+        assert_eq!(
+            mismatched,
+            FileEditError::Conflict("this file changed on disk since it was opened".into())
+        );
+        let written =
+            write_project_file(dir.path(), "notes.txt", "second\n", &created.sha256).unwrap();
+        assert_eq!(written.sha256, sha256_hex(b"second\n"));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes.txt")).unwrap(),
+            "second\n"
+        );
+
+        let missing =
+            write_project_file(dir.path(), "missing.txt", "x", &created.sha256).unwrap_err();
+        assert_eq!(
+            missing,
+            FileEditError::NotFound("file does not exist: missing.txt".into())
+        );
+        let not_hex = write_project_file(dir.path(), "notes.txt", "x", "not-a-hash").unwrap_err();
+        assert!(matches!(not_hex, FileEditError::Invalid(_)));
+        let stale_delete =
+            delete_project_file(dir.path(), "notes.txt", &created.sha256).unwrap_err();
+        assert_eq!(
+            stale_delete,
+            FileEditError::Conflict("this file changed on disk since it was opened".into())
+        );
+        let deleted = delete_project_file(dir.path(), "notes.txt", &written.sha256).unwrap();
+        assert_eq!(deleted.sha256, written.sha256);
+        assert!(!dir.path().join("notes.txt").exists());
+    }
+
+    #[test]
+    fn file_mutations_refuse_escapes_metadata_and_binary_content() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::write(dir.path().join(".git/config"), "x").unwrap();
+        std::fs::write(dir.path().join("real.txt"), "real").unwrap();
+        std::fs::create_dir_all(dir.path().join("nested")).unwrap();
+        let hash = sha256_hex(b"real");
+
+        for path in [
+            "../outside.txt",
+            "/etc/passwd",
+            ".git/config",
+            "nested/../real.txt",
+            "nested/",
+        ] {
+            let error = write_project_file(dir.path(), path, "x", &hash).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    FileEditError::Invalid(_) | FileEditError::NotFound(_)
+                ),
+                "{path}: {error:?}"
+            );
+            assert!(matches!(
+                create_project_file(dir.path(), path, "").unwrap_err(),
+                FileEditError::Invalid(_)
+            ));
+        }
+        let missing_parent = create_project_file(dir.path(), "missing/child.txt", "").unwrap_err();
+        assert_eq!(
+            missing_parent,
+            FileEditError::NotFound("folder does not exist: missing".into())
+        );
+        let binary = write_project_file(dir.path(), "real.txt", "bin\0ary", &hash).unwrap_err();
+        assert_eq!(
+            binary,
+            FileEditError::Invalid("binary files cannot be edited here".into())
+        );
+        let huge = "x".repeat(MAX_FILE_WRITE_BYTES + 1);
+        let too_large = write_project_file(dir.path(), "real.txt", &huge, &hash).unwrap_err();
+        assert!(matches!(too_large, FileEditError::Invalid(_)));
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(outside.path(), dir.path().join("escape")).unwrap();
+            let escaped = create_project_file(dir.path(), "escape/child.txt", "").unwrap_err();
+            assert!(matches!(escaped, FileEditError::Invalid(_)), "{escaped:?}");
+            std::os::unix::fs::symlink(
+                outside.path().join("target.txt"),
+                dir.path().join("link.txt"),
+            )
+            .unwrap();
+            let through_link = write_project_file(dir.path(), "link.txt", "x", &hash).unwrap_err();
+            assert!(
+                matches!(through_link, FileEditError::Invalid(_)),
+                "{through_link:?}"
+            );
+            let delete_link = delete_project_file(dir.path(), "link.txt", &hash).unwrap_err();
+            assert!(
+                matches!(delete_link, FileEditError::Invalid(_)),
+                "{delete_link:?}"
+            );
+        }
     }
 }

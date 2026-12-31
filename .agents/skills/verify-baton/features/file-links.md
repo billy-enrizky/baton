@@ -22,6 +22,12 @@
 - A candidate must resolve to an existing regular file under the thread cwd or the repository root. The picker is the terminal form of a clickable link, and Enter opens the selected file at its line in the configured `VISUAL`/`EDITOR`.
 - The empty state names the picker and says a path:line a turn printed appears here.
 
+## Completion
+
+- Typing `/links ` offers the thread's printed file paths with their source-line context, bounded to 40 rows; a typed prefix narrows the list before the bound applies, Tab fills `/links <path> `, and Enter opens the picker filtered to that path.
+- The scan reads every stored message plus the live tool rows, so its result is cached with the thread it came from and refreshed after five seconds or when `/links` runs. Typing a filter therefore does not list the store on every keystroke.
+- Proof: `links_completion_offers_transcript_paths_and_filters_by_prefix`, `links_completion_reuses_the_scan_until_the_links_command_refreshes_it`, and `.agents/skills/verify-baton/scripts/links_completion_probe.py`.
+
 ## How to get to it (user POV)
 Have a turn print a file reference (for example `My Docs/a.txt:1:hello`), then type `/links` in the TUI. Type `/links <query>` to filter, Up/Down to select, Enter to open the file at its line, Esc to close.
 

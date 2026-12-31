@@ -909,6 +909,17 @@ struct SkillsCompletionCache {
 
 const SKILLS_COMPLETION_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The transcript link paths `/links ` completes. Listing every stored
+/// message to scan for printed paths is a real query, so the rows are kept
+/// for the composer instead of being re-read on every keystroke.
+struct LinksCompletionCache {
+    thread_id: String,
+    read_at: std::time::Instant,
+    rows: Vec<(String, String)>,
+}
+
+const LINKS_COMPLETION_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// What the destination picker installs: an installed skill or a registry
 /// skill that is downloaded on confirmation.
 #[derive(Debug, Clone)]
@@ -3366,6 +3377,7 @@ pub struct TuiState {
     diff_cache: std::cell::RefCell<diff_render::DiffCache>,
     markdown_cache: std::cell::RefCell<markdown::MarkdownCache>,
     skills_completion_cache: std::cell::RefCell<Option<SkillsCompletionCache>>,
+    links_completion_cache: std::cell::RefCell<Option<LinksCompletionCache>>,
     transcript_cache: std::cell::RefCell<TranscriptCache>,
     permission_mode: PermissionMode,
     scroll_offset: usize,
@@ -3894,6 +3906,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         diff_cache: std::cell::RefCell::new(diff_render::DiffCache::default()),
         markdown_cache: std::cell::RefCell::new(markdown::MarkdownCache::default()),
         skills_completion_cache: std::cell::RefCell::new(None),
+        links_completion_cache: std::cell::RefCell::new(None),
         transcript_cache: std::cell::RefCell::new(TranscriptCache::default()),
         permission_mode,
         scroll_offset: 0,
@@ -11893,6 +11906,51 @@ fn skills_completion_rows(state: &TuiState) -> Vec<(String, String)> {
     rows
 }
 
+/// How many link paths `/links ` offers before the list is cut. The picker
+/// still holds every link; the completion only needs enough rows to name the
+/// path being typed.
+const LINK_COMPLETION_LIMIT: usize = 40;
+
+/// The transcript link paths and contexts for the `/links` completion,
+/// re-read only when the thread changed or the cached scan aged out.
+fn links_completion_rows(state: &TuiState) -> Vec<(String, String)> {
+    {
+        let cache = state.links_completion_cache.borrow();
+        if let Some(cache) = cache.as_ref() {
+            if cache.thread_id == state.thread.id && cache.read_at.elapsed() < LINKS_COMPLETION_TTL
+            {
+                return cache.rows.clone();
+            }
+        }
+    }
+    // The same scan as the `/links` command: every stored message plus the
+    // live tool rows, so a path from an earlier page is still completable.
+    let all = state
+        .store
+        .lock()
+        .unwrap()
+        .list_messages(&state.thread.id)
+        .unwrap_or_default();
+    let mut texts: Vec<&str> = all.iter().map(|message| message.text.as_str()).collect();
+    texts.extend(state.tool_lines.iter().map(|line| line.label.as_str()));
+    let mut rows: Vec<(String, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for link in crate::file_links::scan(texts, std::path::Path::new(&state.thread.cwd)) {
+        let path = crate::sanitize::sanitize_single_line(&link.path);
+        if path.is_empty() || !seen.insert(path.clone()) {
+            continue;
+        }
+        let context = crate::sanitize::sanitize_single_line(&link.context);
+        rows.push((path, context));
+    }
+    *state.links_completion_cache.borrow_mut() = Some(LinksCompletionCache {
+        thread_id: state.thread.id.clone(),
+        read_at: std::time::Instant::now(),
+        rows: rows.clone(),
+    });
+    rows
+}
+
 fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestion> {
     let mut suggestions = Vec::new();
     match command {
@@ -12369,6 +12427,35 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                     "--ignored",
                     "include gitignored files; build output and secrets can appear",
                 );
+            }
+        }
+        "/links" => {
+            // The picker filters its rows by a path substring, so a typed
+            // prefix narrows the paths the completion offers and a printed
+            // link never has to be recalled by heart.
+            let typed = state
+                .input
+                .strip_prefix("/links ")
+                .unwrap_or_default()
+                .trim_start()
+                .to_lowercase();
+            for (path, context) in links_completion_rows(state)
+                .into_iter()
+                .filter(|(path, _)| path.to_lowercase().starts_with(&typed))
+                .take(LINK_COMPLETION_LIMIT)
+            {
+                let context: String = context
+                    .trim()
+                    .chars()
+                    .map(|ch| if ch == '|' { '/' } else { ch })
+                    .take(64)
+                    .collect();
+                let description = if context.trim().is_empty() {
+                    format!("filter the links picker to {path}")
+                } else {
+                    format!("filter the links picker to {path}: {}", context.trim())
+                };
+                push_suggestion(&mut suggestions, command, &path, description);
             }
         }
         "/grep" => {
@@ -33603,6 +33690,7 @@ fn handle_command(
             open_files_picker(state, store, &args, false);
         }
         "/links" => {
+            state.links_completion_cache.borrow_mut().take();
             let query = args.join(" ").to_lowercase();
             // A long thread may hold only its newest page in the transcript;
             // the link scan still covers every stored message.
@@ -54913,6 +55001,7 @@ mod tests {
             diff_cache: std::cell::RefCell::new(diff_render::DiffCache::default()),
             markdown_cache: std::cell::RefCell::new(markdown::MarkdownCache::default()),
             skills_completion_cache: std::cell::RefCell::new(None),
+            links_completion_cache: std::cell::RefCell::new(None),
             transcript_cache: std::cell::RefCell::new(TranscriptCache::default()),
             permission_mode: PermissionMode::Default,
             scroll_offset: 0,
@@ -86758,6 +86847,154 @@ exit 1
             "{rendered}"
         );
         assert!(rendered.contains("esc close"), "{rendered}");
+    }
+
+    #[test]
+    fn links_completion_offers_transcript_paths_and_filters_by_prefix() {
+        let home = tempfile::tempdir().unwrap();
+        let project = files_project(&[
+            ("src/parser.rs", "fn parse() {}\n"),
+            ("src/lexer.rs", "fn lex() {}\n"),
+        ]);
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.cwd = project.path().to_string_lossy().to_string();
+        seed_messages(
+            &store,
+            &[MessageRow {
+                id: 1,
+                thread_id: state.thread.id.clone(),
+                turn: 1,
+                role: "assistant".into(),
+                provider: None,
+                model: None,
+                text: "failed at src/parser.rs:7:3: bad token".into(),
+                created_at: String::new(),
+            }],
+        );
+
+        state.input = "/links ".to_string();
+        state.input_cursor = state.input.chars().count();
+        let offered = suggestions_for(&state);
+        assert!(
+            offered
+                .iter()
+                .any(|suggestion| suggestion.insert == "/links src/parser.rs"),
+            "{offered:?}"
+        );
+        let parser_row = offered
+            .iter()
+            .find(|suggestion| suggestion.insert == "/links src/parser.rs")
+            .unwrap();
+        assert!(
+            parser_row.description.contains("bad token"),
+            "{}",
+            parser_row.description
+        );
+        assert!(
+            offered
+                .iter()
+                .all(|suggestion| suggestion.insert.starts_with("/links ")),
+            "{offered:?}"
+        );
+        assert!(
+            offered.len() <= LINK_COMPLETION_LIMIT,
+            "the completion list stays bounded: {}",
+            offered.len()
+        );
+
+        state.input = "/links src/par".to_string();
+        state.input_cursor = state.input.chars().count();
+        let filtered: Vec<String> = suggestions_for(&state)
+            .into_iter()
+            .map(|suggestion| suggestion.insert)
+            .collect();
+        assert_eq!(filtered, vec!["/links src/parser.rs".to_string()]);
+
+        state.input = "/links src/parser.rs".to_string();
+        state.input_cursor = state.input.chars().count();
+        assert!(
+            suggestions_for(&state).is_empty(),
+            "a complete path is not re-offered as a completion"
+        );
+
+        state.input = "/links src/nothing".to_string();
+        state.input_cursor = state.input.chars().count();
+        assert!(suggestions_for(&state).is_empty());
+    }
+
+    #[test]
+    fn links_completion_reuses_the_scan_until_the_links_command_refreshes_it() {
+        let home = tempfile::tempdir().unwrap();
+        let project = files_project(&[
+            ("src/parser.rs", "fn parse() {}\n"),
+            ("src/lexer.rs", "fn lex() {}\n"),
+        ]);
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.cwd = project.path().to_string_lossy().to_string();
+        seed_messages(
+            &store,
+            &[MessageRow {
+                id: 1,
+                thread_id: state.thread.id.clone(),
+                turn: 1,
+                role: "assistant".into(),
+                provider: None,
+                model: None,
+                text: "failed at src/parser.rs:7:3: bad token".into(),
+                created_at: String::new(),
+            }],
+        );
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        state.input = "/links src/".to_string();
+        state.input_cursor = state.input.chars().count();
+        let offered: Vec<String> = suggestions_for(&state)
+            .into_iter()
+            .map(|suggestion| suggestion.insert)
+            .collect();
+        assert!(
+            offered.contains(&"/links src/parser.rs".to_string()),
+            "{offered:?}"
+        );
+
+        seed_messages(
+            &store,
+            &[MessageRow {
+                id: 2,
+                thread_id: state.thread.id.clone(),
+                turn: 2,
+                role: "assistant".into(),
+                provider: None,
+                model: None,
+                text: "failed at src/lexer.rs:1:1: bad token".into(),
+                created_at: String::new(),
+            }],
+        );
+        state.suggestion_cache.borrow_mut().take();
+        let cached: Vec<String> = suggestions_for(&state)
+            .into_iter()
+            .map(|suggestion| suggestion.insert)
+            .collect();
+        assert!(
+            !cached.contains(&"/links src/lexer.rs".to_string()),
+            "the completion reused the scan instead of listing the store per keystroke: {cached:?}"
+        );
+
+        handle_command(&mut state, &store, &sender, "/links");
+        state.overlay = Overlay::None;
+        state.input = "/links src/".to_string();
+        state.input_cursor = state.input.chars().count();
+        state.suggestion_cache.borrow_mut().take();
+        let refreshed: Vec<String> = suggestions_for(&state)
+            .into_iter()
+            .map(|suggestion| suggestion.insert)
+            .collect();
+        assert!(
+            refreshed.contains(&"/links src/lexer.rs".to_string()),
+            "the /links command refreshed the completion rows: {refreshed:?}"
+        );
     }
 
     #[test]

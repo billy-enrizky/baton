@@ -559,6 +559,38 @@ describe("goal chip markup", () => {
     expect(cleared).toContain("Clearing...");
   });
 
+  test("a failed goal action shows a plain error with Try again inside the popover", () => {
+    const html = renderToStaticMarkup(
+      <GoalChip
+        goal={goalStateFromThread(source())}
+        actionError="Baton Helper is not responding."
+        onRetry={noop}
+        open
+        onOpenChange={noop}
+        onSet={noop}
+        onPause={noop}
+        onResume={noop}
+        onClear={noop}
+      />,
+    );
+    expect(html).toContain("data-goal-menu-error");
+    expect(html).toContain("Baton Helper is not responding.");
+    expect(html).toContain('data-action="retry-goal-action"');
+    expect(html).toContain("Try again");
+    const clean = renderToStaticMarkup(
+      <GoalChip
+        goal={goalStateFromThread(source())}
+        open
+        onOpenChange={noop}
+        onSet={noop}
+        onPause={noop}
+        onResume={noop}
+        onClear={noop}
+      />,
+    );
+    expect(clean).not.toContain("data-goal-menu-error");
+  });
+
   test("a blocked chip resumes, and a completed chip only clears or replaces", () => {
     const blocked = renderToStaticMarkup(
       <GoalChip

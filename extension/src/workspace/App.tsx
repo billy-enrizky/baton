@@ -184,6 +184,17 @@ import { ProviderSetup, ProviderSetupSkeleton } from "./ProviderSetup";
 import { harnessReady, pickInitialHarness, readyHarness } from "./providerSetupModel";
 import { HelperSetup } from "./HelperSetup";
 import { SidebarSkeleton } from "./SidebarSkeleton";
+import {
+  INITIAL_LIST_LOAD,
+  beginListLoad,
+  clearListLoadError,
+  isListLoadCurrent,
+  listLoadFail,
+  listLoadOk,
+  listLoadView,
+  resetListLoad,
+  type ListLoadState,
+} from "./listLoad";
 import { BusyLabel, LoadingLine, Spinner } from "./Spinner";
 import { helperPollDelay } from "./helperInstall";
 import {
@@ -1104,6 +1115,49 @@ function useSessionLoadController() {
   };
 }
 
+/// Owns one read-only list load in a ref and publishes its projection to
+/// React. The ref is the source of truth for async reply checks, so a stale
+/// project-list or threads reply never paints or clears a newer spinner.
+function useListLoadController(initial: ListLoadState = INITIAL_LIST_LOAD) {
+  const stateRef = useRef<ListLoadState>(initial);
+  const [state, setState] = useState<ListLoadState>(initial);
+  function commit(next: ListLoadState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    begin() {
+      const next = beginListLoad(stateRef.current);
+      commit(next.state);
+      return next.requestId;
+    },
+    pending() {
+      commit(beginListLoad(stateRef.current).state);
+    },
+    ok(requestId: number) {
+      commit(listLoadOk(stateRef.current, requestId));
+    },
+    fail(requestId: number, error: string) {
+      commit(listLoadFail(stateRef.current, requestId, error));
+    },
+    reset() {
+      commit(resetListLoad(stateRef.current));
+    },
+    clearErrorIf(predicate: (error: string) => boolean) {
+      const current = stateRef.current;
+      if (current.phase !== "error" || !current.error || !predicate(current.error)) {
+        return;
+      }
+      commit(clearListLoadError(current));
+    },
+    isCurrent(requestId: number) {
+      return isListLoadCurrent(stateRef.current, requestId);
+    },
+  };
+}
+
 /// Owns the open preview's edit, save, and delete phases in a ref so a save or
 /// delete reply for another preview is dropped before it paints or closes.
 function useFileEditorController() {
@@ -1464,7 +1518,12 @@ export function App() {
   const [chooserGate, setChooserGate] = useState<ChooserGateState>(initialChooserGate);
   const chooserGateRef = useRef<ChooserGateState>(initialChooserGate);
   const [projectList, setProjectList] = useState<ProjectListRow[]>([]);
-  const [projectListLoading, setProjectListLoading] = useState(true);
+  const projectListLoad = useListLoadController({
+    ...INITIAL_LIST_LOAD,
+    phase: "loading",
+  });
+  const projectListView = listLoadView(projectListLoad.state);
+  const projectListLoading = projectListView.busy;
 
   /// Chooser requests capture the gate epoch when they start; a timeout from
   /// an older epoch is stale and never locks the chooser again.
@@ -1606,8 +1665,8 @@ export function App() {
   const [scheduleRunOpen, setScheduleRunOpen] = useState<string | null>(null);
   const [scheduleRunning, setScheduleRunning] = useState<string | null>(null);
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
-  const [threadsLoaded, setThreadsLoaded] = useState(false);
-  const [threadsError, setThreadsError] = useState<string | null>(null);
+  const threadsLoad = useListLoadController();
+  const threadsView = listLoadView(threadsLoad.state);
   const [threadDeleteTarget, setThreadDeleteTarget] = useState<ThreadSummary | null>(null);
   const [threadDeleteBusy, setThreadDeleteBusy] = useState<ThreadDeleteBusy>(null);
   const [threadDeleteError, setThreadDeleteError] = useState<string | null>(null);
@@ -2455,7 +2514,7 @@ export function App() {
     let active = true;
     const load = async () => {
       try {
-        setProjectListLoading(true);
+        projectListLoad.pending();
         const stored = await chrome.storage.local.get([
           "terminalOpen",
           "sessionSettingsOpen",
@@ -2600,7 +2659,7 @@ export function App() {
           });
           setProfilesLoading(false);
           setModelsLoading(false);
-          setProjectListLoading(false);
+          projectListLoad.reset();
           return;
         }
 
@@ -2614,7 +2673,7 @@ export function App() {
         setHostUsage(parseHostUsage(hostStatus.usage));
         // The chooser's recent list starts before the slower harness catalog
         // and model requests, and always clears its own loading flag.
-        loadRecentProjects(() => active);
+        loadRecentProjects({ isActive: () => active });
         void refreshThreads();
         void sendDirectRequest<HostPing>("ping")
           .then((ping) => {
@@ -2770,7 +2829,7 @@ export function App() {
         if (active) {
           setError(String(caught));
           setProfilesLoading(false);
-          setProjectListLoading(false);
+          projectListLoad.reset();
         }
       }
     };
@@ -3284,7 +3343,7 @@ export function App() {
     clear(setPrCreateError);
     clear(setPrReviewError);
     clear(setPrMergeError);
-    clear(setThreadsError);
+    threadsLoad.clearErrorIf(isTransportError);
     clear(setThreadDeleteError);
     for (const load of [
       activityLoad,
@@ -3355,7 +3414,7 @@ export function App() {
     setError(null);
     dispatchHostHealth({ type: "helper-probe-succeeded" });
     setHelperChecking(false);
-    setProjectListLoading(true);
+    projectListLoad.pending();
     setProfilesLoading(true);
     setBootNonce((value) => value + 1);
   }
@@ -3461,55 +3520,79 @@ export function App() {
     }
   }
 
-  async function refreshThreads() {
+  function applyThreadList(list: ThreadSummary[]) {
+    setThreads(list);
+    setThread((current) => {
+      if (!current) return current;
+      const summary = list.find((entry) => entry.id === current.id);
+      if (!summary) return current;
+      const goal = summary.goal ?? null;
+      const paused = summary.goal_paused ?? false;
+      const status =
+        summary.goal_status ?? (paused ? "paused" : "active");
+      const startedAt = summary.goal_started_at ?? null;
+      const pausedAt = summary.goal_paused_at ?? null;
+      const checks = summary.goal_checks ?? 0;
+      const lastCheck = summary.goal_last_check ?? null;
+      const projectRoot = summary.project_root ?? current.project_root ?? null;
+      if (
+        (current.goal ?? null) === goal &&
+        Boolean(current.goal_paused) === paused &&
+        goalStatusFromThread(current) === status &&
+        (current.goal_started_at ?? null) === startedAt &&
+        (current.goal_paused_at ?? null) === pausedAt &&
+        (current.goal_checks ?? 0) === checks &&
+        (current.goal_last_check ?? null) === lastCheck &&
+        (current.project_root ?? null) === projectRoot
+      ) {
+        return current;
+      }
+      const next = {
+        ...current,
+        project_root: projectRoot,
+        goal,
+        goal_paused: paused,
+        goal_status: status,
+        goal_started_at: startedAt,
+        goal_paused_at: pausedAt,
+        goal_checks: checks,
+        goal_last_check: lastCheck,
+      };
+      void chrome.storage.local.set({ thread: next });
+      return next;
+    });
+  }
+
+  type ThreadListFetch =
+    | { ok: true; threads: ThreadSummary[] }
+    | { ok: false; error: string };
+
+  /// Reads the sidebar list through the shared sequence. A reply paints the
+  /// list only when it still belongs to the newest request, while the thread
+  /// summaries are still returned so a history or imported resolve can open
+  /// its thread even when a background refresh superseded the paint.
+  async function fetchThreadList(): Promise<ThreadListFetch> {
+    const requestId = threadsLoad.begin();
     try {
-      const listed = await request<{ threads: ThreadSummary[] }>("threads", { include_archived: true });
-      setThreads(listed.threads);
-      setThreadsError(null);
-      setThread((current) => {
-        if (!current) return current;
-        const summary = listed.threads.find((entry) => entry.id === current.id);
-        if (!summary) return current;
-        const goal = summary.goal ?? null;
-        const paused = summary.goal_paused ?? false;
-        const status =
-          summary.goal_status ?? (paused ? "paused" : "active");
-        const startedAt = summary.goal_started_at ?? null;
-        const pausedAt = summary.goal_paused_at ?? null;
-        const checks = summary.goal_checks ?? 0;
-        const lastCheck = summary.goal_last_check ?? null;
-        const projectRoot = summary.project_root ?? current.project_root ?? null;
-        if (
-          (current.goal ?? null) === goal &&
-          Boolean(current.goal_paused) === paused &&
-          goalStatusFromThread(current) === status &&
-          (current.goal_started_at ?? null) === startedAt &&
-          (current.goal_paused_at ?? null) === pausedAt &&
-          (current.goal_checks ?? 0) === checks &&
-          (current.goal_last_check ?? null) === lastCheck &&
-          (current.project_root ?? null) === projectRoot
-        ) {
-          return current;
-        }
-        const next = {
-          ...current,
-          project_root: projectRoot,
-          goal,
-          goal_paused: paused,
-          goal_status: status,
-          goal_started_at: startedAt,
-          goal_paused_at: pausedAt,
-          goal_checks: checks,
-          goal_last_check: lastCheck,
-        };
-        void chrome.storage.local.set({ thread: next });
-        return next;
+      const listed = await request<{ threads: ThreadSummary[] }>("threads", {
+        include_archived: true,
       });
+      if (threadsLoad.isCurrent(requestId)) {
+        threadsLoad.ok(requestId);
+        applyThreadList(listed.threads);
+      }
+      return { ok: true, threads: listed.threads };
     } catch (caught) {
-      setThreadsError(String(caught));
-    } finally {
-      setThreadsLoaded(true);
+      const message = String(caught);
+      if (threadsLoad.isCurrent(requestId)) {
+        threadsLoad.fail(requestId, message);
+      }
+      return { ok: false, error: message };
     }
+  }
+
+  async function refreshThreads() {
+    await fetchThreadList();
   }
 
   async function refreshLocalImport() {
@@ -5630,24 +5713,29 @@ export function App() {
     void refreshThreads();
   }
 
-  /// Loads the chooser's recent project list. A transport failure locks the
-  /// chooser the same way any other chooser request does; the list itself is
-  /// optional, so first paint never waits on it.
-  function loadRecentProjects(isActive: () => boolean = () => true) {
+  /// Loads the chooser's recent project list through one sequence. A stale
+  /// reply never paints over a newer load, clears its spinner, or locks the
+  /// chooser; only a current transport failure reaches the gate.
+  function loadRecentProjects(
+    options: { isActive?: () => boolean; lockChooser?: boolean } = {},
+  ) {
+    const isActive = options.isActive ?? (() => true);
+    const lockChooser = options.lockChooser ?? true;
     const epoch = chooserGateRef.current.epoch;
-    setProjectListLoading(true);
+    const requestId = projectListLoad.begin();
     void request<{ projects: ProjectListRow[] }>("project-list", { limit: 8 })
       .then((page) => {
-        if (isActive()) setProjectList(page.projects);
+        if (!isActive() || !projectListLoad.isCurrent(requestId)) return;
+        projectListLoad.ok(requestId);
+        setProjectList(page.projects);
       })
       .catch((caught) => {
+        if (!isActive() || !projectListLoad.isCurrent(requestId)) return;
         const detail = String(caught);
-        if (isActive() && isTransportError(detail)) {
+        projectListLoad.fail(requestId, detail);
+        if (lockChooser && isTransportError(detail)) {
           applyChooserGate({ type: "chooser-failed", detail, epoch });
         }
-      })
-      .finally(() => {
-        if (isActive()) setProjectListLoading(false);
       });
   }
 
@@ -5732,11 +5820,7 @@ export function App() {
       setProjectChoiceChecking(false);
       openWorkspace();
       void refreshThreads();
-      void request<{ projects: ProjectListRow[] }>("project-list", { limit: 8 })
-        .then((page) => setProjectList(page.projects))
-        .catch(() => {
-          // The chooser still accepts typed paths when the recent list is unavailable.
-        });
+      loadRecentProjects({ lockChooser: false });
     } catch (caught) {
       setProjectChoice(null);
       const detail = String(caught);
@@ -5766,11 +5850,7 @@ export function App() {
       setProjectChoiceChecking(false);
       openWorkspace();
       void refreshThreads();
-      void request<{ projects: ProjectListRow[] }>("project-list", { limit: 8 })
-        .then((page) => setProjectList(page.projects))
-        .catch(() => {
-          // The recent list is optional; the scratch workspace still opens.
-        });
+      loadRecentProjects({ lockChooser: false });
     } catch (caught) {
       setProjectChoice(null);
       const detail = String(caught);
@@ -6092,24 +6172,21 @@ export function App() {
       return;
     }
     const requestId = transcriptLoad.resolve(threadId);
-    try {
-      const listed = await request<{ threads: ThreadSummary[] }>("threads", { include_archived: true });
-      if (!transcriptLoad.isCurrent(requestId)) return;
-      setThreads(listed.threads);
-      const summary = listed.threads.find((entry) => entry.id === threadId);
-      if (!summary) {
-        const message = "The history thread is no longer available";
-        transcriptLoad.resolveFailed(requestId);
-        setError(message);
-        return;
-      }
-      openThread(summary, recordHistory);
-    } catch (caught) {
-      if (!transcriptLoad.isCurrent(requestId)) return;
-      const message = String(caught);
+    const result = await fetchThreadList();
+    if (!transcriptLoad.isCurrent(requestId)) return;
+    if (!result.ok) {
+      transcriptLoad.resolveFailed(requestId);
+      setError(result.error);
+      return;
+    }
+    const summary = result.threads.find((entry) => entry.id === threadId);
+    if (!summary) {
+      const message = "The history thread is no longer available";
       transcriptLoad.resolveFailed(requestId);
       setError(message);
+      return;
     }
+    openThread(summary, recordHistory);
   }
 
   async function openSideThread(summary: ThreadSummary) {
@@ -6142,24 +6219,21 @@ export function App() {
 
   async function openImportedThread(threadId: string) {
     const requestId = transcriptLoad.resolve(threadId);
-    try {
-      const listed = await request<{ threads: ThreadSummary[] }>("threads", { include_archived: true });
-      if (!transcriptLoad.isCurrent(requestId)) return;
-      setThreads(listed.threads);
-      const summary = listed.threads.find((entry) => entry.id === threadId);
-      if (!summary) {
-        const message = "The imported thread is no longer available";
-        transcriptLoad.resolveFailed(requestId);
-        setError(message);
-        return;
-      }
-      openThread(summary);
-    } catch (caught) {
-      if (!transcriptLoad.isCurrent(requestId)) return;
-      const message = String(caught);
+    const result = await fetchThreadList();
+    if (!transcriptLoad.isCurrent(requestId)) return;
+    if (!result.ok) {
+      transcriptLoad.resolveFailed(requestId);
+      setError(result.error);
+      return;
+    }
+    const summary = result.threads.find((entry) => entry.id === threadId);
+    if (!summary) {
+      const message = "The imported thread is no longer available";
       transcriptLoad.resolveFailed(requestId);
       setError(message);
+      return;
     }
+    openThread(summary);
   }
 
   async function loadHarness(
@@ -10025,9 +10099,11 @@ export function App() {
             </ul>
           </section>
         ) : null}
-        {threadsError ? <p className="sidebar__error">{transportDetailMessage(threadsError)}</p> : null}
-        {!threadsLoaded ? <SidebarSkeleton /> : null}
-        {threadsLoaded && visibleThreads.length === 0 ? (
+        {threadsView.error ? (
+          <p className="sidebar__error">{transportDetailMessage(threadsView.error)}</p>
+        ) : null}
+        {!threadsView.loaded ? <SidebarSkeleton /> : null}
+        {threadsView.loaded && visibleThreads.length === 0 ? (
           <p className="sidebar__empty">
             {threadQuery.trim() ? "No threads match." : "No threads yet."}
           </p>

@@ -1609,6 +1609,336 @@ try {
     await workspace.screenshot({ path: process.env.BATON_E2E_CHOOSER_SCREENSHOT });
     if (previous) await workspace.setViewportSize(previous);
   }
+
+  // Recent project list race: hold an older project-list reply across a newer
+  // load and keep it held while the newer request is still in flight. Releasing
+  // the older success or failure must not paint a project, clear the newer
+  // loading line and spinner, or re-lock the chooser.
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    type ListGate = {
+      original: typeof original;
+      holdManual: number;
+      holdPending: number;
+      held: Array<(value: unknown) => void>;
+      pending: Array<(value: unknown) => void>;
+      timeouts: Record<string, number>;
+    };
+    const gate: ListGate = {
+      original,
+      holdManual: 0,
+      holdPending: 0,
+      held: [],
+      pending: [],
+      timeouts: {},
+    };
+    (
+      window as unknown as { __batonListGate?: ListGate }
+    ).__batonListGate = gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const command = (message as { request?: { command?: string } } | null)
+        ?.request?.command;
+      if (command) {
+        const timeout = gate.timeouts[command] ?? 0;
+        if (timeout > 0) {
+          gate.timeouts[command] = timeout - 1;
+          return { ok: false, error: `Error: native host timed out (${command})` };
+        }
+        if (command === "project-list") {
+          if (gate.holdManual > 0) {
+            gate.holdManual -= 1;
+            return await new Promise((resolve) => {
+              gate.held.push(resolve);
+            });
+          }
+          if (gate.holdPending > 0) {
+            gate.holdPending -= 1;
+            return await new Promise((resolve) => {
+              gate.pending.push(resolve);
+            });
+          }
+        }
+      }
+      return original(message);
+    }) as typeof runtime.sendMessage;
+  });
+
+  // Older request A is held without calling the host.
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonListGate?: {
+          holdManual: number;
+          holdPending: number;
+          timeouts: Record<string, number>;
+        };
+      }
+    ).__batonListGate;
+    if (!gate) throw new Error("list gate missing");
+    gate.holdManual = 1;
+    gate.holdPending = 0;
+    gate.timeouts["project-pick-folder"] = 1;
+  });
+  await workspace.locator('[data-action="pick-project-folder"]').click();
+  await workspace.locator('[data-chooser-locked="true"]').waitFor({ timeout: 15000 });
+  await workspace.locator('[data-action="retry-chooser"]').click();
+  await workspace.waitForFunction(
+    () =>
+      (
+        window as unknown as { __batonListGate?: { held: unknown[] } }
+      ).__batonListGate?.held.length === 1,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.waitForFunction(
+    () => {
+      const line = document.querySelector(".project-chooser .loading-line");
+      return (
+        line?.getAttribute("aria-busy") === "true" &&
+        line.querySelector("[data-spinner]") !== null
+      );
+    },
+    undefined,
+    { timeout: 15000, polling: 50 },
+  );
+  const recentLoading = await workspace.evaluate(() => {
+    const line = document.querySelector(".project-chooser .loading-line");
+    return {
+      text: line?.textContent?.trim() ?? null,
+      spinner: line?.querySelector("[data-spinner]") !== null,
+    };
+  });
+  if (recentLoading.text !== "Loading projects..." || !recentLoading.spinner) {
+    throw new Error(
+      `the recent project list lost its loading spinner: ${JSON.stringify(recentLoading)}`,
+    );
+  }
+  if (process.env.BATON_E2E_LIST_RACE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_LIST_RACE_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+
+  // Newer request B is held without a reply, so the newer spinner is visibly
+  // in flight when the stale reply for A lands.
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonListGate?: {
+          holdManual: number;
+          holdPending: number;
+          timeouts: Record<string, number>;
+        };
+      }
+    ).__batonListGate;
+    if (!gate) throw new Error("list gate missing");
+    gate.holdManual = 0;
+    gate.holdPending = 1;
+    gate.timeouts["project-pick-folder"] = 1;
+  });
+  await workspace.locator('[data-action="pick-project-folder"]').click();
+  await workspace.locator('[data-chooser-locked="true"]').waitFor({ timeout: 15000 });
+  await workspace.locator('[data-action="retry-chooser"]').click();
+  await workspace.waitForFunction(
+    () =>
+      (
+        window as unknown as { __batonListGate?: { pending: unknown[] } }
+      ).__batonListGate?.pending.length === 1,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator('[data-chooser-locked="false"]').waitFor({ timeout: 15000 });
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonListGate?: { held: Array<(value: unknown) => void> };
+      }
+    ).__batonListGate;
+    const resolve = gate?.held.shift();
+    if (!resolve) throw new Error("missing held project-list reply");
+    resolve({
+      ok: true,
+      response: {
+        ok: true,
+        result: {
+          projects: [
+            { root: "/tmp/stale-recent-project", name: "Stale recent project" },
+          ],
+        },
+      },
+    });
+  });
+  await Bun.sleep(200);
+  const recentAfterStaleSuccess = await workspace.evaluate(() => {
+    const line = document.querySelector(".project-chooser .loading-line");
+    return {
+      stale: document.body.innerText.includes("Stale recent project"),
+      loading: line?.textContent?.trim() ?? null,
+      spinner: line?.querySelector("[data-spinner]") !== null,
+      locked: document
+        .querySelector("[data-chooser-locked]")
+        ?.getAttribute("data-chooser-locked"),
+    };
+  });
+  if (
+    recentAfterStaleSuccess.stale ||
+    recentAfterStaleSuccess.loading !== "Loading projects..." ||
+    !recentAfterStaleSuccess.spinner ||
+    recentAfterStaleSuccess.locked !== "false"
+  ) {
+    throw new Error(
+      `an older project-list reply painted or cleared the newer spinner: ${JSON.stringify(recentAfterStaleSuccess)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonListGate?: { pending: Array<(value: unknown) => void> };
+      }
+    ).__batonListGate;
+    for (const release of gate?.pending.splice(0) ?? [])
+      release({ ok: true, response: { ok: true, result: { projects: [] } } });
+  });
+  await workspace.waitForFunction(
+    () =>
+      document.querySelectorAll(".project-chooser [aria-busy='true']").length ===
+      0,
+    undefined,
+    { timeout: 15000, polling: 50 },
+  );
+  const recentAfterNewest = await workspace.evaluate(() => ({
+    stale: document.body.innerText.includes("Stale recent project"),
+    locked: document
+      .querySelector("[data-chooser-locked]")
+      ?.getAttribute("data-chooser-locked"),
+  }));
+  if (recentAfterNewest.stale || recentAfterNewest.locked !== "false") {
+    throw new Error(
+      `the newest project-list reply did not settle cleanly: ${JSON.stringify(recentAfterNewest)}`,
+    );
+  }
+
+  // Stale failure: an older project-list timeout must not set an error, clear
+  // the newer spinner, or re-lock the chooser.
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonListGate?: {
+          holdManual: number;
+          holdPending: number;
+          timeouts: Record<string, number>;
+        };
+      }
+    ).__batonListGate;
+    if (!gate) throw new Error("list gate missing");
+    gate.holdManual = 1;
+    gate.holdPending = 0;
+    gate.timeouts["project-pick-folder"] = 1;
+  });
+  await workspace.locator('[data-action="pick-project-folder"]').click();
+  await workspace.locator('[data-chooser-locked="true"]').waitFor({ timeout: 15000 });
+  await workspace.locator('[data-action="retry-chooser"]').click();
+  await workspace.waitForFunction(
+    () =>
+      (
+        window as unknown as { __batonListGate?: { held: unknown[] } }
+      ).__batonListGate?.held.length === 1,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonListGate?: {
+          holdManual: number;
+          holdPending: number;
+          timeouts: Record<string, number>;
+        };
+      }
+    ).__batonListGate;
+    if (!gate) throw new Error("list gate missing");
+    gate.holdManual = 0;
+    gate.holdPending = 1;
+    gate.timeouts["project-pick-folder"] = 1;
+  });
+  await workspace.locator('[data-action="pick-project-folder"]').click();
+  await workspace.locator('[data-chooser-locked="true"]').waitFor({ timeout: 15000 });
+  await workspace.locator('[data-action="retry-chooser"]').click();
+  await workspace.waitForFunction(
+    () =>
+      (
+        window as unknown as { __batonListGate?: { pending: unknown[] } }
+      ).__batonListGate?.pending.length === 1,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator('[data-chooser-locked="false"]').waitFor({ timeout: 15000 });
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonListGate?: { held: Array<(value: unknown) => void> };
+      }
+    ).__batonListGate;
+    const resolve = gate?.held.shift();
+    if (!resolve) throw new Error("missing held project-list reply");
+    resolve({
+      ok: false,
+      error: "Error: native host timed out (project-list)",
+    });
+  });
+  await Bun.sleep(200);
+  const recentAfterStaleFailure = await workspace.evaluate(() => {
+    const line = document.querySelector(".project-chooser .loading-line");
+    return {
+      loading: line?.textContent?.trim() ?? null,
+      spinner: line?.querySelector("[data-spinner]") !== null,
+      locked: document
+        .querySelector("[data-chooser-locked]")
+        ?.getAttribute("data-chooser-locked"),
+      raw: /native host timed out/i.test(document.body.innerText),
+    };
+  });
+  if (
+    recentAfterStaleFailure.loading !== "Loading projects..." ||
+    !recentAfterStaleFailure.spinner ||
+    recentAfterStaleFailure.locked !== "false" ||
+    recentAfterStaleFailure.raw
+  ) {
+    throw new Error(
+      `an older project-list failure re-locked the chooser or cleared the spinner: ${JSON.stringify(recentAfterStaleFailure)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonListGate?: { pending: Array<(value: unknown) => void> };
+      }
+    ).__batonListGate;
+    for (const release of gate?.pending.splice(0) ?? [])
+      release({ ok: true, response: { ok: true, result: { projects: [] } } });
+  });
+  await workspace.waitForFunction(
+    () =>
+      document.querySelectorAll(".project-chooser [aria-busy='true']").length ===
+      0,
+    undefined,
+    { timeout: 15000, polling: 50 },
+  );
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as { sendMessage: unknown };
+    const gate = (
+      window as unknown as { __batonListGate?: { original?: unknown } }
+    ).__batonListGate;
+    if (gate?.original) runtime.sendMessage = gate.original;
+    delete (window as unknown as { __batonListGate?: unknown }).__batonListGate;
+  });
   await chooserInput.fill(projectDir);
   await workspace.waitForFunction(
     () =>
@@ -12862,6 +13192,254 @@ try {
     ).__batonSessionGate;
     if (gate?.original) runtime.sendMessage = gate.original;
     delete (window as unknown as { __batonSessionGate?: unknown }).__batonSessionGate;
+  });
+
+  // Sidebar threads race: hold an older threads reply across a newer refresh.
+  // Neither a stale success nor a stale timeout may replace the sidebar rows,
+  // set an error, or clear the newer request while it is still in flight.
+  await workspace.locator('[data-rail="threads"]').click();
+  await workspace
+    .locator('#thread-sidebar:not([hidden])')
+    .waitFor({ timeout: 15000 });
+  await Bun.sleep(200);
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    type ThreadsGate = {
+      original: typeof original;
+      holdManual: number;
+      holdPending: number;
+      held: Array<(value: unknown) => void>;
+      pending: Array<() => void>;
+    };
+    const gate: ThreadsGate = {
+      original,
+      holdManual: 0,
+      holdPending: 0,
+      held: [],
+      pending: [],
+    };
+    (
+      window as unknown as { __batonThreadsGate?: ThreadsGate }
+    ).__batonThreadsGate = gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const command = (message as { request?: { command?: string } } | null)
+        ?.request?.command;
+      if (command === "threads") {
+        if (gate.holdManual > 0) {
+          gate.holdManual -= 1;
+          return await new Promise((resolve) => {
+            gate.held.push(resolve);
+          });
+        }
+        if (gate.holdPending > 0) {
+          gate.holdPending -= 1;
+          const pending = original(message);
+          return await new Promise((resolve, reject) => {
+            gate.pending.push(() => {
+              void pending.then(resolve, reject);
+            });
+          });
+        }
+      }
+      return original(message);
+    }) as typeof runtime.sendMessage;
+  });
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonThreadsGate?: { holdManual: number; holdPending: number };
+      }
+    ).__batonThreadsGate;
+    if (!gate) throw new Error("threads gate missing");
+    gate.holdManual = 1;
+    gate.holdPending = 0;
+    window.dispatchEvent(new Event("focus"));
+  });
+  await workspace.waitForFunction(
+    () =>
+      (
+        window as unknown as { __batonThreadsGate?: { held: unknown[] } }
+      ).__batonThreadsGate?.held.length === 1,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonThreadsGate?: { holdManual: number; holdPending: number };
+      }
+    ).__batonThreadsGate;
+    if (!gate) throw new Error("threads gate missing");
+    gate.holdManual = 0;
+    gate.holdPending = 1;
+    window.dispatchEvent(new Event("focus"));
+  });
+  await workspace.waitForFunction(
+    () =>
+      (
+        window as unknown as { __batonThreadsGate?: { pending: unknown[] } }
+      ).__batonThreadsGate?.pending.length === 1,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonThreadsGate?: { held: Array<(value: unknown) => void> };
+      }
+    ).__batonThreadsGate;
+    const resolve = gate?.held.shift();
+    if (!resolve) throw new Error("missing held threads reply");
+    resolve({
+      ok: true,
+      response: {
+        ok: true,
+        result: {
+          threads: [
+            {
+              id: "stale-thread-race",
+              title: "Stale thread race",
+              cwd: "/tmp/stale-project",
+              provider: "codex",
+              running_turns: 0,
+              archived: false,
+            },
+          ],
+        },
+      },
+    });
+  });
+  await Bun.sleep(200);
+  const threadsAfterStaleSuccess = await workspace.evaluate(() => {
+    const sidebar = document.querySelector("#thread-sidebar");
+    return {
+      stale: sidebar?.textContent?.includes("Stale thread race") ?? false,
+      error: sidebar?.querySelector(".sidebar__error")?.textContent?.trim() ?? null,
+    };
+  });
+  if (threadsAfterStaleSuccess.stale || threadsAfterStaleSuccess.error !== null) {
+    throw new Error(
+      `an older threads reply painted or set an error over the newer list: ${JSON.stringify(threadsAfterStaleSuccess)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonThreadsGate?: { pending: Array<() => void> };
+      }
+    ).__batonThreadsGate;
+    for (const release of gate?.pending.splice(0) ?? []) release();
+  });
+  await Bun.sleep(200);
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonThreadsGate?: { holdManual: number; holdPending: number };
+      }
+    ).__batonThreadsGate;
+    if (!gate) throw new Error("threads gate missing");
+    gate.holdManual = 1;
+    gate.holdPending = 0;
+    window.dispatchEvent(new Event("focus"));
+  });
+  await workspace.waitForFunction(
+    () =>
+      (
+        window as unknown as { __batonThreadsGate?: { held: unknown[] } }
+      ).__batonThreadsGate?.held.length === 1,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonThreadsGate?: { holdManual: number; holdPending: number };
+      }
+    ).__batonThreadsGate;
+    if (!gate) throw new Error("threads gate missing");
+    gate.holdManual = 0;
+    gate.holdPending = 1;
+    window.dispatchEvent(new Event("focus"));
+  });
+  await workspace.waitForFunction(
+    () =>
+      (
+        window as unknown as { __batonThreadsGate?: { pending: unknown[] } }
+      ).__batonThreadsGate?.pending.length === 1,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonThreadsGate?: { held: Array<(value: unknown) => void> };
+      }
+    ).__batonThreadsGate;
+    const resolve = gate?.held.shift();
+    if (!resolve) throw new Error("missing held threads reply");
+    resolve({
+      ok: false,
+      error: "Error: native host timed out (threads)",
+    });
+  });
+  await Bun.sleep(200);
+  const threadsAfterStaleFailure = await workspace.evaluate(() => {
+    const sidebar = document.querySelector("#thread-sidebar");
+    return {
+      stale: sidebar?.textContent?.includes("Stale thread race") ?? false,
+      error: sidebar?.querySelector(".sidebar__error")?.textContent?.trim() ?? null,
+      raw: /native host timed out/i.test(sidebar?.textContent ?? ""),
+    };
+  });
+  if (
+    threadsAfterStaleFailure.stale ||
+    threadsAfterStaleFailure.error !== null ||
+    threadsAfterStaleFailure.raw
+  ) {
+    throw new Error(
+      `an older threads failure painted an error over the newer list: ${JSON.stringify(threadsAfterStaleFailure)}`,
+    );
+  }
+  if (process.env.BATON_E2E_THREADS_RACE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_THREADS_RACE_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonThreadsGate?: { pending: Array<() => void> };
+      }
+    ).__batonThreadsGate;
+    for (const release of gate?.pending.splice(0) ?? []) release();
+  });
+  await Bun.sleep(200);
+  const threadsAfterNewest = await workspace.evaluate(() => {
+    const sidebar = document.querySelector("#thread-sidebar");
+    return {
+      stale: sidebar?.textContent?.includes("Stale thread race") ?? false,
+      error: sidebar?.querySelector(".sidebar__error")?.textContent?.trim() ?? null,
+    };
+  });
+  if (threadsAfterNewest.stale || threadsAfterNewest.error !== null) {
+    throw new Error(
+      `the newest threads reply did not settle cleanly: ${JSON.stringify(threadsAfterNewest)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as { sendMessage: unknown };
+    const gate = (
+      window as unknown as { __batonThreadsGate?: { original?: unknown } }
+    ).__batonThreadsGate;
+    if (gate?.original) runtime.sendMessage = gate.original;
+    delete (window as unknown as { __batonThreadsGate?: unknown }).__batonThreadsGate;
   });
 
   // Start without a folder: reset to the chooser, then open the host-managed

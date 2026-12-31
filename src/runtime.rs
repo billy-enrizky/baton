@@ -1390,7 +1390,40 @@ pub async fn run_engine(store: SharedStore, input: EngineInput) -> Result<()> {
         Arc::new(Mutex::new(HashSet::new()));
     let turn_cancellations: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>> =
         Arc::new(Mutex::new(HashMap::new()));
-    while let Some(command) = command_receiver.recv().await {
+    // A harness signals here when it keeps streaming after its last turn
+    // settled. The engine opens an inferred wake turn for that thread.
+    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let wake_sender: crate::adapters::WakeTurnSender = {
+        let wake_tx = wake_tx.clone();
+        std::sync::Arc::new(move |thread_id: String| {
+            let _ = wake_tx.send(thread_id);
+        })
+    };
+    loop {
+        let command = tokio::select! {
+            command = command_receiver.recv() => match command {
+                Some(command) => command,
+                None => break,
+            },
+            thread_id = wake_rx.recv() => {
+                if let Some(thread_id) = thread_id {
+                    start_wake_turn(
+                        &home,
+                        &store,
+                        &adapters,
+                        &adapter_indices,
+                        &provider_claims,
+                        &turn_cancellations,
+                        &active_threads,
+                        &engine_event_sender,
+                        &turn_event_sender,
+                        &wake_sender,
+                        thread_id,
+                    );
+                }
+                continue;
+            }
+        };
         match command {
             EngineCommand::Quit => {
                 // Wake queued turns, ask the provider owners to stop, then
@@ -1972,11 +2005,85 @@ pub async fn run_engine(store: SharedStore, input: EngineInput) -> Result<()> {
                     engine_event_sender: engine_event_sender.clone(),
                     turn_event_sender: turn_event_sender.clone(),
                     active_threads: active_threads.clone(),
+                    wake: false,
+                    wake_sender: wake_sender.clone(),
                 }));
             }
         }
     }
     Ok(())
+}
+
+/// Opens an inferred wake turn for a thread whose harness started work on its
+/// own. A live turn for the thread, a changed harness, or an adapter that has
+/// already drained the self-started update is left alone.
+#[allow(clippy::too_many_arguments)]
+fn start_wake_turn(
+    home: &std::path::Path,
+    store: &SharedStore,
+    adapters: &[SharedAdapter],
+    adapter_indices: &Arc<HashMap<crate::types::ProviderKey, usize>>,
+    provider_claims: &ProviderClaims,
+    turn_cancellations: &Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
+    active_threads: &Arc<Mutex<HashSet<String>>>,
+    engine_event_sender: &std::sync::mpsc::Sender<EngineEvent>,
+    turn_event_sender: &ThreadTurnEventSender,
+    wake_sender: &crate::adapters::WakeTurnSender,
+    thread_id: String,
+) {
+    if active_threads.lock().unwrap().contains(&thread_id) {
+        return;
+    }
+    let resolved = store
+        .lock()
+        .unwrap()
+        .get_thread(&thread_id)
+        .ok()
+        .flatten()
+        .map(|thread| (thread.provider_key, thread.permission_mode));
+    let Some((key, permission_mode)) = resolved else {
+        return;
+    };
+    let Some(&index) = adapter_indices.get(&key) else {
+        return;
+    };
+    let pending = match adapters[index].try_lock() {
+        Ok(adapter) => adapter.has_pending_wake(&thread_id),
+        Err(_) => false,
+    };
+    if !pending || !active_threads.lock().unwrap().insert(thread_id.clone()) {
+        return;
+    }
+    let (cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
+    turn_cancellations
+        .lock()
+        .unwrap()
+        .insert(thread_id.clone(), cancel_sender);
+    tokio::spawn(run_turn(TurnRun {
+        store: store.clone(),
+        home: home.to_path_buf(),
+        adapters: adapters.to_vec(),
+        adapter_indices: adapter_indices.clone(),
+        provider_claims: provider_claims.clone(),
+        turn_cancellations: turn_cancellations.clone(),
+        cancel_receiver,
+        thread_id,
+        text: String::new(),
+        display_text: None,
+        permission_mode,
+        skip_handoff: true,
+        handoff_declined: true,
+        expected_provider: Some(key),
+        retry: false,
+        automatic: true,
+        drain_queued: false,
+        drain_id: None,
+        engine_event_sender: engine_event_sender.clone(),
+        turn_event_sender: turn_event_sender.clone(),
+        active_threads: active_threads.clone(),
+        wake: true,
+        wake_sender: wake_sender.clone(),
+    }));
 }
 
 /// The adapter that serves a stored provider name. A name with no adapter is
@@ -2063,6 +2170,10 @@ struct TurnRun {
     engine_event_sender: std::sync::mpsc::Sender<EngineEvent>,
     turn_event_sender: ThreadTurnEventSender,
     active_threads: Arc<Mutex<HashSet<String>>>,
+    /// Set for an inferred turn the harness started on its own: no user
+    /// prompt, no handoff, and no prompt suggestion.
+    wake: bool,
+    wake_sender: crate::adapters::WakeTurnSender,
 }
 
 async fn run_turn(run: TurnRun) {
@@ -2088,6 +2199,8 @@ async fn run_turn(run: TurnRun) {
         engine_event_sender,
         turn_event_sender,
         active_threads,
+        wake,
+        wake_sender,
     } = run;
     // A rejection keeps the text for a retry. A masked follow-up must never
     // put a secret answer into the queue or the notice.
@@ -2124,11 +2237,16 @@ async fn run_turn(run: TurnRun) {
         drain_id,
         engine_event_sender: &engine_event_sender,
         turn_event_sender: &turn_event_sender,
+        wake,
+        wake_sender: Some(&wake_sender),
     })
     .await;
     if let Err(error) = &result {
         if let Some(refused) = error.downcast_ref::<SubmitRefused>() {
             guard.abandon();
+            if wake {
+                return;
+            }
             let _ = engine_event_sender.send(EngineEvent::TurnRejected {
                 thread_id,
                 text: rejected_text,
@@ -2149,6 +2267,10 @@ async fn run_turn(run: TurnRun) {
         None
     };
     let Some(record) = record.filter(record_is_owned_here) else {
+        if wake {
+            guard.abandon();
+            return;
+        }
         // The turn never produced a record, so nothing else will ever report
         // it. Name the failure and keep the text in the queue.
         let reason = result
@@ -2567,6 +2689,8 @@ struct ExecuteTurn<'a> {
     drain_id: Option<u64>,
     engine_event_sender: &'a std::sync::mpsc::Sender<EngineEvent>,
     turn_event_sender: &'a ThreadTurnEventSender,
+    wake: bool,
+    wake_sender: Option<&'a crate::adapters::WakeTurnSender>,
 }
 
 fn effective_reasoning_effort(
@@ -2644,7 +2768,12 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
         drain_id,
         engine_event_sender,
         turn_event_sender,
+        wake,
+        wake_sender,
     } = input;
+    if wake {
+        skip_handoff = true;
+    }
     // A machine that sleeps mid-turn kills the work; hold the platform
     // inhibitor for the whole attempt, including setup and cleanup.
     let _keep_awake = crate::keep_awake::KeepAwake::acquire();
@@ -2809,12 +2938,16 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
             );
         }
     }
-    let (prompt_text, dispatch_prompt) = match thread_role.as_deref() {
-        Some(role) => (
-            format!("{}\n\n{expanded_prompt}", role_prompt(home, role)?),
-            Some(expanded_prompt),
-        ),
-        None => (expanded_prompt, None),
+    let (prompt_text, dispatch_prompt) = if wake {
+        (String::new(), None)
+    } else {
+        match thread_role.as_deref() {
+            Some(role) => (
+                format!("{}\n\n{expanded_prompt}", role_prompt(home, role)?),
+                Some(expanded_prompt),
+            ),
+            None => (expanded_prompt, None),
+        }
     };
 
     let mut secret_values = crate::config::redaction_keys(home, &config);
@@ -2834,73 +2967,98 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
         {
             anyhow::bail!("the thread harness changed before the turn started");
         }
-        let mut session = store.get_provider_session(thread_id, &key)?;
-        if session.as_ref().is_some_and(|row| {
-            !crate::provider_runtime::session_binding_matches_parts(
-                row,
-                turn_profile.as_deref(),
-                codex_profile.as_deref(),
-                codex_profile_digest.as_deref(),
-            )
-        }) {
-            // Treat the stale row as absent for this turn but keep it in the
-            // store as the binding marker. A failed spawn would otherwise
-            // erase the only evidence that the next retry needs the handoff.
-            session = None;
-            // A binding change starts a new native thread. Implicit retry and
-            // auto-continuation paths ask for no handoff, but a fresh thread
-            // needs the prior context; an explicit user opt-out is honored.
-            skip_handoff = handoff_declined;
-        }
-        let covered_turn = session.as_ref().map(|row| row.covered_turn).unwrap_or(0);
-        let windowed = if skip_handoff {
-            None
-        } else {
-            crate::handoff::windowed_messages(&store, thread_id, covered_turn, &secrets, None)?
-        };
-        let audit = crate::audit::event(
-            crate::audit::HOST_ENGINE_ACTOR,
-            &crate::claim::installation_id(home).unwrap_or_else(|| "unclaimed".into()),
-            Some(thread_id),
-            Some(thread_id),
-            crate::audit::AuditAction::TurnSubmit,
-            &serde_json::json!({
-                "thread_id": thread_id,
-                "provider": key.as_str(),
-                "model": model,
-                "profile": turn_profile,
-                "drain_queued": drain_queued,
-            }),
-        )?;
-        let turn = store
-            .submit_turn_with_audit(
+        if wake {
+            // A wake turn has no user prompt: it reuses the harness and model
+            // the thread last ran under and stores a turn row with no message.
+            let latest = store.list_turn_records(thread_id)?.pop();
+            let turn = store.next_turn_number(thread_id)?;
+            let model = latest
+                .as_ref()
+                .and_then(|record| record.model.clone())
+                .or_else(|| current.current_model.clone());
+            let profile = latest
+                .as_ref()
+                .and_then(|record| record.profile.clone())
+                .or_else(|| turn_profile.clone());
+            store.start_turn_record_with_profile(
                 thread_id,
-                &key,
-                crate::store::TurnSelection {
-                    model: Some(&model),
-                    profile: turn_profile.as_deref(),
-                },
-                stored_text,
-                drain_queued,
-                &audit,
-            )?
-            .0;
-        (windowed, turn, session)
+                turn,
+                current.provider_key.clone(),
+                model.as_deref(),
+                profile.as_deref(),
+            )?;
+            (None, turn, None)
+        } else {
+            let mut session = store.get_provider_session(thread_id, &key)?;
+            if session.as_ref().is_some_and(|row| {
+                !crate::provider_runtime::session_binding_matches_parts(
+                    row,
+                    turn_profile.as_deref(),
+                    codex_profile.as_deref(),
+                    codex_profile_digest.as_deref(),
+                )
+            }) {
+                // Treat the stale row as absent for this turn but keep it in the
+                // store as the binding marker. A failed spawn would otherwise
+                // erase the only evidence that the next retry needs the handoff.
+                session = None;
+                // A binding change starts a new native thread. Implicit retry and
+                // auto-continuation paths ask for no handoff, but a fresh thread
+                // needs the prior context; an explicit user opt-out is honored.
+                skip_handoff = handoff_declined;
+            }
+            let covered_turn = session.as_ref().map(|row| row.covered_turn).unwrap_or(0);
+            let windowed = if skip_handoff {
+                None
+            } else {
+                crate::handoff::windowed_messages(&store, thread_id, covered_turn, &secrets, None)?
+            };
+            let audit = crate::audit::event(
+                crate::audit::HOST_ENGINE_ACTOR,
+                &crate::claim::installation_id(home).unwrap_or_else(|| "unclaimed".into()),
+                Some(thread_id),
+                Some(thread_id),
+                crate::audit::AuditAction::TurnSubmit,
+                &serde_json::json!({
+                    "thread_id": thread_id,
+                    "provider": key.as_str(),
+                    "model": model,
+                    "profile": turn_profile,
+                    "drain_queued": drain_queued,
+                }),
+            )?;
+            let turn = store
+                .submit_turn_with_audit(
+                    thread_id,
+                    &key,
+                    crate::store::TurnSelection {
+                        model: Some(&model),
+                        profile: turn_profile.as_deref(),
+                    },
+                    stored_text,
+                    drain_queued,
+                    &audit,
+                )?
+                .0;
+            (windowed, turn, session)
+        }
     };
 
     let mut turn_ledger = TurnLedger::submitted(store, thread_id, turn);
 
-    let _ = engine_event_sender.send(EngineEvent::UserEcho {
-        thread_id: thread_id.to_string(),
-        turn,
-        text: stored_text.to_string(),
-        provider: key.clone(),
-        model: Some(model.clone()),
-        drain_id,
-    });
+    if !wake {
+        let _ = engine_event_sender.send(EngineEvent::UserEcho {
+            thread_id: thread_id.to_string(),
+            turn,
+            text: stored_text.to_string(),
+            provider: key.clone(),
+            model: Some(model.clone()),
+            drain_id,
+        });
+    }
     let _ = Instant::now();
 
-    if thread_title == "New thread" {
+    if !wake && thread_title == "New thread" {
         let title = derive_title(stored_text);
         store
             .lock()
@@ -2932,34 +3090,36 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
             prompt = crate::handoff::wrap_prompt_with_handoff(&handoff, &prompt_text);
         }
     }
-    if let Some(provider) = builtin {
-        let current = dispatch_prompt.as_deref().unwrap_or(&prompt_text);
-        match skill_dispatch() {
-            SkillDispatch::Disabled => {}
-            SkillDispatch::CurrentMessage => {
-                prompt = crate::skill_dispatch::prompt_for_provider_from_in(
-                    provider,
-                    &prompt,
-                    Some(crate::skill_dispatch::current_message(current)),
-                    std::path::Path::new(&cwd),
-                );
-            }
-            SkillDispatch::From(offset) => {
-                let mentions_from = expanded_skill_dispatch_offset(&memories, text, offset)
-                    .and_then(|expanded_offset| {
-                        prompt.rfind(current).map(|base| base + expanded_offset)
-                    })
-                    .unwrap_or(prompt.len());
-                prompt = crate::skill_dispatch::prompt_for_provider_at(
-                    provider,
-                    &prompt,
-                    mentions_from,
-                    std::path::Path::new(&cwd),
-                );
+    if !wake {
+        if let Some(provider) = builtin {
+            let current = dispatch_prompt.as_deref().unwrap_or(&prompt_text);
+            match skill_dispatch() {
+                SkillDispatch::Disabled => {}
+                SkillDispatch::CurrentMessage => {
+                    prompt = crate::skill_dispatch::prompt_for_provider_from_in(
+                        provider,
+                        &prompt,
+                        Some(crate::skill_dispatch::current_message(current)),
+                        std::path::Path::new(&cwd),
+                    );
+                }
+                SkillDispatch::From(offset) => {
+                    let mentions_from = expanded_skill_dispatch_offset(&memories, text, offset)
+                        .and_then(|expanded_offset| {
+                            prompt.rfind(current).map(|base| base + expanded_offset)
+                        })
+                        .unwrap_or(prompt.len());
+                    prompt = crate::skill_dispatch::prompt_for_provider_at(
+                        provider,
+                        &prompt,
+                        mentions_from,
+                        std::path::Path::new(&cwd),
+                    );
+                }
             }
         }
     }
-    if builtin == Some(ProviderId::Claude) {
+    if !wake && builtin == Some(ProviderId::Claude) {
         if let Some(command) = claude_builtin_reset(&prompt) {
             anyhow::bail!(
                 "Claude /{command} resets the native session and cannot be sent as a prompt; start a new thread instead"
@@ -2969,7 +3129,8 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
 
     // A delegated worker, a retry, a scheduled run, or an automatic resume
     // has no one typing, so it never pays for a predicted next prompt.
-    let prompt_suggestions = allow_prompt_suggestions
+    let prompt_suggestions = !wake
+        && allow_prompt_suggestions
         && crate::config::prompt_suggestions(home)
         && store
             .lock()
@@ -3030,20 +3191,22 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
         turn_event_sender,
     )
     .await?;
-    if let Err(error) = run_turn_hooks(
-        store,
-        std::path::Path::new(&cwd_for_checkpoint),
-        project_root.as_deref(),
-        thread_id,
-        TurnHookPhase::Before,
-        &mut cancel_receiver,
-        turn_event_sender,
-    )
-    .await
-    {
-        let message = error.to_string();
-        turn_ledger.settle(TurnPhase::Failed, Some(&message));
-        return Err(error);
+    if !wake {
+        if let Err(error) = run_turn_hooks(
+            store,
+            std::path::Path::new(&cwd_for_checkpoint),
+            project_root.as_deref(),
+            thread_id,
+            TurnHookPhase::Before,
+            &mut cancel_receiver,
+            turn_event_sender,
+        )
+        .await
+        {
+            let message = error.to_string();
+            turn_ledger.settle(TurnPhase::Failed, Some(&message));
+            return Err(error);
+        }
     }
 
     // Snapshot the worktree before the turn so its own edits can be diffed.
@@ -3393,9 +3556,24 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
         })
     };
     adapter_guard.set_late_event_sender(late_event_sender);
-    let adapter_result = adapter_guard
-        .start_turn(input, session_ref, event_sender)
-        .await;
+    if let Some(wake_sender) = wake_sender {
+        adapter_guard.set_wake_sender(wake_sender.clone());
+    }
+    let adapter_result = if wake {
+        adapter_guard
+            .wake_turn(
+                crate::adapters::WakeTurnInput {
+                    thread_id: thread_id.to_string(),
+                    turn,
+                    cwd: cwd_for_checkpoint.clone(),
+                    cancel: cancel_receiver.clone(),
+                },
+                event_sender,
+            )
+            .await
+    } else {
+        adapter_guard.start_turn(input, session_ref, event_sender).await
+    };
     let _ = forwarder.join();
     let harness_diff = combine_harness_diffs(
         harness_diff_slot.lock().unwrap().clone(),
@@ -3534,20 +3712,22 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
         }
     };
 
-    if let Err(error) = run_turn_hooks(
-        store,
-        std::path::Path::new(&cwd_for_checkpoint),
-        project_root.as_deref(),
-        thread_id,
-        TurnHookPhase::After,
-        &mut cancel_receiver,
-        turn_event_sender,
-    )
-    .await
-    {
-        let _ = engine_event_sender.send(EngineEvent::Turn(TurnEvent::Notice {
-            text: format!("turn.after hook failed: {error}"),
-        }));
+    if !wake {
+        if let Err(error) = run_turn_hooks(
+            store,
+            std::path::Path::new(&cwd_for_checkpoint),
+            project_root.as_deref(),
+            thread_id,
+            TurnHookPhase::After,
+            &mut cancel_receiver,
+            turn_event_sender,
+        )
+        .await
+        {
+            let _ = engine_event_sender.send(EngineEvent::Turn(TurnEvent::Notice {
+                text: format!("turn.after hook failed: {error}"),
+            }));
+        }
     }
 
     {
@@ -4142,6 +4322,194 @@ mod tests {
                 assert_eq!(text, "hi", "the text is kept for the retry");
             }
             _ => panic!("expected a rejection event"),
+        }
+        let _ = command_sender.send(EngineCommand::Quit);
+        let _ = engine.await;
+    }
+
+    struct WakeScriptAdapter {
+        wake_sender: Option<crate::adapters::WakeTurnSender>,
+        pending: Arc<Mutex<Option<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl BatonAdapter for WakeScriptAdapter {
+        fn id(&self) -> crate::types::ProviderKey {
+            ProviderId::Codex.into()
+        }
+
+        fn interrupt_handle(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+
+        fn set_wake_sender(&mut self, sender: crate::adapters::WakeTurnSender) {
+            self.wake_sender = Some(sender);
+        }
+
+        fn has_pending_wake(&self, thread_id: &str) -> bool {
+            self.pending.lock().unwrap().as_deref() == Some(thread_id)
+        }
+
+        async fn start_turn(
+            &mut self,
+            input: TurnStartInput,
+            _session: Option<crate::types::NativeSessionRef>,
+            emit: TurnEventSender,
+        ) -> Result<()> {
+            let _ = emit.send(TurnEvent::TurnCompleted {
+                final_text: "first answer".into(),
+                usage: None,
+                native_session_id: Some("native-1".into()),
+                rollout_path: None,
+            });
+            let sender = self.wake_sender.clone();
+            let pending = self.pending.clone();
+            let thread_id = input.thread_id.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                *pending.lock().unwrap() = Some(thread_id.clone());
+                if let Some(sender) = sender {
+                    sender(thread_id);
+                }
+            });
+            Ok(())
+        }
+
+        async fn wake_turn(
+            &mut self,
+            _input: crate::adapters::WakeTurnInput,
+            emit: TurnEventSender,
+        ) -> Result<()> {
+            *self.pending.lock().unwrap() = None;
+            let _ = emit.send(TurnEvent::TextDelta {
+                text: "self started".into(),
+            });
+            let _ = emit.send(TurnEvent::TurnCompleted {
+                final_text: "self started".into(),
+                usage: None,
+                native_session_id: Some("native-1".into()),
+                rollout_path: None,
+            });
+            Ok(())
+        }
+
+        async fn dispose(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_self_started_update_opens_an_inferred_turn_without_a_user_message() {
+        use super::*;
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "wake".into(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        let pending: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(Box::new(
+            WakeScriptAdapter {
+                wake_sender: None,
+                pending: pending.clone(),
+            },
+        )
+            as Box<dyn BatonAdapter>))];
+        let (command_sender, command_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (engine_sender, engine_receiver) = std::sync::mpsc::channel();
+        let (turn_sender, turn_receiver) = std::sync::mpsc::channel();
+        let engine = tokio::spawn(run_engine(
+            store.clone(),
+            EngineInput {
+                home: home.path().to_path_buf(),
+                adapters,
+                interrupt_handles: Vec::new(),
+                steer_handles: Vec::new(),
+                command_receiver,
+                engine_event_sender: engine_sender,
+                turn_event_sender: turn_sender,
+            },
+        ));
+        command_sender
+            .send(EngineCommand::Submit {
+                display_text: None,
+                thread_id: thread.id.clone(),
+                text: "hello".into(),
+                permission_mode: PermissionMode::Default,
+                skip_handoff: false,
+                handoff_declined: false,
+                expected_provider: None,
+                retry: false,
+                automatic: false,
+                drain_queued: false,
+                drain_id: None,
+            })
+            .unwrap();
+        let first = wait_engine_event(&engine_receiver, |event| {
+            matches!(event, EngineEvent::TurnFinished { ok: true, .. })
+        })
+        .await;
+        assert!(matches!(first, EngineEvent::TurnFinished { .. }));
+        let started = wait_engine_event(&engine_receiver, |event| {
+            matches!(event, EngineEvent::TurnStarted { .. })
+        })
+        .await;
+        assert!(
+            matches!(
+                &started,
+                EngineEvent::TurnStarted { thread_id } if thread_id == &thread.id
+            ),
+            "the wake turn starts for its thread"
+        );
+        let finished = wait_engine_event(&engine_receiver, |event| {
+            matches!(event, EngineEvent::TurnFinished { .. })
+        })
+        .await;
+        assert!(
+            matches!(
+                &finished,
+                EngineEvent::TurnFinished { thread_id, ok: true, .. }
+                    if thread_id == &thread.id
+            ),
+            "the wake turn finishes cleanly"
+        );
+        let events: Vec<(String, TurnEvent)> = turn_receiver.try_iter().collect();
+        assert!(
+            events.iter().any(|(thread_id, event)| {
+                thread_id == &thread.id
+                    && matches!(event, TurnEvent::TextDelta { text } if text == "self started")
+            }),
+            "the wake turn streams into the TUI: {events:?}"
+        );
+        {
+            let store = store.lock().unwrap();
+            let records = store.list_turn_records(&thread.id).unwrap();
+            assert_eq!(records.len(), 2, "the wake turn gets its own row: {records:?}");
+            assert_eq!(records[1].turn, 2);
+            assert_eq!(records[1].phase, TurnPhase::Completed);
+            assert_eq!(records[1].model.as_deref(), Some("m"));
+            let messages = store.list_recent_messages(&thread.id, 50).unwrap();
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter(|message| message.role == "user")
+                    .count(),
+                1,
+                "a wake turn stores no user message: {messages:?}"
+            );
+            assert!(
+                messages
+                    .iter()
+                    .any(|message| message.turn == 2 && message.text == "self started"),
+                "the self-started reply is stored under the inferred turn: {messages:?}"
+            );
         }
         let _ = command_sender.send(EngineCommand::Quit);
         let _ = engine.await;
@@ -5200,6 +5568,8 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            wake: false,
+            wake_sender: None,
             drain_id: None,
         })
         .await;
@@ -5283,6 +5653,8 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            wake: false,
+            wake_sender: None,
             drain_id: None,
         })
         .await
@@ -5507,6 +5879,8 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            wake: false,
+            wake_sender: None,
             drain_id: None,
         })
         .await
@@ -5572,6 +5946,8 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            wake: false,
+            wake_sender: None,
             drain_id: None,
         })
         .await;
@@ -5639,6 +6015,8 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            wake: false,
+            wake_sender: None,
             drain_id: None,
         })
         .await;
@@ -5731,6 +6109,8 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            wake: false,
+            wake_sender: None,
             drain_id: None,
         })
         .await;
@@ -5815,6 +6195,8 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            wake: false,
+            wake_sender: None,
             drain_id: None,
         })
         .await;
@@ -5902,6 +6284,8 @@ mod tests {
                 drain_queued: false,
                 engine_event_sender: &engine_sender,
                 turn_event_sender: &turn_sender,
+                wake: false,
+                wake_sender: None,
                 drain_id: None,
             })
             .await;
@@ -6193,6 +6577,8 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            wake: false,
+            wake_sender: None,
             drain_id: None,
         })
         .await
@@ -6275,6 +6661,8 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            wake: false,
+            wake_sender: None,
             drain_id: None,
         })
         .await
@@ -6382,6 +6770,8 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            wake: false,
+            wake_sender: None,
             drain_id: None,
         })
         .await
@@ -6687,6 +7077,8 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            wake: false,
+            wake_sender: None,
             drain_id: None,
         })
         .await
@@ -6798,6 +7190,8 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            wake: false,
+            wake_sender: None,
             drain_id: None,
         })
         .await
@@ -7414,6 +7808,8 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            wake: false,
+            wake_sender: None,
             drain_id: None,
         })
         .await
@@ -7653,6 +8049,8 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            wake: false,
+            wake_sender: None,
             drain_id: None,
         })
         .await
@@ -7717,6 +8115,8 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            wake: false,
+            wake_sender: None,
             drain_id: None,
         })
         .await
@@ -7851,6 +8251,8 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            wake: false,
+            wake_sender: None,
             drain_id: None,
         })
         .await
@@ -7930,6 +8332,8 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            wake: false,
+            wake_sender: None,
             drain_id: None,
         })
         .await
@@ -8019,6 +8423,8 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            wake: false,
+            wake_sender: None,
             drain_id: None,
         })
         .await
@@ -8117,6 +8523,8 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            wake: false,
+            wake_sender: None,
             drain_id: None,
         })
         .await
@@ -11392,6 +11800,8 @@ mod tests {
                 drain_queued: false,
                 engine_event_sender: &engine_sender,
                 turn_event_sender: &turn_sender,
+                wake: false,
+                wake_sender: None,
                 drain_id: None,
             })
             .await
@@ -11661,6 +12071,8 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            wake: false,
+            wake_sender: None,
             drain_id: None,
         })
         .await
@@ -11735,6 +12147,8 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: turn_sender,
+            wake: false,
+            wake_sender: None,
             drain_id: None,
         })
         .await
@@ -12554,6 +12968,8 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            wake: false,
+            wake_sender: None,
             drain_id: None,
         })
         .await;

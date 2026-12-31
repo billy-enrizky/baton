@@ -7216,3 +7216,594 @@ async fn acp_session_metadata_after_the_prompt_reply_still_reaches_a_held_turn()
     );
     adapter.dispose().await.unwrap();
 }
+
+struct WakeSteps {
+    release_first: Arc<tokio::sync::Notify>,
+    release_second: Arc<tokio::sync::Notify>,
+}
+
+async fn fake_acp_agent_wake_steps(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+    steps: Arc<WakeSteps>,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let id = frame.get("id").cloned();
+        match method.as_str() {
+            "initialize" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "protocolVersion": 2, "authMethods": [] }
+                    }),
+                )
+                .await;
+            }
+            "session/new" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "sessionId": "acp-session-1" } }),
+                )
+                .await;
+            }
+            "session/resume" | "session/load" | "session/set_mode" | "session/set_config_option"
+            | "session/set_model" => {
+                send(&mut write, json!({ "jsonrpc": "2.0", "id": id, "result": {} })).await;
+            }
+            "session/prompt" => {
+                let update = |value: Value| {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": { "sessionId": "acp-session-1", "update": value }
+                    })
+                };
+                send(
+                    &mut write,
+                    update(json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "first answer" }
+                    })),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+                )
+                .await;
+                // Passive frames never open a wake turn.
+                send(
+                    &mut write,
+                    update(json!({ "sessionUpdate": "usage_update", "used": 10, "size": 100 })),
+                )
+                .await;
+                send(
+                    &mut write,
+                    update(json!({
+                        "sessionUpdate": "session_info_update",
+                        "_meta": { "opencode/goal": { "objective": "ship wake", "status": "active" } }
+                    })),
+                )
+                .await;
+                send(
+                    &mut write,
+                    update(json!({
+                        "sessionUpdate": "compaction_update",
+                        "compactionId": "c1",
+                        "status": "in_progress"
+                    })),
+                )
+                .await;
+                send(
+                    &mut write,
+                    update(json!({
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": { "type": "text", "text": "" }
+                    })),
+                )
+                .await;
+                steps.release_first.notified().await;
+                send(
+                    &mut write,
+                    update(json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "WAKE_REPLY" }
+                    })),
+                )
+                .await;
+                steps.release_second.notified().await;
+                send(
+                    &mut write,
+                    update(json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "SECOND_WAKE" }
+                    })),
+                )
+                .await;
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn wait_for_wake(adapter: &AcpAdapter, thread_id: &str, timeout: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if adapter.has_pending_wake(thread_id) {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn wake_input(thread_id: &str, turn: i64) -> baton::adapters::WakeTurnInput {
+    baton::adapters::WakeTurnInput {
+        thread_id: thread_id.to_string(),
+        turn,
+        cwd: "/work".into(),
+        cancel: tokio::sync::watch::channel(false).1,
+    }
+}
+
+fn wake_prompt(turn: i64) -> baton::adapters::TurnStartInput {
+    baton::adapters::TurnStartInput {
+        turn,
+        thread_id: "thread".into(),
+        cwd: "/work".into(),
+        model: "model".into(),
+        effort: None,
+        prompt: "hello".into(),
+        permission_mode: PermissionMode::Default,
+        auth_env: vec![],
+        prompt_suggestions: false,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_self_started_update_opens_a_wake_turn_and_rearms() {
+    let steps = Arc::new(WakeSteps {
+        release_first: Arc::new(tokio::sync::Notify::new()),
+        release_second: Arc::new(tokio::sync::Notify::new()),
+    });
+    let spawner: HalvesSpawner = {
+        let steps = steps.clone();
+        Arc::new(move |_auth_env: &[(String, String)]| {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_acp_agent_wake_steps(
+                server_read,
+                server_write,
+                steps.clone(),
+            ));
+            Ok(halves)
+        })
+    };
+    let mut adapter = AcpAdapter::new(ProviderId::Grok, spawner)
+        .with_wake_quiet(Duration::from_millis(80), Duration::from_millis(80));
+    adapter.set_late_event_sender(Arc::new(|_| {}));
+    let woken: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let woken_handle = woken.clone();
+    adapter.set_wake_sender(Arc::new(move |thread_id| {
+        woken_handle.lock().unwrap().push(thread_id);
+    }));
+
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.start_turn(wake_prompt(1), None, event_sender),
+    )
+    .await
+    .expect("the prompt turn returns")
+    .expect("the prompt turn completes");
+    let first: Vec<TurnEvent> = event_receiver.try_iter().collect();
+    assert!(
+        first.iter().any(|event| matches!(
+            event,
+            TurnEvent::TurnCompleted { final_text, .. } if final_text == "first answer"
+        )),
+        "the prompt turn completes: {first:?}"
+    );
+
+    // Passive frames, an empty thought, and a compaction report never wake.
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    assert!(
+        !adapter.has_pending_wake("thread"),
+        "passive frames open no wake turn"
+    );
+    assert!(woken.lock().unwrap().is_empty(), "no wake signal fired");
+
+    steps.release_first.notify_one();
+    assert!(
+        wait_for_wake(&adapter, "thread", Duration::from_secs(3)).await,
+        "a self-started message chunk opens a wake turn"
+    );
+    assert_eq!(*woken.lock().unwrap(), vec!["thread".to_string()]);
+
+    let (wake_sender, wake_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.wake_turn(wake_input("thread", 2), wake_sender),
+    )
+    .await
+    .expect("the wake turn settles on quiet")
+    .expect("the wake turn completes");
+    let wake_events: Vec<TurnEvent> = wake_receiver.try_iter().collect();
+    assert!(
+        wake_events.iter().any(|event| matches!(
+            event,
+            TurnEvent::TextDelta { text } if text == "WAKE_REPLY"
+        )),
+        "the wake turn streams the self-started text: {wake_events:?}"
+    );
+    assert!(
+        wake_events.iter().any(|event| matches!(
+            event,
+            TurnEvent::TurnCompleted { final_text, .. } if final_text == "WAKE_REPLY"
+        )),
+        "the wake turn completes with the self-started reply: {wake_events:?}"
+    );
+
+    // The idle pump is rearmed after the wake turn settles.
+    assert!(
+        !wait_for_wake(&adapter, "thread", Duration::from_millis(160)).await,
+        "no second wake before a second self-started update"
+    );
+    steps.release_second.notify_one();
+    assert!(
+        wait_for_wake(&adapter, "thread", Duration::from_secs(3)).await,
+        "a later self-started update opens another wake turn"
+    );
+    let (wake_sender, wake_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.wake_turn(wake_input("thread", 3), wake_sender),
+    )
+    .await
+    .expect("the second wake turn settles on quiet")
+    .expect("the second wake turn completes");
+    let second: Vec<TurnEvent> = wake_receiver.try_iter().collect();
+    assert!(
+        second.iter().any(|event| matches!(
+            event,
+            TurnEvent::TurnCompleted { final_text, .. } if final_text == "SECOND_WAKE"
+        )),
+        "the second wake turn completes with its own reply: {second:?}"
+    );
+    let _ = adapter.dispose().await;
+}
+
+async fn fake_acp_agent_wake_tool(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let id = frame.get("id").cloned();
+        match method.as_str() {
+            "initialize" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "protocolVersion": 2, "authMethods": [] }
+                    }),
+                )
+                .await;
+            }
+            "session/new" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "sessionId": "acp-session-1" } }),
+                )
+                .await;
+            }
+            "session/resume" | "session/load" | "session/set_mode" | "session/set_config_option"
+            | "session/set_model" => {
+                send(&mut write, json!({ "jsonrpc": "2.0", "id": id, "result": {} })).await;
+            }
+            "session/prompt" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "acp-session-1",
+                            "update": {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": "call-1",
+                                "title": "run tests",
+                                "status": "in_progress"
+                            }
+                        }
+                    }),
+                )
+                .await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_wake_turn_waits_the_call_quiet_while_a_tool_runs() {
+    let spawner: HalvesSpawner = Arc::new(move |_auth_env: &[(String, String)]| {
+        let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+        tokio::spawn(fake_acp_agent_wake_tool(server_read, server_write));
+        Ok(halves)
+    });
+    let mut adapter = AcpAdapter::new(ProviderId::Grok, spawner)
+        .with_wake_quiet(Duration::from_millis(60), Duration::from_millis(500));
+    adapter.set_late_event_sender(Arc::new(|_| {}));
+    adapter.set_wake_sender(Arc::new(|_| {}));
+
+    let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.start_turn(wake_prompt(1), None, event_sender),
+    )
+    .await
+    .expect("the prompt turn returns")
+    .expect("the prompt turn completes");
+    assert!(
+        wait_for_wake(&adapter, "thread", Duration::from_secs(3)).await,
+        "a self-started tool call opens a wake turn"
+    );
+
+    let (wake_sender, wake_receiver) = std::sync::mpsc::channel();
+    let mut wake_task = tokio::spawn(async move {
+        let result = adapter.wake_turn(wake_input("thread", 2), wake_sender).await;
+        (result, adapter, wake_receiver)
+    });
+    // Past the plain quiet timer, a running call still holds the wake turn.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut wake_task)
+            .await
+            .is_err(),
+        "a running call keeps the wake turn open past the plain quiet timer"
+    );
+    let (result, mut adapter, wake_receiver) =
+        tokio::time::timeout(Duration::from_secs(3), wake_task)
+            .await
+            .expect("the call quiet settles the wake turn")
+            .expect("the wake task did not panic");
+    result.expect("the wake turn completes");
+    let events: Vec<TurnEvent> = wake_receiver.try_iter().collect();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::ToolStarted { .. })),
+        "the running tool row is emitted: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::TurnCompleted { .. })),
+        "the wake turn completes after the call quiet: {events:?}"
+    );
+    let _ = adapter.dispose().await;
+}
+
+async fn fake_acp_agent_wake_stream(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+    finish_with_idle: bool,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let id = frame.get("id").cloned();
+        match method.as_str() {
+            "initialize" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "protocolVersion": 2, "authMethods": [] }
+                    }),
+                )
+                .await;
+            }
+            "session/new" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "sessionId": "acp-session-1" } }),
+                )
+                .await;
+            }
+            "session/resume" | "session/load" | "session/set_mode" | "session/set_config_option"
+            | "session/set_model" => {
+                send(&mut write, json!({ "jsonrpc": "2.0", "id": id, "result": {} })).await;
+            }
+            "session/prompt" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "acp-session-1",
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": "STREAMING" }
+                            }
+                        }
+                    }),
+                )
+                .await;
+                if finish_with_idle {
+                    send(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "acp-session-1",
+                                "update": {
+                                    "sessionUpdate": "state_update",
+                                    "state": "idle",
+                                    "stopReason": "end_turn"
+                                }
+                            }
+                        }),
+                    )
+                    .await;
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_wake_turn_ends_on_stop_without_waiting_for_quiet() {
+    let spawner: HalvesSpawner = Arc::new(move |_auth_env: &[(String, String)]| {
+        let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+        tokio::spawn(fake_acp_agent_wake_stream(server_read, server_write, false));
+        Ok(halves)
+    });
+    let mut adapter = AcpAdapter::new(ProviderId::Grok, spawner)
+        .with_wake_quiet(Duration::from_secs(5), Duration::from_secs(5));
+    adapter.set_late_event_sender(Arc::new(|_| {}));
+    adapter.set_wake_sender(Arc::new(|_| {}));
+    let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.start_turn(wake_prompt(1), None, event_sender),
+    )
+    .await
+    .expect("the prompt turn returns")
+    .expect("the prompt turn completes");
+    assert!(
+        wait_for_wake(&adapter, "thread", Duration::from_secs(3)).await,
+        "the self-started chunk opens a wake turn"
+    );
+    let (cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
+    let mut input = wake_input("thread", 2);
+    input.cancel = cancel_receiver;
+    let (wake_sender, wake_receiver) = std::sync::mpsc::channel();
+    let wake_task = tokio::spawn(async move { adapter.wake_turn(input, wake_sender).await });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    cancel_sender.send(true).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), wake_task)
+        .await
+        .expect("Stop ends the wake turn without waiting for the quiet timer")
+        .expect("the wake task did not panic");
+    result.expect("an interrupted wake turn is not an error");
+    let events: Vec<TurnEvent> = wake_receiver.try_iter().collect();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            TurnEvent::TurnInterrupted { reason }
+                if reason.as_deref() == Some("turn cancelled")
+        )),
+        "Stop reports an interrupted turn: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::TurnCompleted { .. })),
+        "an interrupted wake turn does not complete: {events:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_wake_turn_ends_on_the_agent_own_idle_state() {
+    let spawner: HalvesSpawner = Arc::new(move |_auth_env: &[(String, String)]| {
+        let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+        tokio::spawn(fake_acp_agent_wake_stream(server_read, server_write, true));
+        Ok(halves)
+    });
+    let mut adapter = AcpAdapter::new(ProviderId::Grok, spawner)
+        .with_wake_quiet(Duration::from_secs(5), Duration::from_secs(5));
+    adapter.set_late_event_sender(Arc::new(|_| {}));
+    adapter.set_wake_sender(Arc::new(|_| {}));
+    let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.start_turn(wake_prompt(1), None, event_sender),
+    )
+    .await
+    .expect("the prompt turn returns")
+    .expect("the prompt turn completes");
+    assert!(
+        wait_for_wake(&adapter, "thread", Duration::from_secs(3)).await,
+        "the self-started chunk opens a wake turn"
+    );
+    let (wake_sender, wake_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        adapter.wake_turn(wake_input("thread", 2), wake_sender),
+    )
+    .await
+    .expect("the agent's own idle state ends the wake turn before the quiet timer")
+    .expect("the wake turn completes");
+    let events: Vec<TurnEvent> = wake_receiver.try_iter().collect();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            TurnEvent::TurnCompleted { final_text, .. } if final_text == "STREAMING"
+        )),
+        "the wake turn completes with its streamed reply: {events:?}"
+    );
+}

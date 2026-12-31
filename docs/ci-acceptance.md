@@ -1,3 +1,15 @@
+## 2026-12-31 Timing seed wrapper and listing budget
+
+Two workflow_dispatch runs, `53041656392` on main and `53041664948` on branch `ci/parallel-tune`, failed the dispatch-only `Record per-test timings` step with exit 124. The serial nextest run finished (`4024 tests run: 4024 passed (1 leaky), 0 skipped`, map summing to 176.1 s against 241 s of wall time) and then `budget.sh 60 cargo test --locked --lib -- --list` timed out. That listing command rebuilds the lib test binary: in the successful dispatch `53039008447` the same command took 49.35 s of build inside a 264-second step, so the 60-second cap sat inside the measured range.
+
+`ci/record-nextest-timings.sh` now exports the workspace-only `RUSTC_WORKSPACE_WRAPPER` (the same `RUSTC_BOOTSTRAP=1` and `-Zthreads="$(nproc)"` wrapper the Test step uses) before both cargo commands, and the listing budget is 300 seconds, the same cap the workflow uses for the other lib test builds. Dispatch run `53043492933` on branch `ci/seed-wrapper` passed: the nextest build finished in 34.89 s against 49.35 s unwrapped, the map summed to 131.7 s against 167 s of wall time, and the whole Record step took 201 s against 264 s.
+
+The 60 to 300 budget increase is recorded here under the budget rule: the 60-second cap was inside the measured listing-build range (49.35 s on a fast runner, over 60 s on both runs above) and the wrapped build measured 34.89 s.
+
+The dispatch runs also measured a rejected experiment: two threads per core for the frontend and the test harness. Branch `53041664948` used `-Zthreads=8` and `--test-threads 8`; `timing build` measured 34.4, 42.8, and 31.3 seconds against 33.4, 35.5, and 39.7 seconds on main `53041656392`, and `timing run` measured 11.7, 15.9, and 12.2 seconds against 12.4, 13.9, and 18.7 seconds. Neither range separated from the other, so the four-thread defaults stay.
+
+Cost: two failed dispatches from the tuning probe and one passing dispatch for the seed; no paid runner and nothing new that needs an account, secret, or increased spend.
+
 ## 2026-12-31 Library timing map refresh
 
 `ci/test-timings-lib.tsv` predated 236 tests added since the previous seed, so the planner assigned 236 tests without a timing. Refresh it from the serial nextest recording in workflow_dispatch run `53039008447` on branch `ci/parallel-frontend` at `dd57c4211`, the same source as main after PR #2550: 4,024 unique rows, 164.2 seconds of test time against 214 seconds of wall time, and the lib-1 summary reports `4024 tests run: 4024 passed (1 leaky), 0 skipped`. Before the refresh the planner warned that 236 tests had no timing and the shards' real workload in the new timings was 42.7, 40.3, 39.6, and 41.7 seconds (shards 1 to 4). After it the planner loads are 41.06 seconds in each shard with 1,006 tests each. The observed shard run phase in the #2550 pull-request run `53040283882` was 12.3 to 18.3 seconds.

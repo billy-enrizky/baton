@@ -14,6 +14,18 @@ here=$(cd -- "$(dirname -- "$0")" && pwd)
 budget="$here/budget.sh"
 log=$(mktemp)
 
+# Both cargo commands below compile the library test binary. The workspace-only
+# wrapper gives both builds the parallel-frontend cost the Test step pays, and
+# leaves dependency fingerprints alone so the restored cache stays valid.
+threads=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+wrapper=$(mktemp)
+cat > "$wrapper" <<SH
+#!/bin/sh
+exec env RUSTC_BOOTSTRAP=1 "\$@" -Zthreads="$threads"
+SH
+chmod +x "$wrapper"
+export RUSTC_WORKSPACE_WRAPPER="$wrapper"
+
 serial_start=$(date +%s)
 status=0
 if "$budget" 900 cargo nextest run --locked --lib --no-fail-fast --test-threads 1 >"$log" 2>&1; then
@@ -40,7 +52,7 @@ fi
 echo "serial timing map sums to ${map_seconds}s against ${serial_seconds}s of wall time"
 listing=$(mktemp)
 list_status=0
-if "$budget" 60 cargo test --locked --lib -- --list >"$listing" 2>/dev/null; then
+if "$budget" 300 cargo test --locked --lib -- --list >"$listing" 2>/dev/null; then
   :
 else
   list_status=$?

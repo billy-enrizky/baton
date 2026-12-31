@@ -658,6 +658,17 @@ jobs:
           # harness directly, so a shard no longer compiles the test binary
           # twice to ask it two questions.
           export CARGO_INCREMENTAL=0
+          # The test build is one crate in one rustc invocation, so the
+          # frontend, not codegen, sets the floor. The parallel frontend is
+          # wrapped around the workspace crate only, which keeps the restored
+          # dependency cache valid and leaves dependency fingerprints alone.
+          wrapper="$RUNNER_TEMP/rustc-parallel"
+          cat > "$wrapper" <<'WRAPPER'
+          #!/bin/sh
+          exec env RUSTC_BOOTSTRAP=1 "$@" -Zthreads="$(nproc)"
+          WRAPPER
+          chmod +x "$wrapper"
+          export RUSTC_WORKSPACE_WRAPPER="$wrapper"
           scope='${{ needs.changes.outputs.test_scope }}'
           log="$RUNNER_TEMP/test-output.log"
           partition='${{ matrix.partition }}'

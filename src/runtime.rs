@@ -766,6 +766,19 @@ fn record_reasoning_error(slot: &Arc<Mutex<Option<String>>>, error: anyhow::Erro
 
 /// Pairs ToolStarted/ToolCompleted events the same way the live TUI list does:
 /// a completion settles the most recent still-running record with that label.
+/// A tool start opens a reply boundary only when it is a new running tool.
+/// A progress update for a tool that is still running keeps the reply open,
+/// an empty id cannot match, and an id whose tool already settled starts a
+/// new tool when a provider reuses it.
+fn tool_start_is_new(records: &[ToolRecord], id: Option<&str>) -> bool {
+    match id {
+        Some(id) => !records.iter().rev().any(|record| {
+            record.outcome == ToolOutcome::Running && record.id.as_deref() == Some(id)
+        }),
+        None => true,
+    }
+}
+
 fn record_tool_event(records: &mut Vec<ToolRecord>, event: &TurnEvent) {
     match event {
         TurnEvent::ToolStarted { id, tool, detail } => {
@@ -3066,6 +3079,7 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
     let tui_sender = turn_event_sender.clone();
     let event_thread_id = thread_id.to_string();
     let outcome_slot: Arc<Mutex<Option<TurnOutcome>>> = Arc::new(Mutex::new(None));
+    let last_flushed_reply_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let failure_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let reasoning_error_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let interrupted_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -3079,6 +3093,7 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
     let codex_profile_digest_for_forwarder = codex_profile_digest.clone();
     let key_for_forwarder = key.clone();
     let outcome_for_thread = outcome_slot.clone();
+    let last_flushed_reply_for_thread = last_flushed_reply_slot.clone();
     let failure_for_thread = failure_slot.clone();
     let reasoning_error_for_thread = reasoning_error_slot.clone();
     let interrupted_for_thread = interrupted_slot.clone();
@@ -3092,6 +3107,9 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
     let secrets_for_forwarder = secrets.clone();
     let forwarder = std::thread::spawn(move || {
         let mut pre_tool_text = String::new();
+        // Bytes appended to `pre_tool_text` by deltas since the last complete
+        // snapshot: a snapshot replaces exactly this suffix of its own message.
+        let mut pre_tool_streamed_len = 0usize;
         let mut reasoning_text = String::new();
         let mut saw_tool = false;
         let reasoning = ReasoningSink {
@@ -3243,7 +3261,33 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                     {
                         record_reasoning_error(&reasoning_error_for_thread, error);
                     }
+                    if !text.is_empty() && saw_tool {
+                        *last_flushed_reply_for_thread.lock().unwrap() = None;
+                    }
                     pre_tool_text.push_str(text);
+                    pre_tool_streamed_len += text.len();
+                    let _ = tui_sender.send((event_thread_id.clone(), event));
+                }
+                TurnEvent::AssistantText { text } => {
+                    if let Err(error) =
+                        reasoning.flush(saw_tool, &event_thread_id, &mut reasoning_text)
+                    {
+                        record_reasoning_error(&reasoning_error_for_thread, error);
+                    }
+                    if !text.is_empty() {
+                        // A complete snapshot replaces the streamed prefix of
+                        // its own message, so an earlier message buffered since
+                        // the last tool stays intact for the next boundary.
+                        let keep = pre_tool_text.len().saturating_sub(pre_tool_streamed_len);
+                        pre_tool_text.truncate(keep);
+                        pre_tool_text.push_str(text);
+                        pre_tool_streamed_len = 0;
+                        // A complete message is a new assistant reply even when
+                        // its text matches the reply already flushed at a tool.
+                        if saw_tool {
+                            *last_flushed_reply_for_thread.lock().unwrap() = None;
+                        }
+                    }
                     let _ = tui_sender.send((event_thread_id.clone(), event));
                 }
                 TurnEvent::DiffPatch { text, fallback } => {
@@ -3262,18 +3306,36 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                         record_reasoning_error(&reasoning_error_for_thread, error);
                     }
                     saw_tool = true;
-                    if !pre_tool_text.is_empty() {
+                    let starts_tool = match &event {
+                        TurnEvent::ToolStarted { id, .. } => {
+                            tool_start_is_new(&tools_for_thread.lock().unwrap(), id.as_deref())
+                        }
+                        _ => true,
+                    };
+                    if starts_tool && !pre_tool_text.is_empty() {
+                        // Per-event redaction cannot see a secret split across
+                        // two deltas, so scrub the assembled buffer again
+                        // before it is persisted and compared with the
+                        // completion's redacted final text.
+                        let clean = crate::redact::redact(&pre_tool_text, &secrets_for_forwarder)
+                            .into_owned();
                         if let Ok(store) = store_for_forwarder.lock() {
-                            let _ = store.add_message(
-                                &event_thread_id,
-                                turn,
-                                "assistant",
-                                Some(key_for_forwarder.as_str()),
-                                Some(&model_for_forwarder),
-                                &pre_tool_text,
-                            );
+                            if store
+                                .add_message(
+                                    &event_thread_id,
+                                    turn,
+                                    "assistant",
+                                    Some(key_for_forwarder.as_str()),
+                                    Some(&model_for_forwarder),
+                                    clean.as_str(),
+                                )
+                                .is_ok()
+                            {
+                                *last_flushed_reply_for_thread.lock().unwrap() = Some(clean);
+                            }
                         }
                         pre_tool_text.clear();
+                        pre_tool_streamed_len = 0;
                     }
                     record_tool_event(&mut tools_for_thread.lock().unwrap(), &event);
                     let _ = tui_sender.send((event_thread_id.clone(), event));
@@ -3468,14 +3530,23 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
     {
         {
             let store = store.lock().unwrap();
-            store.add_message(
-                thread_id,
-                turn,
-                "assistant",
-                Some(key.as_str()),
-                Some(&model),
-                &outcome.final_text,
-            )?;
+            // A tool boundary stores the text streamed before it as a pre-tool
+            // reply. When the turn ends with that same text as its final answer,
+            // storing it again would leave two copies of one reply.
+            let already_stored = last_flushed_reply_slot
+                .lock()
+                .map(|last| last.as_deref() == Some(outcome.final_text.as_str()))
+                .unwrap_or(false);
+            if !already_stored {
+                store.add_message(
+                    thread_id,
+                    turn,
+                    "assistant",
+                    Some(key.as_str()),
+                    Some(&model),
+                    &outcome.final_text,
+                )?;
+            }
             if let Some(usage) = outcome.usage {
                 let (cost_usd, cost_source) =
                     crate::usage_pricing::price_turn(home, &model, &usage);
@@ -4657,6 +4728,14 @@ mod tests {
         Panic,
         Subagents,
         PreTool,
+        PreToolTail,
+        PreToolRepeat,
+        PreToolSnapshot,
+        PreToolSplitSecret,
+        ToolProgressUpdate,
+        SnapshotAtBoundary,
+        SnapshotThenTextAfterBoundary,
+        TwoSnapshotsBeforeTool,
         Reasoning,
     }
 
@@ -4784,6 +4863,224 @@ mod tests {
                     });
                     let _ = emit.send(TurnEvent::TurnCompleted {
                         final_text: "post-tool".into(),
+                        usage: None,
+                        native_session_id: None,
+                        rollout_path: None,
+                    });
+                }
+                AdapterMode::PreToolTail => {
+                    let _ = emit.send(TurnEvent::TextDelta {
+                        text: "pre-tool".into(),
+                    });
+                    let _ = emit.send(TurnEvent::ToolStarted {
+                        id: Some("t1".into()),
+                        tool: "compact".into(),
+                        detail: Some("compacting context".into()),
+                    });
+                    let _ = emit.send(TurnEvent::ToolCompleted {
+                        id: Some("t1".into()),
+                        tool: "compact".into(),
+                        detail: Some("context compacted".into()),
+                        exit_code: Some(0),
+                        declined: false,
+                    });
+                    let _ = emit.send(TurnEvent::TurnCompleted {
+                        final_text: "pre-tool".into(),
+                        usage: None,
+                        native_session_id: None,
+                        rollout_path: None,
+                    });
+                }
+                AdapterMode::PreToolRepeat => {
+                    let _ = emit.send(TurnEvent::TextDelta {
+                        text: "same reply".into(),
+                    });
+                    let _ = emit.send(TurnEvent::ToolStarted {
+                        id: Some("t1".into()),
+                        tool: "compact".into(),
+                        detail: Some("compacting context".into()),
+                    });
+                    let _ = emit.send(TurnEvent::ToolCompleted {
+                        id: Some("t1".into()),
+                        tool: "compact".into(),
+                        detail: Some("context compacted".into()),
+                        exit_code: Some(0),
+                        declined: false,
+                    });
+                    let _ = emit.send(TurnEvent::TextDelta {
+                        text: "same reply".into(),
+                    });
+                    let _ = emit.send(TurnEvent::TurnCompleted {
+                        final_text: "same reply".into(),
+                        usage: None,
+                        native_session_id: None,
+                        rollout_path: None,
+                    });
+                }
+                AdapterMode::PreToolSnapshot => {
+                    let _ = emit.send(TurnEvent::TextDelta {
+                        text: "same reply".into(),
+                    });
+                    let _ = emit.send(TurnEvent::ToolStarted {
+                        id: Some("t1".into()),
+                        tool: "compact".into(),
+                        detail: Some("compacting context".into()),
+                    });
+                    let _ = emit.send(TurnEvent::ToolCompleted {
+                        id: Some("t1".into()),
+                        tool: "compact".into(),
+                        detail: Some("context compacted".into()),
+                        exit_code: Some(0),
+                        declined: false,
+                    });
+                    let _ = emit.send(TurnEvent::AssistantText {
+                        text: "same reply".into(),
+                    });
+                    let _ = emit.send(TurnEvent::TurnCompleted {
+                        final_text: "same reply".into(),
+                        usage: None,
+                        native_session_id: None,
+                        rollout_path: None,
+                    });
+                }
+                AdapterMode::PreToolSplitSecret => {
+                    let _ = emit.send(TurnEvent::TextDelta {
+                        text: "review-synthetic-".into(),
+                    });
+                    let _ = emit.send(TurnEvent::TextDelta {
+                        text: "credential".into(),
+                    });
+                    let _ = emit.send(TurnEvent::ToolStarted {
+                        id: Some("t1".into()),
+                        tool: "compact".into(),
+                        detail: Some("compacting context".into()),
+                    });
+                    let _ = emit.send(TurnEvent::ToolCompleted {
+                        id: Some("t1".into()),
+                        tool: "compact".into(),
+                        detail: Some("context compacted".into()),
+                        exit_code: Some(0),
+                        declined: false,
+                    });
+                    let _ = emit.send(TurnEvent::TurnCompleted {
+                        final_text: "review-synthetic-credential".into(),
+                        usage: None,
+                        native_session_id: None,
+                        rollout_path: None,
+                    });
+                }
+                AdapterMode::ToolProgressUpdate => {
+                    let _ = emit.send(TurnEvent::ToolStarted {
+                        id: Some("t1".into()),
+                        tool: "Read".into(),
+                        detail: Some("README.md".into()),
+                    });
+                    let _ = emit.send(TurnEvent::TextDelta {
+                        text: "Hello wor".into(),
+                    });
+                    let _ = emit.send(TurnEvent::ToolStarted {
+                        id: Some("t1".into()),
+                        tool: "Read".into(),
+                        detail: Some("README.md".into()),
+                    });
+                    let _ = emit.send(TurnEvent::TextDelta { text: "ld".into() });
+                    let _ = emit.send(TurnEvent::ToolCompleted {
+                        id: Some("t1".into()),
+                        tool: "Read".into(),
+                        detail: Some("README.md".into()),
+                        exit_code: Some(0),
+                        declined: false,
+                    });
+                    let _ = emit.send(TurnEvent::TurnCompleted {
+                        final_text: "Hello world".into(),
+                        usage: None,
+                        native_session_id: None,
+                        rollout_path: None,
+                    });
+                }
+                AdapterMode::SnapshotAtBoundary => {
+                    let _ = emit.send(TurnEvent::TextDelta {
+                        text: "prefix".into(),
+                    });
+                    let _ = emit.send(TurnEvent::AssistantText {
+                        text: "prefix rest".into(),
+                    });
+                    let _ = emit.send(TurnEvent::ToolStarted {
+                        id: Some("t1".into()),
+                        tool: "compact".into(),
+                        detail: Some("compacting context".into()),
+                    });
+                    let _ = emit.send(TurnEvent::ToolCompleted {
+                        id: Some("t1".into()),
+                        tool: "compact".into(),
+                        detail: Some("context compacted".into()),
+                        exit_code: Some(0),
+                        declined: false,
+                    });
+                    let _ = emit.send(TurnEvent::TurnCompleted {
+                        final_text: "prefix rest".into(),
+                        usage: None,
+                        native_session_id: None,
+                        rollout_path: None,
+                    });
+                }
+                AdapterMode::SnapshotThenTextAfterBoundary => {
+                    let _ = emit.send(TurnEvent::TextDelta {
+                        text: "prefix".into(),
+                    });
+                    let _ = emit.send(TurnEvent::AssistantText {
+                        text: "prefix rest".into(),
+                    });
+                    let _ = emit.send(TurnEvent::ToolStarted {
+                        id: Some("t1".into()),
+                        tool: "compact".into(),
+                        detail: Some("compacting context".into()),
+                    });
+                    let _ = emit.send(TurnEvent::ToolCompleted {
+                        id: Some("t1".into()),
+                        tool: "compact".into(),
+                        detail: Some("context compacted".into()),
+                        exit_code: Some(0),
+                        declined: false,
+                    });
+                    let _ = emit.send(TurnEvent::TextDelta {
+                        text: "after".into(),
+                    });
+                    let _ = emit.send(TurnEvent::TurnCompleted {
+                        final_text: "after".into(),
+                        usage: None,
+                        native_session_id: None,
+                        rollout_path: None,
+                    });
+                }
+                AdapterMode::TwoSnapshotsBeforeTool => {
+                    let _ = emit.send(TurnEvent::TextDelta {
+                        text: "First".into(),
+                    });
+                    let _ = emit.send(TurnEvent::AssistantText {
+                        text: "First full".into(),
+                    });
+                    let _ = emit.send(TurnEvent::TextDelta { text: "Sec".into() });
+                    let _ = emit.send(TurnEvent::AssistantText {
+                        text: "Second full".into(),
+                    });
+                    let _ = emit.send(TurnEvent::ToolStarted {
+                        id: Some("t1".into()),
+                        tool: "compact".into(),
+                        detail: Some("compacting context".into()),
+                    });
+                    let _ = emit.send(TurnEvent::ToolCompleted {
+                        id: Some("t1".into()),
+                        tool: "compact".into(),
+                        detail: Some("context compacted".into()),
+                        exit_code: Some(0),
+                        declined: false,
+                    });
+                    let _ = emit.send(TurnEvent::TextDelta {
+                        text: "after".into(),
+                    });
+                    let _ = emit.send(TurnEvent::TurnCompleted {
+                        final_text: "after".into(),
                         usage: None,
                         native_session_id: None,
                         rollout_path: None,
@@ -11165,6 +11462,201 @@ mod tests {
                 .count(),
             1,
             "the pre-tool reply is stored once"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_flushed_at_a_tool_boundary_is_not_stored_twice() {
+        let (store, thread_id, result) = run_scripted_turn(AdapterMode::PreToolTail).await;
+        result.expect("pre-tool turn completes");
+        let messages = store.lock().unwrap().list_messages(&thread_id).unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.text == "pre-tool")
+                .count(),
+            1,
+            "the reply flushed at the tool boundary is stored once: {messages:?}"
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.role == "assistant")
+                .count(),
+            1,
+            "the final answer does not repeat the flushed reply: {messages:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_reply_after_a_tool_boundary_is_stored_even_when_its_text_matches() {
+        let (store, thread_id, result) = run_scripted_turn(AdapterMode::PreToolRepeat).await;
+        result.expect("repeated pre-tool turn completes");
+        let messages = store.lock().unwrap().list_messages(&thread_id).unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.role == "assistant" && message.text == "same reply")
+                .count(),
+            2,
+            "text streamed after the tool boundary is a new message: {messages:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_message_after_a_tool_boundary_is_stored_even_when_its_text_matches() {
+        let (store, thread_id, result) = run_scripted_turn(AdapterMode::PreToolSnapshot).await;
+        result.expect("snapshot pre-tool turn completes");
+        let messages = store.lock().unwrap().list_messages(&thread_id).unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.role == "assistant" && message.text == "same reply")
+                .count(),
+            2,
+            "a complete message after the tool boundary is a new reply: {messages:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tool_progress_update_does_not_split_the_reply() {
+        let (store, thread_id, result) = run_scripted_turn(AdapterMode::ToolProgressUpdate).await;
+        result.expect("tool progress turn completes");
+        let messages = store.lock().unwrap().list_messages(&thread_id).unwrap();
+        let assistants: Vec<&str> = messages
+            .iter()
+            .filter(|message| message.role == "assistant")
+            .map(|message| message.text.as_str())
+            .collect();
+        assert_eq!(
+            assistants,
+            vec!["Hello world"],
+            "a progress update for the running tool must not flush or split the reply"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_before_a_tool_boundary_is_stored_once() {
+        let (store, thread_id, result) = run_scripted_turn(AdapterMode::SnapshotAtBoundary).await;
+        result.expect("snapshot boundary turn completes");
+        let messages = store.lock().unwrap().list_messages(&thread_id).unwrap();
+        let assistants: Vec<&str> = messages
+            .iter()
+            .filter(|message| message.role == "assistant")
+            .map(|message| message.text.as_str())
+            .collect();
+        assert_eq!(
+            assistants,
+            vec!["prefix rest"],
+            "the snapshot replaces the streamed prefix and the boundary stores it once"
+        );
+    }
+
+    #[tokio::test]
+    async fn text_after_a_snapshot_boundary_is_a_separate_reply() {
+        let (store, thread_id, result) =
+            run_scripted_turn(AdapterMode::SnapshotThenTextAfterBoundary).await;
+        result.expect("snapshot then text turn completes");
+        let messages = store.lock().unwrap().list_messages(&thread_id).unwrap();
+        let assistants: Vec<&str> = messages
+            .iter()
+            .filter(|message| message.role == "assistant")
+            .map(|message| message.text.as_str())
+            .collect();
+        assert_eq!(
+            assistants,
+            vec!["prefix rest", "after"],
+            "the boundary closes the snapshot and later text is its own reply"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_snapshot_messages_before_a_tool_are_stored_together() {
+        let (store, thread_id, result) =
+            run_scripted_turn(AdapterMode::TwoSnapshotsBeforeTool).await;
+        result.expect("two snapshot turn completes");
+        let messages = store.lock().unwrap().list_messages(&thread_id).unwrap();
+        let assistants: Vec<&str> = messages
+            .iter()
+            .filter(|message| message.role == "assistant")
+            .map(|message| message.text.as_str())
+            .collect();
+        assert_eq!(
+            assistants,
+            vec!["First fullSecond full", "after"],
+            "a snapshot replaces only its own message's streamed prefix"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_secret_split_across_deltas_is_redacted_before_a_tool_boundary() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"profiles":{"codex":{"inactive":{"mode":"api","api_key":"review-synthetic-credential"}}}}"#,
+        )
+        .unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "t".into(),
+                cwd: repo.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        let adapters: Vec<SharedAdapter> =
+            vec![Arc::new(tokio::sync::Mutex::new(Box::new(ScriptAdapter {
+                mode: AdapterMode::PreToolSplitSecret,
+            })
+                as Box<dyn BatonAdapter>))];
+        let adapter_indices =
+            HashMap::from([(crate::types::ProviderKey::from(ProviderId::Codex), 0)]);
+        let provider_claims: ProviderClaims = Arc::new(Mutex::new(HashMap::new()));
+        let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
+        let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
+        let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
+        execute_turn(ExecuteTurn {
+            store: &store,
+            home: home.path(),
+            adapters: &adapters,
+            adapter_indices: &adapter_indices,
+            provider_claims: &provider_claims,
+            cancel_receiver,
+            thread_id: &thread.id,
+            text: "hello",
+            display_text: None,
+            permission_mode: PermissionMode::Default,
+            skip_handoff: false,
+            handoff_declined: false,
+            expected_provider: None,
+            allow_prompt_suggestions: true,
+            drain_queued: false,
+            engine_event_sender: &engine_sender,
+            turn_event_sender: &turn_sender,
+            drain_id: None,
+        })
+        .await
+        .expect("split-secret turn completes");
+        let messages = store.lock().unwrap().list_messages(&thread.id).unwrap();
+        let rendered = format!("{messages:?}");
+        assert!(
+            !rendered.contains("review-synthetic-credential"),
+            "the assembled secret never reaches the store: {rendered}"
+        );
+        let assistants: Vec<&str> = messages
+            .iter()
+            .filter(|message| message.role == "assistant")
+            .map(|message| message.text.as_str())
+            .collect();
+        assert_eq!(
+            assistants,
+            vec![crate::redact::PLACEHOLDER],
+            "the flushed reply is stored once and compares equal to the redacted completion"
         );
     }
 

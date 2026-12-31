@@ -5850,3 +5850,174 @@ async fn acp_compaction_report_queued_before_a_prompt_error_reaches_the_turn_eve
     );
     adapter.dispose().await.unwrap();
 }
+
+async fn send_frames(write: &mut tokio::io::DuplexStream, frames: &[Value]) {
+    let mut serialized = String::new();
+    for frame in frames {
+        serialized.push_str(&serde_json::to_string(frame).unwrap());
+        serialized.push('\n');
+    }
+    write.write_all(serialized.as_bytes()).await.unwrap();
+    write.flush().await.unwrap();
+}
+
+async fn fake_acp_compaction_after_reply_agent(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let id = frame.get("id").cloned();
+        match method.as_str() {
+            "initialize" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "protocolVersion": 2, "authMethods": [] }
+                    }),
+                )
+                .await;
+            }
+            "session/new" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "sessionId": "acp-compaction-3" }
+                    }),
+                )
+                .await;
+            }
+            "session/resume"
+            | "session/load"
+            | "session/set_mode"
+            | "session/set_config_option"
+            | "session/set_model" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+            }
+            "session/prompt" => {
+                // One write so the reader handles every frame without
+                // yielding between the reply and the update queued behind it.
+                send_frames(
+                    &mut write,
+                    &[
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "acp-compaction-3",
+                                "update": {
+                                    "sessionUpdate": "compaction_update",
+                                    "compactionId": "before",
+                                    "status": "in_progress"
+                                }
+                            }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "stopReason": "end_turn" }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "acp-compaction-3",
+                                "update": {
+                                    "sessionUpdate": "compaction_update",
+                                    "compactionId": "after",
+                                    "status": "in_progress"
+                                }
+                            }
+                        }),
+                    ],
+                )
+                .await;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn acp_compaction_report_sent_after_the_prompt_reply_does_not_reach_the_turn() {
+    let spawner: HalvesSpawner = Arc::new(
+        |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_acp_compaction_after_reply_agent(
+                server_read,
+                server_write,
+            ));
+            Ok(halves)
+        },
+    );
+    let mut adapter = AcpAdapter::new(ProviderId::Grok, spawner);
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.start_turn(
+            baton::adapters::TurnStartInput {
+                turn: 1,
+                thread_id: "bt".into(),
+                cwd: "/work".into(),
+                model: "grok-build".into(),
+                effort: None,
+                prompt: "hello".into(),
+                permission_mode: PermissionMode::Default,
+                auth_env: vec![],
+                prompt_suggestions: false,
+            },
+            None,
+            event_sender,
+        ),
+    )
+    .await
+    .expect("turn completes within 10s")
+    .expect("turn should complete");
+    let events: Vec<TurnEvent> = event_receiver.try_iter().collect();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            TurnEvent::ToolStarted { id: Some(id), tool, detail: Some(detail) }
+                if id == "compaction:before" && tool == "compact" && detail == "compacting context"
+        )),
+        "a compaction report sent before the reply keeps its row: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            TurnEvent::ToolStarted { id: Some(id), .. }
+                | TurnEvent::ToolCompleted { id: Some(id), .. }
+                if id == "compaction:after"
+        )),
+        "a compaction report sent after the reply must not add a row to the finished turn: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::TurnCompleted { .. })),
+        "the reply still completes the turn: {events:?}"
+    );
+    adapter.dispose().await.unwrap();
+}

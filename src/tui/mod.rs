@@ -2925,6 +2925,9 @@ struct ThreadRunState {
     tool_lines: Vec<ToolLine>,
     live_subagents: Vec<AgentEntry>,
     background_tasks: Vec<BackgroundTask>,
+    /// The engine's turn number for the running turn. The secondary pane uses
+    /// it to tell history loaded from the store apart from live blocks.
+    turn: Option<i64>,
 }
 
 /// A sign-out confirmed while a turn was running. The interrupted thread must
@@ -3153,6 +3156,8 @@ pub struct TuiState {
     open_tabs: Vec<OpenThreadTab>,
     tab_hits: std::cell::RefCell<Vec<TabHit>>,
     background_runs: std::collections::HashMap<String, ThreadRunState>,
+    /// The running turn number of the active thread, echoed by the engine.
+    live_turn: Option<i64>,
     /// A transient provider retry per thread. Any new output or the turn end
     /// clears it.
     retry_by_thread: std::collections::HashMap<String, RetryActivity>,
@@ -3757,6 +3762,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         open_tabs,
         tab_hits: std::cell::RefCell::new(Vec::new()),
         background_runs: std::collections::HashMap::new(),
+        live_turn: None,
         retry_by_thread: std::collections::HashMap::new(),
         prompt_suggestions: std::collections::HashMap::new(),
         secondary_tab: None,
@@ -6238,6 +6244,7 @@ fn apply_engine_event(
             drain_id: _,
         } => {
             if thread_id == state.thread.id {
+                state.live_turn = Some(turn);
                 if !adopt_pending_user_message(state, &text, turn, provider.clone(), model.clone())
                 {
                     state.history.push(MessageRow {
@@ -6252,6 +6259,8 @@ fn apply_engine_event(
                     });
                 }
                 state.scroll_offset = 0;
+            } else if state.open_tabs.iter().any(|tab| tab.id() == thread_id) {
+                state.background_runs.entry(thread_id).or_default().turn = Some(turn);
             }
         }
         EngineEvent::TurnQueued {
@@ -6402,6 +6411,7 @@ fn apply_engine_event(
                     run.assistant_text_since_tool = false;
                     run.tool_lines.clear();
                     run.live_subagents.clear();
+                    run.turn = None;
                 }
                 let queued_compact = state.pending_compacts.remove(&thread_id);
                 if settle_pending_delete(state, store, &thread_id) {
@@ -6504,6 +6514,7 @@ fn apply_engine_event(
             state.streaming_text.clear();
             state.pre_tool_blocks.clear();
             state.assistant_text_since_tool = false;
+            state.live_turn = None;
             state.tool_lines.clear();
             {
                 let guard = store.lock().unwrap();
@@ -7044,6 +7055,7 @@ fn apply_engine_event(
                     state.streaming_text.clear();
                     state.pre_tool_blocks.clear();
                     state.assistant_text_since_tool = false;
+                    state.live_turn = None;
                     state.tool_lines.clear();
                 }
                 if settle_pending_delete(state, store, &thread_id) {
@@ -7094,6 +7106,7 @@ fn apply_engine_event(
                     run.pre_tool_blocks.clear();
                     run.assistant_text_since_tool = false;
                     run.tool_lines.clear();
+                    run.turn = None;
                 }
                 if settle_pending_delete(state, store, &thread_id) {
                     return;
@@ -8865,6 +8878,38 @@ fn pre_tool_block_lines_for(
     lines
 }
 
+/// A secondary pane loads stored history when it opens. A pre-tool reply the
+/// runtime stored before that load is already in the history, so the live
+/// block with the same turn and text must not render again. Blocks stored
+/// after the pane opened are absent from the history and still render.
+fn loaded_pre_tool_blocks(
+    history: &[MessageRow],
+    turn: i64,
+) -> std::collections::HashMap<String, usize> {
+    let mut loaded = std::collections::HashMap::new();
+    for message in history {
+        if message.role == "assistant" && message.turn == turn {
+            let text = crate::sanitize::sanitize_for_markdown(&message.text).into_owned();
+            *loaded.entry(text).or_insert(0) += 1;
+        }
+    }
+    loaded
+}
+
+fn skip_loaded_pre_tool_block(
+    loaded: &mut std::collections::HashMap<String, usize>,
+    text: &str,
+) -> bool {
+    let text = crate::sanitize::sanitize_for_markdown(text);
+    match loaded.get_mut(text.as_ref()) {
+        Some(count) if *count > 0 => {
+            *count -= 1;
+            true
+        }
+        _ => false,
+    }
+}
+
 fn push_text_delta(streaming_text: &mut String, text: &str) {
     // Keep the delta raw here. The renderer strips sequences from the whole
     // accumulated text, so a sequence split across two updates still closes.
@@ -8914,6 +8959,18 @@ fn stop_running_tools(lines: &mut [ToolLine]) {
     {
         line.status = ToolStatus::Stopped;
     }
+}
+
+/// A tool start opens a reply boundary only when it is a new running tool. A
+/// progress update for a tool that is still running keeps the reply open, an
+/// empty id cannot match, and a settled tool's reused id starts a new tool.
+fn tool_is_running(lines: &[ToolLine], id: Option<&str>) -> bool {
+    id.is_some_and(|id| {
+        lines
+            .iter()
+            .rev()
+            .any(|line| line.status == ToolStatus::Running && line.id.as_deref() == Some(id))
+    })
 }
 
 fn track_tool_started(
@@ -9334,6 +9391,7 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
         }
         TurnEvent::AssistantText { text } => {
             if !text.is_empty() {
+                state.streaming_text = text;
                 state.assistant_text_since_tool = true;
             }
         }
@@ -9364,13 +9422,18 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
         TurnEvent::ToolStarted { id, tool, detail } => {
             state.provider_finished = false;
             state.retry_by_thread.remove(&state.thread.id);
-            let tool_count = state.tool_lines.len();
-            flush_pre_tool_block(
-                &mut state.pre_tool_blocks,
-                tool_count,
-                &mut state.streaming_text,
-            );
-            state.assistant_text_since_tool = false;
+            if !tool_is_running(&state.tool_lines, id.as_deref()) {
+                let tool_count = state.tool_lines.len();
+                let had_text = !state.streaming_text.is_empty();
+                flush_pre_tool_block(
+                    &mut state.pre_tool_blocks,
+                    tool_count,
+                    &mut state.streaming_text,
+                );
+                if had_text {
+                    state.assistant_text_since_tool = false;
+                }
+            }
             track_tool_started(&mut state.tool_lines, id, tool, detail)
         }
         TurnEvent::ToolCompleted {
@@ -9695,18 +9758,24 @@ fn apply_background_turn_event(state: &mut TuiState, thread_id: &str, event: Tur
         }
         TurnEvent::AssistantText { text } => {
             if !text.is_empty() {
+                run.streaming_text = text;
                 run.assistant_text_since_tool = true;
             }
         }
         TurnEvent::ToolStarted { id, tool, detail } => {
             run.provider_finished = false;
-            let tool_count = run.tool_lines.len();
-            flush_pre_tool_block(
-                &mut run.pre_tool_blocks,
-                tool_count,
-                &mut run.streaming_text,
-            );
-            run.assistant_text_since_tool = false;
+            if !tool_is_running(&run.tool_lines, id.as_deref()) {
+                let tool_count = run.tool_lines.len();
+                let had_text = !run.streaming_text.is_empty();
+                flush_pre_tool_block(
+                    &mut run.pre_tool_blocks,
+                    tool_count,
+                    &mut run.streaming_text,
+                );
+                if had_text {
+                    run.assistant_text_since_tool = false;
+                }
+            }
             track_tool_started(&mut run.tool_lines, id, tool, detail)
         }
         TurnEvent::ToolCompleted {
@@ -52280,6 +52349,10 @@ fn draw_secondary_body(
         Style::default().fg(COLORS.muted),
     ));
     let skip = state.secondary_history.len().saturating_sub(50);
+    let mut loaded_pre_tool = run
+        .and_then(|run| run.turn)
+        .map(|turn| loaded_pre_tool_blocks(&state.secondary_history[skip..], turn))
+        .unwrap_or_default();
     for message in state.secondary_history.iter().skip(skip) {
         match message.role.as_str() {
             "tool" => {
@@ -52392,6 +52465,9 @@ fn draw_secondary_body(
             });
         for (index, tool_line) in run.tool_lines.iter().enumerate() {
             for (_, text) in run.pre_tool_blocks.iter().filter(|(at, _)| *at == index) {
+                if skip_loaded_pre_tool_block(&mut loaded_pre_tool, text) {
+                    continue;
+                }
                 lines.extend(pre_tool_block_lines_for(
                     tab.thread.provider_key.as_str(),
                     run_model.as_str(),
@@ -52425,6 +52501,9 @@ fn draw_secondary_body(
             .iter()
             .filter(|(at, _)| *at >= run.tool_lines.len())
         {
+            if skip_loaded_pre_tool_block(&mut loaded_pre_tool, text) {
+                continue;
+            }
             lines.extend(pre_tool_block_lines_for(
                 tab.thread.provider_key.as_str(),
                 run_model.as_str(),
@@ -53720,6 +53799,7 @@ impl TuiState {
             tool_lines: std::mem::take(&mut self.tool_lines),
             live_subagents: std::mem::take(&mut self.live_subagents),
             background_tasks: std::mem::take(&mut self.background_tasks),
+            turn: self.live_turn.take(),
         };
         if run.running
             || run.provider_finished
@@ -53732,6 +53812,7 @@ impl TuiState {
             || !run.live_subagents.is_empty()
             || !run.reasoning_text.is_empty()
             || !run.background_tasks.is_empty()
+            || run.turn.is_some()
         {
             self.background_runs.insert(self.thread.id.clone(), run);
         } else {
@@ -53759,8 +53840,10 @@ impl TuiState {
                 self.tool_lines = run.tool_lines;
                 self.live_subagents = run.live_subagents;
                 self.background_tasks = run.background_tasks;
+                self.live_turn = run.turn;
             }
             None => {
+                self.live_turn = None;
                 self.running = false;
                 self.provider_finished = false;
                 self.submit_pending = false;
@@ -54449,6 +54532,7 @@ mod tests {
             open_tabs,
             tab_hits: std::cell::RefCell::new(Vec::new()),
             background_runs: std::collections::HashMap::new(),
+            live_turn: None,
             retry_by_thread: std::collections::HashMap::new(),
             prompt_suggestions: std::collections::HashMap::new(),
             secondary_tab: None,
@@ -64878,6 +64962,7 @@ mod tests {
                 tool_lines: Vec::new(),
                 live_subagents: Vec::new(),
                 background_tasks: Vec::new(),
+                turn: None,
             },
         );
         assert!(state.needs_animation());
@@ -65426,6 +65511,334 @@ mod tests {
         assert!(
             reply < tool,
             "the closed block stays above the compact row: {text}"
+        );
+    }
+
+    #[test]
+    fn a_tool_progress_update_does_not_split_the_reply() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.running = true;
+        apply_turn_event(
+            &mut state,
+            TurnEvent::ToolStarted {
+                id: Some("t1".into()),
+                tool: "Read".into(),
+                detail: Some("README.md".into()),
+            },
+        );
+        apply_turn_event(
+            &mut state,
+            TurnEvent::TextDelta {
+                text: "Hello wor".into(),
+            },
+        );
+        apply_turn_event(
+            &mut state,
+            TurnEvent::ToolStarted {
+                id: Some("t1".into()),
+                tool: "Read".into(),
+                detail: Some("README.md".into()),
+            },
+        );
+        apply_turn_event(
+            &mut state,
+            TurnEvent::TextDelta {
+                text: "ld".into(),
+            },
+        );
+        apply_turn_event(
+            &mut state,
+            TurnEvent::TurnCompleted {
+                final_text: "Hello world".into(),
+                usage: None,
+                native_session_id: None,
+                rollout_path: None,
+            },
+        );
+        assert!(
+            state.pre_tool_blocks.is_empty(),
+            "a progress update for the running tool flushes nothing: {:?}",
+            state.pre_tool_blocks
+        );
+        assert_eq!(state.streaming_text, "Hello world");
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert_eq!(text.matches("Hello world").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn a_snapshot_after_a_tool_boundary_is_flushed_at_the_next_tool_start() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.running = true;
+        apply_turn_event(
+            &mut state,
+            TurnEvent::TextDelta {
+                text: "unique reply".into(),
+            },
+        );
+        apply_turn_event(
+            &mut state,
+            TurnEvent::ToolStarted {
+                id: Some("t1".into()),
+                tool: "compact".into(),
+                detail: Some("compacting context".into()),
+            },
+        );
+        apply_turn_event(
+            &mut state,
+            TurnEvent::AssistantText {
+                text: "unique reply".into(),
+            },
+        );
+        apply_turn_event(
+            &mut state,
+            TurnEvent::ToolStarted {
+                id: Some("t2".into()),
+                tool: "compact".into(),
+                detail: Some("compacting context".into()),
+            },
+        );
+        apply_turn_event(
+            &mut state,
+            TurnEvent::TurnCompleted {
+                final_text: "unique reply".into(),
+                usage: None,
+                native_session_id: None,
+                rollout_path: None,
+            },
+        );
+        assert_eq!(
+            state.pre_tool_blocks,
+            vec![
+                (0, "unique reply".to_string()),
+                (1, "unique reply".to_string())
+            ],
+            "the snapshot closes as its own reply at the next tool boundary"
+        );
+        assert!(
+            state.streaming_text.is_empty(),
+            "the completion repeats the snapshot already flushed at the boundary: {:?}",
+            state.streaming_text
+        );
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert_eq!(text.matches("unique reply").count(), 2, "{text}");
+    }
+
+    #[test]
+    fn a_snapshot_before_a_tool_boundary_closes_the_snapshot_text() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.running = true;
+        apply_turn_event(
+            &mut state,
+            TurnEvent::TextDelta {
+                text: "prefix".into(),
+            },
+        );
+        apply_turn_event(
+            &mut state,
+            TurnEvent::AssistantText {
+                text: "prefix rest".into(),
+            },
+        );
+        apply_turn_event(
+            &mut state,
+            TurnEvent::ToolStarted {
+                id: Some("compaction:c1".into()),
+                tool: "compact".into(),
+                detail: Some("compacting context".into()),
+            },
+        );
+        apply_turn_event(
+            &mut state,
+            TurnEvent::TurnCompleted {
+                final_text: "prefix rest".into(),
+                usage: None,
+                native_session_id: None,
+                rollout_path: None,
+            },
+        );
+        assert_eq!(
+            state.pre_tool_blocks,
+            vec![(0, "prefix rest".to_string())],
+            "the boundary closes the snapshot, not the superseded prefix"
+        );
+        assert!(
+            state.streaming_text.is_empty(),
+            "the snapshot is not shown again after the boundary: {:?}",
+            state.streaming_text
+        );
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert_eq!(text.matches("prefix rest").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn the_background_pane_flushes_a_snapshot_at_the_next_tool_start() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, _first, second) = two_thread_state(home.path(), &store);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, &format!("/pane open {second}"));
+        state
+            .background_runs
+            .entry(second.clone())
+            .or_default()
+            .running = true;
+        apply_turn_event_for_thread(
+            &mut state,
+            second.clone(),
+            TurnEvent::TextDelta {
+                text: "unique reply".into(),
+            },
+        );
+        apply_turn_event_for_thread(
+            &mut state,
+            second.clone(),
+            TurnEvent::ToolStarted {
+                id: Some("t1".into()),
+                tool: "compact".into(),
+                detail: Some("compacting context".into()),
+            },
+        );
+        apply_turn_event_for_thread(
+            &mut state,
+            second.clone(),
+            TurnEvent::AssistantText {
+                text: "unique reply".into(),
+            },
+        );
+        apply_turn_event_for_thread(
+            &mut state,
+            second.clone(),
+            TurnEvent::ToolStarted {
+                id: Some("t2".into()),
+                tool: "compact".into(),
+                detail: Some("compacting context".into()),
+            },
+        );
+        apply_turn_event_for_thread(
+            &mut state,
+            second.clone(),
+            TurnEvent::TurnCompleted {
+                final_text: "unique reply".into(),
+                usage: None,
+                native_session_id: None,
+                rollout_path: None,
+            },
+        );
+        let run = &state.background_runs[&second];
+        assert_eq!(
+            run.pre_tool_blocks,
+            vec![
+                (0, "unique reply".to_string()),
+                (1, "unique reply".to_string())
+            ],
+            "the pane closes the snapshot as its own reply at the next boundary"
+        );
+        assert!(
+            run.streaming_text.is_empty(),
+            "the pane does not show the flushed snapshot again: {:?}",
+            run.streaming_text
+        );
+        let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert_eq!(text.matches("unique reply").count(), 2, "{text}");
+    }
+
+    #[test]
+    fn the_secondary_pane_does_not_repeat_a_pre_tool_block_loaded_from_history() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, _first, second) = two_thread_state(home.path(), &store);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::UserEcho {
+                thread_id: second.clone(),
+                turn: 2,
+                text: "hello".into(),
+                provider: ProviderId::Codex.into(),
+                model: Some("gpt-5".into()),
+                drain_id: None,
+            },
+            &sender,
+        );
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnStarted {
+                thread_id: second.clone(),
+            },
+            &sender,
+        );
+        apply_turn_event_for_thread(
+            &mut state,
+            second.clone(),
+            TurnEvent::TextDelta {
+                text: "loaded reply".into(),
+            },
+        );
+        apply_turn_event_for_thread(
+            &mut state,
+            second.clone(),
+            TurnEvent::ToolStarted {
+                id: Some("t1".into()),
+                tool: "Read".into(),
+                detail: Some("README.md".into()),
+            },
+        );
+        // The runtime stores the pre-tool reply before it forwards ToolStarted.
+        store
+            .lock()
+            .unwrap()
+            .add_message(
+                &second,
+                2,
+                "assistant",
+                Some("codex"),
+                Some("gpt-5"),
+                "loaded reply",
+            )
+            .unwrap();
+        // Opening the pane after the store write loads the stored reply.
+        handle_command(&mut state, &store, &sender, &format!("/pane open {second}"));
+        let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert_eq!(
+            text.matches("loaded reply").count(),
+            1,
+            "the stored pre-tool reply must not render twice: {text}"
+        );
+
+        apply_turn_event_for_thread(
+            &mut state,
+            second.clone(),
+            TurnEvent::TextDelta {
+                text: "later reply".into(),
+            },
+        );
+        apply_turn_event_for_thread(
+            &mut state,
+            second.clone(),
+            TurnEvent::ToolStarted {
+                id: Some("t2".into()),
+                tool: "Read".into(),
+                detail: Some("later.md".into()),
+            },
+        );
+        let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert_eq!(
+            text.matches("loaded reply").count(),
+            1,
+            "the loaded reply stays rendered once: {text}"
+        );
+        assert_eq!(
+            text.matches("later reply").count(),
+            1,
+            "a block stored after the pane opened still renders: {text}"
         );
     }
 
@@ -103457,6 +103870,7 @@ exit 1
                 tool_lines: Vec::new(),
                 live_subagents: Vec::new(),
                 background_tasks: Vec::new(),
+                turn: None,
             },
         );
         apply_turn_event_for_thread(

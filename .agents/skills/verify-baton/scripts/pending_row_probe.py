@@ -62,7 +62,11 @@ for line in sys.stdin:
         turns += 1
         turn_id = f"fake-turn-{turns}"
         send({"jsonrpc": "2.0", "id": request_id, "result": {"turn": {"id": turn_id, "status": "inProgress"}}})
-        time.sleep(float(os.environ.get("DELAY_SECONDS", "0.2")))
+        release = os.environ.get(f"RELEASE_{turns}")
+        if release:
+            deadline = time.time() + 30
+            while time.time() < deadline and not os.path.exists(release):
+                time.sleep(0.02)
         reply = f"REPLY_{turns}"
         send({"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {
             "threadId": native_id, "turnId": turn_id,
@@ -120,7 +124,6 @@ def main() -> int:
     parser.add_argument("--width", type=int, default=120)
     parser.add_argument("--height", type=int, default=36)
     parser.add_argument("--timeout", type=float, default=25.0)
-    parser.add_argument("--delay", type=float, default=0.2)
     parser.add_argument("--evidence-dir", default="local_docs/verification/evidence")
     args = parser.parse_args()
 
@@ -133,6 +136,8 @@ def main() -> int:
     user_home = root / "user-home"
     repo = root / "repo"
     fake_bin = root / "bin"
+    release_first = root / "release-1.go"
+    release_second = root / "release-2.go"
     for directory in (home, user_home, repo, fake_bin):
         directory.mkdir()
     evidence = Path(args.evidence_dir) / f"pending-row-{unique_suffix()}"
@@ -140,6 +145,7 @@ def main() -> int:
 
     first_prompt = "first prompt"
     second_prompt = "second prompt"
+    RUNNING_HINT = "steers the live turn"
     checks: dict[str, bool] = {}
     error: str | None = None
     screen_first = ""
@@ -160,6 +166,7 @@ def main() -> int:
         subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
         subprocess.run(["git", "config", "user.email", "probe@example.com"], cwd=repo, check=True)
         subprocess.run(["git", "config", "user.name", "probe"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=repo, check=True)
         (repo / "README.md").write_text("pending row probe\n")
         subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
         subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True)
@@ -179,7 +186,8 @@ def main() -> int:
             env["CODEX_HOME"] = str(user_home / ".codex")
             env["CLAUDE_CONFIG_DIR"] = str(user_home / ".claude")
             env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
-            env["DELAY_SECONDS"] = str(args.delay)
+            env["RELEASE_1"] = str(release_first)
+            env["RELEASE_2"] = str(release_second)
             env["TERM"] = "xterm-256color"
             os.execvpe(
                 str(binary),
@@ -193,6 +201,14 @@ def main() -> int:
             while time.time() < deadline:
                 pump(master, 0.02, transcript)
                 if needle in screen_text(transcript, args.width, args.height):
+                    return True
+            return False
+
+        def wait_screen_gone(needle: str, timeout: float) -> bool:
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                pump(master, 0.02, transcript)
+                if needle not in screen_text(transcript, args.width, args.height):
                     return True
             return False
 
@@ -210,19 +226,33 @@ def main() -> int:
 
         os.write(master, first_prompt.encode())
         os.write(master, b"\r")
+        first_running_seen = wait_screen(RUNNING_HINT, args.timeout)
+        if not first_running_seen:
+            raise RuntimeError("the first turn never showed its running hint")
+        release_first.write_text("go\n")
         if not wait_screen("REPLY_1", args.timeout):
             raise RuntimeError("the first reply never rendered")
+        first_settled_seen = wait_screen_gone(RUNNING_HINT, args.timeout)
+        if not first_settled_seen:
+            raise RuntimeError("the first turn never left its running hint")
         thread_id = only_thread_id(home)
         first_phase = wait_phase(thread_id, 1, args.timeout)
-        pump(master, 0.4, transcript)
+        pump(master, 0.2, transcript)
         screen_first = screen_text(transcript, args.width, args.height)
 
         os.write(master, second_prompt.encode())
         os.write(master, b"\r")
+        second_running_seen = wait_screen(RUNNING_HINT, args.timeout)
+        if not second_running_seen:
+            raise RuntimeError("the second turn never showed its running hint")
+        release_second.write_text("go\n")
         if not wait_screen("REPLY_2", args.timeout):
             raise RuntimeError("the second reply never rendered")
+        second_settled_seen = wait_screen_gone(RUNNING_HINT, args.timeout)
+        if not second_settled_seen:
+            raise RuntimeError("the second turn never left its running hint")
         second_phase = wait_phase(thread_id, 2, args.timeout)
-        pump(master, 0.4, transcript)
+        pump(master, 0.2, transcript)
         screen_second = screen_text(transcript, args.width, args.height)
         os.write(master, b"/quit\r")
         pump(master, 0.5, transcript)
@@ -232,6 +262,10 @@ def main() -> int:
         second_user_rows = rows_for_turn(home, thread_id, 2, "user")
         second_assistant_rows = rows_for_turn(home, thread_id, 2, "assistant")
         checks = {
+            "the first turn shows its running hint": first_running_seen,
+            "the first turn leaves its running hint before the snapshot": first_settled_seen,
+            "the second turn shows its running hint": second_running_seen,
+            "the second turn leaves its running hint before the snapshot": second_settled_seen,
             "the first turn settles completed": first_phase == "completed",
             "the second turn settles completed": second_phase == "completed",
             "the store keeps one first user row": first_user_rows == [first_prompt],

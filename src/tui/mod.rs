@@ -52689,43 +52689,50 @@ fn reload_history_window(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
 /// row (`id` 0) and the provisional rows the echo leaves (`-turn`) exist only
 /// in memory, so they never advance the cursor: a negative id would make
 /// `list_messages_after` replay the whole thread into the transcript.
-fn last_stored_message_id(history: &[MessageRow]) -> i64 {
-    history
-        .iter()
-        .map(|message| message.id)
-        .filter(|id| *id > 0)
-        .max()
-        .unwrap_or(0)
-}
-
-/// Append the stored rows written since the newest loaded row and drop the
-/// provisional rows the store now represents. A window with no stored row yet
-/// loads the newest page instead.
+/// Merge the stored rows into the loaded window at a turn boundary.
+///
+/// A row with a non-positive id is the optimistic pending prompt (`0`) or the
+/// provisional row the submit echo leaves (`-turn`); the store now holds the
+/// durable copy that replaces it, and any row the TUI wrote locally after that
+/// prompt (a `/goal` or `/multi` note) must not become the `list_messages_after`
+/// cursor or the stored prompt would be fetched behind it and lost. Rows before
+/// the first non-positive id are the stored window to keep, everything from it
+/// onward is replaced by a fresh read, and a failed read leaves the history
+/// untouched. A window with no stored row before the provisional row loads the
+/// newest page instead.
 fn merge_stored_history(
     store: &BatonStore,
     thread_id: &str,
     history: &mut Vec<MessageRow>,
     history_older: &mut Option<i64>,
 ) {
-    let last = last_stored_message_id(history);
-    if last == 0 {
+    let boundary = history
+        .iter()
+        .position(|message| message.id <= 0)
+        .unwrap_or(history.len());
+    let cursor = history[..boundary]
+        .iter()
+        .map(|message| message.id)
+        .max()
+        .unwrap_or(0);
+    if cursor == 0 {
         let rows = store
             .list_recent_messages(thread_id, HISTORY_PAGE)
             .unwrap_or_default();
-        if rows.is_empty() {
-            return;
+        if !rows.is_empty() {
+            *history_older = (rows.len() == HISTORY_PAGE)
+                .then(|| rows.first().map(|message| message.id))
+                .flatten();
+            *history = rows;
         }
-        *history_older = (rows.len() == HISTORY_PAGE)
-            .then(|| rows.first().map(|message| message.id))
-            .flatten();
-        *history = rows;
         return;
     }
-    let Ok(fresh) = store.list_messages_after(thread_id, last, HISTORY_PAGE * 5) else {
+    let Ok(fresh) = store.list_messages_after(thread_id, cursor, HISTORY_PAGE * 5) else {
         return;
     };
-    history.retain(|message| message.id > 0);
-    history.extend(fresh);
+    let mut merged = history[..boundary].to_vec();
+    merged.extend(fresh);
+    *history = merged;
 }
 
 /// The transcript is at its oldest loaded line.
@@ -68364,6 +68371,56 @@ mod tests {
             lines,
             vec![(1, "hello"), (2, "hi"), (3, "next"), (4, "bye")],
             "a later turn keeps the loaded window and adds only its own rows: {:?}",
+            state.history
+        );
+    }
+
+    #[test]
+    fn a_local_row_after_the_pending_prompt_keeps_the_stored_prompt() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        let add = |turn: i64, role: &str, text: &str| -> i64 {
+            store
+                .lock()
+                .unwrap()
+                .add_message(&thread_id, turn, role, Some("codex"), None, text)
+                .unwrap()
+        };
+        let first_user = add(1, "user", "first");
+        let first_reply = add(1, "assistant", "hi");
+        let second_user = add(2, "user", "second");
+        let local = add(0, "user", "/multi note");
+        let second_reply = add(2, "assistant", "done");
+        let row = |id: i64, text: &str| MessageRow {
+            id,
+            thread_id: thread_id.clone(),
+            turn: 2,
+            role: "user".into(),
+            provider: Some("codex".into()),
+            model: None,
+            text: text.into(),
+            created_at: String::new(),
+        };
+        state.history = vec![
+            row(first_user, "first"),
+            row(first_reply, "hi"),
+            row(-2, "second"),
+            row(local, "/multi note"),
+        ];
+        let mut older = None;
+        merge_stored_history(
+            &store.lock().unwrap(),
+            &thread_id,
+            &mut state.history,
+            &mut older,
+        );
+        let ids: Vec<i64> = state.history.iter().map(|row| row.id).collect();
+        assert_eq!(
+            ids,
+            vec![first_user, first_reply, second_user, local, second_reply],
+            "a local row after the provisional prompt must not hide the stored prompt: {:?}",
             state.history
         );
     }

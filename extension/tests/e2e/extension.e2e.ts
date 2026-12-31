@@ -1178,6 +1178,25 @@ async function setScheduleGate(
   }, next);
 }
 
+async function setProfileGate(
+  page: import("playwright").Page,
+  next: {
+    mode?: "pass" | "holdBefore" | "holdReply";
+    command?: string | null;
+  },
+) {
+  await page.evaluate((patch) => {
+    const gate = (
+      window as unknown as {
+        __batonProfileGate?: { mode: string; command: string | null };
+      }
+    ).__batonProfileGate;
+    if (!gate) throw new Error("profile gate missing");
+    if (patch.mode !== undefined) gate.mode = patch.mode;
+    if (patch.command !== undefined) gate.command = patch.command;
+  }, next);
+}
+
 async function selectHarness(page: import("playwright").Page, id: string) {
   await openComposerPicker(page);
   const option = page.locator(`[data-picker-harness="${id}"]`);
@@ -11276,13 +11295,160 @@ try {
   if (workLabel?.trim() !== "work (codex: litellm-ergo)") {
     throw new Error(`profile option label is wrong: ${workLabel}`);
   }
+  // Profile switch races: a held switch on one harness keeps that harness's
+  // spinner and leaves another harness's account control usable, a failure
+  // shows a plain error with Try again on that harness only, and the retry
+  // replays the profile the user asked for.
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    type ProfileGate = {
+      original: typeof original;
+      mode: "pass" | "holdBefore" | "holdReply";
+      command: string | null;
+      held: Array<(value: unknown) => void>;
+      pending: Array<() => void>;
+      seen: string[];
+      settled: string[];
+    };
+    const gate: ProfileGate = {
+      original,
+      mode: "pass",
+      command: null,
+      held: [],
+      pending: [],
+      seen: [],
+      settled: [],
+    };
+    (window as unknown as { __batonProfileGate?: ProfileGate }).__batonProfileGate =
+      gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const command = (message as { request?: { command?: string } } | null)?.request
+        ?.command;
+      const gated =
+        command !== undefined && (gate.command === null || command === gate.command);
+      if (command !== undefined) gate.seen.push(command);
+      if (gated && gate.mode === "holdBefore") {
+        return await new Promise((resolve) => {
+          gate.held.push(resolve);
+        });
+      }
+      if (gated && gate.mode === "holdReply") {
+        const pending = original(message);
+        return await new Promise((resolve, reject) => {
+          gate.pending.push(() => {
+            void pending.then(resolve, reject);
+          });
+        });
+      }
+      const result = await original(message);
+      if (command !== undefined) gate.settled.push(command);
+      return result;
+    }) as typeof runtime.sendMessage;
+  });
+  await setProfileGate(workspace, { mode: "holdBefore", command: "profile-use" });
   await codexProfiles.locator('select[name="profile-codex"]').selectOption("work");
   await codexProfiles.locator('[data-action="use-profile"]').click();
+  await codexProfiles
+    .locator('[data-action="use-profile"][aria-busy="true"]')
+    .waitFor({ timeout: 15000 });
+  if (
+    (await codexProfiles.locator('[data-action="use-profile"] [data-spinner]').count()) !==
+    1
+  ) {
+    throw new Error("a switching account lost its spinner");
+  }
+  const profileControlsWhileSwitching = await workspace.evaluate(() => {
+    const row = (id: string) =>
+      document.querySelector(`[data-profile-provider="${id}"]`);
+    const button = (id: string) =>
+      row(id)?.querySelector<HTMLButtonElement>('[data-action="use-profile"]') ?? null;
+    const claude = button("claude");
+    return {
+      codexBusy: button("codex")?.getAttribute("aria-busy") ?? null,
+      codexDisabled: button("codex")?.disabled ?? null,
+      claudeBusy: claude?.getAttribute("aria-busy") ?? null,
+      claudeDisabled: claude?.disabled ?? null,
+    };
+  });
+  if (
+    profileControlsWhileSwitching.codexBusy !== "true" ||
+    profileControlsWhileSwitching.codexDisabled !== true ||
+    profileControlsWhileSwitching.claudeBusy !== null ||
+    profileControlsWhileSwitching.claudeDisabled !== false
+  ) {
+    throw new Error(
+      `a held profile switch blocked another harness: ${JSON.stringify(profileControlsWhileSwitching)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonProfileGate?: { held: Array<(value: unknown) => void> };
+      }
+    ).__batonProfileGate;
+    const resolve = gate?.held.shift();
+    if (!resolve) throw new Error("missing held profile-use request");
+    resolve({ ok: false, error: "Error: native host timed out (profile-use)" });
+  });
+  await workspace
+    .locator('[data-profile-action-error="codex"]')
+    .waitFor({ timeout: 15000 });
+  const profileFailure = await workspace.evaluate(() => {
+    const error = document.querySelector('[data-profile-action-error="codex"]');
+    const codex = document.querySelector('[data-profile-provider="codex"]');
+    const claude = document.querySelector('[data-profile-provider="claude"]');
+    const button = codex?.querySelector<HTMLButtonElement>('[data-action="use-profile"]');
+    return {
+      text: error?.textContent?.trim() ?? "",
+      busy: button?.getAttribute("aria-busy") ?? null,
+      disabled: button?.disabled ?? null,
+      spinner:
+        codex?.querySelector('[data-action="use-profile"] [data-spinner]') !== null,
+      claudeErrors: claude?.querySelectorAll("[data-profile-action-error]").length ?? -1,
+    };
+  });
+  if (
+    !profileFailure.text.includes("Baton Helper is not responding.") ||
+    !profileFailure.text.includes("Try again") ||
+    profileFailure.text.includes("native host timed out") ||
+    profileFailure.busy !== null ||
+    profileFailure.disabled !== false ||
+    profileFailure.spinner ||
+    profileFailure.claudeErrors !== 0
+  ) {
+    throw new Error(
+      `a failed profile switch lost its own-row error or spinner state: ${JSON.stringify(profileFailure)}`,
+    );
+  }
+  if (process.env.BATON_E2E_PROFILE_ACTION_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_PROFILE_ACTION_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await setProfileGate(workspace, { mode: "pass", command: null });
+  await workspace
+    .locator('[data-profile-action-error="codex"] [data-action="retry-profile-action"]')
+    .click();
   await workspace
     .locator("[data-profile-message]", {
       hasText: "codex account set to work (codex: litellm-ergo)",
     })
     .waitFor({ timeout: 15000 });
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-profile-provider="codex"]')
+        ?.getAttribute("data-profile-active") === "work" &&
+      document.querySelector('[data-profile-action-error="codex"]') === null,
+    undefined,
+    { timeout: 15000 },
+  );
   const profileConfig = JSON.parse(
     readFileSync(join(batonHome, "config.json"), "utf8"),
   );

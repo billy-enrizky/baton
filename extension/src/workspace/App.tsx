@@ -213,6 +213,17 @@ import {
   isGoalActionCurrent,
   type GoalActionState,
 } from "./goalAction";
+import {
+  INITIAL_SCHEDULE_ACTION,
+  SCHEDULE_PAGE_KEY,
+  beginScheduleAction,
+  isScheduleActionCurrent,
+  scheduleActionDone,
+  scheduleActionFailed,
+  scheduleActionRow,
+  type ScheduleAction,
+  type ScheduleActionState,
+} from "./scheduleAction";
 import { BusyLabel, LoadingLine, Spinner } from "./Spinner";
 import { helperPollDelay } from "./helperInstall";
 import {
@@ -1251,6 +1262,75 @@ function useGoalActionController() {
   };
 }
 
+/// Owns the Automations schedule actions in a ref so each schedule row keeps
+/// its own spinner and failure: a reply for an older request never clears a
+/// newer row spinner or sets an error, and two rows can act at the same time.
+function useScheduleActionController() {
+  const stateRef = useRef<ScheduleActionState>(INITIAL_SCHEDULE_ACTION);
+  const [state, setState] = useState<ScheduleActionState>(INITIAL_SCHEDULE_ACTION);
+  function commit(next: ScheduleActionState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    begin(key: string, action: ScheduleAction) {
+      const next = beginScheduleAction(stateRef.current, key, action);
+      commit(next.state);
+      return next.started ? next.requestId : null;
+    },
+    done(key: string, requestId: number) {
+      commit(scheduleActionDone(stateRef.current, key, requestId));
+    },
+    fail(
+      key: string,
+      requestId: number,
+      action: ScheduleAction,
+      message: string,
+    ) {
+      commit(
+        scheduleActionFailed(stateRef.current, key, requestId, action, message),
+      );
+    },
+    isCurrent(key: string, requestId: number) {
+      return isScheduleActionCurrent(stateRef.current, key, requestId);
+    },
+  };
+}
+
+/// One row or page level schedule failure with a single Try again button, so a
+/// failed action stays on the control that failed instead of a global banner.
+function ScheduleError({
+  message,
+  onRetry,
+  scheduleId,
+}: {
+  message: string;
+  onRetry: () => void;
+  scheduleId?: string;
+}) {
+  return (
+    <div
+      className="session-error automations__error"
+      role="alert"
+      {...(scheduleId === undefined
+        ? { "data-schedule-page-error": "" }
+        : { "data-schedule-action-error": scheduleId })}
+    >
+      <span>{message}</span>
+      <button
+        type="button"
+        className="session-error__retry"
+        data-action="retry-schedule-action"
+        onClick={onRetry}
+      >
+        Try again
+      </button>
+    </div>
+  );
+}
+
 /// Owns the open preview's edit, save, and delete phases in a ref so a save or
 /// delete reply for another preview is dropped before it paints or closes.
 function useFileEditorController() {
@@ -1410,6 +1490,7 @@ export function App() {
   const [grantCeiling, setGrantCeiling] = useState("default");
   const [permissionBusy, setPermissionBusy] = useState(false);
   const goalAction = useGoalActionController();
+  const scheduleActions = useScheduleActionController();
   const [goalMenuOpen, setGoalMenuOpen] = useState(false);
   const [branchOpen, setBranchOpen] = useState(false);
   const [branchList, setBranchList] = useState<GitBranchList | null>(null);
@@ -1739,13 +1820,11 @@ export function App() {
   } | null>(null);
   const [schedules, setSchedules] = useState<ScheduleRow[]>([]);
   const [schedulesLoaded, setSchedulesLoaded] = useState(false);
-  const [scheduleAction, setScheduleAction] = useState<string | null>(null);
   const [scheduleQuery, setScheduleQuery] = useState("");
   const [automationTab, setAutomationTab] = useState<"automations" | "runs">(
     "automations",
   );
   const [allScheduleRuns, setAllScheduleRuns] = useState<ScheduleRun[]>([]);
-  const [allRunsBusy, setAllRunsBusy] = useState(false);
   const [allRunsLoaded, setAllRunsLoaded] = useState(false);
   const [scheduleForm, setScheduleForm] = useState<ScheduleForm>({
     thread: "",
@@ -1756,7 +1835,6 @@ export function App() {
   const [pendingScheduleDelete, setPendingScheduleDelete] = useState<string | null>(null);
   const [scheduleRuns, setScheduleRuns] = useState<Record<string, ScheduleRun[]>>({});
   const [scheduleRunOpen, setScheduleRunOpen] = useState<string | null>(null);
-  const [scheduleRunning, setScheduleRunning] = useState<string | null>(null);
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
   const threadsLoad = useListLoadController();
   const threadsView = listLoadView(threadsLoad.state);
@@ -2364,7 +2442,8 @@ export function App() {
     localImport?.settings ?? [],
     skillsQuery,
   );
-  const schedulesBusy = scheduleAction !== null;
+  const schedulePage = scheduleActionRow(scheduleActions.state, SCHEDULE_PAGE_KEY);
+  const schedulePageBusy = schedulePage.busy;
   const filesBusy = filesAction !== null;
   const scheduleStats = scheduleCounts(schedules);
   const visibleSchedules = filterSchedules(schedules, scheduleQuery);
@@ -3260,10 +3339,10 @@ export function App() {
 
   useEffect(() => {
     if (!workspaceReady || workspaceSection !== "automations") return;
-    if (automationTab === "runs" && !allRunsLoaded && !allRunsBusy) {
+    if (automationTab === "runs" && !allRunsLoaded && !schedulePageBusy) {
       void refreshAllScheduleRuns();
     }
-    if (!schedulesLoaded && !schedulesBusy) {
+    if (!schedulesLoaded && !schedulePageBusy) {
       void refreshSchedules();
     }
     const defaultThread =
@@ -3275,7 +3354,9 @@ export function App() {
     workspaceReady,
     workspaceSection,
     schedulesLoaded,
-    schedulesBusy,
+    schedulePageBusy,
+    automationTab,
+    allRunsLoaded,
     thread?.id,
     threads,
     scheduleForm.thread,
@@ -3943,61 +4024,73 @@ export function App() {
   }
 
   async function refreshSchedules() {
-    if (schedulesBusy) return;
-    setScheduleAction("refresh");
+    const requestId = scheduleActions.begin(SCHEDULE_PAGE_KEY, "refresh");
+    if (requestId === null) return;
     setError(null);
     try {
       const page = await request<SchedulesPage>("schedule-list", {});
+      if (!scheduleActions.isCurrent(SCHEDULE_PAGE_KEY, requestId)) return;
       setSchedules(page.schedules);
       setSchedulesLoaded(true);
+      scheduleActions.done(SCHEDULE_PAGE_KEY, requestId);
     } catch (caught) {
-      setError(String(caught));
+      if (!scheduleActions.isCurrent(SCHEDULE_PAGE_KEY, requestId)) return;
+      scheduleActions.fail(SCHEDULE_PAGE_KEY, requestId, "refresh", String(caught));
       setSchedulesLoaded(true);
-    } finally {
-      setScheduleAction(null);
     }
   }
 
   async function refreshAllScheduleRuns() {
-    setAllRunsBusy(true);
+    const requestId = scheduleActions.begin(SCHEDULE_PAGE_KEY, "runs");
+    if (requestId === null) return;
     setError(null);
     try {
       const page = await request<{ runs: ScheduleRun[] }>("schedule-runs", {
         limit: 20,
       });
+      if (!scheduleActions.isCurrent(SCHEDULE_PAGE_KEY, requestId)) return;
       setAllScheduleRuns(page.runs);
+      scheduleActions.done(SCHEDULE_PAGE_KEY, requestId);
     } catch (caught) {
-      setError(String(caught));
+      if (scheduleActions.isCurrent(SCHEDULE_PAGE_KEY, requestId)) {
+        scheduleActions.fail(SCHEDULE_PAGE_KEY, requestId, "runs", String(caught));
+      }
     } finally {
-      setAllRunsBusy(false);
       setAllRunsLoaded(true);
     }
   }
 
-  async function toggleScheduleRuns(row: ScheduleRow) {
-    if (scheduleRunOpen === row.id) {
-      setScheduleRunOpen(null);
-      return;
-    }
-    setScheduleRunOpen(row.id);
-    setScheduleAction(`runs:${row.id}`);
+  async function loadScheduleRuns(row: ScheduleRow) {
+    const requestId = scheduleActions.begin(row.id, "runs");
+    if (requestId === null) return;
     setError(null);
     try {
       const page = await request<{ runs: ScheduleRun[] }>("schedule-runs", {
         schedule: row.id,
         limit: 10,
       });
+      if (!scheduleActions.isCurrent(row.id, requestId)) return;
       setScheduleRuns((current) => ({ ...current, [row.id]: page.runs }));
+      setScheduleRunOpen(row.id);
+      scheduleActions.done(row.id, requestId);
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setScheduleAction(null);
+      if (scheduleActions.isCurrent(row.id, requestId)) {
+        scheduleActions.fail(row.id, requestId, "runs", String(caught));
+      }
     }
   }
 
+  function toggleScheduleRuns(row: ScheduleRow) {
+    if (scheduleRunOpen === row.id) {
+      setScheduleRunOpen(null);
+      return;
+    }
+    void loadScheduleRuns(row);
+  }
+
   async function triggerSchedule(row: ScheduleRow) {
-    if (scheduleRunning) return;
-    setScheduleRunning(row.id);
+    const requestId = scheduleActions.begin(row.id, "trigger");
+    if (requestId === null) return;
     setError(null);
     setScheduleNotice(null);
     try {
@@ -4006,6 +4099,7 @@ export function App() {
         accepted: boolean;
         schedule: ScheduleRow;
       }>("schedule-trigger", { id: row.id });
+      if (!scheduleActions.isCurrent(row.id, requestId)) return;
       setSchedules((current) =>
         current.map((entry) =>
           entry.id === result.schedule.id ? result.schedule : entry,
@@ -4018,11 +4112,12 @@ export function App() {
       setScheduleNotice(
         `Running ${row.expression} now on ${scheduleThreadLabel(row, threads)}.`,
       );
+      scheduleActions.done(row.id, requestId);
       void refreshThreads();
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setScheduleRunning(null);
+      if (scheduleActions.isCurrent(row.id, requestId)) {
+        scheduleActions.fail(row.id, requestId, "trigger", String(caught));
+      }
     }
   }
 
@@ -4032,7 +4127,8 @@ export function App() {
       setScheduleNotice(problem);
       return;
     }
-    setScheduleAction("create");
+    const requestId = scheduleActions.begin(SCHEDULE_PAGE_KEY, "create");
+    if (requestId === null) return;
     setError(null);
     setScheduleNotice(null);
     try {
@@ -4041,6 +4137,7 @@ export function App() {
         cron: scheduleForm.cron.trim(),
         prompt: scheduleForm.prompt.trim(),
       });
+      if (!scheduleActions.isCurrent(SCHEDULE_PAGE_KEY, requestId)) return;
       setSchedules((current) =>
         [...current.filter((row) => row.id !== result.schedule.id), result.schedule].sort(
           (left, right) =>
@@ -4051,15 +4148,18 @@ export function App() {
       setScheduleForm((current) => ({ ...current, cron: "", prompt: "" }));
       setScheduleNotice("Automation created.");
       setSchedulesLoaded(true);
+      scheduleActions.done(SCHEDULE_PAGE_KEY, requestId);
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setScheduleAction(null);
+      if (scheduleActions.isCurrent(SCHEDULE_PAGE_KEY, requestId)) {
+        scheduleActions.fail(SCHEDULE_PAGE_KEY, requestId, "create", String(caught));
+      }
     }
   }
 
   async function setScheduleEnabled(row: ScheduleRow, enabled: boolean) {
-    setScheduleAction(`toggle:${row.id}`);
+    const action = enabled ? "resume" : "pause";
+    const requestId = scheduleActions.begin(row.id, action);
+    if (requestId === null) return;
     setError(null);
     setScheduleNotice(null);
     try {
@@ -4067,33 +4167,64 @@ export function App() {
         enabled ? "schedule-resume" : "schedule-pause",
         { id: row.id },
       );
+      if (!scheduleActions.isCurrent(row.id, requestId)) return;
       setSchedules((current) =>
         current.map((entry) =>
           entry.id === result.schedule.id ? result.schedule : entry,
         ),
       );
       setScheduleNotice(enabled ? "Automation resumed." : "Automation paused.");
+      scheduleActions.done(row.id, requestId);
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setScheduleAction(null);
+      if (scheduleActions.isCurrent(row.id, requestId)) {
+        scheduleActions.fail(row.id, requestId, action, String(caught));
+      }
     }
   }
 
   async function removeSchedule(row: ScheduleRow) {
-    setScheduleAction(`remove:${row.id}`);
+    const requestId = scheduleActions.begin(row.id, "remove");
+    if (requestId === null) return;
     setError(null);
     setScheduleNotice(null);
     try {
       await request<{ removed: boolean }>("schedule-remove", { id: row.id });
+      if (!scheduleActions.isCurrent(row.id, requestId)) return;
       setSchedules((current) => current.filter((entry) => entry.id !== row.id));
-      setPendingScheduleDelete(null);
+      setPendingScheduleDelete((pending) => (pending === row.id ? null : pending));
+      setScheduleRunOpen((open) => (open === row.id ? null : open));
       setScheduleNotice("Automation removed.");
+      scheduleActions.done(row.id, requestId);
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setScheduleAction(null);
+      if (scheduleActions.isCurrent(row.id, requestId)) {
+        scheduleActions.fail(row.id, requestId, "remove", String(caught));
+      }
     }
+  }
+
+  /// Replays the action that failed on this schedule row.
+  function retryScheduleAction(row: ScheduleRow) {
+    const view = scheduleActionRow(scheduleActions.state, row.id);
+    if (!view.retryAction) return;
+    if (view.retryAction === "pause") {
+      void setScheduleEnabled(row, false);
+    } else if (view.retryAction === "resume") {
+      void setScheduleEnabled(row, true);
+    } else if (view.retryAction === "trigger") {
+      void triggerSchedule(row);
+    } else if (view.retryAction === "remove") {
+      void removeSchedule(row);
+    } else if (view.retryAction === "runs") {
+      void loadScheduleRuns(row);
+    }
+  }
+
+  /// Replays the page action (refresh, create, or runs) that failed.
+  function retrySchedulePage() {
+    const view = scheduleActionRow(scheduleActions.state, SCHEDULE_PAGE_KEY);
+    if (view.retryAction === "refresh") void refreshSchedules();
+    else if (view.retryAction === "create") void createSchedule();
+    else if (view.retryAction === "runs") void refreshAllScheduleRuns();
   }
 
   function saveQuickCommands(next: { id: string; label: string; command: string }[]) {
@@ -11598,10 +11729,12 @@ export function App() {
               type="button"
               data-action="refresh-automations"
               onClick={() => void refreshSchedules()}
-              disabled={schedulesBusy}
-              aria-busy={scheduleAction === "refresh" || undefined}
+              disabled={schedulePageBusy}
+              aria-busy={
+                (schedulePageBusy && schedulePage.action === "refresh") || undefined
+              }
             >
-              {scheduleAction === "refresh" ? (
+              {schedulePageBusy && schedulePage.action === "refresh" ? (
                 <BusyLabel>Refreshing...</BusyLabel>
               ) : (
                 "Refresh"
@@ -11634,9 +11767,16 @@ export function App() {
               setAutomationTab("runs");
               void refreshAllScheduleRuns();
             }}
-            aria-busy={(automationTab === "runs" && allRunsBusy) || undefined}
+            aria-busy={
+              (automationTab === "runs" &&
+                schedulePageBusy &&
+                schedulePage.action === "runs") ||
+              undefined
+            }
           >
-            {automationTab === "runs" && allRunsBusy ? (
+            {automationTab === "runs" &&
+            schedulePageBusy &&
+            schedulePage.action === "runs" ? (
               <BusyLabel>Runs</BusyLabel>
             ) : (
               "Runs"
@@ -11798,16 +11938,24 @@ export function App() {
                 type="button"
                 data-action="add-schedule"
                 onClick={() => void createSchedule()}
-                disabled={schedulesBusy || Boolean(scheduleFormError)}
-                aria-busy={scheduleAction === "create" || undefined}
+                disabled={schedulePageBusy || Boolean(scheduleFormError)}
+                aria-busy={
+                  (schedulePageBusy && schedulePage.action === "create") || undefined
+                }
               >
-                {scheduleAction === "create" ? (
+                {schedulePageBusy && schedulePage.action === "create" ? (
                   <BusyLabel>Adding...</BusyLabel>
                 ) : (
                   "Add automation"
                 )}
               </button>
             </div>
+            {schedulePage.error && schedulePage.retryAction === "create" ? (
+              <ScheduleError
+                message={transportDetailMessage(schedulePage.error)}
+                onRetry={retrySchedulePage}
+              />
+            ) : null}
           </section>
           <section
             className="automations__panel automations__panel--list"
@@ -11841,176 +11989,218 @@ export function App() {
                 </button>
               ) : null}
             </label>
-            {!schedulesLoaded || (schedulesBusy && schedules.length === 0) ? (
+            {schedulePage.error && schedulePage.retryAction === "refresh" ? (
+              <ScheduleError
+                message={transportDetailMessage(schedulePage.error)}
+                onRetry={retrySchedulePage}
+              />
+            ) : null}
+            {!schedulesLoaded ||
+            (schedulePageBusy &&
+              schedulePage.action === "refresh" &&
+              schedules.length === 0) ? (
               <LoadingLine className="automations__empty">Loading automations...</LoadingLine>
             ) : visibleSchedules.length === 0 ? (
-              <p className="automations__empty">
-                {scheduleStats.total === 0
-                  ? "No automations yet. Create one to post a prompt into a thread on a cron schedule."
-                  : "No automations match this search."}
-              </p>
+              schedulePage.error && schedulePage.retryAction === "refresh" ? null : (
+                <p className="automations__empty">
+                  {scheduleStats.total === 0
+                    ? "No automations yet. Create one to post a prompt into a thread on a cron schedule."
+                    : "No automations match this search."}
+                </p>
+              )
             ) : (
               <ul className="automations__list">
-                {visibleSchedules.map((row) => (
-                  <li
-                    key={row.id}
-                    data-schedule-id={row.id}
-                    data-schedule-enabled={row.enabled ? "true" : "false"}
-                  >
-                    <div className="automations__item-head">
-                      <strong title={row.prompt}>{row.prompt}</strong>
-                      <span className="automations__pill" data-schedule-status>
-                        {row.enabled ? "Active" : "Paused"}
-                      </span>
-                    </div>
-                    <div className="automations__meta">
-                      <code>{row.expression}</code>
-                      <span>Thread: {scheduleThreadLabel(row, threads)}</span>
-                    </div>
-                    <div className="automations__meta">
-                      <span>Next: {formatScheduleTimestamp(row.next_run_at)}</span>
-                      <span>Last: {formatScheduleTimestamp(row.last_run_at)}</span>
-                    </div>
-                    {row.last_run ? (
-                      <div className="automations__meta" data-schedule-last-run>
-                        <span
-                          className="automations__run-status"
-                          data-run-status={row.last_run.status}
-                        >
-                          {row.last_run.status}
-                        </span>
-                        <span>
-                          {row.last_run.trigger} run at{" "}
-                          {formatScheduleTimestamp(row.last_run.created_at)}
+                {visibleSchedules.map((row) => {
+                  const rowAction = scheduleActionRow(scheduleActions.state, row.id);
+                  const runsOpen = scheduleRunOpen === row.id;
+                  return (
+                    <li
+                      key={row.id}
+                      data-schedule-id={row.id}
+                      data-schedule-enabled={row.enabled ? "true" : "false"}
+                    >
+                      <div className="automations__item-head">
+                        <strong title={row.prompt}>{row.prompt}</strong>
+                        <span className="automations__pill" data-schedule-status>
+                          {row.enabled ? "Active" : "Paused"}
                         </span>
                       </div>
-                    ) : null}
-                    <div className="automations__actions">
-                      <button
-                        type="button"
-                        data-action="run-schedule"
-                        onClick={() => void triggerSchedule(row)}
-                        disabled={scheduleRunning !== null || schedulesBusy}
-                        aria-busy={scheduleRunning === row.id || undefined}
-                      >
-                        {scheduleRunning === row.id ? (
-                          <Spinner />
-                        ) : (
-                          <PlayIcon aria-hidden width={13} height={13} />
-                        )}
-                        {scheduleRunning === row.id ? "Running..." : "Run now"}
-                      </button>
-                      <button
-                        type="button"
-                        data-action="toggle-schedule-runs"
-                        aria-expanded={scheduleRunOpen === row.id}
-                        aria-busy={scheduleAction === `runs:${row.id}` || undefined}
-                        disabled={schedulesBusy}
-                        onClick={() => void toggleScheduleRuns(row)}
-                      >
-                        {scheduleAction === `runs:${row.id}` ? (
-                          <Spinner />
-                        ) : (
-                          <ClockIcon aria-hidden width={13} height={13} />
-                        )}
-                        {scheduleAction === `runs:${row.id}`
-                          ? "Loading..."
-                          : scheduleRunOpen === row.id
-                            ? "Hide runs"
-                            : "Runs"}
-                      </button>
-                      <button
-                        type="button"
-                        data-action={row.enabled ? "pause-schedule" : "resume-schedule"}
-                        onClick={() => void setScheduleEnabled(row, !row.enabled)}
-                        disabled={schedulesBusy}
-                        aria-busy={scheduleAction === `toggle:${row.id}` || undefined}
-                      >
-                        {scheduleAction === `toggle:${row.id}` ? (
-                          <BusyLabel>
-                            {row.enabled ? "Pausing..." : "Resuming..."}
-                          </BusyLabel>
-                        ) : (
-                          <>
-                            {row.enabled ? (
-                              <PauseIcon aria-hidden width={13} height={13} />
-                            ) : (
-                              <PlayIcon aria-hidden width={13} height={13} />
-                            )}
-                            {row.enabled ? "Pause" : "Resume"}
-                          </>
-                        )}
-                      </button>
-                      {pendingScheduleDelete === row.id ? (
-                        <>
-                          <button
-                            type="button"
-                            data-action="confirm-remove-schedule"
-                            onClick={() => void removeSchedule(row)}
-                            disabled={schedulesBusy}
-                            aria-busy={scheduleAction === `remove:${row.id}` || undefined}
+                      <div className="automations__meta">
+                        <code>{row.expression}</code>
+                        <span>Thread: {scheduleThreadLabel(row, threads)}</span>
+                      </div>
+                      <div className="automations__meta">
+                        <span>Next: {formatScheduleTimestamp(row.next_run_at)}</span>
+                        <span>Last: {formatScheduleTimestamp(row.last_run_at)}</span>
+                      </div>
+                      {row.last_run ? (
+                        <div className="automations__meta" data-schedule-last-run>
+                          <span
+                            className="automations__run-status"
+                            data-run-status={row.last_run.status}
                           >
-                            {scheduleAction === `remove:${row.id}` ? (
-                              <BusyLabel>Removing...</BusyLabel>
-                            ) : (
-                              <>
-                                <TrashIcon aria-hidden width={13} height={13} />
-                                Confirm remove
-                              </>
-                            )}
-                          </button>
-                          <button
-                            type="button"
-                            data-action="cancel-remove-schedule"
-                            onClick={() => setPendingScheduleDelete(null)}
-                          >
-                            Cancel
-                          </button>
-                        </>
-                      ) : (
+                            {row.last_run.status}
+                          </span>
+                          <span>
+                            {row.last_run.trigger} run at{" "}
+                            {formatScheduleTimestamp(row.last_run.created_at)}
+                          </span>
+                        </div>
+                      ) : null}
+                      <div className="automations__actions">
                         <button
                           type="button"
-                          data-action="remove-schedule"
-                          onClick={() => setPendingScheduleDelete(row.id)}
+                          data-action="run-schedule"
+                          onClick={() => void triggerSchedule(row)}
+                          disabled={rowAction.busy}
+                          aria-busy={
+                            (rowAction.busy && rowAction.action === "trigger") || undefined
+                          }
                         >
-                          <TrashIcon aria-hidden width={13} height={13} />
-                          Remove
+                          {rowAction.busy && rowAction.action === "trigger" ? (
+                            <Spinner />
+                          ) : (
+                            <PlayIcon aria-hidden width={13} height={13} />
+                          )}
+                          {rowAction.busy && rowAction.action === "trigger"
+                            ? "Running..."
+                            : "Run now"}
                         </button>
-                      )}
-                    </div>
-                    {scheduleRunOpen === row.id ? (
-                      <ul
-                        className="automations__runs"
-                        data-schedule-runs={row.id}
-                        aria-label="Recent runs"
-                      >
-                        {scheduleAction === `runs:${row.id}` ? (
-                          <li className="automations__run-empty">
-                            <LoadingLine className="automations__run-empty">
-                              Loading runs...
-                            </LoadingLine>
-                          </li>
-                        ) : (scheduleRuns[row.id] ?? []).length === 0 ? (
-                          <li className="automations__run-empty">No runs recorded yet.</li>
+                        <button
+                          type="button"
+                          data-action="toggle-schedule-runs"
+                          aria-expanded={runsOpen}
+                          aria-busy={
+                            (rowAction.busy && rowAction.action === "runs") || undefined
+                          }
+                          disabled={rowAction.busy}
+                          onClick={() => toggleScheduleRuns(row)}
+                        >
+                          {rowAction.busy && rowAction.action === "runs" ? (
+                            <Spinner />
+                          ) : (
+                            <ClockIcon aria-hidden width={13} height={13} />
+                          )}
+                          {rowAction.busy && rowAction.action === "runs"
+                            ? "Loading..."
+                            : runsOpen
+                              ? "Hide runs"
+                              : "Runs"}
+                        </button>
+                        <button
+                          type="button"
+                          data-action={row.enabled ? "pause-schedule" : "resume-schedule"}
+                          onClick={() => void setScheduleEnabled(row, !row.enabled)}
+                          disabled={rowAction.busy}
+                          aria-busy={
+                            (rowAction.busy &&
+                              (rowAction.action === "pause" ||
+                                rowAction.action === "resume")) ||
+                            undefined
+                          }
+                        >
+                          {rowAction.busy &&
+                          (rowAction.action === "pause" ||
+                            rowAction.action === "resume") ? (
+                            <BusyLabel>
+                              {rowAction.action === "pause"
+                                ? "Pausing..."
+                                : "Resuming..."}
+                            </BusyLabel>
+                          ) : (
+                            <>
+                              {row.enabled ? (
+                                <PauseIcon aria-hidden width={13} height={13} />
+                              ) : (
+                                <PlayIcon aria-hidden width={13} height={13} />
+                              )}
+                              {row.enabled ? "Pause" : "Resume"}
+                            </>
+                          )}
+                        </button>
+                        {pendingScheduleDelete === row.id ? (
+                          <>
+                            <button
+                              type="button"
+                              data-action="confirm-remove-schedule"
+                              onClick={() => void removeSchedule(row)}
+                              disabled={rowAction.busy}
+                              aria-busy={
+                                (rowAction.busy && rowAction.action === "remove") ||
+                                undefined
+                              }
+                            >
+                              {rowAction.busy && rowAction.action === "remove" ? (
+                                <BusyLabel>Removing...</BusyLabel>
+                              ) : (
+                                <>
+                                  <TrashIcon aria-hidden width={13} height={13} />
+                                  Confirm remove
+                                </>
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              data-action="cancel-remove-schedule"
+                              onClick={() => setPendingScheduleDelete(null)}
+                              disabled={rowAction.busy && rowAction.action === "remove"}
+                            >
+                              Cancel
+                            </button>
+                          </>
                         ) : (
-                          (scheduleRuns[row.id] ?? []).map((run) => (
-                            <li key={run.id} data-run-id={run.id} data-run-trigger={run.trigger}>
-                              <span
-                                className="automations__run-status"
-                                data-run-status={run.status}
-                              >
-                                {run.status}
-                              </span>
-                              <span>{run.trigger}</span>
-                              <span>{formatScheduleTimestamp(run.created_at)}</span>
-                              {run.error ? <span>{run.error}</span> : null}
-                            </li>
-                          ))
+                          <button
+                            type="button"
+                            data-action="remove-schedule"
+                            onClick={() => setPendingScheduleDelete(row.id)}
+                            disabled={rowAction.busy}
+                          >
+                            <TrashIcon aria-hidden width={13} height={13} />
+                            Remove
+                          </button>
                         )}
-                      </ul>
-                    ) : null}
-                  </li>
-                ))}
+                      </div>
+                      {rowAction.error ? (
+                        <ScheduleError
+                          scheduleId={row.id}
+                          message={transportDetailMessage(rowAction.error)}
+                          onRetry={() => retryScheduleAction(row)}
+                        />
+                      ) : null}
+                      {runsOpen ? (
+                        <ul
+                          className="automations__runs"
+                          data-schedule-runs={row.id}
+                          aria-label="Recent runs"
+                        >
+                          {rowAction.busy && rowAction.action === "runs" ? (
+                            <li className="automations__run-empty">
+                              <LoadingLine className="automations__run-empty">
+                                Loading runs...
+                              </LoadingLine>
+                            </li>
+                          ) : (scheduleRuns[row.id] ?? []).length === 0 ? (
+                            <li className="automations__run-empty">No runs recorded yet.</li>
+                          ) : (
+                            (scheduleRuns[row.id] ?? []).map((run) => (
+                              <li key={run.id} data-run-id={run.id} data-run-trigger={run.trigger}>
+                                <span
+                                  className="automations__run-status"
+                                  data-run-status={run.status}
+                                >
+                                  {run.status}
+                                </span>
+                                <span>{run.trigger}</span>
+                                <span>{formatScheduleTimestamp(run.created_at)}</span>
+                                {run.error ? <span>{run.error}</span> : null}
+                              </li>
+                            ))
+                          )}
+                        </ul>
+                      ) : null}
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </section>
@@ -12031,8 +12221,15 @@ export function App() {
                   : countLabel(allScheduleRuns.length, "run")}
               </span>
             </div>
-            {allRunsBusy && !allRunsLoaded ? (
+            {schedulePageBusy &&
+            schedulePage.action === "runs" &&
+            allScheduleRuns.length === 0 ? (
               <LoadingLine className="automations__empty">Loading runs...</LoadingLine>
+            ) : schedulePage.error && schedulePage.retryAction === "runs" ? (
+              <ScheduleError
+                message={transportDetailMessage(schedulePage.error)}
+                onRetry={retrySchedulePage}
+              />
             ) : allScheduleRuns.length === 0 ? (
               <p className="automations__empty">
                 No automation runs yet. Run one now from the Automations tab or

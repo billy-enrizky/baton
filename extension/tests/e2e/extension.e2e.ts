@@ -1159,6 +1159,25 @@ async function setGoalGateMode(
   }, mode);
 }
 
+async function setScheduleGate(
+  page: import("playwright").Page,
+  next: {
+    mode?: "pass" | "holdBefore" | "holdReply";
+    command?: string | null;
+  },
+) {
+  await page.evaluate((patch) => {
+    const gate = (
+      window as unknown as {
+        __batonScheduleGate?: { mode: string; command: string | null };
+      }
+    ).__batonScheduleGate;
+    if (!gate) throw new Error("schedule gate missing");
+    if (patch.mode !== undefined) gate.mode = patch.mode;
+    if (patch.command !== undefined) gate.command = patch.command;
+  }, next);
+}
+
 async function selectHarness(page: import("playwright").Page, id: string) {
   await openComposerPicker(page);
   const option = page.locator(`[data-picker-harness="${id}"]`);
@@ -2765,6 +2784,263 @@ try {
       document
         .querySelector("[data-schedule-id]")
         ?.getAttribute("data-schedule-enabled") === "true",
+    undefined,
+    { timeout: 15000 },
+  );
+  // Schedule action races: a held action on one automation must not disable
+  // or clear another automation's controls, Refresh must still work while a
+  // row is working, and a failed schedule action shows a plain error with Try
+  // again on that row only and the retry replays the action the user asked
+  // for.
+  await workspace.locator('input[name="automationCron"]').fill("0 3 * * *");
+  await workspace
+    .locator('textarea[name="automationPrompt"]')
+    .fill("second scheduled automation");
+  await workspace.locator('[data-action="add-schedule"]').click();
+  const secondScheduleRow = workspace.locator("[data-schedule-id]", {
+    hasText: "second scheduled automation",
+  });
+  await secondScheduleRow.waitFor({ timeout: 15000 });
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    type ScheduleGate = {
+      original: typeof original;
+      mode: "pass" | "holdBefore" | "holdReply";
+      command: string | null;
+      held: Array<(value: unknown) => void>;
+      pending: Array<() => void>;
+      seen: string[];
+      settled: string[];
+    };
+    const gate: ScheduleGate = {
+      original,
+      mode: "pass",
+      command: null,
+      held: [],
+      pending: [],
+      seen: [],
+      settled: [],
+    };
+    (window as unknown as { __batonScheduleGate?: ScheduleGate }).__batonScheduleGate =
+      gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const command = (message as { request?: { command?: string } } | null)?.request
+        ?.command;
+      const gated =
+        command !== undefined && (gate.command === null || command === gate.command);
+      if (command !== undefined) gate.seen.push(command);
+      if (gated && gate.mode === "holdBefore") {
+        return await new Promise((resolve) => {
+          gate.held.push(resolve);
+        });
+      }
+      if (gated && gate.mode === "holdReply") {
+        const pending = original(message);
+        return await new Promise((resolve, reject) => {
+          gate.pending.push(() => {
+            void pending.then(resolve, reject);
+          });
+        });
+      }
+      const result = await original(message);
+      if (command !== undefined) gate.settled.push(command);
+      return result;
+    }) as typeof runtime.sendMessage;
+  });
+  await setScheduleGate(workspace, { mode: "holdReply", command: "schedule-pause" });
+  await scheduleRow.locator('[data-action="pause-schedule"]').click();
+  await scheduleRow
+    .locator('[data-action="pause-schedule"][aria-busy="true"]')
+    .waitFor({ timeout: 15000 });
+  if (
+    (await scheduleRow.locator('[data-action="pause-schedule"] [data-spinner]').count()) !==
+    1
+  ) {
+    throw new Error("a working schedule row lost its spinner");
+  }
+  const scheduleControlsWhilePaused = await workspace.evaluate(() => {
+    const rows = [...document.querySelectorAll("[data-schedule-id]")];
+    const first = rows.find((row) => row.textContent?.includes("check the scheduled tests"));
+    const second = rows.find((row) =>
+      row.textContent?.includes("second scheduled automation"),
+    );
+    const refresh = document.querySelector<HTMLButtonElement>(
+      '[data-action="refresh-automations"]',
+    );
+    const button = (row: Element | undefined, action: string) =>
+      row?.querySelector<HTMLButtonElement>(`[data-action="${action}"]`) ?? null;
+    return {
+      firstPaused: button(first, "pause-schedule")?.disabled ?? null,
+      firstBusy: button(first, "pause-schedule")?.getAttribute("aria-busy"),
+      secondPaused: button(second, "pause-schedule")?.disabled ?? null,
+      secondRun: button(second, "run-schedule")?.disabled ?? null,
+      refreshDisabled: refresh?.disabled ?? null,
+      refreshBusy: refresh?.getAttribute("aria-busy"),
+    };
+  });
+  if (
+    scheduleControlsWhilePaused.firstPaused !== true ||
+    scheduleControlsWhilePaused.firstBusy !== "true" ||
+    scheduleControlsWhilePaused.secondPaused !== false ||
+    scheduleControlsWhilePaused.secondRun !== false ||
+    scheduleControlsWhilePaused.refreshDisabled !== false ||
+    scheduleControlsWhilePaused.refreshBusy !== null
+  ) {
+    throw new Error(
+      `a held schedule action blocked another row or Refresh: ${JSON.stringify(scheduleControlsWhilePaused)}`,
+    );
+  }
+  await workspace.locator('[data-action="refresh-automations"]').click();
+  await workspace.waitForFunction(
+    () =>
+      (
+        window as unknown as { __batonScheduleGate?: { settled: string[] } }
+      ).__batonScheduleGate?.settled.includes("schedule-list") === true,
+    undefined,
+    { timeout: 15000 },
+  );
+  const firstStillBusyAfterRefresh = await workspace.evaluate(() => {
+    const row = [...document.querySelectorAll("[data-schedule-id]")].find((entry) =>
+      entry.textContent?.includes("check the scheduled tests"),
+    );
+    return (
+      row
+        ?.querySelector('[data-action="pause-schedule"], [data-action="resume-schedule"]')
+        ?.getAttribute("aria-busy") ?? null
+    );
+  });
+  if (firstStillBusyAfterRefresh !== "true") {
+    throw new Error("Refresh cleared a working schedule row's spinner");
+  }
+  await secondScheduleRow.locator('[data-action="pause-schedule"]').click();
+  await secondScheduleRow
+    .locator('[data-action="pause-schedule"][aria-busy="true"]')
+    .waitFor({ timeout: 15000 });
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonScheduleGate?: { pending: Array<() => void> } }
+    ).__batonScheduleGate;
+    const release = gate?.pending.shift();
+    if (!release) throw new Error("missing held schedule-pause reply for the first row");
+    release();
+  });
+  await scheduleRow
+    .locator('[data-action="pause-schedule"], [data-action="resume-schedule"]')
+    .first()
+    .waitFor({ state: "visible", timeout: 15000 });
+  await workspace.waitForFunction(
+    () =>
+      [...document.querySelectorAll("[data-schedule-id]")].some(
+        (row) =>
+          row.textContent?.includes("check the scheduled tests") &&
+          row.getAttribute("data-schedule-enabled") === "false" &&
+          row
+            .querySelector('[data-action="pause-schedule"], [data-action="resume-schedule"]')
+            ?.getAttribute("aria-busy") === null,
+      ),
+    undefined,
+    { timeout: 15000 },
+  );
+  const secondBusyAfterFirstReply = await secondScheduleRow
+    .locator('[data-action="pause-schedule"], [data-action="resume-schedule"]')
+    .first()
+    .getAttribute("aria-busy");
+  if (secondBusyAfterFirstReply !== "true") {
+    throw new Error("one row's schedule reply cleared another row's spinner");
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonScheduleGate?: { pending: Array<() => void> } }
+    ).__batonScheduleGate;
+    const release = gate?.pending.shift();
+    if (!release) throw new Error("missing held schedule-pause reply for the second row");
+    release();
+  });
+  await workspace.waitForFunction(
+    () =>
+      [...document.querySelectorAll("[data-schedule-id]")].some(
+        (row) =>
+          row.textContent?.includes("second scheduled automation") &&
+          row.getAttribute("data-schedule-enabled") === "false" &&
+          row
+            .querySelector('[data-action="pause-schedule"], [data-action="resume-schedule"]')
+            ?.getAttribute("aria-busy") === null,
+      ),
+    undefined,
+    { timeout: 15000 },
+  );
+  await setScheduleGate(workspace, { mode: "holdBefore", command: "schedule-resume" });
+  await scheduleRow.locator('[data-action="resume-schedule"]').click();
+  await scheduleRow
+    .locator('[data-action="resume-schedule"][aria-busy="true"]')
+    .waitFor({ timeout: 15000 });
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonScheduleGate?: { held: Array<(value: unknown) => void> } }
+    ).__batonScheduleGate;
+    const resolve = gate?.held.shift();
+    if (!resolve) throw new Error("missing held schedule-resume request");
+    resolve({ ok: false, error: "Error: native host timed out (schedule-resume)" });
+  });
+  await workspace.waitForFunction(
+    () => document.querySelector("[data-schedule-action-error]") !== null,
+    undefined,
+    { timeout: 15000 },
+  );
+  const scheduleFailure = await workspace.evaluate(() => {
+    const error = document.querySelector("[data-schedule-action-error]");
+    const rows = [...document.querySelectorAll("[data-schedule-id]")];
+    const first = rows.find((row) => row.textContent?.includes("check the scheduled tests"));
+    const second = rows.find((row) =>
+      row.textContent?.includes("second scheduled automation"),
+    );
+    return {
+      text: error?.textContent?.trim() ?? "",
+      firstEnabled: first?.getAttribute("data-schedule-enabled") ?? null,
+      firstBusy:
+        first
+          ?.querySelector('[data-action="resume-schedule"]')
+          ?.getAttribute("aria-busy") ?? null,
+      firstSpinner:
+        first?.querySelector('[data-action="resume-schedule"] [data-spinner]') !== null,
+      secondErrors: second?.querySelectorAll("[data-schedule-action-error]").length ?? -1,
+    };
+  });
+  if (
+    !scheduleFailure.text.includes("Baton Helper is not responding.") ||
+    !scheduleFailure.text.includes("Try again") ||
+    scheduleFailure.text.includes("native host timed out") ||
+    scheduleFailure.firstEnabled !== "false" ||
+    scheduleFailure.firstBusy !== null ||
+    scheduleFailure.firstSpinner ||
+    scheduleFailure.secondErrors !== 0
+  ) {
+    throw new Error(
+      `a failed schedule action lost its own-row error or spinner state: ${JSON.stringify(scheduleFailure)}`,
+    );
+  }
+  if (process.env.BATON_E2E_SCHEDULE_ACTION_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.evaluate(() => window.scrollTo(0, 0));
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_SCHEDULE_ACTION_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await setScheduleGate(workspace, { mode: "pass", command: null });
+  await scheduleRow.locator('[data-action="retry-schedule-action"]').click();
+  await workspace.waitForFunction(
+    () =>
+      [...document.querySelectorAll("[data-schedule-id]")].some(
+        (row) =>
+          row.textContent?.includes("check the scheduled tests") &&
+          row.getAttribute("data-schedule-enabled") === "true" &&
+          row.querySelector("[data-schedule-action-error]") === null,
+      ),
     undefined,
     { timeout: 15000 },
   );

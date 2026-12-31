@@ -9176,6 +9176,11 @@ button:active:not(:disabled) {
   color: var(--diff-del);
 }
 
+.automations__error {
+  padding: 0;
+  font-size: 12px;
+}
+
 .automations__footnote {
   padding-top: 2px;
   font-size: 11px;

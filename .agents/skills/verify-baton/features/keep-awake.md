@@ -19,7 +19,7 @@ Start any turn that takes longer than the machine's idle-sleep timeout. The guar
 
 The probe sets `BATON_KEEP_AWAKE_COMMAND` to a script that logs `start <pid>` and `stop <pid>`, drives a fake Claude turn in the real TUI, and requires one start, a matching stop, and a gone process. A second run with an empty override must start no inhibitor. `background_task_probe.py` drives a fake Claude roster with a wait marked `needsUserAction` and requires the turn inhibitor, the second background inhibitor, and the release of both when the roster clears. `tests/windows_runtime.rs` proves the Windows hold on the Windows runner.
 
-`acp_idle_background_probe.py` drives a fake Grok ACP server whose detached terminal exits after the hold grace settled the turn: it requires the row and the background inhibitor held at settle, the late exit clearing the row and releasing the inhibitor, and the next prompt replying (8/8 on the fixed build at `acp-idle-background-1798704180-50382`; installed 0.4.417 fails `row_cleared_after_exit` and `inhibitor_released_after_exit` at `acp-idle-background-1798699999-2596`).
+`acp_idle_background_probe.py` drives a fake Grok ACP server whose detached terminal exits after the hold grace settled the turn: it requires the row and the background inhibitor held at settle, the late exit clearing the row and releasing the inhibitor, and the next prompt replying (8/8 on the fixed build at `acp-idle-background-1798704626-57045`; installed 0.4.417 fails `row_cleared_after_exit` and `inhibitor_released_after_exit` at `acp-idle-background-1798699999-2596`).
 
 ## Gotchas
 - The guard lives in `src/keep_awake.rs` and is held by RAII, so the unit tests use the override seam rather than a real platform inhibitor.

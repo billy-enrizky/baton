@@ -2424,15 +2424,188 @@ try {
     skillCount,
     { timeout: 15000 },
   );
+  // Local import scan race: one scan at a time, Rescan spins and is disabled
+  // while the scan runs, a timeout shows a plain inline error with Try again
+  // in Skills and MCP (never the workspace banner), and Try again replays the
+  // scan without losing the skills summary.
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    type LocalImportGate = {
+      original: typeof original;
+      mode: "pass" | "holdBefore";
+      held: Array<{ message: unknown; resolve: (value: unknown) => void }>;
+      lastCwd: string | null;
+    };
+    const gate: LocalImportGate = {
+      original,
+      mode: "pass",
+      held: [],
+      lastCwd: null,
+    };
+    (
+      window as unknown as { __batonLocalImportGate?: LocalImportGate }
+    ).__batonLocalImportGate = gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const request = (
+        message as {
+          request?: { command?: string; args?: Record<string, unknown> };
+        } | null
+      )?.request;
+      if (request?.command === "local-import") {
+        const cwd = request.args?.cwd;
+        gate.lastCwd = typeof cwd === "string" ? cwd : null;
+        if (gate.mode === "holdBefore") {
+          return await new Promise((resolve) => {
+            gate.held.push({ message, resolve });
+          });
+        }
+      }
+      return original(message);
+    }) as typeof runtime.sendMessage;
+  });
+  await workspace.evaluate(() => {
+    const gate = (window as unknown as { __batonLocalImportGate?: { mode: string } })
+      .__batonLocalImportGate;
+    if (!gate) throw new Error("local import gate missing");
+    gate.mode = "holdBefore";
+  });
   await workspace.locator('[data-action="refresh-skills-mcp"]').click();
+  await workspace
+    .locator('[data-action="refresh-skills-mcp"][aria-busy="true"]')
+    .waitFor({ timeout: 15000 });
+  const localImportBusy = await workspace.evaluate(() => {
+    const button = document.querySelector<HTMLButtonElement>(
+      '[data-action="refresh-skills-mcp"]',
+    );
+    const gate = (
+      window as unknown as {
+        __batonLocalImportGate?: { held: Array<{ message: unknown }> };
+      }
+    ).__batonLocalImportGate;
+    const request = (
+      gate?.held[0]?.message as { request?: { args?: Record<string, unknown> } } | null
+    )?.request;
+    return {
+      ariaBusy: button?.getAttribute("aria-busy") ?? null,
+      disabled: button?.disabled ?? null,
+      spinner: button?.querySelector("[data-spinner]") !== null,
+      text: button?.textContent?.trim() ?? "",
+      held: gate?.held.length ?? -1,
+      args: request?.args ?? null,
+      summaryVisible: document.querySelector("[data-local-state-summary]") !== null,
+    };
+  });
+  if (
+    localImportBusy.ariaBusy !== "true" ||
+    localImportBusy.disabled !== true ||
+    !localImportBusy.spinner ||
+    localImportBusy.text !== "Scanning..." ||
+    localImportBusy.held !== 1 ||
+    typeof localImportBusy.args?.cwd !== "string" ||
+    localImportBusy.args.cwd.length === 0 ||
+    !localImportBusy.summaryVisible
+  ) {
+    throw new Error(
+      `a local import scan lost its spinner or payload: ${JSON.stringify(localImportBusy)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonLocalImportGate?: {
+          held: Array<{ resolve: (value: unknown) => void }>;
+        };
+      }
+    ).__batonLocalImportGate;
+    const item = gate?.held.shift();
+    if (!item) throw new Error("missing held local-import request");
+    item.resolve({ ok: false, error: "Error: native host timed out (local-import)" });
+  });
+  await workspace.locator("[data-local-import-error]").waitFor({ timeout: 15000 });
+  const localImportFailure = await workspace.evaluate(() => {
+    const block = document.querySelector("[data-local-import-error]");
+    const button = document.querySelector<HTMLButtonElement>(
+      '[data-action="refresh-skills-mcp"]',
+    );
+    return {
+      text: block?.textContent?.trim() ?? "",
+      alert: block?.getAttribute("role") ?? null,
+      ariaBusy: button?.getAttribute("aria-busy") ?? null,
+      disabled: button?.disabled ?? null,
+      spinner: button?.querySelector("[data-spinner]") !== null,
+      label: button?.textContent?.trim() ?? "",
+      summaryVisible: document.querySelector("[data-local-state-summary]") !== null,
+      globalError: document.querySelector("[data-global-error]")?.textContent ?? "",
+      retry: document.querySelector('[data-action="retry-local-import"]') !== null,
+    };
+  });
+  if (
+    !localImportFailure.text.includes("Baton Helper is not responding.") ||
+    !localImportFailure.text.includes("Try again") ||
+    localImportFailure.text.includes("native host timed out") ||
+    localImportFailure.alert !== "alert" ||
+    localImportFailure.ariaBusy !== null ||
+    localImportFailure.disabled !== false ||
+    localImportFailure.spinner ||
+    localImportFailure.label !== "Rescan" ||
+    !localImportFailure.summaryVisible ||
+    localImportFailure.globalError.includes("local-import") ||
+    !localImportFailure.retry
+  ) {
+    throw new Error(
+      `a failed local import scan lost its inline error: ${JSON.stringify(localImportFailure)}`,
+    );
+  }
+  if (process.env.BATON_E2E_LOCAL_IMPORT_RACE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.evaluate(() => window.scrollTo(0, 0));
+    await settleTransitions(workspace);
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_LOCAL_IMPORT_RACE_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace.evaluate(() => {
+    const gate = (window as unknown as { __batonLocalImportGate?: { mode: string } })
+      .__batonLocalImportGate;
+    if (!gate) throw new Error("local import gate missing");
+    gate.mode = "pass";
+  });
+  await workspace.locator('[data-action="retry-local-import"]').click();
   await workspace.waitForFunction(
     () =>
+      !document.querySelector("[data-local-import-error]") &&
       document
         .querySelector('[data-action="refresh-skills-mcp"]')
-        ?.textContent?.trim() === "Rescan",
+        ?.getAttribute("aria-busy") !== "true",
     undefined,
     { timeout: 30000 },
   );
+  const retriedCwd = await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonLocalImportGate?: { lastCwd?: string | null };
+      }
+    ).__batonLocalImportGate;
+    return gate?.lastCwd ?? null;
+  });
+  if (retriedCwd !== localImportBusy.args?.cwd) {
+    throw new Error(
+      `Try again replayed the wrong local import cwd: ${JSON.stringify({ retriedCwd, first: localImportBusy.args?.cwd })}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonLocalImportGate?: { original?: unknown } }
+    ).__batonLocalImportGate;
+    if (gate?.original) {
+      chrome.runtime.sendMessage = gate.original as typeof chrome.runtime.sendMessage;
+    }
+  });
   const rescannedSkills = Number(
     await stateSummary.getAttribute("data-skills-count"),
   );

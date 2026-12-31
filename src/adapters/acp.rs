@@ -12,8 +12,8 @@ use tokio::sync::{oneshot, Mutex as AsyncMutex};
 use crate::adapters::{
     emit_tool_started, running_background_tasks, standard_approval_choices, tool_input_json,
     AdapterLifecycle, AdapterState, AdapterTurnGuard, BackgroundOutcome, BackgroundTask,
-    BackgroundTaskKind, BatonAdapter, LineReader, LineWriter, ModelListInput, RetryKind,
-    TransportHalves, TurnEvent, TurnEventSender, TurnStartInput,
+    BackgroundTaskKind, BatonAdapter, LateTurnEventSender, LineReader, LineWriter, ModelListInput,
+    RetryKind, TransportHalves, TurnEvent, TurnEventSender, TurnStartInput,
 };
 use crate::config::auth_signature;
 use crate::models::{antigravity_model_family, antigravity_model_level};
@@ -111,6 +111,46 @@ impl Drop for EmitScope {
     }
 }
 
+/// Background state the idle pump keeps for one session: its roster and the
+/// late sender that reaches the thread which owns that session.
+struct SessionBackground {
+    thread_id: String,
+    terminals: HashMap<String, String>,
+    exited: HashSet<String>,
+    tasks: Vec<BackgroundTask>,
+    late: LateTurnEventSender,
+}
+
+/// What the idle background pump hands back to the next turn: the rosters it
+/// kept up to date while no turn was open, the session metadata it buffered
+/// for the pre-prompt drain, and the runtime generation it watched.
+struct IdleBackgroundRestore {
+    generation: u64,
+    sessions: HashMap<String, SessionBackground>,
+    deferred: HashMap<String, Vec<Value>>,
+}
+
+/// What an idle pump starts with: the notification receiver and the rosters
+/// the settled turns left behind.
+struct IdleBackgroundSeed {
+    receiver: tokio::sync::mpsc::UnboundedReceiver<AcpNotification>,
+    sessions: HashMap<String, SessionBackground>,
+    deferred: HashMap<String, Vec<Value>>,
+}
+
+/// The notification receiver and rosters an idle pump returns when it stops.
+struct IdleBackgroundState {
+    receiver: tokio::sync::mpsc::UnboundedReceiver<AcpNotification>,
+    sessions: HashMap<String, SessionBackground>,
+    deferred: HashMap<String, Vec<Value>>,
+}
+
+struct IdleBackgroundPump {
+    generation: u64,
+    stop: tokio::sync::oneshot::Sender<()>,
+    handle: tokio::task::JoinHandle<IdleBackgroundState>,
+}
+
 pub struct AcpAdapter {
     /// The stored name this adapter answers to.
     key: crate::types::ProviderKey,
@@ -154,6 +194,16 @@ pub struct AcpAdapter {
     /// accept prompt_suggestions_update notifications. Fixed when the adapter
     /// is built, so a config change applies to the next process.
     prompt_suggestions: bool,
+    /// The runtime's late event sender for the most recent turn, so a roster
+    /// that outlives the turn can still reach the TUI.
+    late_event_sender: Option<LateTurnEventSender>,
+    /// Watches a background roster after the turn settled with tasks still
+    /// running, so a later terminal exit clears the row and releases the
+    /// background sleep inhibitor.
+    idle_background_pump: Option<IdleBackgroundPump>,
+    /// Counts the agent processes this adapter spawned, so a roster kept for
+    /// one process can never be handed to a turn on another.
+    runtime_generation: u64,
     lifecycle: AdapterLifecycle,
 }
 
@@ -1795,10 +1845,7 @@ fn collect_model_values(value: &Value, models: &mut Vec<String>) {
 /// gets the plan capability so a registry agent that gates plan updates on it
 /// sends them; the built-in harnesses keep the strict shape their schemas
 /// accept. An empty promptSuggestions object advertises text-only support.
-fn client_capabilities(
-    builtin: Option<ProviderId>,
-    prompt_suggestions: bool,
-) -> serde_json::Value {
+fn client_capabilities(builtin: Option<ProviderId>, prompt_suggestions: bool) -> serde_json::Value {
     let mut capabilities = json!({
         "fs": { "readTextFile": true, "writeTextFile": false },
         "terminal": false,
@@ -2904,7 +2951,7 @@ fn update_acp_background(
     terminals: &mut HashMap<String, String>,
     exited: &mut std::collections::HashSet<String>,
     tasks: &mut Vec<BackgroundTask>,
-    emit: &TurnEventSender,
+    emit: &dyn Fn(TurnEvent),
 ) {
     if let Some(id) = acp_terminal_exited(update) {
         exited.insert(id.to_string());
@@ -2922,7 +2969,7 @@ fn update_acp_background(
                 task.needs_user_action = false;
             }
             terminals.remove(id);
-            let _ = emit.send(TurnEvent::BackgroundTasks {
+            emit(TurnEvent::BackgroundTasks {
                 tasks: tasks.clone(),
             });
             return;
@@ -2933,7 +2980,7 @@ fn update_acp_background(
             .map(|index| tasks.remove(index));
         terminals.remove(id);
         if removed.is_some() {
-            let _ = emit.send(TurnEvent::BackgroundTasks {
+            emit(TurnEvent::BackgroundTasks {
                 tasks: tasks.clone(),
             });
         }
@@ -2951,7 +2998,7 @@ fn update_acp_background(
             }
         }
         if changed {
-            let _ = emit.send(TurnEvent::BackgroundTasks {
+            emit(TurnEvent::BackgroundTasks {
                 tasks: tasks.clone(),
             });
         }
@@ -2973,9 +3020,195 @@ fn update_acp_background(
     }
     if *tasks != next {
         *tasks = next;
-        let _ = emit.send(TurnEvent::BackgroundTasks {
+        emit(TurnEvent::BackgroundTasks {
             tasks: tasks.clone(),
         });
+    }
+}
+
+fn is_acp_background_update(update: &Value) -> bool {
+    let variant = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    variant == "terminal_update"
+        || (variant == "state_update" && update.get("background").is_some())
+}
+
+/// Session metadata the idle pump keeps for the next turn's pre-prompt drain.
+/// Turn content (message chunks, tool updates, terminal output) never enters
+/// this buffer, so a long idle thread cannot evict the metadata that matters.
+fn is_acp_deferred_metadata(update: &Value) -> bool {
+    matches!(
+        update.get("sessionUpdate").and_then(Value::as_str),
+        Some("current_mode_update" | "session_info_update" | "usage_update" | "goal_updated")
+    )
+}
+
+/// Keeps the latest value per session and update type.
+fn defer_acp_metadata(
+    deferred: &mut HashMap<String, Vec<Value>>,
+    session_id: &str,
+    update: &Value,
+) {
+    let variant = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let updates = deferred.entry(session_id.to_string()).or_default();
+    if let Some(existing) = updates
+        .iter_mut()
+        .find(|existing| existing.get("sessionUpdate").and_then(Value::as_str) == Some(variant))
+    {
+        *existing = update.clone();
+    } else {
+        updates.push(update.clone());
+    }
+}
+
+/// Applies one `session/update` to a roster kept for a session other than the
+/// running turn's. Metadata stays buffered for that session's next drain;
+/// turn content belongs to no open prompt and is dropped.
+fn apply_idle_session_update(
+    session_id: &str,
+    update: &Value,
+    sessions: &mut HashMap<String, SessionBackground>,
+    deferred: &mut HashMap<String, Vec<Value>>,
+) {
+    let Some(state) = sessions.get_mut(session_id) else {
+        return;
+    };
+    if is_acp_background_update(update) {
+        let late = state.late.clone();
+        update_acp_background(
+            update,
+            &mut state.terminals,
+            &mut state.exited,
+            &mut state.tasks,
+            &|event| late(event),
+        );
+    } else if is_acp_deferred_metadata(update) {
+        defer_acp_metadata(deferred, session_id, update);
+    }
+}
+
+/// Applies one buffered session-metadata update from the pre-prompt drain.
+fn apply_acp_idle_metadata(
+    update: &Value,
+    session_id: &str,
+    key: &crate::types::ProviderKey,
+    session_modes: &Mutex<HashMap<String, String>>,
+    emit: &TurnEventSender,
+) {
+    match update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+    {
+        "current_mode_update" => remember_mode(
+            session_modes,
+            session_id,
+            update.get("currentModeId").and_then(Value::as_str),
+        ),
+        "session_info_update" | "usage_update" | "goal_updated" => {
+            let mut stale_reply = AcpReply::default();
+            handle_session_update(update, key, emit, &mut stale_reply, None, session_id);
+        }
+        _ => {}
+    }
+}
+
+/// Clears the TUI rows of every roster in the map through the late sender of
+/// the thread that owns it.
+fn clear_idle_sessions(sessions: &mut HashMap<String, SessionBackground>) {
+    for state in sessions.values() {
+        if !state.tasks.is_empty() {
+            (state.late)(TurnEvent::BackgroundTasks { tasks: Vec::new() });
+        }
+    }
+    sessions.clear();
+}
+
+/// Clears rosters whose runtime was replaced: the turn's own thread goes
+/// through its emit so the clear stays ordered with the turn's events, and any
+/// other thread's row clears through that session's late sender.
+fn clear_replaced_idle_sessions(
+    sessions: HashMap<String, SessionBackground>,
+    thread_id: &str,
+    emit: &TurnEventSender,
+) {
+    for state in sessions.values() {
+        if state.tasks.is_empty() {
+            continue;
+        }
+        if state.thread_id == thread_id {
+            let _ = emit.send(TurnEvent::BackgroundTasks { tasks: Vec::new() });
+        } else {
+            (state.late)(TurnEvent::BackgroundTasks { tasks: Vec::new() });
+        }
+    }
+}
+
+/// Keeps reading the background rosters after their turns settled. The next
+/// turn (or dispose) stops the pump and gets the receiver and rosters back; a
+/// terminal exit or a closed connection reaches the TUI through the late
+/// event sender of the session's own thread so the rows clear and the
+/// background inhibitor releases.
+async fn idle_background_pump(
+    seed: IdleBackgroundSeed,
+    mut exit: tokio::sync::watch::Receiver<bool>,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+) -> IdleBackgroundState {
+    let IdleBackgroundSeed {
+        mut receiver,
+        mut sessions,
+        mut deferred,
+    } = seed;
+    // A connection that is already dead has no running task left.
+    if *exit.borrow() {
+        clear_idle_sessions(&mut sessions);
+        return IdleBackgroundState {
+            receiver,
+            sessions,
+            deferred,
+        };
+    }
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut stop => break,
+            _ = exit.changed() => {
+                // The agent connection closed or the runtime retired, so no
+                // background task can still be running. Release the rows and
+                // the inhibitor before handing the receiver back.
+                clear_idle_sessions(&mut sessions);
+                break;
+            }
+            notification = receiver.recv() => {
+                let Some(notification) = notification else {
+                    clear_idle_sessions(&mut sessions);
+                    break;
+                };
+                let AcpNotification::Update { method, params } = notification else {
+                    continue;
+                };
+                if method != "session/update" {
+                    continue;
+                }
+                let Some(session_id) = params.get("sessionId").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(update) = params.get("update") else {
+                    continue;
+                };
+                apply_idle_session_update(session_id, update, &mut sessions, &mut deferred);
+            }
+        }
+    }
+    IdleBackgroundState {
+        receiver,
+        sessions,
+        deferred,
     }
 }
 
@@ -3515,6 +3748,9 @@ impl AcpAdapter {
             grok_usage: None,
             cursor_usage: None,
             prompt_suggestions: false,
+            late_event_sender: None,
+            idle_background_pump: None,
+            runtime_generation: 0,
             lifecycle: AdapterLifecycle::new(),
         }
     }
@@ -3582,6 +3818,9 @@ impl AcpAdapter {
             grok_usage: None,
             cursor_usage: None,
             prompt_suggestions: false,
+            late_event_sender: None,
+            idle_background_pump: None,
+            runtime_generation: 0,
             lifecycle: AdapterLifecycle::new(),
         }
     }
@@ -3598,6 +3837,62 @@ impl AcpAdapter {
     pub fn with_background_hold_grace(mut self, grace: Duration) -> Self {
         self.background_hold_grace = grace;
         self
+    }
+
+    /// Stops the idle background pump and restores the notification receiver
+    /// it owned, returning the rosters it last saw for the next turn.
+    async fn stop_idle_background_pump(&mut self) -> Option<IdleBackgroundRestore> {
+        let pump = self.idle_background_pump.take()?;
+        let _ = pump.stop.send(());
+        let state = pump.handle.await.ok()?;
+        self.notification_receiver = Some(state.receiver);
+        Some(IdleBackgroundRestore {
+            generation: pump.generation,
+            sessions: state.sessions,
+            deferred: state.deferred,
+        })
+    }
+
+    /// Starts the idle pump for the rosters a turn leaves running. Without a
+    /// notification receiver it does nothing and the next turn drains the
+    /// channel as before.
+    fn spawn_idle_background_pump(
+        &mut self,
+        sessions: HashMap<String, SessionBackground>,
+        deferred: HashMap<String, Vec<Value>>,
+        exit: tokio::sync::watch::Receiver<bool>,
+    ) {
+        if sessions.is_empty() {
+            return;
+        }
+        let Some(receiver) = self.notification_receiver.take() else {
+            return;
+        };
+        let (stop, stop_receiver) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(idle_background_pump(
+            IdleBackgroundSeed {
+                receiver,
+                sessions,
+                deferred,
+            },
+            exit,
+            stop_receiver,
+        ));
+        self.idle_background_pump = Some(IdleBackgroundPump {
+            generation: self.runtime_generation,
+            stop,
+            handle,
+        });
+    }
+
+    /// Puts the rosters of a turn that stopped before its prompt back under
+    /// the pump, so their exits keep clearing the rows.
+    fn rearm_idle_background(
+        &mut self,
+        restore: IdleBackgroundRestore,
+        exit: tokio::sync::watch::Receiver<bool>,
+    ) {
+        self.spawn_idle_background_pump(restore.sessions, restore.deferred, exit);
     }
 
     async fn ensure_runtime(&mut self, auth_env: &[(String, String)]) -> Result<Arc<AcpRuntime>> {
@@ -3633,6 +3928,7 @@ impl AcpAdapter {
             });
             spawn_reader(runtime.clone());
             *slot = Some(runtime.clone());
+            self.runtime_generation += 1;
             self.notification_receiver = Some(notification_receiver);
             *self.auth_signature.lock().unwrap() = Some(signature);
         }
@@ -4218,6 +4514,10 @@ impl BatonAdapter for AcpAdapter {
         Ok(())
     }
 
+    fn set_late_event_sender(&mut self, sender: LateTurnEventSender) {
+        self.late_event_sender = Some(sender);
+    }
+
     async fn start_turn(
         &mut self,
         input: TurnStartInput,
@@ -4227,7 +4527,28 @@ impl BatonAdapter for AcpAdapter {
         let prompt_content = prompt_content(&input.prompt)?;
         let _turn_guard = AdapterTurnGuard::new(self.lifecycle.clone());
         self.lifecycle.starting(&input.thread_id);
+        let idle_restore = self.stop_idle_background_pump().await;
         let runtime = self.ensure_runtime(&input.auth_env).await?;
+        // A replaced runtime (changed auth env or a dead process) cannot
+        // still be running anything the old rosters listed: clear the rows
+        // their threads show and drop the stale terminal state, keeping the
+        // session metadata the pre-prompt drain still applies.
+        let idle_background = match idle_restore {
+            Some(restore) if restore.generation == self.runtime_generation => restore,
+            Some(restore) => {
+                clear_replaced_idle_sessions(restore.sessions, &input.thread_id, &emit);
+                IdleBackgroundRestore {
+                    generation: self.runtime_generation,
+                    sessions: HashMap::new(),
+                    deferred: restore.deferred,
+                }
+            }
+            None => IdleBackgroundRestore {
+                generation: self.runtime_generation,
+                sessions: HashMap::new(),
+                deferred: HashMap::new(),
+            },
+        };
         runtime.tool_calls.lock().unwrap().clear();
         *runtime.session_cwd.lock().await = Some(PathBuf::from(&input.cwd));
         self.ensure_initialized(&runtime, &input.auth_env).await?;
@@ -4356,6 +4677,7 @@ impl BatonAdapter for AcpAdapter {
             let _ = emit.send(TurnEvent::TurnInterrupted {
                 reason: Some("cancelled during mode selection".into()),
             });
+            self.rearm_idle_background(idle_background, runtime.exit.subscribe());
             return Ok(());
         }
 
@@ -4390,9 +4712,41 @@ impl BatonAdapter for AcpAdapter {
         // ACP carries no turn id. Updates the agent sent after the previous
         // reply belong to no open prompt, so drop the turn content queued
         // before this prompt instead of letting a stale idle settle the turn
-        // or a stale chunk join its transcript. Session-scoped state the
-        // agent reported between prompts (goal metadata, current mode,
-        // context usage) belongs to no turn and stays applied.
+        // or a stale chunk join its transcript. The roster the idle pump kept
+        // belongs to the session that settled: a thread that now runs another
+        // session cannot inherit it, and another session's roster keeps
+        // flowing through its own late sender while this turn runs.
+        let mut idle_sessions = idle_background.sessions;
+        let mut deferred = idle_background.deferred;
+        let current_restored = match idle_sessions.get(&session_id) {
+            Some(state) if state.thread_id == input.thread_id => idle_sessions.remove(&session_id),
+            _ => None,
+        };
+        let replaced: Vec<String> = idle_sessions
+            .iter()
+            .filter(|(_, state)| state.thread_id == input.thread_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in replaced {
+            if let Some(state) = idle_sessions.remove(&id) {
+                if !state.tasks.is_empty() {
+                    (state.late)(TurnEvent::BackgroundTasks { tasks: Vec::new() });
+                }
+            }
+        }
+        let (mut background_terminals, mut background_exited, mut background_tasks) =
+            match current_restored {
+                Some(state) => (state.terminals, state.exited, state.tasks),
+                None => (HashMap::new(), HashSet::new(), Vec::new()),
+            };
+        // Session-scoped state the agent reported between prompts (goal
+        // metadata, current mode, context usage) belongs to no turn and stays
+        // applied. The idle pump buffered what it saw first, so its buffer
+        // drains before the channel; a background update in either place lands
+        // in the roster this turn carries instead of being dropped.
+        for update in deferred.remove(&session_id).unwrap_or_default() {
+            apply_acp_idle_metadata(&update, &session_id, &self.key, &self.session_modes, &emit);
+        }
         while let Ok(notification) = receiver.try_recv() {
             let (method, params) = match notification {
                 AcpNotification::Update { method, params } => (method, params),
@@ -4401,33 +4755,33 @@ impl BatonAdapter for AcpAdapter {
             if method != "session/update" {
                 continue;
             }
-            if params.get("sessionId").and_then(Value::as_str) != Some(session_id.as_str()) {
+            let Some(update_session) = params.get("sessionId").and_then(Value::as_str) else {
                 continue;
-            }
+            };
             let update = params.get("update").cloned().unwrap_or(Value::Null);
-            let variant = update
-                .get("sessionUpdate")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            match variant {
-                "current_mode_update" => remember_mode(
-                    &self.session_modes,
-                    &session_id,
-                    update.get("currentModeId").and_then(Value::as_str),
-                ),
-                "session_info_update" | "usage_update" | "goal_updated" => {
-                    let mut stale_reply = AcpReply::default();
-                    handle_session_update(
+            if update_session == session_id {
+                if is_acp_background_update(&update) {
+                    update_acp_background(
                         &update,
-                        &self.key,
-                        &emit,
-                        &mut stale_reply,
-                        None,
+                        &mut background_terminals,
+                        &mut background_exited,
+                        &mut background_tasks,
+                        &|event| {
+                            let _ = emit.send(event);
+                        },
+                    );
+                } else if is_acp_deferred_metadata(&update) {
+                    apply_acp_idle_metadata(
+                        &update,
                         &session_id,
+                        &self.key,
+                        &self.session_modes,
+                        &emit,
                     );
                 }
-                _ => {}
+                continue;
             }
+            apply_idle_session_update(update_session, &update, &mut idle_sessions, &mut deferred);
         }
         let write_result = {
             let mut writer = runtime.writer.lock().await;
@@ -4450,9 +4804,6 @@ impl BatonAdapter for AcpAdapter {
         let mut settle_deadline: Option<tokio::time::Instant> = None;
         let mut silent_recovered = false;
         let mut prompt_open = true;
-        let mut background_terminals = HashMap::new();
-        let mut background_exited = std::collections::HashSet::new();
-        let mut background_tasks = Vec::new();
         let hold_grace = background_hold_grace(self.background_hold_grace);
         let mut background_hold_deadline: Option<tokio::time::Instant> = None;
         let has_retry_log = antigravity_retry_log.is_some();
@@ -4484,10 +4835,16 @@ impl BatonAdapter for AcpAdapter {
                         continue;
                     }
                     let update_session = params.get("sessionId").and_then(Value::as_str).unwrap_or("");
+                    let update = params.get("update").cloned().unwrap_or(Value::Null);
                     if update_session != session_id {
+                        apply_idle_session_update(
+                            update_session,
+                            &update,
+                            &mut idle_sessions,
+                            &mut deferred,
+                        );
                         continue;
                     }
-                    let update = params.get("update").cloned().unwrap_or(Value::Null);
                     let variant = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or("");
                     let roster_before = background_tasks.clone();
                     update_acp_background(
@@ -4495,7 +4852,9 @@ impl BatonAdapter for AcpAdapter {
                         &mut background_terminals,
                         &mut background_exited,
                         &mut background_tasks,
-                        &emit,
+                        &|event| {
+                            let _ = emit.send(event);
+                        },
                     );
                     if background_tasks != roster_before && background_hold_deadline.is_some() {
                         background_hold_deadline =
@@ -4672,12 +5031,20 @@ impl BatonAdapter for AcpAdapter {
                             if method != "session/update" {
                                 continue;
                             }
-                            if params.get("sessionId").and_then(Value::as_str)
-                                != Some(session_id.as_str())
-                            {
+                            let update = params.get("update").cloned().unwrap_or(Value::Null);
+                            let update_session = params
+                                .get("sessionId")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if update_session != session_id {
+                                apply_idle_session_update(
+                                    update_session,
+                                    &update,
+                                    &mut idle_sessions,
+                                    &mut deferred,
+                                );
                                 continue;
                             }
-                            let update = params.get("update").cloned().unwrap_or(Value::Null);
                             let variant = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or("");
                             let roster_before = background_tasks.clone();
                             update_acp_background(
@@ -4685,7 +5052,9 @@ impl BatonAdapter for AcpAdapter {
                                 &mut background_terminals,
                                 &mut background_exited,
                                 &mut background_tasks,
-                                &emit,
+                                &|event| {
+                                    let _ = emit.send(event);
+                                },
                             );
                             if background_tasks != roster_before
                                 && background_hold_deadline.is_some()
@@ -4751,6 +5120,26 @@ impl BatonAdapter for AcpAdapter {
             retire_runtime(&runtime, "acp runtime retired after a silent turn").await;
         }
 
+        // Whatever the turn ended with (completed, cancelled, or failed),
+        // keep watching the rosters it leaves running: the next terminal exit
+        // or a dead connection must clear the rows and the sleep inhibitor.
+        let mut resting = idle_sessions;
+        if running_background_tasks(&background_tasks) > 0 {
+            if let Some(late) = self.late_event_sender.clone() {
+                resting.insert(
+                    session_id.clone(),
+                    SessionBackground {
+                        thread_id: input.thread_id.clone(),
+                        terminals: background_terminals,
+                        exited: background_exited,
+                        tasks: background_tasks,
+                        late,
+                    },
+                );
+            }
+        }
+        self.spawn_idle_background_pump(resting, deferred, runtime.exit.subscribe());
+
         match result {
             Ok(()) => {
                 if stop_reason.as_deref() == Some("cancelled") {
@@ -4793,7 +5182,7 @@ impl BatonAdapter for AcpAdapter {
                 let _ = emit.send(TurnEvent::TurnCompleted {
                     final_text: completion_text,
                     usage,
-                    native_session_id: Some(session_id),
+                    native_session_id: Some(session_id.clone()),
                     rollout_path: None,
                 });
                 Ok(())
@@ -4821,6 +5210,7 @@ impl BatonAdapter for AcpAdapter {
 
     async fn dispose(&mut self) -> Result<()> {
         self.lifecycle.disposing();
+        let _ = self.stop_idle_background_pump().await;
         let runtime = self.runtime.lock().await.clone();
         if let Some(runtime) = runtime {
             let mut writer = runtime.writer.lock().await;
@@ -5732,7 +6122,9 @@ mod tests {
             &mut terminals,
             &mut exited,
             &mut tasks,
-            &sender,
+            &|event| {
+                let _ = sender.send(event);
+            },
         );
         assert_eq!(tasks[0].description, None);
         update_acp_background(
@@ -5744,7 +6136,9 @@ mod tests {
             &mut terminals,
             &mut exited,
             &mut tasks,
-            &sender,
+            &|event| {
+                let _ = sender.send(event);
+            },
         );
         assert_eq!(tasks[0].description.as_deref(), Some("sleep 60"));
         let events: Vec<TurnEvent> = receiver.try_iter().collect();
@@ -5837,6 +6231,92 @@ mod tests {
             Some(PathBuf::from("/new"))
         );
         assert_eq!(retained_prompt_cwd(&prompts, "missing"), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_idle_pump_keeps_session_metadata_behind_a_burst_of_turn_content() {
+        use super::*;
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (late_sender, late_receiver) = std::sync::mpsc::channel();
+        let late: LateTurnEventSender = std::sync::Arc::new(move |event| {
+            let _ = late_sender.send(event);
+        });
+        let sessions = HashMap::from([(
+            "session".to_string(),
+            SessionBackground {
+                thread_id: "thread".into(),
+                terminals: HashMap::from([("term-1".to_string(), "sleep 60".to_string())]),
+                exited: std::collections::HashSet::new(),
+                tasks: vec![BackgroundTask {
+                    id: "term-1".into(),
+                    kind: BackgroundTaskKind::Command,
+                    description: Some("sleep 60".into()),
+                    awaited: false,
+                    needs_user_action: false,
+                    outcome: None,
+                }],
+                late,
+            },
+        )]);
+        let exit = tokio::sync::watch::channel(false).0;
+        let (stop, stop_receiver) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(idle_background_pump(
+            IdleBackgroundSeed {
+                receiver,
+                sessions,
+                deferred: HashMap::new(),
+            },
+            exit.subscribe(),
+            stop_receiver,
+        ));
+        let update = |value: Value| AcpNotification::Update {
+            method: "session/update".into(),
+            params: json!({ "sessionId": "session", "update": value }),
+        };
+        let _ = sender.send(update(
+            json!({ "sessionUpdate": "goal_updated", "status": "cleared" }),
+        ));
+        for index in 0..300 {
+            let _ = sender.send(update(json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": format!("line {index}") }
+            })));
+        }
+        // A terminal exit behind the burst proves the pump consumed the whole
+        // burst before the stop below.
+        let _ = sender.send(update(json!({
+            "sessionUpdate": "terminal_update",
+            "terminalId": "term-1",
+            "exitStatus": { "exitCode": 0 }
+        })));
+        let cleared = tokio::task::spawn_blocking(move || {
+            late_receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .ok()
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(cleared, Some(TurnEvent::BackgroundTasks { ref tasks }) if tasks.is_empty()),
+            "the burst of turn content must not hold up the roster clear: {cleared:?}"
+        );
+        let _ = stop.send(());
+        let state = handle.await.expect("the pump stops cleanly");
+        assert!(
+            state
+                .sessions
+                .get("session")
+                .is_some_and(|session| session.tasks.is_empty()),
+            "the exit behind the burst drained into the roster"
+        );
+        let deferred = state.deferred.get("session").cloned().unwrap_or_default();
+        assert_eq!(
+            deferred.len(),
+            1,
+            "only session metadata is buffered: {deferred:?}"
+        );
+        assert_eq!(deferred[0]["sessionUpdate"], json!("goal_updated"));
+        assert_eq!(deferred[0]["status"], json!("cleared"));
     }
 
     #[test]
@@ -7542,7 +8022,9 @@ mod tests {
             &mut terminals,
             &mut exited,
             &mut tasks,
-            &sender,
+            &|event| {
+                let _ = sender.send(event);
+            },
         );
         assert_eq!(tasks.len(), 1, "the roster starts with term-1");
 
@@ -7556,7 +8038,9 @@ mod tests {
             &mut terminals,
             &mut exited,
             &mut tasks,
-            &sender,
+            &|event| {
+                let _ = sender.send(event);
+            },
         );
         assert!(tasks.is_empty(), "the exited terminal is dropped at once");
         let events: Vec<TurnEvent> = receiver.try_iter().collect();
@@ -7574,7 +8058,9 @@ mod tests {
             &mut terminals,
             &mut exited,
             &mut tasks,
-            &sender,
+            &|event| {
+                let _ = sender.send(event);
+            },
         );
         assert!(tasks.is_empty(), "a later empty roster cannot resurrect it");
     }

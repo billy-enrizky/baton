@@ -97,6 +97,41 @@ import { MessageBody } from "./MessageBody";
 import { FileViewer } from "./FileViewer";
 import { buildFileTree, directoryPaths, filterFilePaths } from "./fileTree";
 import { fileIconKind } from "./fileView";
+import {
+  INITIAL_FILE_CREATE,
+  INITIAL_FILE_EDITOR,
+  beginFileCreate,
+  beginFileEdit,
+  beginFileSave,
+  cancelFileDelete,
+  cancelFileEdit,
+  closeFileCreate,
+  closeFileEditor,
+  confirmFileDelete,
+  fileCreateDone,
+  fileCreateFailed,
+  fileCreateView,
+  fileDeleteDone,
+  fileDeleteFailed,
+  fileEditorView,
+  fileSaveDone,
+  fileSaveFailed,
+  isFileCreateCurrent,
+  isFileDeleteCurrent,
+  isFileSaveCurrent,
+  openFileCreate,
+  openFileEditor,
+  promptFileDelete,
+  resetFileCreate,
+  updateFileCreatePath,
+  updateFileDraft,
+  type FileCreateRequest,
+  type FileCreateState,
+  type FileDeleteRequest,
+  type FileEditorOpen,
+  type FileEditorState,
+  type FileSaveRequest,
+} from "./fileEdit";
 import { ReasoningRow } from "./ReasoningRow";
 import { ToolGroupRow } from "./ToolGroupRow";
 import { groupToolMessages } from "./toolGroupModel";
@@ -358,6 +393,7 @@ import {
   type CheckpointDiff,
   type EffortCatalog,
   type FileListing,
+  type FileMutationResult,
   type FilePreview,
   type GrepListing,
   type GrepMatch,
@@ -1068,6 +1104,114 @@ function useSessionLoadController() {
   };
 }
 
+/// Owns the open preview's edit, save, and delete phases in a ref so a save or
+/// delete reply for another preview is dropped before it paints or closes.
+function useFileEditorController() {
+  const stateRef = useRef<FileEditorState>(INITIAL_FILE_EDITOR);
+  const [state, setState] = useState<FileEditorState>(INITIAL_FILE_EDITOR);
+  function commit(next: FileEditorState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    open(preview: FileEditorOpen) {
+      commit(openFileEditor(stateRef.current, preview));
+    },
+    close() {
+      commit(closeFileEditor(stateRef.current));
+    },
+    beginEdit() {
+      commit(beginFileEdit(stateRef.current));
+    },
+    changeDraft(draft: string) {
+      commit(updateFileDraft(stateRef.current, draft));
+    },
+    cancelEdit() {
+      commit(cancelFileEdit(stateRef.current));
+    },
+    beginSave() {
+      const next = beginFileSave(stateRef.current);
+      if (!next) return null;
+      commit(next.state);
+      return next.request;
+    },
+    isSaveCurrent(request: FileSaveRequest) {
+      return isFileSaveCurrent(stateRef.current, request);
+    },
+    saveDone(request: FileSaveRequest, text: string, sha256: string) {
+      commit(fileSaveDone(stateRef.current, request, text, sha256));
+    },
+    saveFailed(request: FileSaveRequest, error: string) {
+      commit(fileSaveFailed(stateRef.current, request, error));
+    },
+    promptDelete() {
+      commit(promptFileDelete(stateRef.current));
+    },
+    cancelDelete() {
+      commit(cancelFileDelete(stateRef.current));
+    },
+    confirmDelete() {
+      const next = confirmFileDelete(stateRef.current);
+      if (!next) return null;
+      commit(next.state);
+      return next.request;
+    },
+    isDeleteCurrent(request: FileDeleteRequest) {
+      return isFileDeleteCurrent(stateRef.current, request);
+    },
+    deleteDone(request: FileDeleteRequest) {
+      commit(fileDeleteDone(stateRef.current, request));
+    },
+    deleteFailed(request: FileDeleteRequest, error: string) {
+      commit(fileDeleteFailed(stateRef.current, request, error));
+    },
+  };
+}
+
+/// Owns the New file form phase and sequence so a create reply for a closed
+/// form cannot close a form the user reopened.
+function useFileCreateController() {
+  const stateRef = useRef<FileCreateState>(INITIAL_FILE_CREATE);
+  const [state, setState] = useState<FileCreateState>(INITIAL_FILE_CREATE);
+  function commit(next: FileCreateState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    open() {
+      commit(openFileCreate(stateRef.current));
+    },
+    close() {
+      commit(closeFileCreate(stateRef.current));
+    },
+    reset() {
+      commit(resetFileCreate(stateRef.current));
+    },
+    changePath(path: string) {
+      commit(updateFileCreatePath(stateRef.current, path));
+    },
+    begin() {
+      const next = beginFileCreate(stateRef.current);
+      if (!next) return null;
+      commit(next.state);
+      return next.request;
+    },
+    isCurrent(request: FileCreateRequest) {
+      return isFileCreateCurrent(stateRef.current, request);
+    },
+    done(request: FileCreateRequest) {
+      commit(fileCreateDone(stateRef.current, request));
+    },
+    failed(request: FileCreateRequest, error: string) {
+      commit(fileCreateFailed(stateRef.current, request, error));
+    },
+  };
+}
+
 export function App() {
   const version = chrome.runtime.getManifest().version;
   const [hostHealth, dispatchHostHealth] = useReducer(
@@ -1272,6 +1416,10 @@ export function App() {
   const filesLoadSeq = useRef(0);
   const fileActionSeq = useRef(0);
   const fileOpenSeq = useRef(0);
+  const fileEdit = useFileEditorController();
+  const fileCreate = useFileCreateController();
+  const fileEditor = fileEditorView(fileEdit.state);
+  const newFile = fileCreateView(fileCreate.state);
   const [promptCursor, setPromptCursor] = useState(0);
   const [mentionFiles, setMentionFiles] = useState<string[]>([]);
   const [mentionTabs, setMentionTabs] = useState<TabInfo[]>([]);
@@ -4001,6 +4149,7 @@ export function App() {
     fileOpenSeq.current += 1;
     setFileOpening(null);
     setFilePreview(null);
+    fileEdit.close();
   }
 
   async function openFile(path: string) {
@@ -4013,11 +4162,141 @@ export function App() {
       const preview = await request<FilePreview>("file-read", { ...scope, path });
       if (fileOpenSeq.current !== seq) return;
       setFilePreview(preview);
+      fileEdit.open({
+        path: preview.path,
+        text: preview.text ?? "",
+        sha256: preview.sha256 ?? null,
+        editable: preview.editable === true,
+      });
     } catch (caught) {
       if (fileOpenSeq.current !== seq) return;
-      setFilesError(String(caught));
+      setFilesError(errorText(caught));
     } finally {
       if (fileOpenSeq.current === seq) setFileOpening(null);
+    }
+  }
+
+  function startEditingFile() {
+    fileEdit.beginEdit();
+  }
+
+  function editFileDraft(draft: string) {
+    fileEdit.changeDraft(draft);
+  }
+
+  function cancelEditingFile() {
+    fileEdit.cancelEdit();
+  }
+
+  async function saveEditedFile() {
+    const scope = fileScopeArgs();
+    const pending = fileEdit.beginSave();
+    if (!scope || !pending) return;
+    try {
+      const result = await request<FileMutationResult>("file-write", {
+        ...scope,
+        path: pending.path,
+        text: pending.text,
+        expected_sha256: pending.sha256,
+      });
+      if (!fileEdit.isSaveCurrent(pending)) return;
+      fileEdit.saveDone(pending, pending.text, result.sha256);
+      setFilePreview((current) =>
+        current && current.path === pending.path
+          ? {
+              ...current,
+              kind: "text",
+              text: pending.text,
+              truncated: false,
+              bytes: result.bytes,
+              sha256: result.sha256,
+              editable: true,
+            }
+          : current,
+      );
+    } catch (caught) {
+      if (!fileEdit.isSaveCurrent(pending)) return;
+      fileEdit.saveFailed(pending, errorText(caught));
+    }
+  }
+
+  function askDeleteFile() {
+    fileEdit.promptDelete();
+  }
+
+  function dismissDeleteFile() {
+    fileEdit.cancelDelete();
+  }
+
+  async function deleteEditedFile() {
+    const scope = fileScopeArgs();
+    const pending = fileEdit.confirmDelete();
+    if (!scope || !pending) return;
+    try {
+      await request<FileMutationResult>("file-delete", {
+        ...scope,
+        path: pending.path,
+        expected_sha256: pending.sha256,
+      });
+      if (!fileEdit.isDeleteCurrent(pending)) return;
+      fileEdit.deleteDone(pending);
+      fileOpenSeq.current += 1;
+      setFilePreview(null);
+      void loadFiles(true);
+    } catch (caught) {
+      if (!fileEdit.isDeleteCurrent(pending)) return;
+      fileEdit.deleteFailed(pending, errorText(caught));
+    }
+  }
+
+  function openNewFileForm() {
+    fileCreate.open();
+  }
+
+  function closeNewFileForm() {
+    fileCreate.close();
+  }
+
+  function updateNewFilePath(path: string) {
+    fileCreate.changePath(path);
+  }
+
+  async function createNewFile() {
+    const scope = fileScopeArgs();
+    const pending = fileCreate.begin();
+    if (!scope || !pending) return;
+    try {
+      const result = await request<FileMutationResult>("file-create", {
+        ...scope,
+        path: pending.path,
+        text: "",
+      });
+      if (!fileCreate.isCurrent(pending)) return;
+      fileCreate.done(pending);
+      setFileQuery("");
+      setFileSearch(null);
+      void loadFiles(true);
+      fileOpenSeq.current += 1;
+      const preview: FilePreview = {
+        path: result.path,
+        kind: "text",
+        text: "",
+        truncated: false,
+        bytes: 0,
+        sha256: result.sha256,
+        editable: true,
+      };
+      setFilePreview(preview);
+      fileEdit.open({
+        path: preview.path,
+        text: "",
+        sha256: result.sha256,
+        editable: true,
+      });
+      fileEdit.beginEdit();
+    } catch (caught) {
+      if (!fileCreate.isCurrent(pending)) return;
+      fileCreate.failed(pending, errorText(caught));
     }
   }
 
@@ -7006,6 +7285,8 @@ export function App() {
     setFileOpening(null);
     setGrepQuery("");
     setGrepResults([]);
+    fileEdit.close();
+    fileCreate.reset();
   }, [activeCwd]);
 
   const fileFilterActive = fileQuery.trim().length > 0;
@@ -8187,6 +8468,17 @@ export function App() {
           <div className="files__actions">
             <button
               type="button"
+              className="files__new"
+              data-action="file-new"
+              title="Create a new file in this project"
+              onClick={() => openNewFileForm()}
+              disabled={newFile.creating}
+            >
+              <PlusIcon aria-hidden width={13} height={13} />
+              New file
+            </button>
+            <button
+              type="button"
               className="icon-button"
               data-action="toggle-folders"
               aria-label={allFoldersCollapsed ? "Expand all folders" : "Collapse all folders"}
@@ -8265,6 +8557,51 @@ export function App() {
             )}
           </button>
         </div>
+        {newFile.open ? (
+          <form
+            className="files__create"
+            data-file-create
+            onSubmit={(event) => {
+              event.preventDefault();
+              void createNewFile();
+            }}
+          >
+            <input
+              name="newFilePath"
+              type="text"
+              value={newFile.path}
+              placeholder="New file path"
+              aria-label="New file path"
+              autoComplete="off"
+              spellCheck={false}
+              disabled={newFile.creating}
+              autoFocus
+              onChange={(event) => updateNewFilePath(event.target.value)}
+            />
+            <button
+              type="submit"
+              className="files__create-submit"
+              data-action="file-create-submit"
+              disabled={newFile.creating || !newFile.path.trim()}
+              aria-busy={newFile.creating || undefined}
+            >
+              {newFile.creating ? <BusyLabel>Creating...</BusyLabel> : "Create"}
+            </button>
+            <button
+              type="button"
+              data-action="file-create-cancel"
+              onClick={() => closeNewFileForm()}
+              disabled={newFile.creating}
+            >
+              Cancel
+            </button>
+            {newFile.error ? (
+              <p className="files__create-error" role="alert" data-file-create-error>
+                {transportDetailMessage(newFile.error)}
+              </p>
+            ) : null}
+          </form>
+        ) : null}
         {fileListing || fileTree.rows.length > 0 ? (
           <p className="files__summary" data-files-summary>
             {fileFilterActive
@@ -8346,8 +8683,16 @@ export function App() {
             key={filePreview.path}
             preview={filePreview}
             busy={fileOpening !== null}
+            editor={fileEditor}
             onClose={closeFilePreview}
             onReload={() => void openFile(filePreview.path)}
+            onEdit={startEditingFile}
+            onDraftChange={editFileDraft}
+            onCancelEdit={cancelEditingFile}
+            onSave={() => void saveEditedFile()}
+            onPromptDelete={askDeleteFile}
+            onCancelDelete={dismissDeleteFile}
+            onConfirmDelete={() => void deleteEditedFile()}
           />
         ) : null}
         <details className="files__content-search">

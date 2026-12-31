@@ -88,6 +88,7 @@ Budget rule, applied at every phase: Phase 1 uses three times a conservative col
 | Restore a separate incremental cache beside the rust-cache target | Tried on 2026-12-05 and reverted on 2026-12-06. Same-commit dispatch reruns dropped to 33 to 45 seconds, but real pushes paid 10 to 20 seconds to restore an 881 MB compressed archive and 8 to 11 seconds to save a 2.5 GB directory in every job. Build rose from 37 to 87 seconds and integration from 45 to 82 seconds against run 47586924955. The workflow now relies on the rust-cache target with `CARGO_INCREMENTAL=0`; the recorded-time shard map is unaffected |
 | Exclude the TUI test module from the lib harness | Tried on 2026-12-10. On an 18-core Mac the crate rebuild took 13.43 seconds with the TUI test module and 12.44 seconds without it. The TUI library, not its test module, is the bulk of the compile, so a TUI-test split cannot reach the one-minute target. |
 | Toggle test-profile debug assertions and codegen units | Tried on 2026-12-10. Debug assertions off measured 13.28 seconds against 13.43 seconds, and `codegen-units=16` measured 13.06 against 13.23 seconds on an 18-core Mac. Both are within noise. |
+| Two threads per core for the frontend and the test harness | Tried on 2026-12-31 on same-window dispatches: `-Zthreads=8` and `--test-threads 8` measured `timing build` 31.3 to 42.8 seconds against 33.4 to 39.7 seconds, and `timing run` 11.7 to 15.9 seconds against 12.4 to 18.7 seconds. The ranges overlap, so the four-thread defaults stay. |
 
 ## Current baseline
 

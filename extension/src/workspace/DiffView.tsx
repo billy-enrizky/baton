@@ -1,33 +1,87 @@
 import { Fragment, useState } from "react";
 import type { ReviewNote } from "./catalog";
 import { anchoredReviewNotes, parseUnifiedDiff, reviewAnchorKey, type ReviewAnchor } from "./diff";
+import { transportDetailMessage } from "./hostHealth";
+import { REVIEW_COMPOSER_KEY, reviewActionRow, reviewNoteKey } from "./reviewNotes";
+import type { ReviewActionState } from "./reviewNotes";
 import { BusyLabel } from "./Spinner";
 
 type DiffViewProps = {
   diff: string;
   notes: ReviewNote[];
-  busy?: boolean;
-  deletingId?: number | null;
-  onAddNote: (anchor: ReviewAnchor, body: string) => Promise<void> | void;
+  actions: ReviewActionState;
+  onAddNote: (anchor: ReviewAnchor, body: string) => Promise<boolean> | void;
   onDeleteNote: (id: number) => void;
+  onRetryDeleteNote: (id: number) => void;
 };
 
 export function DiffView({
   diff,
   notes,
-  busy = false,
-  deletingId = null,
+  actions,
   onAddNote,
   onDeleteNote,
+  onRetryDeleteNote,
 }: DiffViewProps) {
   const [activeAnchor, setActiveAnchor] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
   const rows = parseUnifiedDiff(diff);
   const { byAnchor, orphans } = anchoredReviewNotes(notes, rows);
+  const composer = reviewActionRow(actions, REVIEW_COMPOSER_KEY);
 
   function closeComposer() {
     setActiveAnchor(null);
     setDraft("");
+  }
+
+  function submitNote(anchor: ReviewAnchor) {
+    const pending = onAddNote(anchor, draft.trim());
+    if (pending && typeof pending.then === "function") {
+      void pending.then((ok) => {
+        if (ok) closeComposer();
+      });
+    } else {
+      closeComposer();
+    }
+  }
+
+  function renderNote(note: ReviewNote) {
+    const row = reviewActionRow(actions, reviewNoteKey(note.id));
+    return (
+      <div key={note.id} className="diff-note" data-review-note={note.id}>
+        <span className="diff-note__ref">
+          {note.path}:{note.line}
+        </span>
+        <span className="diff-note__body">{note.body}</span>
+        <button
+          type="button"
+          data-action="delete-review-note"
+          data-note-id={note.id}
+          onClick={() => onDeleteNote(note.id)}
+          disabled={row.busy}
+          aria-busy={row.busy || undefined}
+        >
+          {row.busy ? <BusyLabel>Deleting...</BusyLabel> : "Delete"}
+        </button>
+        {row.failure ? (
+          <div
+            className="session-error diff-note__error"
+            role="alert"
+            data-review-note-error={note.id}
+          >
+            <span>{transportDetailMessage(row.failure.message)}</span>
+            <button
+              type="button"
+              className="session-error__retry"
+              data-action="retry-delete-review-note"
+              onClick={() => onRetryDeleteNote(note.id)}
+            >
+              Try again
+            </button>
+          </div>
+        ) : null}
+      </div>
+    );
   }
 
   return (
@@ -89,28 +143,7 @@ export function DiffView({
                 </button>
               ) : null}
             </div>
-            {anchorNotes.map((note) => (
-              <div key={note.id} className="diff-note" data-review-note={note.id}>
-                <span className="diff-note__ref">
-                  {note.path}:{note.line}
-                </span>
-                <span className="diff-note__body">{note.body}</span>
-                <button
-                  type="button"
-                  data-action="delete-review-note"
-                  data-note-id={note.id}
-                  onClick={() => onDeleteNote(note.id)}
-                  disabled={deletingId !== null}
-                  aria-busy={deletingId === note.id || undefined}
-                >
-                  {deletingId === note.id ? (
-                    <BusyLabel>Deleting...</BusyLabel>
-                  ) : (
-                    "Delete"
-                  )}
-                </button>
-              </div>
-            ))}
+            {anchorNotes.map((note) => renderNote(note))}
             {activeAnchor === anchorKey ? (
               <div className="diff-note-composer" data-review-note-composer={anchorKey}>
                 <textarea
@@ -125,28 +158,39 @@ export function DiffView({
                   <button
                     type="button"
                     data-action="save-review-note"
-                    disabled={!draft.trim() || busy || deletingId !== null}
-                    onClick={() => {
-                      const pending = onAddNote(anchor, draft.trim());
-                      if (pending && typeof pending.then === "function") {
-                        void pending.finally(() => closeComposer());
-                      } else {
-                        closeComposer();
-                      }
-                    }}
-                    aria-busy={busy || undefined}
+                    disabled={!draft.trim() || composer.busy}
+                    onClick={() => submitNote(anchor)}
+                    aria-busy={composer.busy || undefined}
                   >
-                    {busy ? <BusyLabel>Saving...</BusyLabel> : "Add note"}
+                    {composer.busy ? <BusyLabel>Saving...</BusyLabel> : "Add note"}
                   </button>
                   <button
                     type="button"
                     data-action="cancel-review-note"
                     onClick={closeComposer}
-                    disabled={busy}
+                    disabled={composer.busy}
                   >
                     Cancel
                   </button>
                 </div>
+                {composer.failure ? (
+                  <div
+                    className="session-error"
+                    role="alert"
+                    data-review-note-composer-error
+                  >
+                    <span>{transportDetailMessage(composer.failure.message)}</span>
+                    <button
+                      type="button"
+                      className="session-error__retry"
+                      data-action="retry-save-review-note"
+                      onClick={() => submitNote(anchor)}
+                      disabled={!draft.trim() || composer.busy}
+                    >
+                      Try again
+                    </button>
+                  </div>
+                ) : null}
               </div>
             ) : null}
           </Fragment>
@@ -154,28 +198,7 @@ export function DiffView({
       })}
       {orphans.length > 0 ? (
         <div className="diff-notes-orphan" data-review-note-orphans>
-          {orphans.map((note) => (
-            <div key={note.id} className="diff-note" data-review-note={note.id}>
-              <span className="diff-note__ref">
-                {note.path}:{note.line}
-              </span>
-              <span className="diff-note__body">{note.body}</span>
-              <button
-                type="button"
-                data-action="delete-review-note"
-                data-note-id={note.id}
-                onClick={() => onDeleteNote(note.id)}
-                disabled={deletingId !== null}
-                aria-busy={deletingId === note.id || undefined}
-              >
-                {deletingId === note.id ? (
-                  <BusyLabel>Deleting...</BusyLabel>
-                ) : (
-                  "Delete"
-                )}
-              </button>
-            </div>
-          ))}
+          {orphans.map((note) => renderNote(note))}
         </div>
       ) : null}
     </div>

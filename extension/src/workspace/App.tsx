@@ -268,6 +268,19 @@ import {
   type McpActionState,
 } from "./mcpAction";
 import {
+  INITIAL_REVIEW_ACTION,
+  REVIEW_COMPOSER_KEY,
+  REVIEW_PAGE_KEY,
+  beginReviewAction,
+  isReviewActionCurrent,
+  reviewActionDone,
+  reviewActionFailed,
+  reviewActionRow,
+  reviewNoteKey,
+  type ReviewActionKind,
+  type ReviewActionState,
+} from "./reviewNotes";
+import {
   INITIAL_SKILL_PUBLISH,
   beginSkillPublish,
   closeSkillPublish,
@@ -1450,6 +1463,46 @@ function useQueueActionController() {
   };
 }
 
+/// Owns the Changes panel review notes actions (add, delete, send) in a ref so
+/// every note keeps its own spinner, delete failure, and Try again.
+function useReviewActionController() {
+  const stateRef = useRef<ReviewActionState>(INITIAL_REVIEW_ACTION);
+  const [state, setState] = useState<ReviewActionState>(INITIAL_REVIEW_ACTION);
+  function commit(next: ReviewActionState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    begin(key: string, kind: ReviewActionKind) {
+      const next = beginReviewAction(stateRef.current, key, kind);
+      commit(next.state);
+      return next.started ? next.requestId : null;
+    },
+    done(key: string, requestId: number, notice?: string) {
+      commit(reviewActionDone(stateRef.current, key, requestId, notice));
+    },
+    fail(
+      key: string,
+      requestId: number,
+      kind: ReviewActionKind,
+      message: string,
+      noteId: number | null = null,
+    ) {
+      commit(
+        reviewActionFailed(stateRef.current, key, requestId, kind, message, noteId),
+      );
+    },
+    isCurrent(key: string, requestId: number) {
+      return isReviewActionCurrent(stateRef.current, key, requestId);
+    },
+    reset() {
+      commit(INITIAL_REVIEW_ACTION);
+    },
+  };
+}
+
 /// Owns the Skills & MCP bulk MCP actions and their confirmation forms in a
 /// ref so each action keeps its own form, spinner, failure, and notice.
 function useMcpActionController() {
@@ -1815,9 +1868,8 @@ export function App() {
   const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
   const [checkpointDiff, setCheckpointDiff] = useState<CheckpointDiff | null>(null);
   const [reviewNotes, setReviewNotes] = useState<ReviewNote[]>([]);
-  const [reviewBusy, setReviewBusy] = useState(false);
-  const [reviewNoteBusyId, setReviewNoteBusyId] = useState<number | null>(null);
-  const [reviewNotice, setReviewNotice] = useState<string | null>(null);
+  const reviewActions = useReviewActionController();
+  const reviewSend = reviewActionRow(reviewActions.state, REVIEW_PAGE_KEY);
   const changesLoad = usePanelLoadController();
   const [checksReport, setChecksReport] = useState<GitChecksReport | null>(null);
   const checksLoad = usePanelLoadController();
@@ -2135,7 +2187,7 @@ export function App() {
     setCheckpoints([]);
     setCheckpointDiff(null);
     setReviewNotes([]);
-    setReviewNotice(null);
+    reviewActions.reset();
     setChecksReport(null);
     setGitWorkflowStatus(null);
     setUsage(null);
@@ -5042,9 +5094,10 @@ export function App() {
   async function addReviewNote(
     anchor: { path: string; line: number; added: boolean },
     body: string,
-  ) {
-    if (!thread) return;
-    setReviewBusy(true);
+  ): Promise<boolean> {
+    if (!thread) return false;
+    const requestId = reviewActions.begin(REVIEW_COMPOSER_KEY, "add");
+    if (requestId === null) return false;
     setError(null);
     try {
       const result = await request<{ note: ReviewNote }>("review-note-add", {
@@ -5054,44 +5107,61 @@ export function App() {
         added: anchor.added,
         body,
       });
+      if (!reviewActions.isCurrent(REVIEW_COMPOSER_KEY, requestId)) return false;
+      reviewActions.done(REVIEW_COMPOSER_KEY, requestId);
       setReviewNotes((current) => [...current, result.note]);
+      return true;
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setReviewBusy(false);
+      if (reviewActions.isCurrent(REVIEW_COMPOSER_KEY, requestId)) {
+        reviewActions.fail(REVIEW_COMPOSER_KEY, requestId, "add", String(caught));
+      }
+      return false;
     }
   }
 
   async function deleteReviewNote(id: number) {
-    if (!thread || reviewNoteBusyId !== null) return;
-    setReviewNoteBusyId(id);
+    if (!thread) return;
+    const key = reviewNoteKey(id);
+    const requestId = reviewActions.begin(key, "delete");
+    if (requestId === null) return;
     setError(null);
     try {
       await request("review-note-delete", { thread: thread.id, ids: [id] });
+      if (!reviewActions.isCurrent(key, requestId)) return;
+      reviewActions.done(key, requestId);
       setReviewNotes((current) => current.filter((note) => note.id !== id));
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setReviewNoteBusyId(null);
+      if (reviewActions.isCurrent(key, requestId)) {
+        reviewActions.fail(key, requestId, "delete", String(caught), id);
+      }
     }
+  }
+
+  function retryDeleteReviewNote(id: number) {
+    const failure = reviewActionRow(reviewActions.state, reviewNoteKey(id)).failure;
+    if (!failure) return;
+    void deleteReviewNote(id);
   }
 
   async function sendReviewNotes() {
     if (!thread || reviewNotes.length === 0) return;
-    setReviewBusy(true);
+    const requestId = reviewActions.begin(REVIEW_PAGE_KEY, "send");
+    if (requestId === null) return;
     setError(null);
-    setReviewNotice(null);
     try {
       const result = await request<{ count: number; steering: boolean }>(
         "review-notes-send",
         { thread: thread.id },
       );
-      setReviewNotes([]);
-      setReviewNotice(
+      if (!reviewActions.isCurrent(REVIEW_PAGE_KEY, requestId)) return;
+      reviewActions.done(
+        REVIEW_PAGE_KEY,
+        requestId,
         `Sent ${countLabel(result.count, "review note")}${
           result.steering ? " into the running turn" : ""
         }.`,
       );
+      setReviewNotes([]);
       if (result.steering) {
         applyTurnPoll(
           ensureTurnPoll(
@@ -5104,10 +5174,15 @@ export function App() {
       }
       void refreshThreads();
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setReviewBusy(false);
+      if (reviewActions.isCurrent(REVIEW_PAGE_KEY, requestId)) {
+        reviewActions.fail(REVIEW_PAGE_KEY, requestId, "send", String(caught));
+      }
     }
+  }
+
+  function retrySendReviewNotes() {
+    if (!reviewSend.failure) return;
+    void sendReviewNotes();
   }
 
   async function viewCheckpoint(turn: number) {
@@ -9434,27 +9509,44 @@ export function App() {
                   type="button"
                   data-action="send-review-notes"
                   onClick={() => void sendReviewNotes()}
-                  disabled={reviewNotes.length === 0 || reviewBusy}
-                  aria-busy={reviewBusy || undefined}
+                  disabled={reviewNotes.length === 0 || reviewSend.busy}
+                  aria-busy={reviewSend.busy || undefined}
                 >
-                  {reviewBusy ? (
+                  {reviewSend.busy ? (
                     <BusyLabel>Sending...</BusyLabel>
                   ) : (
                     "Send review notes"
                   )}
                 </button>
               </div>
+              {reviewSend.failure ? (
+                <div
+                  className="session-error"
+                  role="alert"
+                  data-review-send-error
+                >
+                  <span>{transportDetailMessage(reviewSend.failure.message)}</span>
+                  <button
+                    type="button"
+                    className="session-error__retry"
+                    data-action="retry-send-review-notes"
+                    onClick={retrySendReviewNotes}
+                  >
+                    Try again
+                  </button>
+                </div>
+              ) : null}
               <DiffView
                 diff={latestDiff.diff}
                 notes={reviewNotes}
-                busy={reviewBusy}
-                deletingId={reviewNoteBusyId}
+                actions={reviewActions.state}
                 onAddNote={(anchor, body) => addReviewNote(anchor, body)}
                 onDeleteNote={(id) => void deleteReviewNote(id)}
+                onRetryDeleteNote={retryDeleteReviewNote}
               />
-              {reviewNotice ? (
+              {reviewActions.state.notice ? (
                 <p className="workspace__detail" role="status" data-review-notice>
-                  {reviewNotice}
+                  {reviewActions.state.notice}
                 </p>
               ) : null}
             </>

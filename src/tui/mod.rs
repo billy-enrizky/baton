@@ -11866,6 +11866,14 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                 }
             }
         }
+        "/memory" => {
+            push_suggestion(
+                &mut suggestions,
+                command,
+                "--settings",
+                "open the memory picker at its memory settings files",
+            );
+        }
         "/term" => {
             push_suggestion(
                 &mut suggestions,
@@ -54973,6 +54981,36 @@ mod tests {
                 "missing {flag}: {grep:?}"
             );
         }
+    }
+
+    #[test]
+    fn memory_completion_offers_the_settings_flag() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.input = "/memory ".to_string();
+        state.input_cursor = state.input.chars().count();
+        let offered: Vec<String> = suggestions_for(&state)
+            .into_iter()
+            .map(|suggestion| suggestion.insert)
+            .collect();
+        assert_eq!(offered, vec!["/memory --settings".to_string()]);
+        state.input = "/memory --s".to_string();
+        state.input_cursor = state.input.chars().count();
+        let filtered: Vec<String> = suggestions_for(&state)
+            .into_iter()
+            .map(|suggestion| suggestion.insert)
+            .collect();
+        assert_eq!(filtered, vec!["/memory --settings".to_string()]);
+        state.input = "/memory --bogus".to_string();
+        state.input_cursor = state.input.chars().count();
+        assert!(suggestions_for(&state).is_empty());
+        state.input = "/memory --settings".to_string();
+        state.input_cursor = state.input.chars().count();
+        assert!(
+            suggestions_for(&state).is_empty(),
+            "a complete memory line is not re-offered as a completion"
+        );
     }
 
     #[test]

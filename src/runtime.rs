@@ -1346,8 +1346,12 @@ pub fn build_adapters(
                 },
             );
             adapters.push(Arc::new(tokio::sync::Mutex::new(Box::new(
-                crate::adapters::acp::AcpAdapter::configured(agent.key, spawner)
-                    .with_prompt_suggestions(prompt_suggestions),
+                crate::adapters::acp::AcpAdapter::configured_with_command(
+                    agent.key,
+                    &agent.command,
+                    spawner,
+                )
+                .with_prompt_suggestions(prompt_suggestions),
             )
                 as Box<dyn crate::adapters::BatonAdapter>)));
         }

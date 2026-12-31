@@ -185,12 +185,62 @@ struct IdleBackgroundPump {
     wake_thread: Arc<Mutex<Option<String>>>,
 }
 
+/// Protocol quirks a particular ACP harness needs. Built-in adapters and
+/// unnamed configured agents follow the generic path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcpDialect {
+    Generic,
+    Kimi,
+}
+
+impl AcpDialect {
+    fn for_key(key: &crate::types::ProviderKey) -> Self {
+        if has_kimi_token(key.as_str()) {
+            Self::Kimi
+        } else {
+            Self::Generic
+        }
+    }
+
+    fn for_agent(key: &crate::types::ProviderKey, command: &str) -> Self {
+        if has_kimi_token(key.as_str()) || has_kimi_token(command) {
+            Self::Kimi
+        } else {
+            Self::Generic
+        }
+    }
+
+    /// Kimi closes each unprompted turn with a usage report instead of an
+    /// idle state or a prompt response.
+    fn usage_ends_turn(self) -> bool {
+        matches!(self, Self::Kimi)
+    }
+
+    /// Kimi drops a detached call's result after its prompt settled, so the
+    /// previous turn's wake-pinned roster settles when a wake turn ends.
+    fn wake_settles_background_tasks(self) -> bool {
+        matches!(self, Self::Kimi)
+    }
+}
+
+fn has_kimi_token(value: &str) -> bool {
+    let leaf = Path::new(value)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(value);
+    leaf.to_ascii_lowercase()
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|part| part == "kimi")
+}
+
 pub struct AcpAdapter {
     /// The stored name this adapter answers to.
     key: crate::types::ProviderKey,
     /// The built-in harness whose protocol quirks apply, when this adapter is
-    /// one. A configured agent keeps `None` and follows the generic ACP path.
+    /// one. A configured agent keeps `None` and uses `dialect`.
     builtin: Option<ProviderId>,
+    /// Harness-specific wake-turn behavior for a configured agent.
+    dialect: AcpDialect,
     spawner: HalvesSpawner,
     runtime: Arc<AsyncMutex<Option<Arc<AcpRuntime>>>>,
     notification_receiver: Option<tokio::sync::mpsc::UnboundedReceiver<AcpNotification>>,
@@ -3193,14 +3243,19 @@ struct WakeTurnState {
     tasks: Vec<BackgroundTask>,
 }
 
+struct WakeTurnContext<'a> {
+    session_id: &'a str,
+    key: &'a crate::types::ProviderKey,
+    dialect: AcpDialect,
+    tool_cwd: Option<&'a Path>,
+    session_modes: &'a Mutex<HashMap<String, String>>,
+}
+
 fn apply_wake_update(
     update: &Value,
-    session_id: &str,
-    key: &crate::types::ProviderKey,
+    context: &WakeTurnContext<'_>,
     emit: &TurnEventSender,
     state: &mut WakeTurnState,
-    tool_cwd: Option<&Path>,
-    session_modes: &Mutex<HashMap<String, String>>,
 ) -> WakeStep {
     let variant = update
         .get("sessionUpdate")
@@ -3246,13 +3301,23 @@ fn apply_wake_update(
     let background_changed = state.tasks != before;
     if variant == "current_mode_update" {
         remember_mode(
-            session_modes,
-            session_id,
+            context.session_modes,
+            context.session_id,
             update.get("currentModeId").and_then(Value::as_str),
         );
     }
     emit_acp_compaction(update, emit, &mut state.reply);
-    handle_session_update(update, key, emit, &mut state.reply, tool_cwd, session_id);
+    handle_session_update(
+        update,
+        context.key,
+        emit,
+        &mut state.reply,
+        context.tool_cwd,
+        context.session_id,
+    );
+    if variant == "usage_update" && context.dialect.usage_ends_turn() {
+        return WakeStep::Ended;
+    }
     let passive = matches!(
         variant,
         "usage_update"
@@ -3266,6 +3331,36 @@ fn apply_wake_update(
         WakeStep::Activity
     } else {
         WakeStep::Passive
+    }
+}
+
+/// Settles the running roster inherited by a Kimi wake turn and keeps the
+/// tasks that started during the wake turn pinned for the next one.
+fn settle_wake_pinned_background(
+    tasks: &mut Vec<BackgroundTask>,
+    terminals: &mut HashMap<String, String>,
+    exited: &mut HashSet<String>,
+    prior: &HashSet<String>,
+    emit: &TurnEventSender,
+) {
+    let before = tasks.clone();
+    let mut settled = Vec::new();
+    tasks.retain(|task| {
+        if task.outcome.is_none() && prior.contains(&task.id) {
+            settled.push(task.id.clone());
+            false
+        } else {
+            true
+        }
+    });
+    for id in settled {
+        terminals.remove(&id);
+        exited.insert(id);
+    }
+    if *tasks != before {
+        let _ = emit.send(TurnEvent::BackgroundTasks {
+            tasks: tasks.clone(),
+        });
     }
 }
 
@@ -3961,6 +4056,7 @@ impl AcpAdapter {
         AcpAdapter {
             key: provider.into(),
             builtin: Some(provider),
+            dialect: AcpDialect::Generic,
             spawner,
             runtime: Arc::new(AsyncMutex::new(None)),
             notification_receiver: None,
@@ -4030,12 +4126,33 @@ impl AcpAdapter {
     }
 
     /// An adapter for an agent the user configured by name. It speaks the
-    /// generic ACP path: no provider-specific authentication or model quirks.
+    /// generic ACP path unless the name itself selects a known dialect.
     pub fn configured(key: crate::types::ProviderKey, spawner: HalvesSpawner) -> Self {
+        let dialect = AcpDialect::for_key(&key);
+        Self::configured_with_dialect(key, spawner, dialect)
+    }
+
+    /// An adapter for a configured agent whose command also identifies a
+    /// known dialect.
+    pub fn configured_with_command(
+        key: crate::types::ProviderKey,
+        command: &str,
+        spawner: HalvesSpawner,
+    ) -> Self {
+        let dialect = AcpDialect::for_agent(&key, command);
+        Self::configured_with_dialect(key, spawner, dialect)
+    }
+
+    fn configured_with_dialect(
+        key: crate::types::ProviderKey,
+        spawner: HalvesSpawner,
+        dialect: AcpDialect,
+    ) -> Self {
         let builtin = key.builtin();
         AcpAdapter {
             key,
             builtin,
+            dialect,
             spawner,
             runtime: Arc::new(AsyncMutex::new(None)),
             notification_receiver: None,
@@ -5599,6 +5716,16 @@ impl BatonAdapter for AcpAdapter {
             exited,
             tasks,
         };
+        let prior_wake_tasks: HashSet<String> = if self.dialect.wake_settles_background_tasks() {
+            state
+                .tasks
+                .iter()
+                .filter(|task| task.outcome.is_none())
+                .map(|task| task.id.clone())
+                .collect()
+        } else {
+            HashSet::new()
+        };
         let refresh = |state: &WakeTurnState| {
             let grace = if state.reply.running_tools.is_empty() {
                 quiet
@@ -5607,21 +5734,20 @@ impl BatonAdapter for AcpAdapter {
             };
             tokio::time::Instant::now() + grace
         };
+        let wake_context = WakeTurnContext {
+            session_id: &session_id,
+            key: &self.key,
+            dialect: self.dialect,
+            tool_cwd: tool_cwd.as_deref(),
+            session_modes: &self.session_modes,
+        };
         let mut quiet_deadline = Some(tokio::time::Instant::now() + quiet);
         let mut ended: Result<bool> = Ok(false);
         for (session, update) in wake_updates.drain(..) {
             if session != session_id {
                 continue;
             }
-            match apply_wake_update(
-                &update,
-                &session_id,
-                &self.key,
-                &emit,
-                &mut state,
-                tool_cwd.as_deref(),
-                &self.session_modes,
-            ) {
+            match apply_wake_update(&update, &wake_context, &emit, &mut state) {
                 WakeStep::Ended => {
                     ended = Ok(true);
                     break;
@@ -5658,15 +5784,7 @@ impl BatonAdapter for AcpAdapter {
                             );
                             continue;
                         }
-                        match apply_wake_update(
-                            &update,
-                            &session_id,
-                            &self.key,
-                            &emit,
-                            &mut state,
-                            tool_cwd.as_deref(),
-                            &self.session_modes,
-                        ) {
+                        match apply_wake_update(&update, &wake_context, &emit, &mut state) {
                             WakeStep::Ended => {
                                 ended = Ok(true);
                                 break;
@@ -5694,6 +5812,15 @@ impl BatonAdapter for AcpAdapter {
         }
         if *cancel.borrow() {
             cancelled = true;
+        }
+        if self.dialect.wake_settles_background_tasks() && !prior_wake_tasks.is_empty() {
+            settle_wake_pinned_background(
+                &mut state.tasks,
+                &mut state.terminals,
+                &mut state.exited,
+                &prior_wake_tasks,
+                &emit,
+            );
         }
         self.notification_receiver = Some(receiver);
         *runtime.active_session.lock().await = None;
@@ -5782,6 +5909,134 @@ fn prompt_content(prompt: &str) -> anyhow::Result<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn configured_kimi_agents_select_the_kimi_dialect() {
+        let kimi = crate::types::ProviderKey::parse("kimi").unwrap();
+        let kimi_code = crate::types::ProviderKey::parse("kimi-code").unwrap();
+        let generic = crate::types::ProviderKey::parse("local-acp").unwrap();
+        assert_eq!(AcpDialect::for_key(&kimi), AcpDialect::Kimi);
+        assert_eq!(AcpDialect::for_key(&kimi_code), AcpDialect::Kimi);
+        assert_eq!(AcpDialect::for_key(&generic), AcpDialect::Generic);
+        assert_eq!(
+            AcpDialect::for_agent(&generic, "/opt/bin/kimi"),
+            AcpDialect::Kimi
+        );
+        assert_eq!(
+            AcpDialect::for_agent(&generic, "/opt/bin/kimi-code"),
+            AcpDialect::Kimi
+        );
+        assert_eq!(
+            AcpDialect::for_agent(&generic, "/opt/bin/kimiko"),
+            AcpDialect::Generic
+        );
+        let spawner: HalvesSpawner =
+            std::sync::Arc::new(|_| Err(anyhow::anyhow!("unused spawner")));
+        assert_eq!(
+            AcpAdapter::configured(kimi, spawner.clone()).dialect,
+            AcpDialect::Kimi
+        );
+        assert_eq!(
+            AcpAdapter::configured_with_command(generic.clone(), "/opt/bin/kimi", spawner.clone())
+                .dialect,
+            AcpDialect::Kimi
+        );
+        assert_eq!(
+            AcpAdapter::configured_with_command(generic, "/opt/bin/acp", spawner).dialect,
+            AcpDialect::Generic
+        );
+        assert!(AcpDialect::Kimi.usage_ends_turn());
+        assert!(AcpDialect::Kimi.wake_settles_background_tasks());
+        assert!(!AcpDialect::Generic.usage_ends_turn());
+        assert!(!AcpDialect::Generic.wake_settles_background_tasks());
+    }
+
+    #[test]
+    fn usage_ends_a_wake_turn_only_for_the_kimi_dialect() {
+        let key = crate::types::ProviderKey::parse("kimi").unwrap();
+        let (events, receiver) = std::sync::mpsc::channel();
+        let mut state = WakeTurnState {
+            reply: AcpReply::default(),
+            usage: None,
+            stop_reason: None,
+            terminals: HashMap::new(),
+            exited: std::collections::HashSet::new(),
+            tasks: Vec::new(),
+        };
+        let usage = json!({ "sessionUpdate": "usage_update", "used": 42, "size": 1000 });
+        let modes = std::sync::Mutex::new(HashMap::new());
+        let kimi = WakeTurnContext {
+            session_id: "session",
+            key: &key,
+            dialect: AcpDialect::Kimi,
+            tool_cwd: None,
+            session_modes: &modes,
+        };
+        assert!(matches!(
+            apply_wake_update(&usage, &kimi, &events, &mut state),
+            WakeStep::Ended
+        ));
+        let emitted: Vec<TurnEvent> = receiver.try_iter().collect();
+        assert!(emitted
+            .iter()
+            .any(|event| matches!(event, TurnEvent::ContextUsed { tokens: 42 })));
+        assert!(emitted
+            .iter()
+            .any(|event| matches!(event, TurnEvent::ContextWindow { tokens: 1000 })));
+
+        let (events, _receiver) = std::sync::mpsc::channel();
+        let mut generic = WakeTurnState {
+            reply: AcpReply::default(),
+            usage: None,
+            stop_reason: None,
+            terminals: HashMap::new(),
+            exited: std::collections::HashSet::new(),
+            tasks: Vec::new(),
+        };
+        let generic_dialect = WakeTurnContext {
+            dialect: AcpDialect::Generic,
+            ..kimi
+        };
+        assert!(matches!(
+            apply_wake_update(&usage, &generic_dialect, &events, &mut generic),
+            WakeStep::Passive
+        ));
+    }
+
+    #[test]
+    fn settling_wake_background_drops_only_the_running_prior_roster() {
+        let task = |id: &str, outcome: Option<BackgroundOutcome>| BackgroundTask {
+            id: id.to_string(),
+            kind: BackgroundTaskKind::Command,
+            description: Some(format!("run {id}")),
+            awaited: false,
+            needs_user_action: false,
+            outcome,
+        };
+        let mut tasks = vec![
+            task("prior", None),
+            task("current", None),
+            task("failed", Some(BackgroundOutcome::Exited(1))),
+        ];
+        let mut terminals = HashMap::from([
+            ("prior".to_string(), "sleep 60".to_string()),
+            ("current".to_string(), "sleep 61".to_string()),
+        ]);
+        let mut exited = std::collections::HashSet::new();
+        let prior = std::collections::HashSet::from(["prior".to_string(), "failed".to_string()]);
+        let (events, receiver) = std::sync::mpsc::channel();
+        settle_wake_pinned_background(&mut tasks, &mut terminals, &mut exited, &prior, &events);
+        let ids: Vec<&str> = tasks.iter().map(|task| task.id.as_str()).collect();
+        assert_eq!(ids, vec!["current", "failed"]);
+        assert!(exited.contains("prior"));
+        assert!(!terminals.contains_key("prior"));
+        assert!(terminals.contains_key("current"));
+        let emitted: Vec<TurnEvent> = receiver.try_iter().collect();
+        assert!(
+            matches!(emitted.as_slice(), [TurnEvent::BackgroundTasks { tasks }] if tasks.len() == 2),
+            "the remaining roster is published: {emitted:?}"
+        );
+    }
+
+    #[test]
     fn configured_agents_advertise_plan_capability() {
         let configured = client_capabilities(None, false);
         assert_eq!(configured.get("plan"), Some(&json!({})));
@@ -5803,17 +6058,18 @@ mod tests {
         acp_usage_limit_reset, antigravity_disk_full_line, antigravity_elicitation_form,
         antigravity_failure_notice, antigravity_log_reports_full_disk, antigravity_model_family,
         antigravity_model_level, antigravity_question_prompts, antigravity_question_response,
-        antigravity_retry_log_line, antigravity_session_loss_notice, approval_decision_or_cancel,
-        approval_summary, client_capabilities, effort_option, elicitation_form_response,
-        emit_acp_compaction, handle_session_update, merged_tool_call, merged_tool_update,
-        model_options, permission_choices, pick_permission_option, prompt_content,
-        question_answers_or_cancel, read_acp_client_text_file, remember_tool_call,
-        retained_prompt_cwd, tool_call_label, tool_call_path, update_acp_background,
-        xai_question_prompts, xai_question_response, AcpAdapter, AcpReply, AntigravityRetryLog,
-        BackgroundTask, EffortOption, HalvesSpawner, OpenPrompt, TurnEvent,
+        antigravity_retry_log_line, antigravity_session_loss_notice, apply_wake_update,
+        approval_decision_or_cancel, approval_summary, client_capabilities, effort_option,
+        elicitation_form_response, emit_acp_compaction, handle_session_update, merged_tool_call,
+        merged_tool_update, model_options, permission_choices, pick_permission_option,
+        prompt_content, question_answers_or_cancel, read_acp_client_text_file, remember_tool_call,
+        retained_prompt_cwd, settle_wake_pinned_background, tool_call_label, tool_call_path,
+        update_acp_background, xai_question_prompts, xai_question_response, AcpAdapter, AcpDialect,
+        AcpReply, AntigravityRetryLog, BackgroundTask, BackgroundTaskKind, EffortOption,
+        HalvesSpawner, OpenPrompt, TurnEvent, WakeStep, WakeTurnContext, WakeTurnState,
         ACP_CLIENT_FILE_MAX_BYTES, ACP_TOOL_COMMAND_MAX_CHARS,
     };
-    use crate::adapters::{BatonAdapter, RetryKind};
+    use crate::adapters::{BackgroundOutcome, BatonAdapter, RetryKind};
     use crate::types::{
         ApprovalDecision, NativeSessionRef, PermissionMode, ProviderId, QuestionAnswer,
         QuestionOption, QuestionPrompt,

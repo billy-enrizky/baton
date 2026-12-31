@@ -465,6 +465,13 @@ jobs:
             printf 'RANLIB_x86_64_pc_windows_gnu=/usr/bin/true\n'
             printf 'CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=%s\n' "$tools/x86_64-w64-mingw32-gcc"
           } >> "$GITHUB_ENV"
+          wrapper="$RUNNER_TEMP/rustc-parallel"
+          cat > "$wrapper" <<'WRAPPER'
+          #!/bin/sh
+          exec env RUSTC_BOOTSTRAP=1 "$@" -Zthreads="$(nproc)"
+          WRAPPER
+          chmod +x "$wrapper"
+          printf 'RUSTC_WORKSPACE_WRAPPER=%s\n' "$wrapper" >> "$GITHUB_ENV"
           "$RUNNER_TEMP/trusted-ci/budget.sh" 120 rustup target add x86_64-pc-windows-gnu
           echo "installed=true" >> "$GITHUB_OUTPUT"
 

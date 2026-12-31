@@ -252,6 +252,19 @@ import {
   type TasksRefreshState,
 } from "./tasksRefresh";
 import {
+  INITIAL_BRANCH_SWITCH,
+  beginBranchSwitch,
+  branchSwitchDone,
+  branchSwitchFailed,
+  branchSwitchPayload,
+  branchSwitchView,
+  clearBranchSwitchFailure,
+  isBranchSwitchCurrent,
+  resetBranchSwitch,
+  type BranchSwitchPayload,
+  type BranchSwitchState,
+} from "./branchSwitch";
+import {
   INITIAL_QUEUE_ACTION,
   QUEUE_PAGE_KEY,
   beginQueueAction,
@@ -1380,6 +1393,43 @@ function useGoalActionController() {
   };
 }
 
+/// Owns the composer branch picker switch in a ref so a reply for an older
+/// request never clears a newer spinner or shows a stale error, a repeat
+/// select while a switch runs is dropped, and Try again replays the exact
+/// branch the user chose.
+function useBranchSwitchController() {
+  const stateRef = useRef<BranchSwitchState>(INITIAL_BRANCH_SWITCH);
+  const [state, setState] = useState<BranchSwitchState>(INITIAL_BRANCH_SWITCH);
+  function commit(next: BranchSwitchState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    begin(payload: BranchSwitchPayload) {
+      const next = beginBranchSwitch(stateRef.current, payload);
+      commit(next.state);
+      return next.started ? next.requestId : null;
+    },
+    done(requestId: number) {
+      commit(branchSwitchDone(stateRef.current, requestId));
+    },
+    fail(requestId: number, message: string) {
+      commit(branchSwitchFailed(stateRef.current, requestId, message));
+    },
+    isCurrent(requestId: number) {
+      return isBranchSwitchCurrent(stateRef.current, requestId);
+    },
+    clearFailure() {
+      commit(clearBranchSwitchFailure(stateRef.current));
+    },
+    reset() {
+      commit(resetBranchSwitch(stateRef.current));
+    },
+  };
+}
+
 /// Owns the Automations schedule actions in a ref so each schedule row keeps
 /// its own spinner and failure: a reply for an older request never clears a
 /// newer row spinner or sets an error, and two rows can act at the same time.
@@ -1964,9 +2014,10 @@ export function App() {
   const [branchOpen, setBranchOpen] = useState(false);
   const [branchList, setBranchList] = useState<GitBranchList | null>(null);
   const [branchLoading, setBranchLoading] = useState(false);
-  const [branchBusy, setBranchBusy] = useState(false);
+  const branchSwitch = useBranchSwitchController();
   const [branchError, setBranchError] = useState<string | null>(null);
   const branchRequestSeq = useRef(0);
+  const branchView = branchSwitchView(branchSwitch.state);
   const branchLoadedKey = useRef("");
   const [goalClock, setGoalClock] = useState(() => Date.now());
   const [composerExpanded, setComposerExpanded] = useState(false);
@@ -5779,31 +5830,43 @@ export function App() {
     }
   }
 
-  async function switchBranch(row: BranchRow) {
-    if (branchBusy) return;
-    setBranchBusy(true);
-    setBranchError(null);
+  async function runBranchSwitch(payload: BranchSwitchPayload) {
+    const requestId = branchSwitch.begin(payload);
+    if (requestId === null) return;
     try {
-      const args: Record<string, unknown> = {
-        branch: row.kind === "remote" ? row.localName : row.name,
-      };
-      if (row.kind === "create" || row.kind === "remote") args.create = true;
-      if (row.kind === "remote") args.start_point = row.name;
+      const args: Record<string, unknown> = { branch: payload.branch };
+      if (payload.create) args.create = true;
+      if (payload.startPoint) args.start_point = payload.startPoint;
       if (thread?.id) args.thread = thread.id;
       else if (cwd.trim()) args.cwd = cwd.trim();
       const result = await request<GitSwitchResult>("git-switch-branch", args);
+      if (!branchSwitch.isCurrent(requestId)) return;
+      branchSwitch.done(requestId);
       setTurnNotice(branchSwitchNotice(result));
       setBranchOpen(false);
-      setBranchError(null);
       void refreshBranches("", thread?.cwd ?? cwd);
       void refreshWorktrees();
       if (thread?.id) void refreshChanges(thread.id);
       else void refreshGitWorkflowStatus();
     } catch (caught) {
-      setBranchError(String(caught));
-    } finally {
-      setBranchBusy(false);
+      if (branchSwitch.isCurrent(requestId)) {
+        branchSwitch.fail(requestId, String(caught));
+      }
     }
+  }
+
+  function switchBranch(row: BranchRow) {
+    const payload = branchSwitchPayload(row);
+    if (payload === null) return;
+    void runBranchSwitch(payload);
+  }
+
+  /// Replays the switch that failed, using the exact payload the user chose
+  /// rather than re-deriving it from the current branch list.
+  function retryBranchSwitch() {
+    const retry = branchSwitchView(branchSwitch.state).retry;
+    if (retry === null) return;
+    void runBranchSwitch(retry);
   }
 
   async function runGitPush(replay?: Extract<GitActionPayload, { kind: "push" }>) {
@@ -6936,6 +6999,7 @@ export function App() {
     setBranchOpen(false);
     setBranchList(null);
     setBranchError(null);
+    branchSwitch.reset();
     branchLoadedKey.current = "";
     setPrompt(drafts[summary.id] ?? "");
     applyTurnPoll(
@@ -8364,6 +8428,7 @@ export function App() {
     setBranchOpen(false);
     setBranchList(null);
     setBranchError(null);
+    branchSwitch.reset();
     const timer = window.setTimeout(() => void refreshBranches("", cleanCwd), 200);
     return () => window.clearTimeout(timer);
   }, [workspaceReady, thread?.id, thread?.cwd, cwd]);
@@ -15173,14 +15238,23 @@ export function App() {
                     open={branchOpen}
                     list={branchList}
                     loading={branchLoading}
-                    busy={branchBusy}
+                    busy={branchView.busy}
                     error={branchError ? transportDetailMessage(branchError) : null}
+                    switchError={
+                      branchView.error
+                        ? transportDetailMessage(branchView.error)
+                        : null
+                    }
+                    onRetry={retryBranchSwitch}
                     blockedReason={
                       turnRunning ? "Wait for this chat's turn to finish." : null
                     }
                     onOpenChange={(open) => {
                       setBranchOpen(open);
-                      if (open) setBranchError(null);
+                      if (open) {
+                        setBranchError(null);
+                        branchSwitch.clearFailure();
+                      }
                     }}
                     onSearch={(query) => void refreshBranches(query)}
                     onSelect={(row) => void switchBranch(row)}

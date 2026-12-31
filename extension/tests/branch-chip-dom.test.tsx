@@ -184,6 +184,58 @@ describe("branch chip DOM", () => {
     await act(async () => root.unmount());
   });
 
+  test("shows a switch failure with Try again and calls the retry", async () => {
+    let retried = 0;
+    const { root, show } = render();
+    await show(
+      <BranchChip
+        branch="main"
+        open
+        list={list}
+        error={null}
+        switchError="Baton Helper is not responding."
+        onRetry={() => {
+          retried += 1;
+        }}
+        onOpenChange={() => {}}
+        onSearch={() => {}}
+        onSelect={() => {}}
+      />,
+    );
+    const block = document.querySelector("[data-branch-switch-error]");
+    expect(block?.getAttribute("role")).toBe("alert");
+    expect(block?.textContent).toContain("Baton Helper is not responding.");
+    const retry = block?.querySelector<HTMLButtonElement>(
+      '[data-action="retry-branch-switch"]',
+    );
+    expect(retry?.textContent?.trim()).toBe("Try again");
+    await act(async () => retry?.click());
+    expect(retried).toBe(1);
+    await act(async () => root.unmount());
+  });
+
+  test("omits Try again when the picker has no retry handler", async () => {
+    const { root, show } = render();
+    await show(
+      <BranchChip
+        branch="main"
+        open
+        list={list}
+        error={null}
+        switchError="Baton Helper is not responding."
+        onOpenChange={() => {}}
+        onSearch={() => {}}
+        onSelect={() => {}}
+      />,
+    );
+    const block = document.querySelector("[data-branch-switch-error]");
+    expect(block?.textContent).toContain("Baton Helper is not responding.");
+    expect(
+      block?.querySelector('[data-action="retry-branch-switch"]'),
+    ).toBeNull();
+    await act(async () => root.unmount());
+  });
+
   test("shows a dirty blocker but still offers a branch from HEAD", async () => {
     const selected: BranchRow[] = [];
     const { root, show } = render();

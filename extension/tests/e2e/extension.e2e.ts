@@ -14319,7 +14319,9 @@ try {
     throw new Error(`PR merge result is wrong: ${prMergeResultText}`);
   }
   // Branch picker: the composer chip reads the real branch, creates a branch
-  // from the search field, switches back, and records git.switch audits.
+  // from the search field, switches back through a held switch that fails
+  // with Try again and then replays the same branch, and records git.switch
+  // audits.
   await workspace.locator('[data-rail="threads"]').click();
   const branchChip = workspace.locator("[data-branch-chip]");
   await branchChip.waitFor({ timeout: 15000 });
@@ -14381,7 +14383,197 @@ try {
     await workspace.screenshot({ path: process.env.BATON_E2E_BRANCH_SCREENSHOT });
     if (previous) await workspace.setViewportSize(previous);
   }
+  // Branch switch race: one switch runs at a time, a second select while it
+  // is in flight is dropped, a timeout shows a plain inline error with Try
+  // again inside the picker (never the workspace banner), the failure
+  // survives a passing host reply, and Try again replays the exact branch the
+  // user chose.
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    type BranchGate = {
+      original: typeof original;
+      mode: "pass" | "holdBefore";
+      held: Array<{ message: unknown; resolve: (value: unknown) => void }>;
+    };
+    const gate: BranchGate = { original, mode: "pass", held: [] };
+    (window as unknown as { __batonBranchGate?: BranchGate }).__batonBranchGate =
+      gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const command = (message as { request?: { command?: string } } | null)
+        ?.request?.command;
+      if (command === "git-switch-branch" && gate.mode === "holdBefore") {
+        return await new Promise((resolve) => {
+          gate.held.push({ message, resolve });
+        });
+      }
+      return original(message);
+    }) as typeof runtime.sendMessage;
+  });
+  await workspace.evaluate(() => {
+    const gate = (window as unknown as { __batonBranchGate?: { mode: string } })
+      .__batonBranchGate;
+    if (!gate) throw new Error("branch gate missing");
+    gate.mode = "holdBefore";
+  });
   await switchBack.click();
+  await workspace.waitForFunction(
+    () => {
+      const gate = (window as unknown as { __batonBranchGate?: { held: unknown[] } })
+        .__batonBranchGate;
+      return (
+        gate?.held.length === 1 &&
+        document
+          .querySelector('[data-action="open-branch-menu"]')
+          ?.getAttribute("aria-busy") === "true"
+      );
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  const branchSwitchBusy = await workspace.evaluate(() => {
+    const trigger = document.querySelector<HTMLButtonElement>(
+      '[data-action="open-branch-menu"]',
+    );
+    const gate = (
+      window as unknown as {
+        __batonBranchGate?: { held: Array<{ message: unknown }> };
+      }
+    ).__batonBranchGate;
+    const request = (
+      gate?.held[0]?.message as { request?: { args?: Record<string, unknown> } } | null
+    )?.request;
+    const args = request?.args ?? {};
+    const options = Array.from(document.querySelectorAll("[data-branch-option]"));
+    return {
+      ariaBusy: trigger?.getAttribute("aria-busy") ?? null,
+      disabled: trigger?.disabled ?? null,
+      spinner: trigger?.querySelector("[data-spinner]") !== null,
+      held: gate?.held.length ?? -1,
+      branch: (args.branch as string | undefined) ?? null,
+      create: (args.create as boolean | undefined) ?? null,
+      rowsDisabled: options.every(
+        (option) =>
+          option.getAttribute("aria-disabled") === "true" ||
+          option.getAttribute("data-branch-current") === "true",
+      ),
+      label:
+        document
+          .querySelector("[data-branch-chip] .branch-chip__label")
+          ?.textContent?.trim() ?? "",
+    };
+  });
+  if (
+    branchSwitchBusy.ariaBusy !== "true" ||
+    branchSwitchBusy.disabled !== true ||
+    !branchSwitchBusy.spinner ||
+    branchSwitchBusy.held !== 1 ||
+    branchSwitchBusy.branch !== projectBranch ||
+    branchSwitchBusy.create !== null ||
+    !branchSwitchBusy.rowsDisabled ||
+    branchSwitchBusy.label !== "feature/e2e-branch"
+  ) {
+    throw new Error(
+      `a branch switch lost its spinner or payload: ${JSON.stringify(branchSwitchBusy)}`,
+    );
+  }
+  // A second select while the switch is in flight is dropped: the rows are
+  // aria-disabled and no second git-switch-branch leaves the page.
+  await workspace.evaluate((target) => {
+    document
+      .querySelector(`[data-branch-option="${target}"]`)
+      ?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  }, projectBranch);
+  const branchHeldAfterRepeat = await workspace.evaluate(() => {
+    const gate = (window as unknown as { __batonBranchGate?: { held: unknown[] } })
+      .__batonBranchGate;
+    return gate?.held.length ?? -1;
+  });
+  if (branchHeldAfterRepeat !== 1) {
+    throw new Error(
+      `a repeat branch select sent a second switch: ${branchHeldAfterRepeat}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonBranchGate?: { held: Array<{ resolve: (value: unknown) => void }> };
+      }
+    ).__batonBranchGate;
+    const item = gate?.held.shift();
+    if (!item) throw new Error("missing held git-switch-branch request");
+    item.resolve({
+      ok: false,
+      error: "Error: native host timed out (git-switch-branch)",
+    });
+  });
+  await workspace.locator("[data-branch-switch-error]").waitFor({ timeout: 15000 });
+  const branchSwitchFailure = await workspace.evaluate(() => {
+    const block = document.querySelector("[data-branch-switch-error]");
+    const trigger = document.querySelector<HTMLButtonElement>(
+      '[data-action="open-branch-menu"]',
+    );
+    return {
+      text: block?.textContent?.trim() ?? "",
+      alert: block?.getAttribute("role") ?? null,
+      ariaBusy: trigger?.getAttribute("aria-busy") ?? null,
+      disabled: trigger?.disabled ?? null,
+      spinner: trigger?.querySelector("[data-spinner]") !== null,
+      menuOpen: document.querySelector("[data-branch-menu]") !== null,
+      label:
+        document
+          .querySelector("[data-branch-chip] .branch-chip__label")
+          ?.textContent?.trim() ?? "",
+      globalError: document.querySelector("[data-global-error]")?.textContent ?? "",
+      retry: document.querySelector('[data-action="retry-branch-switch"]') !== null,
+    };
+  });
+  if (
+    !branchSwitchFailure.text.includes("Baton Helper is not responding.") ||
+    branchSwitchFailure.text.includes("native host timed out") ||
+    branchSwitchFailure.alert !== "alert" ||
+    branchSwitchFailure.ariaBusy !== null ||
+    branchSwitchFailure.disabled !== false ||
+    branchSwitchFailure.spinner ||
+    !branchSwitchFailure.menuOpen ||
+    branchSwitchFailure.label !== "feature/e2e-branch" ||
+    branchSwitchFailure.globalError.includes("git-switch-branch") ||
+    !branchSwitchFailure.retry
+  ) {
+    throw new Error(
+      `a failed branch switch lost its inline error or picker: ${JSON.stringify(branchSwitchFailure)}`,
+    );
+  }
+  if (process.env.BATON_E2E_BRANCH_RACE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_BRANCH_RACE_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  // A passing host reply (a branch search) clears list errors only, never the
+  // switch failure or its Try again.
+  await branchMenu.locator("[data-branch-search]").fill(projectBranch);
+  await workspace.waitForFunction(
+    () =>
+      document.querySelectorAll("[data-branch-option]").length >= 1 &&
+      document.querySelector("[data-branch-switch-error]") !== null,
+    undefined,
+    { timeout: 15000 },
+  );
+  await branchMenu.locator("[data-branch-search]").fill("");
+  await switchBack.waitFor({ timeout: 10000 });
+  await workspace.evaluate(() => {
+    const gate = (window as unknown as { __batonBranchGate?: { mode: string } })
+      .__batonBranchGate;
+    if (!gate) throw new Error("branch gate missing");
+    gate.mode = "pass";
+  });
+  await branchMenu.locator('[data-action="retry-branch-switch"]').click();
   await workspace
     .locator("[data-turn-notice]", { hasText: `Switched to branch ${projectBranch}.` })
     .waitFor({ timeout: 15000 });
@@ -14395,6 +14587,22 @@ try {
   if (switchedBack !== projectBranch) {
     throw new Error(`branch switch did not land: ${switchedBack}`);
   }
+  await workspace.waitForFunction(
+    (expected) =>
+      document
+        .querySelector("[data-branch-chip] .branch-chip__label")
+        ?.textContent?.trim() === expected &&
+      document.querySelector("[data-branch-switch-error]") === null,
+    projectBranch,
+    { timeout: 15000 },
+  );
+  await workspace.evaluate(() => {
+    const gate = (window as unknown as { __batonBranchGate?: { original?: unknown } })
+      .__batonBranchGate;
+    if (gate?.original) {
+      chrome.runtime.sendMessage = gate.original as typeof chrome.runtime.sendMessage;
+    }
+  });
 
   const gitAuditActions = await workspace.evaluate(async () => {
     const reply = await chrome.runtime.sendMessage({

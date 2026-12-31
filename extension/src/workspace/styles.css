@@ -215,6 +215,11 @@ body {
   line-height: 15px;
 }
 
+.session-error--branch {
+  font-size: 11px;
+  line-height: 15px;
+}
+
 .session-error__retry {
   border: 0;
   border-radius: 6px;

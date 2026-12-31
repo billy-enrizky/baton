@@ -45,6 +45,8 @@ type BranchChipProps = {
   loading?: boolean;
   busy?: boolean;
   error: string | null;
+  switchError?: string | null;
+  onRetry?: () => void;
   blockedReason?: string | null;
   onOpenChange: (open: boolean) => void;
   onSearch: (query: string) => void;
@@ -58,6 +60,8 @@ export function BranchChip({
   loading = false,
   busy = false,
   error,
+  switchError = null,
+  onRetry,
   blockedReason = null,
   onOpenChange,
   onSearch,
@@ -327,6 +331,25 @@ export function BranchChip({
           </div>
           {rows.length === 0 && !loading && !error && !blockers.blocker && list ? (
             <p className="branch-chip__empty">No branches match.</p>
+          ) : null}
+          {switchError ? (
+            <div
+              className="session-error session-error--branch"
+              role="alert"
+              data-branch-switch-error
+            >
+              <span>{switchError}</span>
+              {onRetry ? (
+                <button
+                  type="button"
+                  className="session-error__retry"
+                  data-action="retry-branch-switch"
+                  onClick={onRetry}
+                >
+                  Try again
+                </button>
+              ) : null}
+            </div>
           ) : null}
           <p
             className={loading ? "branch-chip__hint loading-line" : "branch-chip__hint"}

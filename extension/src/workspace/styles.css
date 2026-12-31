@@ -206,6 +206,15 @@ body {
   flex-wrap: wrap;
 }
 
+.session-error--goal {
+  padding: 0 4px 0 22px;
+}
+
+.session-error--goal-menu {
+  font-size: 11px;
+  line-height: 15px;
+}
+
 .session-error__retry {
   border: 0;
   border-radius: 6px;

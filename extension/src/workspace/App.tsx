@@ -169,7 +169,7 @@ import {
   firstVisibleAnchor,
   type ScrollAnchor,
 } from "./scrollAnchor";
-import { GoalBanner } from "./GoalBanner";
+import { GoalActionError, GoalBanner } from "./GoalBanner";
 import { GoalChip } from "./GoalChip";
 import {
   goalBannerModel,
@@ -204,6 +204,15 @@ import {
   threadArchiveRow,
   type ThreadArchiveState,
 } from "./threadArchive";
+import {
+  INITIAL_GOAL_ACTION,
+  beginGoalAction,
+  goalActionDone,
+  goalActionFailed,
+  goalActionRow,
+  isGoalActionCurrent,
+  type GoalActionState,
+} from "./goalAction";
 import { BusyLabel, LoadingLine, Spinner } from "./Spinner";
 import { helperPollDelay } from "./helperInstall";
 import {
@@ -1197,6 +1206,51 @@ function useThreadArchiveController() {
   };
 }
 
+/// Owns the goal chip and banner actions in a ref so a reply for an older
+/// request never clears a newer thread spinner or sets an error, and two
+/// threads can change their goal independently.
+function useGoalActionController() {
+  const stateRef = useRef<GoalActionState>(INITIAL_GOAL_ACTION);
+  const [state, setState] = useState<GoalActionState>(INITIAL_GOAL_ACTION);
+  function commit(next: GoalActionState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    begin(threadId: string, action: GoalAction) {
+      const next = beginGoalAction(stateRef.current, threadId, action);
+      commit(next.state);
+      return next.started ? next.requestId : null;
+    },
+    done(threadId: string, requestId: number) {
+      commit(goalActionDone(stateRef.current, threadId, requestId));
+    },
+    fail(
+      threadId: string,
+      requestId: number,
+      action: GoalAction,
+      objective: string | null,
+      message: string,
+    ) {
+      commit(
+        goalActionFailed(
+          stateRef.current,
+          threadId,
+          requestId,
+          action,
+          objective,
+          message,
+        ),
+      );
+    },
+    isCurrent(threadId: string, requestId: number) {
+      return isGoalActionCurrent(stateRef.current, threadId, requestId);
+    },
+  };
+}
+
 /// Owns the open preview's edit, save, and delete phases in a ref so a save or
 /// delete reply for another preview is dropped before it paints or closes.
 function useFileEditorController() {
@@ -1355,7 +1409,7 @@ export function App() {
   const [tasksLoadedCwd, setTasksLoadedCwd] = useState("");
   const [grantCeiling, setGrantCeiling] = useState("default");
   const [permissionBusy, setPermissionBusy] = useState(false);
-  const [goalAction, setGoalAction] = useState<GoalAction | null>(null);
+  const goalAction = useGoalActionController();
   const [goalMenuOpen, setGoalMenuOpen] = useState(false);
   const [branchOpen, setBranchOpen] = useState(false);
   const [branchList, setBranchList] = useState<GitBranchList | null>(null);
@@ -1726,7 +1780,6 @@ export function App() {
   const [paletteFiles, setPaletteFiles] = useState<string[]>([]);
   const [paletteGrep, setPaletteGrep] = useState<GrepMatch[]>([]);
   const [paletteSearching, setPaletteSearching] = useState(false);
-  const goalBusy = goalAction !== null;
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [workspaceOpen, setWorkspaceOpen] = useState(() => {
     try {
@@ -5524,6 +5577,7 @@ export function App() {
     setViewTarget(null, cwdOverride ?? cwd);
     resetPanelData();
     setThread(null);
+    setGoalMenuOpen(false);
     setDraftPermission("default");
     setAttachments([]);
     setMessages([]);
@@ -6458,14 +6512,19 @@ export function App() {
     }
   }
 
+  /// Changes one thread's goal through the per-thread goal action machine:
+  /// a repeat click on a thread that is working is dropped, another thread can
+  /// change its goal at the same time, a failure shows a plain error with Try
+  /// again on its own thread, and the goal menu closes only when the reply
+  /// belongs to the thread still on screen.
   async function changeGoal(action: GoalAction, objective?: string) {
     if (!thread) {
       setError("Choose or start a thread before changing a goal");
       return false;
     }
-    if (goalAction !== null) return false;
-    setGoalAction(action);
-    setError(null);
+    const threadId = thread.id;
+    const requestId = goalAction.begin(threadId, action);
+    if (requestId === null) return false;
     try {
       const result = await request<{
         thread: {
@@ -6480,7 +6539,7 @@ export function App() {
         };
         changed: boolean;
       }>("thread-goal", {
-        thread: thread.id,
+        thread: threadId,
         action,
         ...(objective === undefined ? {} : { goal: objective }),
         expected_goal: thread.goal ?? null,
@@ -6489,32 +6548,34 @@ export function App() {
         expected_goal_started_at: thread.goal_started_at ?? null,
         expected_goal_paused_at: thread.goal_paused_at ?? null,
       });
-      setThread((current) => {
-        if (!current || current.id !== result.thread.id) return current;
-        const next = {
-          ...current,
-          goal: result.thread.goal,
-          goal_paused: result.thread.goal_paused,
-          goal_status: result.thread.goal_status,
-          goal_started_at: result.thread.goal_started_at,
-          goal_paused_at: result.thread.goal_paused_at,
-          goal_checks: result.thread.goal_checks,
-          goal_last_check: result.thread.goal_last_check,
-        };
-        void chrome.storage.local.set({ thread: next });
-        return next;
-      });
-      setGoalClock(Date.now());
+      const current = goalAction.isCurrent(threadId, requestId);
+      if (current) {
+        goalAction.done(threadId, requestId);
+        setThread((activeThread) => {
+          if (!activeThread || activeThread.id !== result.thread.id) return activeThread;
+          const next = {
+            ...activeThread,
+            goal: result.thread.goal,
+            goal_paused: result.thread.goal_paused,
+            goal_status: result.thread.goal_status,
+            goal_started_at: result.thread.goal_started_at,
+            goal_paused_at: result.thread.goal_paused_at,
+            goal_checks: result.thread.goal_checks,
+            goal_last_check: result.thread.goal_last_check,
+          };
+          void chrome.storage.local.set({ thread: next });
+          return next;
+        });
+        setGoalClock(Date.now());
+      }
       void refreshThreads();
-      return true;
+      return current && activeThreadIdRef.current === threadId;
     } catch (caught) {
-      setError(String(caught));
+      goalAction.fail(threadId, requestId, action, objective ?? null, String(caught));
       // A stale-write conflict means another writer moved the goal; pull the
       // host state so the banner and chip show the current objective.
       void refreshThreads();
       return false;
-    } finally {
-      setGoalAction(null);
     }
   }
 
@@ -6526,6 +6587,16 @@ export function App() {
 
   function setGoal(objective: string) {
     void changeGoal("set", objective).then((ok) => {
+      if (ok) setGoalMenuOpen(false);
+    });
+  }
+
+  /// Replays the action that failed on the thread on screen.
+  function retryGoalAction() {
+    if (!thread) return;
+    const row = goalActionRow(goalAction.state, thread.id);
+    if (!row.retryAction) return;
+    void changeGoal(row.retryAction, row.retryObjective ?? undefined).then((ok) => {
       if (ok) setGoalMenuOpen(false);
     });
   }
@@ -8108,6 +8179,7 @@ export function App() {
   }
   const goalState = goalStateFromThread(thread);
   const goalBanner = goalBannerModel(thread, goalClock);
+  const goalRow = thread ? goalActionRow(goalAction.state, thread.id) : null;
 
   const sendControl = composerSendState({
     prompt,
@@ -13666,11 +13738,22 @@ export function App() {
           {goalBanner ? (
             <GoalBanner
               model={goalBanner}
-              busy={goalBusy}
-              busyAction={goalAction}
+              busy={goalRow?.busy ?? false}
+              busyAction={goalRow?.action ?? null}
+              error={
+                goalMenuOpen || !goalRow?.error
+                  ? null
+                  : transportDetailMessage(goalRow.error)
+              }
+              onRetry={retryGoalAction}
               onPause={() => runGoalAction("pause", false)}
               onResume={() => runGoalAction("resume", false)}
               onClear={() => runGoalAction("clear", false)}
+            />
+          ) : goalRow?.error && !goalMenuOpen ? (
+            <GoalActionError
+              error={transportDetailMessage(goalRow.error)}
+              onRetry={retryGoalAction}
             />
           ) : null}
           {retryFirst && !turnRunning ? (
@@ -14156,8 +14239,14 @@ export function App() {
                 {thread ? (
                   <GoalChip
                     goal={goalState}
-                    busy={goalBusy}
-                    busyAction={goalAction}
+                    busy={goalRow?.busy ?? false}
+                    busyAction={goalRow?.action ?? null}
+                    actionError={
+                      goalMenuOpen && goalRow?.error
+                        ? transportDetailMessage(goalRow.error)
+                        : null
+                    }
+                    onRetry={retryGoalAction}
                     open={goalMenuOpen}
                     onOpenChange={setGoalMenuOpen}
                     onSet={setGoal}

@@ -33,6 +33,8 @@ type GoalChipProps = {
   goal: GoalState | null;
   busy?: boolean;
   busyAction?: GoalAction | null;
+  actionError?: string | null;
+  onRetry?: () => void;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onSet: (objective: string) => void;
@@ -45,6 +47,8 @@ export function GoalChip({
   goal,
   busy = false,
   busyAction = null,
+  actionError = null,
+  onRetry,
   open,
   onOpenChange,
   onSet,
@@ -309,6 +313,25 @@ export function GoalChip({
                   </>
                 )}
               </button>
+            </div>
+          ) : null}
+          {actionError ? (
+            <div
+              className="session-error session-error--goal-menu"
+              role="alert"
+              data-goal-menu-error
+            >
+              <span>{actionError}</span>
+              {onRetry ? (
+                <button
+                  type="button"
+                  className="session-error__retry"
+                  data-action="retry-goal-action"
+                  onClick={() => runAction(onRetry)}
+                >
+                  Try again
+                </button>
+              ) : null}
             </div>
           ) : null}
         </div>

@@ -4,7 +4,8 @@ use baton::adapters::{
     WarmInput,
 };
 use baton::types::{
-    ApprovalDecision, GoalStatus, NativeSessionRef, PermissionMode, ProviderId, QuestionAnswer,
+    ApprovalDecision, GoalStatus, NativeSessionRef, PermissionMode, ProviderId, ProviderKey,
+    QuestionAnswer,
 };
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -8221,6 +8222,355 @@ async fn acp_new_send_clears_the_wake_stop_grace() {
             TurnEvent::TurnCompleted { final_text, .. } if final_text == "AFTER_NEW_SEND_WAKE"
         )),
         "the wake turn completes with the self-started reply: {wake_events:?}"
+    );
+    let _ = adapter.dispose().await;
+}
+
+struct KimiWakeDialectSteps {
+    first_wake: Arc<tokio::sync::Notify>,
+    first_usage: Arc<tokio::sync::Notify>,
+    second_wake: Arc<tokio::sync::Notify>,
+    second_usage: Arc<tokio::sync::Notify>,
+    third_wake: Arc<tokio::sync::Notify>,
+    third_usage: Arc<tokio::sync::Notify>,
+}
+
+async fn fake_acp_agent_kimi_wake_dialect(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+    steps: Arc<KimiWakeDialectSteps>,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    let update = |value: Value| {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": { "sessionId": "acp-session-1", "update": value }
+        })
+    };
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let id = frame.get("id").cloned();
+        match method.as_str() {
+            "initialize" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "protocolVersion": 2, "authMethods": [] }
+                    }),
+                )
+                .await;
+            }
+            "session/new" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "sessionId": "acp-session-1" } }),
+                )
+                .await;
+            }
+            "session/resume"
+            | "session/load"
+            | "session/set_mode"
+            | "session/set_config_option"
+            | "session/set_model" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+            }
+            "session/prompt" => {
+                send(
+                    &mut write,
+                    update(json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "KIMI_PROMPT_REPLY" }
+                    })),
+                )
+                .await;
+                send(
+                    &mut write,
+                    update(json!({
+                        "sessionUpdate": "terminal_update",
+                        "terminalId": "bg-1",
+                        "command": "sleep 60"
+                    })),
+                )
+                .await;
+                send(
+                    &mut write,
+                    update(json!({
+                        "sessionUpdate": "state_update",
+                        "state": "idle",
+                        "stopReason": "end_turn",
+                        "background": [{ "type": "terminal", "terminalId": "bg-1" }]
+                    })),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+                )
+                .await;
+
+                steps.first_wake.notified().await;
+                send(
+                    &mut write,
+                    update(json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "KIMI_WAKE_ONE" }
+                    })),
+                )
+                .await;
+                steps.first_usage.notified().await;
+                send(
+                    &mut write,
+                    update(
+                        json!({ "sessionUpdate": "usage_update", "used": 1234, "size": 200000 }),
+                    ),
+                )
+                .await;
+
+                steps.second_wake.notified().await;
+                send(
+                    &mut write,
+                    update(json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "KIMI_WAKE_TWO" }
+                    })),
+                )
+                .await;
+                send(
+                    &mut write,
+                    update(json!({
+                        "sessionUpdate": "terminal_update",
+                        "terminalId": "bg-2",
+                        "command": "sleep 61"
+                    })),
+                )
+                .await;
+                send(
+                    &mut write,
+                    update(json!({
+                        "sessionUpdate": "state_update",
+                        "background": [{ "type": "terminal", "terminalId": "bg-2" }]
+                    })),
+                )
+                .await;
+                steps.second_usage.notified().await;
+                send(
+                    &mut write,
+                    update(
+                        json!({ "sessionUpdate": "usage_update", "used": 1300, "size": 200000 }),
+                    ),
+                )
+                .await;
+
+                steps.third_wake.notified().await;
+                send(
+                    &mut write,
+                    update(json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "KIMI_WAKE_THREE" }
+                    })),
+                )
+                .await;
+                steps.third_usage.notified().await;
+                send(
+                    &mut write,
+                    update(
+                        json!({ "sessionUpdate": "usage_update", "used": 1400, "size": 200000 }),
+                    ),
+                )
+                .await;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn wake_background_ids(events: &[TurnEvent]) -> Vec<String> {
+    events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            TurnEvent::BackgroundTasks { tasks } => {
+                Some(tasks.iter().map(|task| task.id.clone()).collect())
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_kimi_wake_turn_ends_on_usage_and_settles_the_previous_roster() {
+    let steps = Arc::new(KimiWakeDialectSteps {
+        first_wake: Arc::new(tokio::sync::Notify::new()),
+        first_usage: Arc::new(tokio::sync::Notify::new()),
+        second_wake: Arc::new(tokio::sync::Notify::new()),
+        second_usage: Arc::new(tokio::sync::Notify::new()),
+        third_wake: Arc::new(tokio::sync::Notify::new()),
+        third_usage: Arc::new(tokio::sync::Notify::new()),
+    });
+    let spawner: HalvesSpawner = {
+        let steps = steps.clone();
+        Arc::new(move |_auth_env: &[(String, String)]| {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_acp_agent_kimi_wake_dialect(
+                server_read,
+                server_write,
+                steps.clone(),
+            ));
+            Ok(halves)
+        })
+    };
+    let mut adapter = AcpAdapter::configured_with_command(
+        ProviderKey::parse("local-acp").unwrap(),
+        "/opt/bin/kimi",
+        spawner,
+    )
+    .with_wake_quiet(Duration::from_secs(5), Duration::from_secs(5))
+    .with_background_hold_grace(Duration::from_millis(50));
+    adapter.set_late_event_sender(Arc::new(|_| {}));
+    adapter.set_wake_sender(Arc::new(|_| {}));
+
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        adapter.start_turn(wake_prompt(1), None, event_sender),
+    )
+    .await
+    .expect("the prompt turn settles")
+    .expect("the prompt turn completes");
+    let prompt_events: Vec<TurnEvent> = event_receiver.try_iter().collect();
+    assert_eq!(
+        wake_background_ids(&prompt_events),
+        vec!["bg-1".to_string()],
+        "the prompt turn leaves its background roster running: {prompt_events:?}"
+    );
+
+    steps.first_wake.notify_one();
+    assert!(
+        wait_for_wake(&adapter, "thread", Duration::from_secs(3)).await,
+        "the first self-started chunk opens a wake turn"
+    );
+    let (wake_sender, wake_receiver) = std::sync::mpsc::channel();
+    let mut wake_task = tokio::spawn(async move {
+        let result = adapter
+            .wake_turn(wake_input("thread", 2), wake_sender)
+            .await;
+        (result, adapter, wake_receiver)
+    });
+    steps.first_usage.notify_one();
+    let (result, mut adapter, wake_receiver) =
+        tokio::time::timeout(Duration::from_secs(3), &mut wake_task)
+            .await
+            .expect("Kimi's usage report ends the wake turn before the 5 s quiet timer")
+            .expect("the wake task did not panic");
+    result.expect("the wake turn completes");
+    let events: Vec<TurnEvent> = wake_receiver.try_iter().collect();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            TurnEvent::TurnCompleted { final_text, .. } if final_text == "KIMI_WAKE_ONE"
+        )),
+        "the wake turn keeps its streamed reply: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::ContextUsed { tokens: 1234 })),
+        "the closing usage report still updates context usage: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::ContextWindow { tokens: 200000 })),
+        "the closing usage report still updates the context window: {events:?}"
+    );
+    assert!(
+        wake_background_ids(&events).is_empty(),
+        "the wake turn settles the roster it inherited: {events:?}"
+    );
+
+    steps.second_wake.notify_one();
+    assert!(
+        wait_for_wake(&adapter, "thread", Duration::from_secs(3)).await,
+        "the second self-started chunk opens a wake turn"
+    );
+    let (wake_sender, wake_receiver) = std::sync::mpsc::channel();
+    let mut wake_task = tokio::spawn(async move {
+        let result = adapter
+            .wake_turn(wake_input("thread", 3), wake_sender)
+            .await;
+        (result, adapter, wake_receiver)
+    });
+    steps.second_usage.notify_one();
+    let (result, mut adapter, wake_receiver) =
+        tokio::time::timeout(Duration::from_secs(3), &mut wake_task)
+            .await
+            .expect("the second Kimi wake turn ends on usage")
+            .expect("the wake task did not panic");
+    result.expect("the second wake turn completes");
+    let events: Vec<TurnEvent> = wake_receiver.try_iter().collect();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            TurnEvent::TurnCompleted { final_text, .. } if final_text == "KIMI_WAKE_TWO"
+        )),
+        "the second wake turn completes: {events:?}"
+    );
+    assert_eq!(
+        wake_background_ids(&events),
+        vec!["bg-2".to_string()],
+        "a task started during the wake turn stays pinned for the next wake turn: {events:?}"
+    );
+
+    steps.third_wake.notify_one();
+    assert!(
+        wait_for_wake(&adapter, "thread", Duration::from_secs(3)).await,
+        "the third self-started chunk opens a wake turn"
+    );
+    let (wake_sender, wake_receiver) = std::sync::mpsc::channel();
+    let mut wake_task = tokio::spawn(async move {
+        let result = adapter
+            .wake_turn(wake_input("thread", 4), wake_sender)
+            .await;
+        (result, adapter, wake_receiver)
+    });
+    steps.third_usage.notify_one();
+    let (result, mut adapter, wake_receiver) =
+        tokio::time::timeout(Duration::from_secs(3), &mut wake_task)
+            .await
+            .expect("the third Kimi wake turn ends on usage")
+            .expect("the wake task did not panic");
+    result.expect("the third wake turn completes");
+    let events: Vec<TurnEvent> = wake_receiver.try_iter().collect();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            TurnEvent::TurnCompleted { final_text, .. } if final_text == "KIMI_WAKE_THREE"
+        )),
+        "the third wake turn completes: {events:?}"
+    );
+    assert!(
+        wake_background_ids(&events).is_empty(),
+        "the next wake turn settles the task pinned by the previous one: {events:?}"
     );
     let _ = adapter.dispose().await;
 }

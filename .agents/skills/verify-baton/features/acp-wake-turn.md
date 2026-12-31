@@ -7,6 +7,7 @@
 - The wake turn settles on a 20 second quiet timer (120 seconds while a tool call is running, refreshed by every substantive update, overridable through `BATON_ACP_WAKE_QUIET_MS` and `BATON_ACP_WAKE_CALL_QUIET_MS`), on the agent's own idle or requires_action `state_update`, on Stop, or on a closed connection. It ends completed on a timer or the agent idle state, interrupted on Stop or a `cancelled` stopReason, and failed on a closed connection.
 - The idle pump re-arms after every settle, so a second self-started update opens its own wake turn and a later prompt still replies.
 - A Stop arms a 5 second stop grace (`BATON_ACP_WAKE_STOP_GRACE_MS` overrides it): a substantive frame that trails the stopped work is dropped instead of opening a wake turn. The grace lives on the adapter, so it survives an idle pump restart and an ACP runtime replacement, and a new prompt clears it.
+- Configured Kimi agents (`kimi`, `kimi-code`, or a command filename with a `kimi` token split on non-alphanumerics, case-insensitive; `kimiko` stays generic) select the Kimi ACP dialect. Kimi closes an unprompted turn with `usage_update`, so that frame ends an open wake turn instead of waiting for the quiet timer. Ending a Kimi wake turn settles the running background task roster it inherited while keeping tasks that started during that wake turn pinned for the next wake turn. Generic ACP agents keep the wake turn open on usage and leave the prior roster alone.
 
 ## How to get to it (user POV)
 Run a prompt on an ACP thread and wait for its reply. When the agent sends a follow-up reply you never asked for, Baton shows it in the transcript under a new turn with no user message; send another prompt afterwards and it works as usual.
@@ -15,13 +16,22 @@ Run a prompt on an ACP thread and wait for its reply. When the agent sends a fol
 ```sh
 cargo test --locked --test acp_adapter acp_wake_turn
 cargo test --locked --test acp_adapter acp_new_send_clears_the_wake_stop_grace
+cargo test --locked --test acp_adapter acp_kimi_wake_turn_ends_on_usage_and_settles_the_previous_roster
+cargo test --locked --lib configured_kimi_agents_select_the_kimi_dialect
+cargo test --locked --lib usage_ends_a_wake_turn_only_for_the_kimi_dialect
+cargo test --locked --lib settling_wake_background_drops_only_the_running_prior_roster
 cargo test --locked --lib a_self_started_update_opens_an_inferred_turn
 uv run --no-project python .agents/skills/verify-baton/scripts/acp_wake_turn_probe.py \
-  --binary /Users/billy/Documents/baton/target/debug/baton \
+  --binary /tmp/baton-acp-wake \
+  --evidence-dir /Users/billy/Documents/baton/local_docs/verification/evidence
+uv run --no-project python .agents/skills/verify-baton/scripts/acp_kimi_wake_turn_probe.py \
+  --binary /tmp/baton-acp-kimi-wake \
   --evidence-dir /Users/billy/Documents/baton/local_docs/verification/evidence
 ```
 
-The probe starts the real TUI with a fake `grok` ACP agent (`BATON_ACP_WAKE_QUIET_MS=700`, `BATON_ACP_WAKE_STOP_GRACE_MS=1200`, `FAKE_ACP_WAKE_AFTER=0.5`, `FAKE_ACP_AFTER_STOP_WAIT=1.4`), sends `start a wake`, and requires: the composer, `PROMPT_REPLY`, the self-started `SELF_STARTED_WAKE_REPLY`, the wake turn stored as turn 2 completed with the assistant text and no user message, a second prompt's `SECOND_PROMPT_REPLY`, a third prompt's `THIRD_PROMPT_REPLY` interrupted with Ctrl+C (turn 4 interrupted), the `TRAILING_AFTER_STOP` chunk that trails the Stop absent from the screen and store while the grace holds, and the `LATE_WAKE_REPLY` sent after the grace stored as turn 5 completed with no user message (9/9 at `acp-wake-turn-1798756964-77986`).
+The generic probe starts the real TUI with a fake `grok` ACP agent (`BATON_ACP_WAKE_QUIET_MS=700`, `BATON_ACP_WAKE_STOP_GRACE_MS=1200`, `FAKE_ACP_WAKE_AFTER=0.5`, `FAKE_ACP_AFTER_STOP_WAIT=1.4`), sends `start a wake`, and requires: the composer, `PROMPT_REPLY`, the self-started `SELF_STARTED_WAKE_REPLY`, the wake turn stored as turn 2 completed with the assistant text and no user message, a second prompt's `SECOND_PROMPT_REPLY`, a third prompt's `THIRD_PROMPT_REPLY` interrupted with Ctrl+C (turn 4 interrupted), the `TRAILING_AFTER_STOP` chunk that trails the Stop absent from the screen and store while the grace holds, and the `LATE_WAKE_REPLY` sent after the grace stored as turn 5 completed with no user message (9/9).
+
+The Kimi probe starts the real TUI with a configured fake `kimi` agent (`BATON_ACP_BACKGROUND_HOLD_SECS=1`, `BATON_ACP_WAKE_QUIET_MS=6000`, `BATON_ACP_WAKE_CALL_QUIET_MS=6000`), sends `start a kimi wake`, and requires 11 checks: the composer, `PROMPT_REPLY`, the `sleep 60` roster row at prompt settlement, `KIMI_WAKE_ONE` visible, turn 2 completed within 4 seconds of that visible wake chunk (before the 6 second quiet timer), `sleep 60` settled, `KIMI_WAKE_TWO` visible, `sleep 61` kept pinned after turn 3, `KIMI_WAKE_THREE` visible, `sleep 61` settled after turn 4, and turns 2, 3, and 4 stored completed with their assistant text and no user messages. The probe writes screens and `summary.json` under `local_docs/verification/evidence/acp-kimi-wake-turn-<suffix>/`.
 
 ## Gotchas
 - The fake agent sleeps `FAKE_ACP_WAKE_AFTER` after its first reply so the turn has settled and the idle pump owns the notification channel before the self-started chunk arrives.
@@ -29,4 +39,6 @@ The probe starts the real TUI with a fake `grok` ACP agent (`BATON_ACP_WAKE_QUIE
 - The stop grace is stored on the adapter rather than on the pump or runtime, so a pump restart or a runtime replacement cannot forget a Stop; the pump clears the slot once the grace has elapsed.
 - A dropped cancel sender waits forever in `wait_wake_cancel` so an uncancellable wake turn is never treated as cancelled.
 - Build after committing so the binary's embedded commit matches `repo_commit`; the probe reports `provenance_match`.
-- The formal contract lives in the local `acp-wake-turn-state-machine` gate: a passive frame never wakes, the pump signals only the session's own thread, the signalling update is applied, one wake turn is live at a time, the plain quiet timer never ends a running call, the agent idle state ends the turn, Stop ends interrupted, a closed connection fails, the wake turn keeps its own row and no user message, the pump re-arms after settle, a frame that trails a Stop opens no wake turn while the Stop grace holds, and a new send clears the Stop grace; 13 mutants are caught.
+- The Kimi dialect selection reads the configured agent key and the command's file name only; it tokenizes on non-alphanumerics after lowercasing, so `/opt/bin/kimi-code` selects Kimi and `/opt/bin/kimiko` stays generic. The integration test configures the generic key `local-acp` with the command `/opt/bin/kimi` through `AcpAdapter::configured_with_command`, while the PTY probe configures the key `kimi` through `build_adapters`.
+- The Kimi probe uses a 6 second quiet timer and requires turn 2 to complete within 4 seconds of `KIMI_WAKE_ONE` appearing, so a binary that waits for the quiet timer fails `usage_ends_wake_before_quiet` instead of passing by timeout.
+- The formal contracts are two local gates: `acp-wake-turn-state-machine` covers the generic wake turn, quiet timers, idle state, cancel, close, re-arm, and Stop grace (13 mutants); `acp-kimi-wake-dialect-state-machine` covers Kimi usage ending the wake turn, settlement of the inherited roster, keeping the task started during the wake turn pinned, the next wake turn settling that pinned task, and generic ACP keeping its turn and roster open (6 mutants).

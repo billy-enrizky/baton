@@ -319,6 +319,7 @@ jobs:
       - name: Check, format debt, and Clippy debt
         run: |
           set -euo pipefail
+          . "$RUNNER_TEMP/trusted-ci/rustc-parallel-env.sh"
           logs="$RUNNER_TEMP/gates"
           mkdir -p "$logs"
           cargo_status=0
@@ -556,6 +557,7 @@ jobs:
       - name: Build
         run: |
           set -euo pipefail
+          . "$RUNNER_TEMP/trusted-ci/rustc-parallel-env.sh"
           "$RUNNER_TEMP/trusted-ci/budget.sh" 150 cargo build --locked --bin baton
           ./target/debug/baton --version
       - name: Verify trusted tools are unchanged

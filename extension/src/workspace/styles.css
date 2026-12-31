@@ -1672,6 +1672,15 @@ body {
   background: var(--surface-hover);
 }
 
+.diff-note:has(> .diff-note__error) {
+  flex-wrap: wrap;
+}
+
+.diff-note__error {
+  flex: 1 0 100%;
+  margin: 0;
+}
+
 .diff-note-composer {
   display: grid;
   gap: 6px;

@@ -12783,6 +12783,333 @@ try {
     { timeout: 15000 },
   );
 
+  // Review notes races: deleting one note keeps another note's Delete usable,
+  // each note keeps its own spinner and plain inline error with Try again, a
+  // late reply from one note never clears or speaks for another, and a failed
+  // note add keeps the composer open with its draft and Try again.
+  const reviewAnchor = workspace.locator('[data-diff-row="demo.txt:2:added"]');
+  await reviewAnchor.locator('[data-action="diff-add-note"]').click();
+  await workspace.locator("[data-review-note-input]").fill("first race note");
+  await workspace.locator('[data-action="save-review-note"]').click();
+  await workspace.waitForFunction(
+    () => document.querySelectorAll("[data-review-note]").length === 1,
+    undefined,
+    { timeout: 15000 },
+  );
+  await reviewAnchor.locator('[data-action="diff-add-note"]').click();
+  await workspace.locator("[data-review-note-input]").fill("second race note");
+  await workspace.locator('[data-action="save-review-note"]').click();
+  await workspace.waitForFunction(
+    () => document.querySelectorAll("[data-review-note]").length === 2,
+    undefined,
+    { timeout: 15000 },
+  );
+  const raceNoteIds = await workspace.evaluate(() =>
+    Array.from(document.querySelectorAll("[data-review-note]")).map((row) =>
+      Number(row.getAttribute("data-review-note")),
+    ),
+  );
+  if (raceNoteIds.length !== 2 || raceNoteIds.some((id) => !Number.isFinite(id))) {
+    throw new Error(`review notes did not render two ids: ${JSON.stringify(raceNoteIds)}`);
+  }
+  const [firstRaceNote, secondRaceNote] = raceNoteIds;
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    type ReviewGate = {
+      original: (message: unknown) => Promise<unknown>;
+      mode: "pass" | "holdBefore";
+      commands: Set<string>;
+      held: Array<{ message: unknown; resolve: (value: unknown) => void }>;
+    };
+    const gate: ReviewGate = {
+      original,
+      mode: "pass",
+      commands: new Set(["review-note-delete"]),
+      held: [],
+    };
+    (window as unknown as { __batonReviewGate?: ReviewGate }).__batonReviewGate = gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const command = (message as { request?: { command?: string } } | null)?.request
+        ?.command;
+      if (
+        gate.mode === "holdBefore" &&
+        command !== undefined &&
+        gate.commands.has(command)
+      ) {
+        return await new Promise((resolve) => {
+          gate.held.push({ message, resolve });
+        });
+      }
+      return await original(message);
+    }) as typeof runtime.sendMessage;
+  });
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonReviewGate?: { mode: string; commands: Set<string> } }
+    ).__batonReviewGate;
+    if (!gate) throw new Error("review notes gate missing");
+    gate.mode = "holdBefore";
+    gate.commands = new Set(["review-note-delete"]);
+  });
+  await workspace
+    .locator(`[data-review-note="${firstRaceNote}"] [data-action="delete-review-note"]`)
+    .click();
+  await workspace
+    .locator(
+      `[data-review-note="${firstRaceNote}"] [data-action="delete-review-note"][aria-busy="true"]`,
+    )
+    .waitFor({ timeout: 15000 });
+  const reviewWhileFirstHeld = await workspace.evaluate((firstId) => {
+    const first = document.querySelector(`[data-review-note="${firstId}"]`);
+    const rows = Array.from(document.querySelectorAll("[data-review-note]"));
+    const other = rows.find((row) => Number(row.getAttribute("data-review-note")) !== firstId);
+    const firstDelete = first?.querySelector<HTMLButtonElement>(
+      '[data-action="delete-review-note"]',
+    );
+    const otherDelete = other?.querySelector<HTMLButtonElement>(
+      '[data-action="delete-review-note"]',
+    );
+    const gate = (
+      window as unknown as { __batonReviewGate?: { held: unknown[] } }
+    ).__batonReviewGate;
+    return {
+      deleting: firstDelete?.textContent?.trim() ?? "",
+      spinner: firstDelete?.querySelector("[data-spinner]") !== null,
+      firstDisabled: firstDelete?.disabled ?? null,
+      otherDisabled: otherDelete?.disabled ?? null,
+      otherLabel: otherDelete?.textContent?.trim() ?? "",
+      held: gate?.held.length ?? -1,
+    };
+  }, firstRaceNote);
+  if (
+    !reviewWhileFirstHeld.deleting.includes("Deleting...") ||
+    !reviewWhileFirstHeld.spinner ||
+    reviewWhileFirstHeld.firstDisabled !== true ||
+    reviewWhileFirstHeld.otherDisabled !== false ||
+    reviewWhileFirstHeld.otherLabel !== "Delete" ||
+    reviewWhileFirstHeld.held !== 1
+  ) {
+    throw new Error(
+      `a held review note delete blocked another note: ${JSON.stringify(reviewWhileFirstHeld)}`,
+    );
+  }
+  await workspace
+    .locator(`[data-review-note="${secondRaceNote}"] [data-action="delete-review-note"]`)
+    .click();
+  await workspace
+    .locator(
+      `[data-review-note="${secondRaceNote}"] [data-action="delete-review-note"][aria-busy="true"]`,
+    )
+    .waitFor({ timeout: 15000 });
+  const bothReviewHeld = await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonReviewGate?: { held: unknown[] } }
+    ).__batonReviewGate;
+    const busy = document.querySelectorAll(
+      '[data-action="delete-review-note"][aria-busy="true"]',
+    ).length;
+    return { held: gate?.held.length ?? -1, busy };
+  });
+  if (bothReviewHeld.held !== 2 || bothReviewHeld.busy !== 2) {
+    throw new Error(
+      `two review note deletes should be held independently: ${JSON.stringify(bothReviewHeld)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonReviewGate?: { held: Array<{ resolve: (value: unknown) => void }> };
+      }
+    ).__batonReviewGate;
+    const item = gate?.held.shift();
+    if (!item) throw new Error("missing held review-note-delete request");
+    item.resolve({ ok: false, error: "Error: native host timed out (review-note-delete)" });
+  });
+  await workspace.waitForFunction(
+    (firstId) =>
+      document.querySelector(`[data-review-note-error="${firstId}"]`) !== null,
+    firstRaceNote,
+    { timeout: 15000 },
+  );
+  const reviewFailure = await workspace.evaluate((firstId) => {
+    const error = document.querySelector(`[data-review-note-error="${firstId}"]`);
+    const retry = error?.querySelector<HTMLButtonElement>(
+      '[data-action="retry-delete-review-note"]',
+    );
+    const firstDelete = document
+      .querySelector(`[data-review-note="${firstId}"]`)
+      ?.querySelector<HTMLButtonElement>('[data-action="delete-review-note"]');
+    const busyDeletes = document.querySelectorAll(
+      '[data-action="delete-review-note"][aria-busy="true"]',
+    ).length;
+    const errors = document.querySelectorAll("[data-review-note-error]").length;
+    const globalError = document.querySelector("[data-global-error]");
+    return {
+      text: error?.textContent?.trim() ?? "",
+      retryLabel: retry?.textContent?.trim() ?? "",
+      firstBusy: firstDelete?.getAttribute("aria-busy") ?? null,
+      firstDisabled: firstDelete?.disabled ?? null,
+      firstSpinner: firstDelete?.querySelector("[data-spinner]") !== null,
+      busyDeletes,
+      errors,
+      globalError: globalError?.textContent?.trim() ?? "",
+    };
+  }, firstRaceNote);
+  if (
+    !reviewFailure.text.includes("Baton Helper is not responding.") ||
+    reviewFailure.text.includes("native host timed out") ||
+    reviewFailure.retryLabel !== "Try again" ||
+    reviewFailure.firstBusy !== null ||
+    reviewFailure.firstDisabled !== false ||
+    reviewFailure.firstSpinner ||
+    reviewFailure.busyDeletes !== 1 ||
+    reviewFailure.errors !== 1 ||
+    reviewFailure.globalError.includes("Baton Helper")
+  ) {
+    throw new Error(
+      `a failed review note delete lost its own state: ${JSON.stringify(reviewFailure)}`,
+    );
+  }
+  if (process.env.BATON_E2E_REVIEW_NOTES_RACE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.locator("[data-review-bar]").scrollIntoViewIfNeeded();
+    await settleTransitions(workspace);
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_REVIEW_NOTES_RACE_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace.evaluate(async () => {
+    const gate = (
+      window as unknown as {
+        __batonReviewGate?: {
+          mode: string;
+          original: (message: unknown) => Promise<unknown>;
+          held: Array<{ message: unknown; resolve: (value: unknown) => void }>;
+        };
+      }
+    ).__batonReviewGate;
+    if (!gate) throw new Error("review notes gate missing");
+    gate.mode = "pass";
+    const item = gate.held.shift();
+    if (!item) throw new Error("missing held review-note-delete request");
+    item.resolve(await gate.original(item.message));
+  });
+  await workspace.waitForFunction(
+    (secondId) => document.querySelector(`[data-review-note="${secondId}"]`) === null,
+    secondRaceNote,
+    { timeout: 30000 },
+  );
+  const afterSecondDeleted = await workspace.evaluate((firstId) => ({
+    firstError:
+      document.querySelector(`[data-review-note-error="${firstId}"]`) !== null,
+    notes: document.querySelectorAll("[data-review-note]").length,
+  }), firstRaceNote);
+  if (!afterSecondDeleted.firstError || afterSecondDeleted.notes !== 1) {
+    throw new Error(
+      `another note's delete cleared the first note's failure: ${JSON.stringify(afterSecondDeleted)}`,
+    );
+  }
+  await workspace
+    .locator(`[data-review-note="${firstRaceNote}"] [data-action="retry-delete-review-note"]`)
+    .click();
+  await workspace.waitForFunction(
+    (firstId) => document.querySelector(`[data-review-note="${firstId}"]`) === null,
+    firstRaceNote,
+    { timeout: 30000 },
+  );
+  // A failed note add keeps the composer open with its draft and Try again.
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonReviewGate?: { mode: string; commands: Set<string> } }
+    ).__batonReviewGate;
+    if (!gate) throw new Error("review notes gate missing");
+    gate.mode = "holdBefore";
+    gate.commands = new Set(["review-note-add"]);
+  });
+  await reviewAnchor.locator('[data-action="diff-add-note"]').click();
+  await workspace.locator("[data-review-note-input]").fill("composer race note");
+  await workspace.locator('[data-action="save-review-note"]').click();
+  await workspace
+    .locator('[data-action="save-review-note"][aria-busy="true"]')
+    .waitFor({ timeout: 15000 });
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonReviewGate?: { held: Array<{ resolve: (value: unknown) => void }> };
+      }
+    ).__batonReviewGate;
+    const item = gate?.held.shift();
+    if (!item) throw new Error("missing held review-note-add request");
+    item.resolve({ ok: false, error: "Error: native host timed out (review-note-add)" });
+  });
+  await workspace
+    .locator("[data-review-note-composer-error]")
+    .waitFor({ timeout: 15000 });
+  const composerFailure = await workspace.evaluate(() => {
+    const composer = document.querySelector("[data-review-note-composer]");
+    const error = composer?.querySelector("[data-review-note-composer-error]");
+    const retry = error?.querySelector<HTMLButtonElement>(
+      '[data-action="retry-save-review-note"]',
+    );
+    const input = composer?.querySelector<HTMLTextAreaElement>("[data-review-note-input]");
+    const save = composer?.querySelector<HTMLButtonElement>(
+      '[data-action="save-review-note"]',
+    );
+    const globalError = document.querySelector("[data-global-error]");
+    return {
+      open: composer !== null,
+      draft: input?.value ?? "",
+      text: error?.textContent?.trim() ?? "",
+      retryLabel: retry?.textContent?.trim() ?? "",
+      saveBusy: save?.getAttribute("aria-busy") ?? null,
+      saveDisabled: save?.disabled ?? null,
+      notes: document.querySelectorAll("[data-review-note]").length,
+      globalError: globalError?.textContent?.trim() ?? "",
+    };
+  });
+  if (
+    !composerFailure.open ||
+    composerFailure.draft !== "composer race note" ||
+    !composerFailure.text.includes("Baton Helper is not responding.") ||
+    composerFailure.text.includes("native host timed out") ||
+    composerFailure.retryLabel !== "Try again" ||
+    composerFailure.saveBusy !== null ||
+    composerFailure.saveDisabled !== false ||
+    composerFailure.notes !== 0 ||
+    composerFailure.globalError.includes("Baton Helper")
+  ) {
+    throw new Error(
+      `a failed review note add lost its composer: ${JSON.stringify(composerFailure)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonReviewGate?: { mode: string; commands: Set<string> } }
+    ).__batonReviewGate;
+    if (!gate) throw new Error("review notes gate missing");
+    gate.mode = "pass";
+    gate.commands = new Set(["review-note-delete", "review-note-add"]);
+  });
+  await workspace.locator('[data-action="retry-save-review-note"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document.querySelectorAll("[data-review-note]").length === 1 &&
+      document.querySelector("[data-review-note-composer]") === null,
+    undefined,
+    { timeout: 30000 },
+  );
+  await workspace.locator('[data-action="delete-review-note"]').click();
+  await workspace.waitForFunction(
+    () => document.querySelectorAll("[data-review-note]").length === 0,
+    undefined,
+    { timeout: 30000 },
+  );
+
   // Local commit flow in Changes and Checks tab in the right panel.
   writeFileSync(join(projectDir, "commit-e2e.txt"), "committed from changes panel\n");
   const commitSection = workspace.locator("[data-commit-section]").first();

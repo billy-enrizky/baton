@@ -1,3 +1,11 @@
+## 2026-12-31 Parallel rustc frontend for the Windows cross-check
+
+The windows job's two `cargo check` commands compile the workspace crate with the single-threaded frontend, so the job stayed at 65 to 75 seconds after the Test step change. The `Windows cross-compiler` step now writes the same workspace-only `RUSTC_WORKSPACE_WRAPPER` (`RUSTC_BOOTSTRAP=1`, `-Zthreads="$(nproc)"`) to `$GITHUB_ENV`, so both `Windows cross-check` steps inherit it; the dependency units stay unwrapped and the cargo cache stays valid.
+
+Same-window full-suite dispatches at 21:56Z, main `53044630435` against branch `53044638181`: the `Windows cross-check` step measured 9 seconds against 17, the `Windows cross-check test target` step 18 against 29, and the job 59 seconds against 65 with slower cache restores on the branch (5 and 9 seconds against 2 and 4). The branch run's other jobs: integration-1 56, integration-2 42, Build 54, Check 57, lib-2 65, lib-3 80, lib-4 84 (lib-1 runs the timing seed on a dispatch).
+
+Cost: two full-suite dispatches; no paid runner and nothing new that needs an account, secret, or increased spend.
+
 ## 2026-12-31 Timing seed wrapper and listing budget
 
 Two workflow_dispatch runs, `53041656392` on main and `53041664948` on branch `ci/parallel-tune`, failed the dispatch-only `Record per-test timings` step with exit 124. The serial nextest run finished (`4024 tests run: 4024 passed (1 leaky), 0 skipped`, map summing to 176.1 s against 241 s of wall time) and then `budget.sh 60 cargo test --locked --lib -- --list` timed out. That listing command rebuilds the lib test binary: in the successful dispatch `53039008447` the same command took 49.35 s of build inside a 264-second step, so the 60-second cap sat inside the measured range.

@@ -5,7 +5,8 @@
 //! picker, a new thread, and the Vim composer mode toggle. The toggle is
 //! unbound until a user assigns it, like Codex's `toggle_vim_mode`. Bindings
 //! are limited to `ctrl+<letter>` so a rebind cannot steal Enter, Esc, arrows,
-//! or the Alt shortcuts that the TUI already reserves. The composer's
+//! or the Alt shortcuts that the TUI already reserves. The letter can be ASCII
+//! or Unicode and folds to lowercase, so `ctrl+В` matches `ctrl+в`. The composer's
 //! readline-style editing keys are resolved by one function so the guide and
 //! the input path agree.
 
@@ -54,14 +55,25 @@ pub struct Binding {
     letter: char,
 }
 
+/// Folds one character to a single lowercase letter. A character whose
+/// lowercase form is more than one character (`İ`) cannot be a binding.
+fn fold_letter(letter: char) -> Option<char> {
+    let mut lowered = letter.to_lowercase();
+    let first = lowered.next()?;
+    lowered.next().is_none().then_some(first)
+}
+
 impl Binding {
     pub fn ctrl(letter: char) -> Option<Binding> {
-        let letter = letter.to_ascii_lowercase();
-        if letter.is_ascii_lowercase() && !RESERVED.contains(&letter) {
-            Some(Binding { letter })
+        let letter = fold_letter(letter)?;
+        // ASCII keeps the reserved set; a non-ASCII letter cannot collide with
+        // a fixed Ctrl shortcut, because those are ASCII.
+        let allowed = if letter.is_ascii() {
+            letter.is_ascii_lowercase() && !RESERVED.contains(&letter)
         } else {
-            None
-        }
+            letter.is_alphabetic()
+        };
+        allowed.then_some(Binding { letter })
     }
 
     pub fn parse(spec: &str) -> Option<Binding> {
@@ -100,7 +112,11 @@ impl Binding {
     }
 
     pub fn matches(self, key: &KeyEvent) -> bool {
-        key.code == KeyCode::Char(self.letter)
+        let letter_matches = matches!(
+            key.code,
+            KeyCode::Char(letter) if fold_letter(letter) == Some(self.letter)
+        );
+        letter_matches
             && key.modifiers.contains(KeyModifiers::CONTROL)
             && !key.modifiers.contains(KeyModifiers::ALT)
     }
@@ -472,6 +488,43 @@ mod tests {
         assert!(Binding::parse("x").is_none());
         assert!(Binding::parse("alt+x").is_none());
         assert!(Binding::parse("ctrl+xx").is_none());
+    }
+
+    #[test]
+    fn a_unicode_letter_binds_and_matches_case_insensitively() {
+        let binding = Binding::parse("ctrl+В").expect("a Cyrillic letter parses");
+        assert_eq!(binding.spec(), "ctrl+в");
+        assert_eq!(Binding::parse("CTRL+в"), Some(binding));
+        assert!(binding.matches(&KeyEvent::new(KeyCode::Char('в'), KeyModifiers::CONTROL)));
+        assert!(binding.matches(&KeyEvent::new(KeyCode::Char('В'), KeyModifiers::CONTROL)));
+        assert!(!binding.matches(&KeyEvent::new(KeyCode::Char('в'), KeyModifiers::NONE)));
+        assert_eq!(
+            Binding::from_key(&KeyEvent::new(KeyCode::Char('в'), KeyModifiers::CONTROL)),
+            Some(binding)
+        );
+        let keymap = Keymap::default()
+            .with_binding("command_palette", binding)
+            .expect("the unicode binding is free");
+        assert_eq!(
+            keymap.action_for(&KeyEvent::new(KeyCode::Char('в'), KeyModifiers::CONTROL)),
+            Some("command_palette")
+        );
+        let config = BTreeMap::from([("command_palette".to_string(), "ctrl+в".to_string())]);
+        assert_eq!(
+            spec(&from_config(&config).unwrap(), "command_palette"),
+            "ctrl+в"
+        );
+    }
+
+    #[test]
+    fn a_binding_must_fold_to_one_ascii_or_unicode_letter() {
+        assert!(Binding::parse("ctrl+İ").is_none());
+        assert!(Binding::parse("ctrl+с").is_some());
+        assert!(Binding::parse("ctrl+С").is_some());
+        assert!(Binding::parse("ctrl+1").is_none());
+        assert!(Binding::parse("ctrl+!").is_none());
+        assert!(Binding::parse("ctrl+в!").is_none());
+        assert!(Binding::parse("ctrl+c").is_none());
     }
 
     #[test]

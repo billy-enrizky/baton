@@ -3,7 +3,8 @@
 ## Sub-features
 - `/keymap` lists the eight rebindable global actions with their live bindings
 - Enter starts key capture; `ctrl+<letter>` binds it and Esc cancels
-- Bindings are limited to Ctrl plus a letter; fixed shortcuts such as Ctrl+C and Ctrl+G are refused
+- Bindings are Ctrl plus one ASCII or Unicode alphabetic letter; fixed ASCII shortcuts such as Ctrl+C and Ctrl+G stay refused, and case folds so `ctrl+В` is stored and matched as `ctrl+в`
+- On a terminal that reports Kitty CSI u key events, a non-Latin layout character reaches a configured binding; the legacy ASCII control byte still matches its ASCII letter
 - The eight actions cannot share a key, but their defaults may be swapped
 - The navigation actions open the model picker (Ctrl+P), the harness switch picker (Ctrl+E), the thread picker (Ctrl+R), and a new thread (Ctrl+N)
 - An unconfigured default moves to a free letter when a configured binding takes its key, so adding an action does not break an older config
@@ -17,7 +18,7 @@
 - `toggle_vim_mode` starts unbound (`-`), flips the Vim composer mode live with `vim composer mode on; esc enters normal, i or a inserts` or `vim composer mode off`, and saves `keymap.toggle_vim_mode`
 
 ## How to get to it (user POV)
-Type `/keymap`, move with Up and Down, press Enter, then press `ctrl+<letter>`.
+Type `/keymap`, move with Up and Down, press Enter, then press `ctrl+<letter>` (ASCII or Unicode).
 
 ## Driving it with the PTY/CLI harness
 ```sh
@@ -55,6 +56,13 @@ printf '%s' '{"terminal":{"shell":"/bin/cat"},"keymap":{"open_terminal":"ctrl+x"
 
 The focused slash probe opens `/keymap`, captures Ctrl+X for `expand_diffs`, checks the notice, and checks that the saved `config.json` still has the settings written earlier. An older config that binds `expand_diffs` to Ctrl+B is checked with Ctrl+E, which proves `open_terminal` kept Ctrl+E and the later `open_switch` default moved to Ctrl+F.
 
+The Unicode binding has its own real-TUI run. It loads `ctrl+в` into `keymap.command_palette`, requires both Ctrl+в and Ctrl+В to open the palette, requires Ctrl+K to stop opening it, opens `/keymap`, captures Ctrl+ф for `expand_diffs`, checks both bindings persist in `config.json`, and reuses Ctrl+в:
+
+```sh
+.agents/skills/verify-baton/scripts/unicode_keymap_probe.py \
+  --binary target/debug/baton
+```
+
 The navigation bindings have their own real-TUI runs. Each one starts from a seeded thread, presses the default key, and requires the picker header:
 
 ```sh
@@ -74,6 +82,7 @@ The navigation bindings have their own real-TUI runs. Each one starts from a see
 ```
 
 ## Gotchas
-- Only Ctrl plus a letter is accepted; Alt combinations are reserved for the pane shortcuts.
+- The keymap accepts Ctrl plus one ASCII or Unicode alphabetic letter. Fixed ASCII shortcuts such as Ctrl+C and Ctrl+G remain reserved, and Alt combinations are reserved for the pane shortcuts.
+- A non-Latin layout character is matched from the reported logical character. Physical Ctrl+C and Ctrl+D base-layout fallback is a separate crossterm limitation; the fixed Ctrl+C interrupt path remains ASCII.
 - A malformed or conflicting `keymap` map falls back to the defaults and is shown in the picker; it never blocks startup.
 - The `/help` banner names the default Ctrl+T and points to `/keymap`; the live diff hint uses the saved binding.

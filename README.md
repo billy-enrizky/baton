@@ -450,7 +450,7 @@ Type `/` to see commands. Typing a command followed by a space always answers: i
 | `/goal` | Set, pause, resume, or clear the goal on every open harness thread in this project; the status bar shows elapsed active time, and new threads inherit the goal |
 | `/settings` | Change the global default session mode, send shortcut, terminal bell, missed-run policy, theme, Vim composer mode, and old tool call retention, and inspect harness settings |
 | `/theme` | Choose `auto`, `light`, or `dark`; bare `/theme` opens the settings theme row |
-| `/keymap` | Rebind the global diff, palette, terminal, model, switch, thread, new-thread, and Vim composer mode keys with a key-capture picker |
+| `/keymap` | Rebind the global diff, palette, terminal, model, switch, thread, new-thread, and Vim composer mode keys with a key-capture picker; `ctrl+<letter>` accepts ASCII or Unicode letters |
 | `/roles` | Inspect the four roles, models, and prompt sources |
 | `/role` | Pin an empty thread to one role's prompt, harness, model, and effort; `/role off` clears the pin |
 

@@ -3,6 +3,7 @@ import { JSDOM } from "jsdom";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { FileViewer } from "../src/workspace/FileViewer";
+import type { FileEditorView } from "../src/workspace/fileEdit";
 
 const dom = new JSDOM("<!doctype html><html><body><div id=\"root\"></div></body></html>", {
   url: "https://example.test",
@@ -17,6 +18,30 @@ Object.assign(globalThis, {
 afterAll(() => {
   Object.assign(globalThis, previous);
 });
+
+const editorDefaults: FileEditorView = {
+  editable: false,
+  deletable: false,
+  editing: false,
+  saving: false,
+  saveError: false,
+  confirmingDelete: false,
+  deleting: false,
+  deleteError: false,
+  busy: false,
+  draft: "",
+  error: null,
+};
+
+const editorHandlers = {
+  onEdit: () => {},
+  onDraftChange: () => {},
+  onCancelEdit: () => {},
+  onSave: () => {},
+  onPromptDelete: () => {},
+  onCancelDelete: () => {},
+  onConfirmDelete: () => {},
+};
 
 const pngDataUrl =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
@@ -35,6 +60,8 @@ describe("file viewer media previews", () => {
     await act(async () => {
       root.render(
         <FileViewer
+          editor={editorDefaults}
+          {...editorHandlers}
           preview={{
             path: "reports/people.csv",
             kind: "text",
@@ -77,6 +104,8 @@ describe("file viewer media previews", () => {
     await act(async () => {
       root.render(
         <FileViewer
+          editor={editorDefaults}
+          {...editorHandlers}
           preview={{
             path: "assets/pixel.png",
             kind: "image",
@@ -133,6 +162,8 @@ describe("file viewer media previews", () => {
     await act(async () => {
       root.render(
         <FileViewer
+          editor={editorDefaults}
+          {...editorHandlers}
           preview={{
             path: "assets/photo.jpg",
             kind: "image",
@@ -160,6 +191,8 @@ describe("file viewer media previews", () => {
     const root = createRoot(document.getElementById("root")!);
     const render = (busy: boolean) => (
       <FileViewer
+          editor={editorDefaults}
+          {...editorHandlers}
         preview={{
           path: "assets/pixel.png",
           kind: "image",
@@ -195,6 +228,8 @@ describe("file viewer media previews", () => {
     const root = createRoot(document.getElementById("root")!);
     const render = (busy: boolean) => (
       <FileViewer
+          editor={editorDefaults}
+          {...editorHandlers}
         preview={{
           path: "assets/pixel.png",
           kind: "image",
@@ -230,6 +265,201 @@ describe("file viewer media previews", () => {
     ).not.toBeNull();
     expect(document.querySelector('[data-action="file-reload"]')?.getAttribute("aria-busy")).toBe(
       "true",
+    );
+    await act(async () => root.unmount());
+  });
+});
+
+describe("file viewer editing and delete controls", () => {
+  const withEditor = (overrides: Partial<typeof editorDefaults>) => ({
+    ...editorDefaults,
+    ...overrides,
+  });
+
+  test("shows Edit and Delete only when the preview has a revision", async () => {
+    const root = createRoot(document.getElementById("root")!);
+    const render = (editable: boolean, deletable: boolean) => (
+      <FileViewer
+        preview={{
+          path: "notes.txt",
+          kind: "text",
+          text: "one\n",
+          truncated: false,
+          sha256: "a".repeat(64),
+          editable,
+        }}
+        editor={withEditor({ editable, deletable })}
+        {...editorHandlers}
+        onClose={() => {}}
+        onReload={() => {}}
+      />
+    );
+    await act(async () => root.render(render(false, false)));
+    expect(document.querySelector('[data-action="file-edit"]')).toBeNull();
+    expect(document.querySelector('[data-action="file-delete"]')).toBeNull();
+
+    await act(async () => root.render(render(true, true)));
+    expect(document.querySelector('[data-action="file-edit"]')).not.toBeNull();
+    expect(document.querySelector('[data-action="file-delete"]')).not.toBeNull();
+    expect(document.querySelector('[data-action="file-reload"]')).not.toBeNull();
+
+    await act(async () =>
+      root.render(
+        <FileViewer
+          preview={{
+            path: "pixel.png",
+            kind: "image",
+            mime_type: "image/png",
+            data_url: pngDataUrl,
+            width: 120,
+            height: 64,
+            bytes: 2048,
+            truncated: false,
+            sha256: "b".repeat(64),
+          }}
+          editor={withEditor({ editable: false, deletable: true })}
+          {...editorHandlers}
+          onClose={() => {}}
+          onReload={() => {}}
+        />,
+      ),
+    );
+    expect(document.querySelector('[data-action="file-edit"]')).toBeNull();
+    expect(document.querySelector('[data-action="file-delete"]')).not.toBeNull();
+    await act(async () => root.unmount());
+  });
+
+  test("shows the textarea, Save, Cancel, and the saving spinner", async () => {
+    const root = createRoot(document.getElementById("root")!);
+    const render = (saving: boolean) => (
+      <FileViewer
+        preview={{
+          path: "notes.txt",
+          kind: "text",
+          text: "one\n",
+          truncated: false,
+          sha256: "a".repeat(64),
+          editable: true,
+        }}
+        editor={withEditor({
+          editable: true,
+          deletable: true,
+          editing: true,
+          saving,
+          draft: "two\n",
+        })}
+        {...editorHandlers}
+        onClose={() => {}}
+        onReload={() => {}}
+      />
+    );
+    await act(async () => root.render(render(false)));
+    const textarea = document.querySelector<HTMLTextAreaElement>("[data-file-editor]")!;
+    expect(textarea.value).toBe("two\n");
+    expect(textarea.disabled).toBe(false);
+    expect(document.querySelector('[data-action="file-edit-cancel"]')).not.toBeNull();
+    expect(document.querySelector('[data-action="file-edit-save"]')?.textContent).toBe("Save");
+    expect(document.querySelector('[data-action="file-edit"]')).toBeNull();
+    expect(document.querySelector('[data-action="file-delete"]')).toBeNull();
+    expect(document.querySelector('[data-action="file-preview-close"]')).toBeNull();
+    expect(document.querySelector("[data-file-meta]")?.textContent).toBe("1 line");
+
+    await act(async () => root.render(render(true)));
+    const save = document.querySelector<HTMLButtonElement>('[data-action="file-edit-save"]')!;
+    expect(save.disabled).toBe(true);
+    expect(save.getAttribute("aria-busy")).toBe("true");
+    expect(save.textContent).toContain("Saving...");
+    expect(save.querySelector("[data-spinner]")).not.toBeNull();
+    expect(document.querySelector<HTMLTextAreaElement>("[data-file-editor]")?.disabled).toBe(true);
+    expect(document.querySelector<HTMLButtonElement>('[data-action="file-edit-cancel"]')?.disabled).toBe(
+      true,
+    );
+    await act(async () => root.unmount());
+  });
+
+  test("shows the save error inline with a Reload file action", async () => {
+    const root = createRoot(document.getElementById("root")!);
+    await act(async () => {
+      root.render(
+        <FileViewer
+          preview={{
+            path: "notes.txt",
+            kind: "text",
+            text: "one\n",
+            truncated: false,
+            sha256: "a".repeat(64),
+            editable: true,
+          }}
+          editor={withEditor({
+            editable: true,
+            deletable: true,
+            editing: true,
+            saveError: true,
+            error: "this file changed on disk since it was opened",
+            draft: "two\n",
+          })}
+          {...editorHandlers}
+          onClose={() => {}}
+          onReload={() => {}}
+        />,
+      );
+    });
+    const error = document.querySelector("[data-file-edit-error]");
+    expect(error?.textContent).toContain("this file changed on disk since it was opened");
+    expect(error?.querySelector('[data-action="file-edit-reload"]')?.textContent).toBe("Reload file");
+    expect(document.querySelector<HTMLTextAreaElement>("[data-file-editor]")?.value).toBe("two\n");
+    await act(async () => root.unmount());
+  });
+
+  test("asks to confirm a delete, shows the deleting spinner, and keeps the preview on error", async () => {
+    const root = createRoot(document.getElementById("root")!);
+    const render = (overrides: Partial<typeof editorDefaults>) => (
+      <FileViewer
+        preview={{
+          path: "notes.txt",
+          kind: "text",
+          text: "one\n",
+          truncated: false,
+          sha256: "a".repeat(64),
+          editable: true,
+        }}
+        editor={withEditor({ editable: true, deletable: true, ...overrides })}
+        {...editorHandlers}
+        onClose={() => {}}
+        onReload={() => {}}
+      />
+    );
+    await act(async () => root.render(render({ confirmingDelete: true })));
+    expect(document.querySelector(".file-viewer__confirm-text")?.textContent).toBe(
+      "Delete this file?",
+    );
+    expect(document.querySelector('[data-action="file-delete-confirm"]')?.textContent).toBe(
+      "Delete",
+    );
+    expect(document.querySelector('[data-action="file-delete-cancel"]')).not.toBeNull();
+    expect(document.querySelector('[data-action="file-delete"]')).toBeNull();
+
+    await act(async () => root.render(render({ deleting: true })));
+    const confirm = document.querySelector<HTMLButtonElement>(
+      '[data-action="file-delete-confirm"]',
+    )!;
+    expect(confirm.disabled).toBe(true);
+    expect(confirm.textContent).toContain("Deleting...");
+    expect(confirm.querySelector("[data-spinner]")).not.toBeNull();
+    expect(document.querySelector<HTMLButtonElement>('[data-action="file-delete-cancel"]')?.disabled).toBe(
+      true,
+    );
+
+    await act(async () =>
+      root.render(
+        render({ deleteError: true, error: "this file changed on disk since it was opened" }),
+      ),
+    );
+    expect(document.querySelector("[data-file-delete-error]")?.textContent).toContain(
+      "this file changed on disk since it was opened",
+    );
+    expect(document.querySelector('[data-action="file-delete-confirm"]')?.textContent).toBe(
+      "Delete",
     );
     await act(async () => root.unmount());
   });

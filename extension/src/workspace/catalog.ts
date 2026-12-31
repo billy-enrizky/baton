@@ -390,6 +390,14 @@ export type FilePreview = {
   width?: number;
   height?: number;
   bytes?: number;
+  sha256?: string | null;
+  editable?: boolean;
+};
+
+export type FileMutationResult = {
+  path: string;
+  sha256: string;
+  bytes: number;
 };
 export type UsageRow = {
   turn: number;

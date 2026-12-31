@@ -7389,6 +7389,94 @@ try {
     .getByText("demo.txt:2")
     .waitFor({ timeout: 15000 });
 
+  // Files can be created, edited, conflicted, and deleted from the panel.
+  await workspace.locator('[data-action="file-new"]').click();
+  const createForm = workspace.locator("[data-file-create]");
+  await createForm.waitFor({ timeout: 5000 });
+  await createForm.locator('input[name="newFilePath"]').fill("notes/fresh.md");
+  await workspace.locator('[data-action="file-create-submit"]').click();
+  await workspace
+    .locator("[data-file-create-error]")
+    .getByText("folder does not exist")
+    .waitFor({ timeout: 15000 });
+  await createForm.locator('input[name="newFilePath"]').fill("fresh.md");
+  await workspace.locator('[data-action="file-create-submit"]').click();
+  const fileEditor = workspace.locator("[data-file-editor]");
+  await fileEditor.waitFor({ timeout: 15000 });
+  if ((await fileEditor.inputValue()) !== "") {
+    throw new Error("a new file did not open with an empty draft");
+  }
+  const freshPath = join(projectDir, "fresh.md");
+  await fileEditor.fill("first line\n");
+  if (process.env.BATON_E2E_FILE_EDIT_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.screenshot({ path: process.env.BATON_E2E_FILE_EDIT_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace.locator('[data-action="file-edit-save"]').click();
+  await fileEditor.waitFor({ state: "detached", timeout: 15000 });
+  await workspace
+    .locator("[data-file-preview]")
+    .getByText("first line")
+    .waitFor({ timeout: 15000 });
+  if (!existsSync(freshPath) || readFileSync(freshPath, "utf8") !== "first line\n") {
+    throw new Error("the new file was not written to disk");
+  }
+  await workspace
+    .locator("[data-file-results]")
+    .getByRole("button", { name: "fresh.md" })
+    .waitFor({ timeout: 15000 });
+
+  // Edit it again, then change the file on disk so Save reports the conflict
+  // inline with the draft kept and Reload picks up the disk copy.
+  await workspace.locator('[data-action="file-edit"]').click();
+  await fileEditor.fill("second line\n");
+  writeFileSync(freshPath, "changed outside\n");
+  await workspace.locator('[data-action="file-edit-save"]').click();
+  const editError = workspace.locator("[data-file-edit-error]");
+  await editError.getByText("changed on disk").waitFor({ timeout: 15000 });
+  if ((await fileEditor.inputValue()) !== "second line\n") {
+    throw new Error("a failed save did not keep the draft");
+  }
+  await editError.locator('[data-action="file-edit-reload"]').click();
+  await workspace
+    .locator("[data-file-preview]")
+    .getByText("changed outside")
+    .waitFor({ timeout: 15000 });
+  if ((await workspace.locator("[data-file-editor]").count()) !== 0) {
+    throw new Error("reload after a conflict did not return to view mode");
+  }
+
+  // Delete asks inline, Cancel keeps the file, and Delete removes it from disk
+  // and from the file tree.
+  await workspace.locator('[data-action="file-delete"]').click();
+  await workspace.locator(".file-viewer__confirm-text").waitFor({ timeout: 5000 });
+  await workspace.locator('[data-action="file-delete-cancel"]').click();
+  if (!existsSync(freshPath)) throw new Error("cancelling delete removed the file");
+  await workspace.locator('[data-action="file-delete"]').click();
+  await workspace.locator('[data-action="file-delete-confirm"]').click();
+  await workspace
+    .locator("[data-file-preview]")
+    .waitFor({ state: "detached", timeout: 15000 });
+  if (existsSync(freshPath)) throw new Error("delete did not remove the file");
+  await workspace.locator('input[name="fileQuery"]').fill("");
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector('[data-action="refresh-files"]')?.getAttribute("aria-busy") !== "true",
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace
+    .locator("[data-file-results]")
+    .getByRole("button", { name: "demo.txt" })
+    .waitFor({ timeout: 15000 });
+  if (
+    (await workspace.locator("[data-file-results]").getByRole("button", { name: "fresh.md" }).count()) !== 0
+  ) {
+    throw new Error("the deleted file is still in the file tree");
+  }
+
   // Composer @ file mention picker queries host files and inserts @path on Enter.
   await workspace.locator('[data-rail="threads"]').click();
   const mentionInput = workspace.locator('textarea[name="prompt"]');

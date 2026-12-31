@@ -2683,6 +2683,9 @@ fn socket_command_scope(command: &str) -> &'static str {
         | "project-scratch"
         | "worktree-create"
         | "project-pick-folder"
+        | "file-write"
+        | "file-create"
+        | "file-delete"
         | "schedule-add"
         | "schedule-trigger"
         | "schedule-pause"
@@ -5018,6 +5021,39 @@ fn handle_socket_line_with_pty(
     if command == "file-read" {
         let grant = grant.as_ref().expect("a read command verified its grant");
         return file_read_request(store, grant, id, &value);
+    }
+    if command == "file-write" {
+        let grant = grant.expect("file-write requires a verified grant");
+        return file_mutation_request(
+            store,
+            engine,
+            &grant,
+            id,
+            &value,
+            crate::audit::AuditAction::FileWrite,
+        );
+    }
+    if command == "file-create" {
+        let grant = grant.expect("file-create requires a verified grant");
+        return file_mutation_request(
+            store,
+            engine,
+            &grant,
+            id,
+            &value,
+            crate::audit::AuditAction::FileCreate,
+        );
+    }
+    if command == "file-delete" {
+        let grant = grant.expect("file-delete requires a verified grant");
+        return file_mutation_request(
+            store,
+            engine,
+            &grant,
+            id,
+            &value,
+            crate::audit::AuditAction::FileDelete,
+        );
     }
     if command == "usage" {
         let grant = grant.as_ref().expect("a read command verified its grant");
@@ -9058,6 +9094,98 @@ fn read_file_prefix(path: &std::path::Path, limit: u64) -> std::io::Result<Vec<u
     Ok(bytes)
 }
 
+/// Applies one of the three operate-scope project file mutations: rewrite an
+/// existing file at a known revision, create a new file, or delete an existing
+/// file at a known revision. Paths stay inside the project, repository
+/// metadata is refused, and every success appends one audit row without the
+/// file contents.
+fn file_mutation_request(
+    store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+    action: crate::audit::AuditAction,
+) -> Value {
+    let (cwd, args) = match project_root_or_cwd(store, grant, id.clone(), value) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let path = match args.get("path").and_then(Value::as_str) {
+        Some(path) if !path.is_empty() && path.len() <= 4096 && !path.contains('\0') => path,
+        _ => {
+            return error_response(
+                id,
+                "malformed_line",
+                "args.path must be a non-empty relative file path",
+            )
+        }
+    };
+    let result = match action {
+        crate::audit::AuditAction::FileWrite => {
+            let Some(text) = args.get("text").and_then(Value::as_str) else {
+                return error_response(id, "malformed_line", "file-write args.text is required");
+            };
+            let Some(expected) = args.get("expected_sha256").and_then(Value::as_str) else {
+                return error_response(
+                    id,
+                    "malformed_line",
+                    "file-write args.expected_sha256 is required",
+                );
+            };
+            crate::files::write_project_file(&cwd, path, text, expected)
+        }
+        crate::audit::AuditAction::FileCreate => {
+            let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+            crate::files::create_project_file(&cwd, path, text)
+        }
+        crate::audit::AuditAction::FileDelete => {
+            let Some(expected) = args.get("expected_sha256").and_then(Value::as_str) else {
+                return error_response(
+                    id,
+                    "malformed_line",
+                    "file-delete args.expected_sha256 is required",
+                );
+            };
+            crate::files::delete_project_file(&cwd, path, expected)
+        }
+        _ => unreachable!("file_mutation_request only handles file actions"),
+    };
+    let mutation = match result {
+        Ok(mutation) => mutation,
+        Err(error) => return error_response(id, error.code(), error.to_string()),
+    };
+    let environment = engine
+        .map(EnginePool::environment)
+        .unwrap_or_else(|| "unclaimed".into());
+    let thread_id = args.get("thread").and_then(Value::as_str);
+    if let Ok(event) = crate::audit::grant_event(
+        &grant.grant_id,
+        &environment,
+        Some(&mutation.path),
+        thread_id,
+        action,
+        &json!({
+            "path": mutation.path,
+            "bytes": mutation.bytes,
+            "sha256": mutation.sha256,
+            "project": cwd.display().to_string(),
+        }),
+    ) {
+        if let Err(error) = store.append_audit_event(&event) {
+            return error_response(id, "internal", error.to_string());
+        }
+    }
+    response(
+        id,
+        json!({
+            "path": mutation.path,
+            "sha256": mutation.sha256,
+            "bytes": mutation.bytes,
+        }),
+    )
+}
+
 fn file_read_request(
     store: &BatonStore,
     grant: &crate::store::GrantSummary,
@@ -9086,6 +9214,7 @@ fn file_read_request(
         Ok(metadata) => metadata,
         Err(error) => return error_response(id, "internal", error.to_string()),
     };
+    let sha256 = crate::files::file_sha256(&target);
     let head = match read_file_prefix(&target, IMAGE_SNIFF_BYTES) {
         Ok(bytes) => bytes,
         Err(error) => return error_response(id, "internal", error.to_string()),
@@ -9123,6 +9252,7 @@ fn file_read_request(
                         "width": width,
                         "height": height,
                         "bytes": metadata.len(),
+                        "sha256": sha256,
                         "truncated": true,
                     }),
                 );
@@ -9141,6 +9271,7 @@ fn file_read_request(
                         "width": width,
                         "height": height,
                         "bytes": bytes.len(),
+                        "sha256": sha256,
                         "truncated": true,
                     }),
                 );
@@ -9160,6 +9291,7 @@ fn file_read_request(
                     "height": height,
                     "bytes": bytes.len(),
                     "data_url": data_url,
+                    "sha256": sha256,
                     "truncated": false,
                 }),
             );
@@ -9181,7 +9313,9 @@ fn file_read_request(
         }
         return error_response(id, "malformed_line", "binary files cannot be previewed");
     }
+    let valid_utf8 = std::str::from_utf8(slice).is_ok();
     let text = String::from_utf8_lossy(slice).to_string();
+    let editable = !truncated && valid_utf8 && sha256.is_some();
     response(
         id,
         json!({
@@ -9189,6 +9323,9 @@ fn file_read_request(
             "kind": "text",
             "text": text,
             "truncated": truncated,
+            "bytes": metadata.len(),
+            "sha256": sha256,
+            "editable": editable,
         }),
     )
 }
@@ -17971,6 +18108,247 @@ exit 1
         );
         assert_eq!(missing["ok"], false, "{missing}");
         assert_eq!(missing["error"]["code"], "wrong_project", "{missing}");
+    }
+
+    #[test]
+    fn file_mutations_require_operate_stay_inside_the_project_and_audit() {
+        let (dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let thread = store
+            .list_threads(None)
+            .unwrap()
+            .into_iter()
+            .find(|thread| thread.title == "protocol")
+            .unwrap();
+        let pty = crate::pty_host::PtyRegistry::default();
+        let request = |grant: &crate::grants::MintedGrant, id: u64, command: &str, args: Value| {
+            handle_socket_line_with_pty(
+                &store,
+                home.path(),
+                &json!({
+                    "v": 1,
+                    "kind": "request",
+                    "id": id,
+                    "command": command,
+                    "grant_id": &grant.summary.grant_id,
+                    "secret": &grant.secret,
+                    "args": args,
+                })
+                .to_string(),
+                None,
+                &pty,
+            )
+        };
+
+        for command in ["file-create", "file-write", "file-delete"] {
+            let denied = request(
+                &read,
+                1,
+                command,
+                json!({"thread": thread.id, "path": "a.txt"}),
+            );
+            assert_eq!(
+                denied["error"]["code"], "not_permitted",
+                "{command}: {denied}"
+            );
+        }
+
+        let missing_path = request(&operate, 2, "file-create", json!({"thread": thread.id}));
+        assert_eq!(
+            missing_path["error"]["code"], "malformed_line",
+            "{missing_path}"
+        );
+        let missing_folder = request(
+            &operate,
+            3,
+            "file-create",
+            json!({"thread": thread.id, "path": "notes/todo.txt"}),
+        );
+        assert_eq!(
+            missing_folder["error"]["code"], "not_found",
+            "{missing_folder}"
+        );
+
+        let created = request(
+            &operate,
+            4,
+            "file-create",
+            json!({"thread": thread.id, "path": "notes.txt", "text": "one\n"}),
+        );
+        assert_eq!(created["ok"], true, "{created}");
+        assert_eq!(created["result"]["path"], "notes.txt");
+        assert_eq!(created["result"]["bytes"], 4);
+        let first_sha = created["result"]["sha256"].as_str().unwrap().to_string();
+        assert_eq!(first_sha, crate::files::sha256_hex(b"one\n"));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes.txt")).unwrap(),
+            "one\n"
+        );
+
+        let duplicate = request(
+            &operate,
+            5,
+            "file-create",
+            json!({"thread": thread.id, "path": "notes.txt"}),
+        );
+        assert_eq!(duplicate["error"]["code"], "conflict", "{duplicate}");
+        let missing_sha = request(
+            &operate,
+            6,
+            "file-write",
+            json!({"thread": thread.id, "path": "notes.txt", "text": "two\n"}),
+        );
+        assert_eq!(
+            missing_sha["error"]["code"], "malformed_line",
+            "{missing_sha}"
+        );
+        let stale = request(
+            &operate,
+            7,
+            "file-write",
+            json!({
+                "thread": thread.id,
+                "path": "notes.txt",
+                "text": "two\n",
+                "expected_sha256": "0".repeat(64),
+            }),
+        );
+        assert_eq!(stale["error"]["code"], "conflict", "{stale}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes.txt")).unwrap(),
+            "one\n"
+        );
+        let written = request(
+            &operate,
+            8,
+            "file-write",
+            json!({
+                "thread": thread.id,
+                "path": "notes.txt",
+                "text": "two\n",
+                "expected_sha256": first_sha,
+            }),
+        );
+        assert_eq!(written["ok"], true, "{written}");
+        let second_sha = written["result"]["sha256"].as_str().unwrap().to_string();
+        assert_eq!(second_sha, crate::files::sha256_hex(b"two\n"));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes.txt")).unwrap(),
+            "two\n"
+        );
+
+        let preview = file_read_request(
+            &store,
+            &operate.summary,
+            json!(9),
+            &json!({"args": {"thread": thread.id, "path": "notes.txt"}}),
+        );
+        assert_eq!(preview["ok"], true, "{preview}");
+        assert_eq!(preview["result"]["editable"], true, "{preview}");
+        assert_eq!(preview["result"]["sha256"], second_sha, "{preview}");
+
+        for (id, path) in [
+            (10, "../outside.txt"),
+            (11, "/etc/passwd"),
+            (12, ".git/config"),
+            (13, "sub/../notes.txt"),
+        ] {
+            let escaped = request(
+                &operate,
+                id,
+                "file-write",
+                json!({
+                    "thread": thread.id,
+                    "path": path,
+                    "text": "x",
+                    "expected_sha256": second_sha,
+                }),
+            );
+            assert_eq!(
+                escaped["error"]["code"], "malformed_line",
+                "{path}: {escaped}"
+            );
+        }
+        let delete_missing = request(
+            &operate,
+            14,
+            "file-delete",
+            json!({"thread": thread.id, "path": "ghost.txt", "expected_sha256": second_sha}),
+        );
+        assert_eq!(
+            delete_missing["error"]["code"], "not_found",
+            "{delete_missing}"
+        );
+        let stale_delete = request(
+            &operate,
+            15,
+            "file-delete",
+            json!({
+                "thread": thread.id,
+                "path": "notes.txt",
+                "expected_sha256": first_sha,
+            }),
+        );
+        assert_eq!(stale_delete["error"]["code"], "conflict", "{stale_delete}");
+        assert!(dir.path().join("notes.txt").exists());
+        let deleted = request(
+            &operate,
+            16,
+            "file-delete",
+            json!({
+                "thread": thread.id,
+                "path": "notes.txt",
+                "expected_sha256": second_sha,
+            }),
+        );
+        assert_eq!(deleted["ok"], true, "{deleted}");
+        assert!(!dir.path().join("notes.txt").exists());
+
+        let audits = store.list_audit_events(50).unwrap();
+        for action in ["file.create", "file.write", "file.delete"] {
+            assert_eq!(
+                audits.iter().filter(|event| event.action == action).count(),
+                1,
+                "missing audit row for {action}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            std::fs::write(outside.path().join("secret.txt"), "keep").unwrap();
+            std::os::unix::fs::symlink(
+                outside.path().join("secret.txt"),
+                dir.path().join("link.txt"),
+            )
+            .unwrap();
+            let through_link = request(
+                &operate,
+                17,
+                "file-write",
+                json!({
+                    "thread": thread.id,
+                    "path": "link.txt",
+                    "text": "x",
+                    "expected_sha256": crate::files::sha256_hex(b"keep"),
+                }),
+            );
+            assert_eq!(
+                through_link["error"]["code"], "malformed_line",
+                "{through_link}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(outside.path().join("secret.txt")).unwrap(),
+                "keep"
+            );
+        }
     }
 
     #[cfg(unix)]

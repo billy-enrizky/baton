@@ -1197,6 +1197,21 @@ pub type TurnEventSender = std::sync::mpsc::Sender<TurnEvent>;
 /// a late event reaches the TUI exactly like an in-turn one.
 pub type LateTurnEventSender = std::sync::Arc<dyn Fn(TurnEvent) + Send + Sync>;
 
+/// Signals the runtime engine that a harness sent self-started work after its
+/// last turn settled. The engine opens an inferred wake turn for the thread
+/// when the adapter still has that work pending.
+pub type WakeTurnSender = std::sync::Arc<dyn Fn(String) + Send + Sync>;
+
+/// What a self-started wake turn needs: the thread it belongs to, the Baton
+/// turn number the runtime allocated, the working directory, and the
+/// interruption signal.
+pub struct WakeTurnInput {
+    pub thread_id: String,
+    pub turn: i64,
+    pub cwd: String,
+    pub cancel: tokio::sync::watch::Receiver<bool>,
+}
+
 /// A tool call's structured input as compact JSON, bounded before it reaches
 /// the event channel. Values keep their JSON escapes, so a string's SGR color
 /// survives the round trip and the TUI can render it in the argument table.
@@ -1603,6 +1618,18 @@ pub trait BatonAdapter: Send {
     /// turn's thread and redaction keys. Harnesses without late events keep
     /// the no-op default.
     fn set_late_event_sender(&mut self, _sender: LateTurnEventSender) {}
+    /// Installs the sender the adapter signals when self-started work arrives
+    /// while it is idle. The runtime calls this before each turn.
+    fn set_wake_sender(&mut self, _sender: WakeTurnSender) {}
+    /// Whether a self-started update is waiting for a wake turn on this thread.
+    fn has_pending_wake(&self, _thread_id: &str) -> bool {
+        false
+    }
+    /// Streams a turn the harness began on its own. The adapter owns when it
+    /// ends: a quiet timer, the agent's own end, or a cancel.
+    async fn wake_turn(&mut self, _input: WakeTurnInput, _emit: TurnEventSender) -> Result<()> {
+        anyhow::bail!("{} does not support self-started wake turns", self.id())
+    }
     async fn start_turn(
         &mut self,
         input: TurnStartInput,

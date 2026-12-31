@@ -13,7 +13,8 @@ use crate::adapters::{
     emit_tool_started, running_background_tasks, standard_approval_choices, tool_input_json,
     AdapterLifecycle, AdapterState, AdapterTurnGuard, BackgroundOutcome, BackgroundTask,
     BackgroundTaskKind, BatonAdapter, LateTurnEventSender, LineReader, LineWriter, ModelListInput,
-    RetryKind, TransportHalves, TurnEvent, TurnEventSender, TurnStartInput,
+    RetryKind, TransportHalves, TurnEvent, TurnEventSender, TurnStartInput, WakeTurnInput,
+    WakeTurnSender,
 };
 use crate::config::auth_signature;
 use crate::models::{antigravity_model_family, antigravity_model_level};
@@ -79,6 +80,22 @@ fn background_hold_grace(fallback: Duration) -> Duration {
         .map(Duration::from_secs)
         .unwrap_or(fallback)
 }
+
+/// A model may pause this long between frames mid-reply before a self-started
+/// turn is inferred over.
+const WAKE_QUIET: Duration = Duration::from_secs(20);
+/// A running call may be a slow command; past this the call continues as a
+/// background task and the wake turn settles.
+const WAKE_CALL_QUIET: Duration = Duration::from_secs(120);
+
+fn wake_quiet(name: &str, fallback: Duration) -> Duration {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|millis| *millis > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(fallback)
+}
 const ANTIGRAVITY_STEP_MAX_BYTES: i64 = 1024 * 1024;
 const ANTIGRAVITY_PLANNER_RESPONSE: i64 = 15;
 const ANTIGRAVITY_PLANNER_STEP_FIELD: u64 = 20;
@@ -128,6 +145,8 @@ struct IdleBackgroundRestore {
     generation: u64,
     sessions: HashMap<String, SessionBackground>,
     deferred: HashMap<String, Vec<Value>>,
+    /// Self-started updates the pump took off the channel when it woke.
+    wake_updates: Vec<(String, Value)>,
 }
 
 /// What an idle pump starts with: the notification receiver and the rosters
@@ -136,6 +155,10 @@ struct IdleBackgroundSeed {
     receiver: tokio::sync::mpsc::UnboundedReceiver<AcpNotification>,
     sessions: HashMap<String, SessionBackground>,
     deferred: HashMap<String, Vec<Value>>,
+    wake_updates: Vec<(String, Value)>,
+    wake: Arc<AtomicBool>,
+    wake_thread: Arc<Mutex<Option<String>>>,
+    wake_sender: Option<WakeTurnSender>,
 }
 
 /// The notification receiver and rosters an idle pump returns when it stops.
@@ -143,12 +166,17 @@ struct IdleBackgroundState {
     receiver: tokio::sync::mpsc::UnboundedReceiver<AcpNotification>,
     sessions: HashMap<String, SessionBackground>,
     deferred: HashMap<String, Vec<Value>>,
+    wake_updates: Vec<(String, Value)>,
 }
 
 struct IdleBackgroundPump {
     generation: u64,
     stop: tokio::sync::oneshot::Sender<()>,
     handle: tokio::task::JoinHandle<IdleBackgroundState>,
+    /// Set by the pump when it stops on a self-started update, so the engine
+    /// can ask whether a wake turn is pending without locking the adapter.
+    wake: Arc<AtomicBool>,
+    wake_thread: Arc<Mutex<Option<String>>>,
 }
 
 pub struct AcpAdapter {
@@ -197,6 +225,12 @@ pub struct AcpAdapter {
     /// The runtime's late event sender for the most recent turn, so a roster
     /// that outlives the turn can still reach the TUI.
     late_event_sender: Option<LateTurnEventSender>,
+    /// Signals the runtime when self-started work arrives while idle.
+    wake_sender: Option<WakeTurnSender>,
+    /// How long a silent self-started turn may stay open, and the longer
+    /// grace while a tool call is still running.
+    wake_quiet: Duration,
+    wake_call_quiet: Duration,
     /// Watches a background roster after the turn settled with tasks still
     /// running, so a later terminal exit clears the row and releases the
     /// background sleep inhibitor.
@@ -3092,6 +3126,152 @@ fn apply_idle_session_update(
     }
 }
 
+/// Substantive self-started updates that open an inferred wake turn. Passive
+/// session metadata, usage, state, and compaction reports stay out: neither a
+/// compaction report nor a status frame is the agent doing new work, and an
+/// empty thought chunk carries nothing.
+fn acp_wake_update(update: &Value) -> bool {
+    let variant = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match variant {
+        "agent_message_chunk" | "agent_thought_chunk" => update
+            .get("content")
+            .and_then(|content| content.get("text"))
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.is_empty()),
+        "agent_message" | "agent_thought" => update
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| {
+                blocks.iter().any(|block| {
+                    block
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| !text.is_empty())
+                })
+            }),
+        "tool_call" => true,
+        "tool_call_update" => !matches!(
+            update.get("status").and_then(Value::as_str),
+            Some("completed" | "failed")
+        ),
+        "plan" => true,
+        "plan_update" => update.get("plan").is_some_and(|plan| !plan.is_null()),
+        _ => false,
+    }
+}
+
+/// What one self-started update did to an open wake turn.
+enum WakeStep {
+    /// The agent reported its own turn over.
+    Ended,
+    /// Substantive work refreshed the quiet timer.
+    Activity,
+    /// Usage or session metadata: applied without refreshing the timer.
+    Passive,
+}
+
+/// The live state one inferred wake turn carries between updates.
+struct WakeTurnState {
+    reply: AcpReply,
+    usage: Option<TurnUsage>,
+    stop_reason: Option<String>,
+    terminals: HashMap<String, String>,
+    exited: HashSet<String>,
+    tasks: Vec<BackgroundTask>,
+}
+
+fn apply_wake_update(
+    update: &Value,
+    session_id: &str,
+    key: &crate::types::ProviderKey,
+    emit: &TurnEventSender,
+    state: &mut WakeTurnState,
+    tool_cwd: Option<&Path>,
+    session_modes: &Mutex<HashMap<String, String>>,
+) -> WakeStep {
+    let variant = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if variant == "state_update" {
+        let status = update.get("state").and_then(Value::as_str).unwrap_or("");
+        if status == "idle" || status == "requires_action" {
+            if update.get("background").is_some() {
+                let before = state.tasks.clone();
+                update_acp_background(
+                    update,
+                    &mut state.terminals,
+                    &mut state.exited,
+                    &mut state.tasks,
+                    &|event| {
+                        let _ = emit.send(event);
+                    },
+                );
+                if state.tasks != before {
+                    return WakeStep::Activity;
+                }
+            }
+            if let Some(reason) = update.get("stopReason").and_then(Value::as_str) {
+                state.stop_reason = Some(reason.to_string());
+            }
+            if let Some(usage) = update.get("usage") {
+                state.usage = Some(parse_usage(usage));
+            }
+            return WakeStep::Ended;
+        }
+    }
+    let before = state.tasks.clone();
+    update_acp_background(
+        update,
+        &mut state.terminals,
+        &mut state.exited,
+        &mut state.tasks,
+        &|event| {
+            let _ = emit.send(event);
+        },
+    );
+    let background_changed = state.tasks != before;
+    if variant == "current_mode_update" {
+        remember_mode(
+            session_modes,
+            session_id,
+            update.get("currentModeId").and_then(Value::as_str),
+        );
+    }
+    emit_acp_compaction(update, emit, &mut state.reply);
+    handle_session_update(update, key, emit, &mut state.reply, tool_cwd, session_id);
+    let passive = matches!(
+        variant,
+        "usage_update"
+            | "session_info_update"
+            | "goal_updated"
+            | "current_mode_update"
+            | "prompt_suggestions_update"
+            | "state_update"
+    );
+    if background_changed || !passive {
+        WakeStep::Activity
+    } else {
+        WakeStep::Passive
+    }
+}
+
+/// Resolves when the turn is cancelled. A dropped sender means no one can
+/// cancel this turn any more, so it waits forever instead of stopping it.
+async fn wait_wake_cancel(cancel: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *cancel.borrow() {
+            return;
+        }
+        if cancel.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 /// Applies one buffered session-metadata update from the pre-prompt drain.
 fn apply_acp_idle_metadata(
     update: &Value,
@@ -3163,6 +3343,10 @@ async fn idle_background_pump(
         mut receiver,
         mut sessions,
         mut deferred,
+        mut wake_updates,
+        wake,
+        wake_thread,
+        wake_sender,
     } = seed;
     // A connection that is already dead has no running task left.
     if *exit.borrow() {
@@ -3171,6 +3355,7 @@ async fn idle_background_pump(
             receiver,
             sessions,
             deferred,
+            wake_updates,
         };
     }
     loop {
@@ -3201,6 +3386,20 @@ async fn idle_background_pump(
                 let Some(update) = params.get("update") else {
                     continue;
                 };
+                // A self-started substantive update opens an inferred wake
+                // turn. Hand the update to the wake turn and let the runtime
+                // know, instead of dropping it as stale turn content.
+                if acp_wake_update(update) {
+                    if let (Some(state), Some(sender)) = (sessions.get(session_id), wake_sender.as_ref()) {
+                        let thread_id = state.thread_id.clone();
+                        *wake_thread.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                            Some(thread_id.clone());
+                        wake_updates.push((session_id.to_string(), update.clone()));
+                        wake.store(true, Ordering::Release);
+                        sender(thread_id);
+                        break;
+                    }
+                }
                 apply_idle_session_update(session_id, update, &mut sessions, &mut deferred);
             }
         }
@@ -3209,6 +3408,7 @@ async fn idle_background_pump(
         receiver,
         sessions,
         deferred,
+        wake_updates,
     }
 }
 
@@ -3749,6 +3949,9 @@ impl AcpAdapter {
             cursor_usage: None,
             prompt_suggestions: false,
             late_event_sender: None,
+            wake_sender: None,
+            wake_quiet: WAKE_QUIET,
+            wake_call_quiet: WAKE_CALL_QUIET,
             idle_background_pump: None,
             runtime_generation: 0,
             lifecycle: AdapterLifecycle::new(),
@@ -3819,6 +4022,9 @@ impl AcpAdapter {
             cursor_usage: None,
             prompt_suggestions: false,
             late_event_sender: None,
+            wake_sender: None,
+            wake_quiet: WAKE_QUIET,
+            wake_call_quiet: WAKE_CALL_QUIET,
             idle_background_pump: None,
             runtime_generation: 0,
             lifecycle: AdapterLifecycle::new(),
@@ -3839,6 +4045,14 @@ impl AcpAdapter {
         self
     }
 
+    /// Test seam for the wake quiet timer: how long a silent self-started turn
+    /// stays open, and the longer grace while a call is running.
+    pub fn with_wake_quiet(mut self, quiet: Duration, call_quiet: Duration) -> Self {
+        self.wake_quiet = quiet;
+        self.wake_call_quiet = call_quiet;
+        self
+    }
+
     /// Stops the idle background pump and restores the notification receiver
     /// it owned, returning the rosters it last saw for the next turn.
     async fn stop_idle_background_pump(&mut self) -> Option<IdleBackgroundRestore> {
@@ -3850,6 +4064,7 @@ impl AcpAdapter {
             generation: pump.generation,
             sessions: state.sessions,
             deferred: state.deferred,
+            wake_updates: state.wake_updates,
         })
     }
 
@@ -3860,6 +4075,7 @@ impl AcpAdapter {
         &mut self,
         sessions: HashMap<String, SessionBackground>,
         deferred: HashMap<String, Vec<Value>>,
+        wake_updates: Vec<(String, Value)>,
         exit: tokio::sync::watch::Receiver<bool>,
     ) {
         if sessions.is_empty() {
@@ -3868,12 +4084,18 @@ impl AcpAdapter {
         let Some(receiver) = self.notification_receiver.take() else {
             return;
         };
+        let wake = Arc::new(AtomicBool::new(false));
+        let wake_thread = Arc::new(Mutex::new(None));
         let (stop, stop_receiver) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(idle_background_pump(
             IdleBackgroundSeed {
                 receiver,
                 sessions,
                 deferred,
+                wake_updates,
+                wake: wake.clone(),
+                wake_thread: wake_thread.clone(),
+                wake_sender: self.wake_sender.clone(),
             },
             exit,
             stop_receiver,
@@ -3882,6 +4104,8 @@ impl AcpAdapter {
             generation: self.runtime_generation,
             stop,
             handle,
+            wake,
+            wake_thread,
         });
     }
 
@@ -3892,7 +4116,12 @@ impl AcpAdapter {
         restore: IdleBackgroundRestore,
         exit: tokio::sync::watch::Receiver<bool>,
     ) {
-        self.spawn_idle_background_pump(restore.sessions, restore.deferred, exit);
+        self.spawn_idle_background_pump(
+            restore.sessions,
+            restore.deferred,
+            restore.wake_updates,
+            exit,
+        );
     }
 
     async fn ensure_runtime(&mut self, auth_env: &[(String, String)]) -> Result<Arc<AcpRuntime>> {
@@ -4541,12 +4770,14 @@ impl BatonAdapter for AcpAdapter {
                     generation: self.runtime_generation,
                     sessions: HashMap::new(),
                     deferred: restore.deferred,
+                    wake_updates: Vec::new(),
                 }
             }
             None => IdleBackgroundRestore {
                 generation: self.runtime_generation,
                 sessions: HashMap::new(),
                 deferred: HashMap::new(),
+                wake_updates: Vec::new(),
             },
         };
         runtime.tool_calls.lock().unwrap().clear();
@@ -5121,10 +5352,11 @@ impl BatonAdapter for AcpAdapter {
         }
 
         // Whatever the turn ended with (completed, cancelled, or failed),
-        // keep watching the rosters it leaves running: the next terminal exit
-        // or a dead connection must clear the rows and the sleep inhibitor.
+        // keep watching the session: the next terminal exit or a dead
+        // connection must clear the rows and the sleep inhibitor, and a
+        // self-started update opens an inferred wake turn.
         let mut resting = idle_sessions;
-        if running_background_tasks(&background_tasks) > 0 {
+        if running_background_tasks(&background_tasks) > 0 || self.wake_sender.is_some() {
             if let Some(late) = self.late_event_sender.clone() {
                 resting.insert(
                     session_id.clone(),
@@ -5138,7 +5370,7 @@ impl BatonAdapter for AcpAdapter {
                 );
             }
         }
-        self.spawn_idle_background_pump(resting, deferred, runtime.exit.subscribe());
+        self.spawn_idle_background_pump(resting, deferred, Vec::new(), runtime.exit.subscribe());
 
         match result {
             Ok(()) => {
@@ -5204,6 +5436,243 @@ impl BatonAdapter for AcpAdapter {
                 emit_usage_limit_snapshot(&emit, self.builtin, &self.key, &text);
                 let _ = emit.send(TurnEvent::TurnFailed { error: text });
                 Err(error)
+            }
+        }
+    }
+
+    fn set_wake_sender(&mut self, sender: WakeTurnSender) {
+        self.wake_sender = Some(sender);
+    }
+
+    fn has_pending_wake(&self, thread_id: &str) -> bool {
+        self.idle_background_pump.as_ref().is_some_and(|pump| {
+            pump.wake.load(Ordering::Acquire)
+                && pump
+                    .wake_thread
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .as_deref()
+                    == Some(thread_id)
+        })
+    }
+
+    async fn wake_turn(&mut self, input: WakeTurnInput, emit: TurnEventSender) -> Result<()> {
+        let WakeTurnInput {
+            thread_id,
+            turn: _,
+            cwd,
+            mut cancel,
+        } = input;
+        let _turn_guard = AdapterTurnGuard::new(self.lifecycle.clone());
+        self.lifecycle.starting(&thread_id);
+        let restore = self.stop_idle_background_pump().await;
+        let runtime = self
+            .runtime
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("acp runtime missing"))?;
+        let Some(restore) = restore else {
+            anyhow::bail!("no self-started acp work is pending");
+        };
+        let mut sessions = restore.sessions;
+        let mut deferred = restore.deferred;
+        let mut wake_updates = restore.wake_updates;
+        let session_id = wake_updates
+            .iter()
+            .find(|(session, _)| {
+                sessions
+                    .get(session)
+                    .is_some_and(|state| state.thread_id == thread_id)
+            })
+            .map(|(session, _)| session.clone())
+            .or_else(|| {
+                sessions
+                    .iter()
+                    .find(|(_, state)| state.thread_id == thread_id)
+                    .map(|(session, _)| session.clone())
+            });
+        let Some(session_id) = session_id else {
+            self.rearm_idle_background(
+                IdleBackgroundRestore {
+                    generation: self.runtime_generation,
+                    sessions,
+                    deferred,
+                    wake_updates: Vec::new(),
+                },
+                runtime.exit.subscribe(),
+            );
+            anyhow::bail!("no self-started acp work for thread {thread_id}");
+        };
+        let restored = sessions.remove(&session_id);
+        let (terminals, exited, tasks) = restored
+            .map(|state| (state.terminals, state.exited, state.tasks))
+            .unwrap_or_default();
+        let mut receiver = match self.notification_receiver.take() {
+            Some(receiver) => receiver,
+            None => anyhow::bail!("acp notification receiver missing"),
+        };
+        if !runtime.alive.load(Ordering::Acquire) {
+            self.notification_receiver = Some(receiver);
+            anyhow::bail!("acp connection closed");
+        }
+        self.lifecycle.turn_running(&thread_id);
+        *runtime.active_session.lock().await = Some(session_id.clone());
+        let tool_cwd = runtime
+            .session_cwd
+            .lock()
+            .await
+            .clone()
+            .or_else(|| Some(PathBuf::from(&cwd)));
+        // Session-scoped metadata the agent reported while idle stays applied.
+        for update in deferred.remove(&session_id).unwrap_or_default() {
+            apply_acp_idle_metadata(&update, &session_id, &self.key, &self.session_modes, &emit);
+        }
+        let quiet = wake_quiet("BATON_ACP_WAKE_QUIET_MS", self.wake_quiet);
+        let call_quiet = wake_quiet("BATON_ACP_WAKE_CALL_QUIET_MS", self.wake_call_quiet);
+        let mut state = WakeTurnState {
+            reply: AcpReply::default(),
+            usage: None,
+            stop_reason: None,
+            terminals,
+            exited,
+            tasks,
+        };
+        let refresh = |state: &WakeTurnState| {
+            let grace = if state.reply.running_tools.is_empty() {
+                quiet
+            } else {
+                call_quiet
+            };
+            tokio::time::Instant::now() + grace
+        };
+        let mut quiet_deadline = Some(tokio::time::Instant::now() + quiet);
+        let mut ended: Result<bool> = Ok(false);
+        for (session, update) in wake_updates.drain(..) {
+            if session != session_id {
+                continue;
+            }
+            match apply_wake_update(
+                &update,
+                &session_id,
+                &self.key,
+                &emit,
+                &mut state,
+                tool_cwd.as_deref(),
+                &self.session_modes,
+            ) {
+                WakeStep::Ended => {
+                    ended = Ok(true);
+                    break;
+                }
+                WakeStep::Activity => quiet_deadline = Some(refresh(&state)),
+                WakeStep::Passive => {}
+            }
+        }
+        let mut cancelled = false;
+        if !matches!(ended, Ok(true)) {
+            loop {
+                tokio::select! {
+                    notification = receiver.recv() => {
+                        let (method, params) = match notification {
+                            Some(AcpNotification::Update { method, params }) => (method, params),
+                            Some(AcpNotification::PromptReplied(_)) => continue,
+                            None => {
+                                ended = Err(anyhow::anyhow!("acp connection closed"));
+                                break;
+                            }
+                        };
+                        if method != "session/update" {
+                            continue;
+                        }
+                        let update_session =
+                            params.get("sessionId").and_then(Value::as_str).unwrap_or("");
+                        let update = params.get("update").cloned().unwrap_or(Value::Null);
+                        if update_session != session_id {
+                            apply_idle_session_update(
+                                update_session,
+                                &update,
+                                &mut sessions,
+                                &mut deferred,
+                            );
+                            continue;
+                        }
+                        match apply_wake_update(
+                            &update,
+                            &session_id,
+                            &self.key,
+                            &emit,
+                            &mut state,
+                            tool_cwd.as_deref(),
+                            &self.session_modes,
+                        ) {
+                            WakeStep::Ended => {
+                                ended = Ok(true);
+                                break;
+                            }
+                            WakeStep::Activity => quiet_deadline = Some(refresh(&state)),
+                            WakeStep::Passive => {}
+                        }
+                    }
+                    _ = async {
+                        if let Some(deadline) = quiet_deadline {
+                            tokio::time::sleep_until(deadline).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    }, if quiet_deadline.is_some() => {
+                        ended = Ok(false);
+                        break;
+                    }
+                    _ = wait_wake_cancel(&mut cancel) => {
+                        cancelled = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if *cancel.borrow() {
+            cancelled = true;
+        }
+        self.notification_receiver = Some(receiver);
+        *runtime.active_session.lock().await = None;
+        // Keep watching the session for the next self-started update and for
+        // background task exits.
+        let mut resting = sessions;
+        if let Some(late) = self.late_event_sender.clone() {
+            resting.insert(
+                session_id.clone(),
+                SessionBackground {
+                    thread_id: thread_id.clone(),
+                    terminals: state.terminals,
+                    exited: state.exited,
+                    tasks: state.tasks,
+                    late,
+                },
+            );
+        }
+        self.spawn_idle_background_pump(resting, deferred, Vec::new(), runtime.exit.subscribe());
+        let stop_reason = state.stop_reason.as_deref();
+        match ended {
+            Err(error) => {
+                let text = error.to_string();
+                let _ = emit.send(TurnEvent::TurnFailed { error: text });
+                Err(error)
+            }
+            Ok(_) if cancelled || stop_reason == Some("cancelled") => {
+                let _ = emit.send(TurnEvent::TurnInterrupted {
+                    reason: Some("turn cancelled".into()),
+                });
+                Ok(())
+            }
+            Ok(_) => {
+                let _ = emit.send(TurnEvent::TurnCompleted {
+                    final_text: state.reply.completion_text(),
+                    usage: state.usage,
+                    native_session_id: Some(session_id),
+                    rollout_path: None,
+                });
+                Ok(())
             }
         }
     }
@@ -6265,6 +6734,10 @@ mod tests {
                 receiver,
                 sessions,
                 deferred: HashMap::new(),
+                wake_updates: Vec::new(),
+                wake: Arc::new(AtomicBool::new(false)),
+                wake_thread: Arc::new(Mutex::new(None)),
+                wake_sender: None,
             },
             exit.subscribe(),
             stop_receiver,

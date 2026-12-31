@@ -270,6 +270,45 @@ import {
   type PanelLoadState,
 } from "./panelLoad";
 import {
+  INITIAL_TRANSCRIPT_LOAD,
+  beginTranscriptOpen,
+  beginTranscriptResolve,
+  isTranscriptOpenCurrent,
+  resetTranscriptLoad,
+  transcriptLoadFailed,
+  transcriptLoadView,
+  transcriptLoaded,
+  transcriptResolveFailed,
+  type TranscriptLoadState,
+} from "./transcriptLoad";
+import {
+  INITIAL_SIDE_CHAT,
+  beginSideChatOpen,
+  closeSideChat,
+  isSideChatCurrent,
+  sideChatFailed,
+  sideChatLoaded,
+  sideChatThreadDeleted,
+  sideChatView,
+  type SideChatState,
+} from "./sideChatLoad";
+import {
+  INITIAL_SESSION_LOAD,
+  beginSessionImport,
+  beginSessionList,
+  closeSessionResume,
+  isSessionImportCurrent,
+  isSessionListCurrent,
+  openSessionResume,
+  sessionImportDone,
+  sessionImportFailed,
+  sessionKey,
+  sessionListFailed,
+  sessionListLoaded,
+  sessionLoadView,
+  type SessionLoadState,
+} from "./sessionLoad";
+import {
   INITIAL_TURN_POLL,
   beginTurnPoll,
   ensureTurnPoll,
@@ -898,6 +937,137 @@ function usePanelLoadController() {
   };
 }
 
+/// Owns the side chat load state in a ref and publishes its projection to
+/// React. The ref is the source of truth for async reply checks, so a stale
+/// messages reply is dropped before it paints the wrong chat or clears the
+/// spinner of a newer Side click.
+function useSideChatController() {
+  const stateRef = useRef<SideChatState>(INITIAL_SIDE_CHAT);
+  const [state, setState] = useState<SideChatState>(INITIAL_SIDE_CHAT);
+  function commit(next: SideChatState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    open(threadId: string) {
+      const next = beginSideChatOpen(stateRef.current, threadId);
+      commit(next.state);
+      return next.requestId;
+    },
+    loaded(requestId: number) {
+      commit(sideChatLoaded(stateRef.current, requestId));
+    },
+    failed(requestId: number, error: string) {
+      commit(sideChatFailed(stateRef.current, requestId, error));
+    },
+    close() {
+      commit(closeSideChat(stateRef.current));
+    },
+    threadDeleted(threadId: string) {
+      commit(sideChatThreadDeleted(stateRef.current, threadId));
+    },
+    isCurrent(requestId: number) {
+      return isSideChatCurrent(stateRef.current, requestId);
+    },
+  };
+}
+
+/// Owns the transcript open state in a ref and publishes its projection to
+/// React. The ref is the source of truth for async reply checks, so a stale
+/// history or imported reply is dropped before it switches the thread or
+/// clears the pending line and spinner of a newer open.
+function useTranscriptLoadController() {
+  const stateRef = useRef<TranscriptLoadState>(INITIAL_TRANSCRIPT_LOAD);
+  const [state, setState] = useState<TranscriptLoadState>(INITIAL_TRANSCRIPT_LOAD);
+  function commit(next: TranscriptLoadState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    open(threadId: string) {
+      const next = beginTranscriptOpen(stateRef.current, threadId);
+      commit(next.state);
+      return next.requestId;
+    },
+    resolve(pendingId: string) {
+      const next = beginTranscriptResolve(stateRef.current, pendingId);
+      commit(next.state);
+      return next.requestId;
+    },
+    loaded(threadId: string) {
+      commit(transcriptLoaded(stateRef.current, threadId));
+    },
+    failed(threadId: string) {
+      commit(transcriptLoadFailed(stateRef.current, threadId));
+    },
+    resolveFailed(requestId: number) {
+      commit(transcriptResolveFailed(stateRef.current, requestId));
+    },
+    reset() {
+      commit(resetTranscriptLoad(stateRef.current));
+    },
+    isCurrent(requestId: number) {
+      return isTranscriptOpenCurrent(stateRef.current, requestId);
+    },
+  };
+}
+
+/// Owns the Agents session list and import state in a ref and publishes its
+/// projection to React. The ref is the source of truth for async reply
+/// checks, so a stale sessions or session-import reply is dropped before it
+/// paints the list, clears a spinner, or opens the wrong thread.
+function useSessionLoadController() {
+  const stateRef = useRef<SessionLoadState>(INITIAL_SESSION_LOAD);
+  const [state, setState] = useState<SessionLoadState>(INITIAL_SESSION_LOAD);
+  function commit(next: SessionLoadState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    beginList() {
+      const next = beginSessionList(stateRef.current);
+      commit(next.state);
+      return next.requestId;
+    },
+    listLoaded(requestId: number) {
+      commit(sessionListLoaded(stateRef.current, requestId));
+    },
+    listFailed(requestId: number, error: string) {
+      commit(sessionListFailed(stateRef.current, requestId, error));
+    },
+    isListCurrent(requestId: number) {
+      return isSessionListCurrent(stateRef.current, requestId);
+    },
+    beginImport(key: string, fromResume: boolean) {
+      const next = beginSessionImport(stateRef.current, key, fromResume);
+      if (!next) return null;
+      commit(next.state);
+      return next.requestId;
+    },
+    importDone(requestId: number) {
+      commit(sessionImportDone(stateRef.current, requestId));
+    },
+    importFailed(requestId: number, error: string) {
+      commit(sessionImportFailed(stateRef.current, requestId, error));
+    },
+    isImportCurrent(requestId: number) {
+      return isSessionImportCurrent(stateRef.current, requestId);
+    },
+    openResume() {
+      commit(openSessionResume(stateRef.current));
+    },
+    closeResume() {
+      commit(closeSessionResume(stateRef.current));
+    },
+  };
+}
+
 export function App() {
   const version = chrome.runtime.getManifest().version;
   const [hostHealth, dispatchHostHealth] = useReducer(
@@ -979,7 +1149,8 @@ export function App() {
     return (threadId ?? null) === (viewRef.current.threadId ?? null);
   }
   const [messages, setMessages] = useState<Message[]>([]);
-  const [transcriptLoading, setTranscriptLoading] = useState(false);
+  const transcriptLoad = useTranscriptLoadController();
+  const transcriptView = transcriptLoadView(transcriptLoad.state);
   const [live, setLive] = useState("");
   const [liveReasoning, setLiveReasoning] = useState("");
   const [replyTargets, setReplyTargets] = useState<Record<string, ReplyTarget>>({});
@@ -1009,14 +1180,15 @@ export function App() {
   const [queue, setQueue] = useState<QueueEntry[]>([]);
   const [retryable, setRetryable] = useState<RetryableTurn[]>([]);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
-  const [resumeOpen, setResumeOpen] = useState(false);
-  const [resumeBusy, setResumeBusy] = useState(false);
+  const sessionLoad = useSessionLoadController();
+  const sessionsView = sessionLoadView(sessionLoad.state);
   const [agentQuery, setAgentQuery] = useState("");
   const [sideThread, setSideThread] = useState<ThreadSummary | null>(null);
   const [workerRunId, setWorkerRunId] = useState<string | null>(null);
   const [dismissedWorkerIds, setDismissedWorkerIds] = useState<string[]>([]);
   const [sideMessages, setSideMessages] = useState<Message[]>([]);
-  const [sideBusy, setSideBusy] = useState(false);
+  const sideChat = useSideChatController();
+  const sideView = sideChatView(sideChat.state);
   const [handoff, setHandoff] = useState<{
     payload: string;
     unseen: number;
@@ -1080,7 +1252,6 @@ export function App() {
   const [checkpointBusyTurn, setCheckpointBusyTurn] = useState<number | null>(null);
   const [quickCommandBusy, setQuickCommandBusy] = useState<string | null>(null);
   const [archiveBusyId, setArchiveBusyId] = useState<string | null>(null);
-  const [openingThreadId, setOpeningThreadId] = useState<string | null>(null);
   const [fileQuery, setFileQuery] = useState("");
   const [fileListing, setFileListing] = useState<FileListing | null>(null);
   const [fileSearch, setFileSearch] = useState<{
@@ -2249,7 +2420,7 @@ export function App() {
         if (active && savedThread?.id) {
           setViewTarget(savedThread.id, savedThread.cwd ?? "");
           setThread(savedThread);
-          setTranscriptLoading(true);
+          transcriptLoad.open(savedThread.id);
           startTurnPoll(false, false);
         }
 
@@ -2594,11 +2765,12 @@ export function App() {
           return;
         }
         dispatchTurnPoll({ type: "host-error", now: Date.now() });
+        transcriptLoad.failed(pollThreadId);
         setError(detail);
         return;
       }
       if (!active || turnPollRef.current.epoch !== session) return;
-      setTranscriptLoading(false);
+      transcriptLoad.loaded(pollThreadId);
 
       const rejection = freshTurnRejection(page.rejection, rejectionSeq.current);
       if (page.rejection && Number.isFinite(page.rejection.seq)) {
@@ -2695,6 +2867,7 @@ export function App() {
             return;
           }
           dispatchTurnPoll({ type: "host-error", now: Date.now() });
+          transcriptLoad.failed(pollThreadId);
           setError(detail);
           return;
         }
@@ -4289,17 +4462,16 @@ export function App() {
     }
   }
 
-  async function loadSessions(openResume = true) {
-    setResumeBusy(true);
-    setError(null);
+  async function loadSessions() {
+    const requestId = sessionLoad.beginList();
     try {
       const result = await request<{ sessions: SessionSummary[] }>("sessions", {});
+      if (!sessionLoad.isListCurrent(requestId)) return;
       setSessions(result.sessions);
-      if (openResume) setResumeOpen(true);
+      sessionLoad.listLoaded(requestId);
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setResumeBusy(false);
+      if (!sessionLoad.isListCurrent(requestId)) return;
+      sessionLoad.listFailed(requestId, errorText(caught));
     }
   }
 
@@ -4307,19 +4479,21 @@ export function App() {
     if (firstRunLanding) dismissProviderOnboarding();
     setSidebarOpen(true);
     void chrome.storage.local.set({ sidebarOpen: true });
+    sessionLoad.openResume();
     void loadSessions();
   }
 
-  async function resumeSession(session: SessionSummary) {
-    setResumeBusy(true);
-    setError(null);
+  async function resumeSession(session: SessionSummary, fromResume = false) {
+    const requestId = sessionLoad.beginImport(sessionKey(session), fromResume);
+    if (requestId === null) return;
     try {
       const result = await request<{ thread: Thread }>("session-import", {
         provider: session.provider,
         session_id: session.native_session_id,
         cwd: cwd || undefined,
       });
-      setResumeOpen(false);
+      if (!sessionLoad.isImportCurrent(requestId)) return;
+      sessionLoad.importDone(requestId);
       openThread({
         id: result.thread.id,
         title: result.thread.title,
@@ -4330,11 +4504,11 @@ export function App() {
         running_turns: 0,
         archived: false,
       });
+      void loadSessions();
       await refreshThreads();
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setResumeBusy(false);
+      if (!sessionLoad.isImportCurrent(requestId)) return;
+      sessionLoad.importFailed(requestId, errorText(caught));
     }
   }
 
@@ -4827,6 +5001,7 @@ export function App() {
       return next;
     });
     if (sideThread && deleted.has(sideThread.id)) {
+      sideChat.threadDeleted(sideThread.id);
       setSideThread(null);
       setSideMessages([]);
       setRightPanelTab("agents");
@@ -4921,7 +5096,7 @@ export function App() {
     setDraftPermission("default");
     setAttachments([]);
     setMessages([]);
-    setTranscriptLoading(false);
+    transcriptLoad.reset();
     setLive("");
     setLiveReasoning("");
     setPrompt(drafts.new ?? "");
@@ -5570,7 +5745,7 @@ export function App() {
     // must not append its old tail on top of the cleared transcript.
     setTranscriptGeneration((generation) => generation + 1);
     setMessages([]);
-    setTranscriptLoading(true);
+    transcriptLoad.open(summary.id);
     setLive("");
     setLiveReasoning("");
     setQueue([]);
@@ -5637,66 +5812,74 @@ export function App() {
       openThread(existing, recordHistory);
       return;
     }
-    if (openingThreadId !== null) return;
-    setOpeningThreadId(threadId);
+    const requestId = transcriptLoad.resolve(threadId);
     try {
       const listed = await request<{ threads: ThreadSummary[] }>("threads", { include_archived: true });
+      if (!transcriptLoad.isCurrent(requestId)) return;
       setThreads(listed.threads);
       const summary = listed.threads.find((entry) => entry.id === threadId);
       if (!summary) {
-        setError("The history thread is no longer available");
+        const message = "The history thread is no longer available";
+        transcriptLoad.resolveFailed(requestId);
+        setError(message);
         return;
       }
       openThread(summary, recordHistory);
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setOpeningThreadId(null);
+      if (!transcriptLoad.isCurrent(requestId)) return;
+      const message = String(caught);
+      transcriptLoad.resolveFailed(requestId);
+      setError(message);
     }
   }
 
   async function openSideThread(summary: ThreadSummary) {
     setSideThread(summary);
     setSideMessages([]);
-    setSideBusy(true);
     setRightPanelTab("side");
     setRightPanelOpen(true);
     void chrome.storage.local.set({ rightPanelOpen: true, rightPanelTab: "agents" });
+    const requestId = sideChat.open(summary.id);
     try {
       const page = await request<MessagesPage>("messages", {
         thread: summary.id,
         cursor: 0,
       });
+      if (!sideChat.isCurrent(requestId)) return;
       setSideMessages(page.messages);
+      sideChat.loaded(requestId);
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setSideBusy(false);
+      if (!sideChat.isCurrent(requestId)) return;
+      sideChat.failed(requestId, errorText(caught));
     }
   }
 
   function closeSideThread() {
+    sideChat.close();
     setSideThread(null);
     setSideMessages([]);
     openRightPanel("agents");
   }
 
   async function openImportedThread(threadId: string) {
-    if (openingThreadId !== null) return;
-    setOpeningThreadId(threadId);
+    const requestId = transcriptLoad.resolve(threadId);
     try {
       const listed = await request<{ threads: ThreadSummary[] }>("threads", { include_archived: true });
+      if (!transcriptLoad.isCurrent(requestId)) return;
       setThreads(listed.threads);
       const summary = listed.threads.find((entry) => entry.id === threadId);
       if (!summary) {
-        setError("The imported thread is no longer available");
+        const message = "The imported thread is no longer available";
+        transcriptLoad.resolveFailed(requestId);
+        setError(message);
         return;
       }
       openThread(summary);
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setOpeningThreadId(null);
+      if (!transcriptLoad.isCurrent(requestId)) return;
+      const message = String(caught);
+      transcriptLoad.resolveFailed(requestId);
+      setError(message);
     }
   }
 
@@ -6903,7 +7086,7 @@ export function App() {
 
   useEffect(() => {
     if (workspaceReady && rightPanelOpen && rightPanelTab === "agents") {
-      void loadSessions(false);
+      void loadSessions();
     }
   }, [workspaceReady, rightPanelOpen, rightPanelTab]);
 
@@ -7688,6 +7871,64 @@ export function App() {
     ),
   );
 
+  /// One Local sessions row shared by the Agents panel and the sidebar resume
+  /// panel: the importing row keeps its spinner, a failed import leaves a
+  /// plain error with a retry under that row, and a repeat click on the same
+  /// row is dropped by the session controller.
+  const sessionRow = (session: SessionSummary, fromResume: boolean) => {
+    const key = sessionKey(session);
+    const importing = sessionsView.importingKey === key;
+    const failed = sessionsView.importErrorKey === key;
+    return (
+      <li key={key}>
+        <button
+          type="button"
+          className="thread-row"
+          {...(fromResume
+            ? { "data-session-id": session.native_session_id }
+            : { "data-agent-session": session.native_session_id })}
+          disabled={importing}
+          aria-busy={importing || undefined}
+          onClick={() => void resumeSession(session, fromResume)}
+        >
+          <span className="thread-row__title">
+            {session.title || session.native_session_id}
+          </span>
+          {importing ? (
+            <span className="thread-row__busy">
+              <BusyLabel>Importing...</BusyLabel>
+            </span>
+          ) : (
+            <span className="thread-row__provider">
+              {fromResume
+                ? session.provider
+                : [session.provider, session.cwd].filter(Boolean).join(", ")}
+            </span>
+          )}
+        </button>
+        {failed ? (
+          <div
+            className="session-error session-error--row"
+            role="alert"
+            {...(fromResume
+              ? { "data-resume-session-error": session.native_session_id }
+              : { "data-agent-session-error": session.native_session_id })}
+          >
+            <span>{transportDetailMessage(sessionsView.importError ?? "")}</span>
+            <button
+              type="button"
+              className="session-error__retry"
+              data-action="retry-session-import"
+              onClick={() => void resumeSession(session, fromResume)}
+            >
+              Try again
+            </button>
+          </div>
+        ) : null}
+      </li>
+    );
+  };
+
   const surfaces = (
     <>
       {rightPanelOpen && workerRun ? (
@@ -7771,10 +8012,11 @@ export function App() {
           })()}
         </section>
       ) : null}
-      {rightPanelOpen && sideThread ? (
+      {rightPanelOpen && sideView.open && sideThread ? (
         <section
           className="side-thread"
           aria-labelledby="side-thread-heading"
+          aria-busy={sideView.busy || undefined}
           data-side-thread
           data-surface="side"
         >
@@ -7791,8 +8033,20 @@ export function App() {
               <Cross2Icon aria-hidden width={14} height={14} />
             </button>
           </div>
-          {sideBusy ? (
+          {sideView.busy ? (
             <LoadingLine>Loading messages...</LoadingLine>
+          ) : sideView.error ? (
+            <div className="side-chat__error" role="alert" data-side-error>
+              <span>{transportDetailMessage(sideView.error)}</span>
+              <button
+                type="button"
+                className="side-chat__retry"
+                data-action="retry-side-thread"
+                onClick={() => void openSideThread(sideThread)}
+              >
+                Try again
+              </button>
+            </div>
           ) : sideMessages.length === 0 ? (
             <p className="workspace__detail">No messages.</p>
           ) : (
@@ -7846,11 +8100,11 @@ export function App() {
           <button
             type="button"
             data-action="refresh-agents"
-            onClick={() => void loadSessions(false)}
-            disabled={resumeBusy}
-            aria-busy={resumeBusy || undefined}
+            onClick={() => void loadSessions()}
+            disabled={sessionsView.listBusy}
+            aria-busy={sessionsView.listBusy || undefined}
           >
-            {resumeBusy ? <BusyLabel>Scanning...</BusyLabel> : "Refresh"}
+            {sessionsView.listBusy ? <BusyLabel>Scanning...</BusyLabel> : "Refresh"}
           </button>
         </div>
         <label className="agent-search">
@@ -7897,29 +8151,29 @@ export function App() {
           </ul>
         )}
         <h3>Local sessions</h3>
-        {resumeBusy ? (
+        {sessionsView.listBusy ? (
           <LoadingLine>Scanning sessions...</LoadingLine>
-        ) : agentSessions.length === 0 ? (
-          <p className="workspace__detail">No unimported sessions.</p>
-        ) : (
-          <ul className="thread-list" data-agent-sessions>
-            {agentSessions.map((session) => (
-              <li key={`${session.provider}:${session.native_session_id}`}>
-                <button
-                  type="button"
-                  className="thread-row"
-                  data-agent-session={session.native_session_id}
-                  onClick={() => void resumeSession(session)}
-                >
-                  <span className="thread-row__title">{session.title}</span>
-                  <span className="thread-row__provider">
-                    {[session.provider, session.cwd].filter(Boolean).join(", ")}
-                  </span>
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
+        ) : sessionsView.listError ? (
+          <div className="session-error" role="alert" data-agent-sessions-error>
+            <span>{transportDetailMessage(sessionsView.listError)}</span>
+            <button
+              type="button"
+              className="session-error__retry"
+              data-action="retry-agent-sessions"
+              onClick={() => void loadSessions()}
+            >
+              Try again
+            </button>
+          </div>
+        ) : sessionsView.listReady ? (
+          agentSessions.length === 0 ? (
+            <p className="workspace__detail">No unimported sessions.</p>
+          ) : (
+            <ul className="thread-list" data-agent-sessions>
+              {agentSessions.map((session) => sessionRow(session, false))}
+            </ul>
+          )
+        ) : null}
       </section>
       ) : null}
       <section
@@ -9344,36 +9598,36 @@ export function App() {
             </button>
           </div>
         </div>
-        {resumeOpen ? (
+        {sessionsView.resumeOpen ? (
           <section className="resume-panel" aria-label="Resume local session">
             <h3>Resume local session</h3>
-            {resumeBusy ? (
+            {sessionsView.listBusy ? (
               <LoadingLine className="sidebar__empty">Loading sessions...</LoadingLine>
-            ) : sessions.length === 0 ? (
-              <p className="sidebar__empty">No unimported sessions.</p>
-            ) : (
-              <ul className="thread-list">
-                {sessions.map((session) => (
-                  <li key={`${session.provider}:${session.native_session_id}`}>
-                    <button
-                      type="button"
-                      className="thread-row"
-                      data-session-id={session.native_session_id}
-                      onClick={() => void resumeSession(session)}
-                    >
-                      <span className="thread-row__title">
-                        {session.title || session.native_session_id}
-                      </span>
-                      <span className="thread-row__provider">{session.provider}</span>
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
+            ) : sessionsView.listError ? (
+              <div className="session-error" role="alert" data-resume-sessions-error>
+                <span>{transportDetailMessage(sessionsView.listError)}</span>
+                <button
+                  type="button"
+                  className="session-error__retry"
+                  data-action="retry-resume-sessions"
+                  onClick={() => void loadSessions()}
+                >
+                  Try again
+                </button>
+              </div>
+            ) : sessionsView.listReady ? (
+              sessions.length === 0 ? (
+                <p className="sidebar__empty">No unimported sessions.</p>
+              ) : (
+                <ul className="thread-list">
+                  {sessions.map((session) => sessionRow(session, true))}
+                </ul>
+              )
+            ) : null}
             <button
               type="button"
               data-action="close-resume"
-              onClick={() => setResumeOpen(false)}
+              onClick={() => sessionLoad.closeResume()}
             >
               Close
             </button>
@@ -9948,10 +10202,10 @@ export function App() {
                       type="button"
                       data-imported-thread={imported.id}
                       onClick={() => void openImportedThread(imported.id)}
-                      disabled={openingThreadId !== null}
-                      aria-busy={openingThreadId === imported.id || undefined}
+                      disabled={transcriptView.pendingId === imported.id}
+                      aria-busy={transcriptView.pendingId === imported.id || undefined}
                     >
-                      {openingThreadId === imported.id ? (
+                      {transcriptView.pendingId === imported.id ? (
                         <BusyLabel>Opening...</BusyLabel>
                       ) : (
                         "Open"
@@ -12430,9 +12684,9 @@ export function App() {
             </button>
           </div>
         ) : null}
-        {openingThreadId !== null ? (
+        {transcriptView.opening ? (
           <LoadingLine>Opening thread...</LoadingLine>
-        ) : transcriptLoading && messages.length === 0 && !live && !turnRunning ? (
+        ) : transcriptView.loading && messages.length === 0 && !live && !turnRunning ? (
           <LoadingLine>Loading messages...</LoadingLine>
         ) : null}
         {transcriptItems.map((item) => {

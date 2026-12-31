@@ -1,11 +1,13 @@
 //! User-remappable global keys and the fixed composer editing actions.
 //!
-//! Seven global actions are rebindable: diff expansion, the command palette,
+//! Eight global actions are rebindable: diff expansion, the command palette,
 //! the terminal pane, the model picker, the harness switch picker, the thread
-//! picker, and a new thread. Bindings are limited to `ctrl+<letter>` so a
-//! rebind cannot steal Enter, Esc, arrows, or the Alt shortcuts that the TUI
-//! already reserves. The composer's readline-style editing keys are resolved by
-//! one function so the guide and the input path agree.
+//! picker, a new thread, and the Vim composer mode toggle. The toggle is
+//! unbound until a user assigns it, like Codex's `toggle_vim_mode`. Bindings
+//! are limited to `ctrl+<letter>` so a rebind cannot steal Enter, Esc, arrows,
+//! or the Alt shortcuts that the TUI already reserves. The composer's
+//! readline-style editing keys are resolved by one function so the guide and
+//! the input path agree.
 
 use std::collections::BTreeMap;
 
@@ -16,7 +18,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 const RESERVED: [char; 6] = ['c', 'g', 'j', 'o', 'u', 'y'];
 
 /// The stable names used by `config.json` and the picker.
-pub const ACTIONS: [&str; 7] = [
+pub const ACTIONS: [&str; 8] = [
     "expand_diffs",
     "command_palette",
     "open_terminal",
@@ -24,9 +26,21 @@ pub const ACTIONS: [&str; 7] = [
     "open_switch",
     "open_threads",
     "new_thread",
+    "toggle_vim_mode",
 ];
 
-const DEFAULT_BINDINGS: [char; 7] = ['t', 'k', 'b', 'p', 'e', 'r', 'n'];
+/// The default chord letter for each action; `None` stays unbound until a
+/// user assigns it.
+const DEFAULT_BINDINGS: [Option<char>; ACTIONS.len()] = [
+    Some('t'),
+    Some('k'),
+    Some('b'),
+    Some('p'),
+    Some('e'),
+    Some('r'),
+    Some('n'),
+    None,
+];
 
 /// Relocation order for an unconfigured action whose default collides with a
 /// configured binding. `e` stays first so an older Ctrl+B config still moves
@@ -155,13 +169,13 @@ pub fn edit_line(action: ComposerAction, value: &mut String) -> bool {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Keymap {
-    bindings: [Binding; ACTIONS.len()],
+    bindings: [Option<Binding>; ACTIONS.len()],
 }
 
 impl Default for Keymap {
     fn default() -> Self {
         Self {
-            bindings: DEFAULT_BINDINGS.map(|letter| Binding { letter }),
+            bindings: DEFAULT_BINDINGS.map(|letter| letter.map(|letter| Binding { letter })),
         }
     }
 }
@@ -170,7 +184,7 @@ impl Keymap {
     pub fn action_for(&self, key: &KeyEvent) -> Option<&'static str> {
         self.bindings
             .iter()
-            .position(|binding| binding.matches(key))
+            .position(|binding| binding.is_some_and(|binding| binding.matches(key)))
             .map(|index| ACTIONS[index])
     }
 
@@ -178,7 +192,7 @@ impl Keymap {
         ACTIONS
             .iter()
             .position(|name| *name == action)
-            .map(|index| self.bindings[index])
+            .and_then(|index| self.bindings[index])
     }
 
     /// Applies one change without mutating the keymap on error. Other actions
@@ -189,7 +203,7 @@ impl Keymap {
             .position(|name| *name == action)
             .ok_or_else(|| format!("unknown keymap action {action}"))?;
         let mut next = *self;
-        next.bindings[index] = binding;
+        next.bindings[index] = Some(binding);
         if let Some(binding) = next.duplicate() {
             return Err(format!(
                 "{} is already bound to another action",
@@ -200,12 +214,12 @@ impl Keymap {
     }
 
     fn duplicate(self) -> Option<Binding> {
-        for first in 0..self.bindings.len() {
-            for second in (first + 1)..self.bindings.len() {
-                if self.bindings[first] == self.bindings[second] {
-                    return Some(self.bindings[first]);
-                }
+        let mut seen: Vec<Binding> = Vec::new();
+        for binding in self.bindings.into_iter().flatten() {
+            if seen.contains(&binding) {
+                return Some(binding);
             }
+            seen.push(binding);
         }
         None
     }
@@ -244,14 +258,16 @@ pub fn from_config(config: &BTreeMap<String, String>) -> Result<Keymap, String> 
     // Assign unconfigured defaults in priority order. A higher-priority action
     // keeps its default even when a lower-priority default also wants it; the
     // lower-priority action then takes the first free fallback. An explicit
-    // binding always wins over an unconfigured default.
+    // binding always wins over an unconfigured default. An action with no
+    // default stays unbound unless the config assigns it.
     for index in 0..ACTIONS.len() {
         if bindings[index].is_some() {
             continue;
         }
-        let preferred = Binding {
-            letter: DEFAULT_BINDINGS[index],
+        let Some(letter) = DEFAULT_BINDINGS[index] else {
+            continue;
         };
+        let preferred = Binding { letter };
         let used: Vec<Binding> = bindings.iter().flatten().copied().collect();
         let binding = if used.contains(&preferred) {
             free_binding(&used).ok_or_else(|| {
@@ -265,9 +281,7 @@ pub fn from_config(config: &BTreeMap<String, String>) -> Result<Keymap, String> 
         };
         bindings[index] = Some(binding);
     }
-    let keymap = Keymap {
-        bindings: bindings.map(|binding| binding.expect("every keymap action is assigned")),
-    };
+    let keymap = Keymap { bindings };
     if let Some(binding) = keymap.duplicate() {
         return Err(format!(
             "{} is bound to more than one action",
@@ -384,6 +398,32 @@ mod tests {
                 Some(action)
             );
         }
+        assert_eq!(
+            keymap.binding("toggle_vim_mode"),
+            None,
+            "the Vim mode toggle has no default chord"
+        );
+    }
+
+    #[test]
+    fn toggle_vim_mode_is_unbound_by_default_and_bindable() {
+        let config = BTreeMap::from([("toggle_vim_mode".to_string(), "ctrl+x".to_string())]);
+        let keymap = from_config(&config).unwrap();
+        assert_eq!(spec(&keymap, "toggle_vim_mode"), "ctrl+x");
+        assert_eq!(
+            keymap.action_for(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL)),
+            Some("toggle_vim_mode")
+        );
+        assert_eq!(spec(&keymap, "expand_diffs"), "ctrl+t");
+
+        let config = BTreeMap::from([("toggle_vim_mode".to_string(), "ctrl+t".to_string())]);
+        let keymap = from_config(&config).unwrap();
+        assert_eq!(spec(&keymap, "toggle_vim_mode"), "ctrl+t");
+        assert_ne!(
+            spec(&keymap, "expand_diffs"),
+            "ctrl+t",
+            "an explicit binding displaces the colliding default"
+        );
     }
 
     #[test]

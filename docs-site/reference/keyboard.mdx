@@ -35,6 +35,25 @@ A single-line answer, such as an Antigravity free-text field, folds typed or pas
 
 The input is a separate bordered box, with the provider, model, and mode line outside it. A click expands the box upward so the first draft row and the meta line stay on the same screen rows, and a wrapped draft grows the expanded box to eight rows. While a completion list is open, Esc clears the draft before it collapses the box; while a turn runs, Esc interrupts the turn first. When `promptSuggestions` is on and a completed turn offers a predicted next prompt (Claude, Codex, or ACP), the empty composer shows it as placeholder text; Tab accepts it into the draft, Esc dismisses it before priming rewind, and typing replaces it.
 
+## Vim composer mode
+
+Turn on `vimMode` in `/settings` or `config.json` with `"vimMode": true`, or bind `toggle_vim_mode` in `/keymap` to flip it live. While Vim mode is on, the composer block title shows ` NORMAL ` or ` INSERT `.
+
+| Key | Action |
+|---|---|
+| Esc (insert) | Enter normal mode and step the caret one character left inside the line |
+| Esc (normal) | Drop a pending count, then act as the normal composer Esc (clear a non-empty draft, or prime rewind on an empty one) |
+| `i`, `a` | Insert at the caret, or append after it |
+| `h`, `l`, `0`, `$` | Move left, right, to the line start, or to the line end |
+| `w`, `b` | Move to the next or previous word inside the line |
+| `1` to `9` | Start or extend a count (capped at 9999) |
+| `x` | Delete count characters up to the line end |
+| `~` | Toggle case of count characters, never crossing a newline |
+| `u` | Undo the last `x` or `~` |
+| Enter, Tab, PageUp, PageDown, Ctrl chords | Keep their composer actions in both modes |
+
+Vim mode starts in normal mode when on, and a send returns the empty composer to insert mode. Unknown plain characters in normal mode are swallowed, so typing does not reach the draft until `i` or `a`. In normal mode, Left, Right, Home, End, Backspace, and Delete map to `h`, `l`, `0`, `$`, `h`, and `x`. The cursor stays on a character inside the line, and the normal-mode cursor is a block on the caret character.
+
 ## Interrupt and exit
 
 | Key | Action |
@@ -153,7 +172,7 @@ The transcript follows the bottom while a turn streams. Scroll up to stop follow
 
 ## Custom keys
 
-`/keymap` rebinds seven global keys: expand or collapse long diffs, open the command palette, open or focus the terminal pane, open the model picker, open the harness switch picker, open the thread picker, and start a new thread. Enter on a row starts key capture; press `ctrl+<letter>` to bind it, or Esc to cancel. Bindings are limited to Ctrl plus a letter, and a key already used by another action or by a fixed shortcut such as Ctrl+C is refused. Adding an action never breaks an older config: an unconfigured default moves to a free letter when a configured binding takes its key. The diff hint uses the live binding. While the guide is open, a terminal that reports key events previews a held modifier: it names the modifier, marks the action bindings it reaches, and reports when none match. Release or focus loss clears the preview. The choice is stored under `keymap` in `config.json`.
+`/keymap` rebinds eight global keys: expand or collapse long diffs, open the command palette, open or focus the terminal pane, open the model picker, open the harness switch picker, open the thread picker, start a new thread, and toggle Vim composer mode (`toggle_vim_mode`, unbound by default). Enter on a row starts key capture; press `ctrl+<letter>` to bind it, or Esc to cancel. Bindings are limited to Ctrl plus a letter, and a key already used by another action or by a fixed shortcut such as Ctrl+C is refused. Adding an action never breaks an older config: an unconfigured default moves to a free letter when a configured binding takes its key. The diff hint uses the live binding. While the guide is open, a terminal that reports key events previews a held modifier: it names the modifier, marks the action bindings it reaches, and reports when none match. Release or focus loss clears the preview. The choice is stored under `keymap` in `config.json`.
 
 ## Next
 

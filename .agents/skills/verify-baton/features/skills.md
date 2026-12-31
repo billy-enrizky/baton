@@ -219,6 +219,12 @@ JAVA_HOME=/opt/homebrew/opt/openjdk@21 bash local_docs/verification/skill-remove
 - An update uses two renames, old to backup and staging to destination. A rename failure restores the backup, but a process crash between those renames can leave a hidden backup and no project skill. Removal uses a rename to a hidden trash path before deletion; a crash between those operations can leave a hidden trash copy. Discovery hides both names so neither masquerades as a skill. Automatic crash recovery remains open.
 - Update replaces the whole project skill directory. It does not merge project edits into the global source.
 
+## Completion
+
+- Typing `/skills ` offers the scanned skill names with their descriptions, bounded to 40 rows; a typed prefix narrows the list before the bound applies, Tab fills `/skills <name> `, and Enter opens the picker with that name as its filter. Skills hidden by `user-invocable: false` or a `skillOverrides` `off` are never offered.
+- The scan walks every harness skill root, so its result is cached with the project and home it came from and refreshed after five seconds or when `/skills` runs. Typing a filter therefore does not re-read the disk on every keystroke.
+- Proof: `skills_completion_offers_skill_names_and_filters_by_prefix`, `skills_completion_reuses_the_scan_until_the_skills_command_refreshes_it`, and `.agents/skills/verify-baton/scripts/skills_completion_probe.py`.
+
 ## Gotchas
 
 - `/skills` lists project skills for the current thread's working directory ahead of global skills, and shows a frontmatter description when one exists. Enter inserts, `i` installs, `u` updates, and `d` removes a project copy after confirmation, and `x` toggles a per-project disabled marker (a disabled row says `off` and Enter refuses it).

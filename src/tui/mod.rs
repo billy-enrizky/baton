@@ -897,6 +897,18 @@ struct SkillChoice {
     global_root: Option<std::path::PathBuf>,
 }
 
+/// The scanned skill names `/skills ` completes. The scan walks every harness
+/// skill root (hundreds of files on a full machine), so the rows are kept for
+/// the composer instead of being re-read on every keystroke.
+struct SkillsCompletionCache {
+    cwd: String,
+    home: std::path::PathBuf,
+    read_at: std::time::Instant,
+    rows: Vec<(String, String)>,
+}
+
+const SKILLS_COMPLETION_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// What the destination picker installs: an installed skill or a registry
 /// skill that is downloaded on confirmation.
 #[derive(Debug, Clone)]
@@ -3353,6 +3365,7 @@ pub struct TuiState {
     diff_output: Option<String>,
     diff_cache: std::cell::RefCell<diff_render::DiffCache>,
     markdown_cache: std::cell::RefCell<markdown::MarkdownCache>,
+    skills_completion_cache: std::cell::RefCell<Option<SkillsCompletionCache>>,
     transcript_cache: std::cell::RefCell<TranscriptCache>,
     permission_mode: PermissionMode,
     scroll_offset: usize,
@@ -3880,6 +3893,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         diff_output: None,
         diff_cache: std::cell::RefCell::new(diff_render::DiffCache::default()),
         markdown_cache: std::cell::RefCell::new(markdown::MarkdownCache::default()),
+        skills_completion_cache: std::cell::RefCell::new(None),
         transcript_cache: std::cell::RefCell::new(TranscriptCache::default()),
         permission_mode,
         scroll_offset: 0,
@@ -11834,9 +11848,83 @@ fn command_usage(input: &str) -> Option<&'static str> {
     }
 }
 
+/// How many skill names `/skills ` offers before the list is cut. The
+/// picker still holds every scanned skill; the completion only needs enough
+/// rows to name the one being typed.
+const SKILL_COMPLETION_LIMIT: usize = 40;
+
+/// The visible skill names and descriptions for the `/skills` completion,
+/// re-read only when the project or home changed or the cached scan aged out.
+fn skills_completion_rows(state: &TuiState) -> Vec<(String, String)> {
+    {
+        let cache = state.skills_completion_cache.borrow();
+        if let Some(cache) = cache.as_ref() {
+            if cache.cwd == state.thread.cwd
+                && cache.home == state.home
+                && cache.read_at.elapsed() < SKILLS_COMPLETION_TTL
+            {
+                return cache.rows.clone();
+            }
+        }
+    }
+    let cwd = std::path::PathBuf::from(&state.thread.cwd);
+    let mut rows: Vec<(String, String)> = sync::scan_skills_in_at(&cwd, &state.home)
+        .into_iter()
+        .filter(|skill| !sync::skill_hidden_from_user(skill))
+        .map(|skill| {
+            let name = crate::sanitize::sanitize_single_line(&skill.name);
+            let description = skill
+                .description
+                .as_deref()
+                .map(crate::sanitize::sanitize_single_line)
+                .unwrap_or_default();
+            (name, description)
+        })
+        .filter(|(name, _)| !name.is_empty())
+        .collect();
+    rows.sort();
+    rows.dedup();
+    *state.skills_completion_cache.borrow_mut() = Some(SkillsCompletionCache {
+        cwd: state.thread.cwd.clone(),
+        home: state.home.clone(),
+        read_at: std::time::Instant::now(),
+        rows: rows.clone(),
+    });
+    rows
+}
+
 fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestion> {
     let mut suggestions = Vec::new();
     match command {
+        "/skills" => {
+            // The picker ranks rows by name, description, and source, so a
+            // typed prefix narrows the names the completion offers and a
+            // skill never has to be recalled by heart.
+            let typed = state
+                .input
+                .strip_prefix("/skills ")
+                .unwrap_or_default()
+                .trim_start()
+                .to_lowercase();
+            for (name, description) in skills_completion_rows(state)
+                .into_iter()
+                .filter(|(name, _)| name.to_lowercase().starts_with(&typed))
+                .take(SKILL_COMPLETION_LIMIT)
+            {
+                let description: String = description
+                    .trim()
+                    .chars()
+                    .map(|ch| if ch == '|' || ch == '·' { '/' } else { ch })
+                    .take(64)
+                    .collect();
+                let description = if description.trim().is_empty() {
+                    format!("filter the skills picker to {name}")
+                } else {
+                    format!("filter the skills picker to {name}: {}", description.trim())
+                };
+                push_suggestion(&mut suggestions, command, &name, description);
+            }
+        }
         "/snippets" => {
             push_suggestion(
                 &mut suggestions,
@@ -32116,6 +32204,7 @@ fn handle_command(
             }
         },
         "/skills" => {
+            state.skills_completion_cache.borrow_mut().take();
             let cwd = std::path::PathBuf::from(&state.thread.cwd);
             // A crash between install renames leaves the project without its
             // skill, so opening the picker is the first moment the user would
@@ -54823,6 +54912,7 @@ mod tests {
             diff_output: None,
             diff_cache: std::cell::RefCell::new(diff_render::DiffCache::default()),
             markdown_cache: std::cell::RefCell::new(markdown::MarkdownCache::default()),
+            skills_completion_cache: std::cell::RefCell::new(None),
             transcript_cache: std::cell::RefCell::new(TranscriptCache::default()),
             permission_mode: PermissionMode::Default,
             scroll_offset: 0,
@@ -69310,6 +69400,156 @@ mod tests {
         let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
         assert!(text.contains("zzfilter-alpha"), "{text}");
         assert!(!text.contains("zzfilter-beta"), "{text}");
+    }
+
+    #[test]
+    fn skills_completion_offers_skill_names_and_filters_by_prefix() {
+        let home = tempfile::tempdir().unwrap();
+        let alpha = home
+            .path()
+            .join(".claude")
+            .join("skills")
+            .join("zzcompletion-alpha");
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::write(
+            alpha.join("SKILL.md"),
+            "---\nname: zzcompletion-alpha\ndescription: Alpha probe skill\n---\n",
+        )
+        .unwrap();
+        let beta = home
+            .path()
+            .join(".codex")
+            .join("skills")
+            .join("zzcompletion-beta");
+        std::fs::create_dir_all(&beta).unwrap();
+        std::fs::write(beta.join("SKILL.md"), "---\nname: zzcompletion-beta\n---\n").unwrap();
+        let hidden = home
+            .path()
+            .join(".claude")
+            .join("skills")
+            .join("zzcompletion-hidden");
+        std::fs::create_dir_all(&hidden).unwrap();
+        std::fs::write(
+            hidden.join("SKILL.md"),
+            "---\nname: zzcompletion-hidden\nuser-invocable: false\n---\n",
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+
+        state.input = "/skills ".to_string();
+        state.input_cursor = state.input.chars().count();
+        let offered = suggestions_for(&state);
+        assert!(!offered.is_empty());
+        assert!(
+            offered.len() <= SKILL_COMPLETION_LIMIT,
+            "the completion list stays bounded: {}",
+            offered.len()
+        );
+        assert!(
+            offered
+                .iter()
+                .all(|suggestion| suggestion.insert.starts_with("/skills ")),
+            "{offered:?}"
+        );
+
+        state.input = "/skills zzcompletion".to_string();
+        state.input_cursor = state.input.chars().count();
+        let offered = suggestions_for(&state);
+        let alpha_row = offered
+            .iter()
+            .find(|suggestion| suggestion.insert == "/skills zzcompletion-alpha")
+            .unwrap_or_else(|| panic!("no alpha completion: {offered:?}"));
+        assert!(
+            alpha_row.description.contains("Alpha probe skill"),
+            "{}",
+            alpha_row.description
+        );
+        assert!(offered
+            .iter()
+            .any(|suggestion| suggestion.insert == "/skills zzcompletion-beta"));
+        assert!(
+            !offered
+                .iter()
+                .any(|suggestion| suggestion.insert.contains("zzcompletion-hidden")),
+            "a user-invocable: false skill is not offered: {offered:?}"
+        );
+
+        state.input = "/skills zzcompletion-b".to_string();
+        state.input_cursor = state.input.chars().count();
+        let filtered: Vec<String> = suggestions_for(&state)
+            .into_iter()
+            .map(|suggestion| suggestion.insert)
+            .collect();
+        assert_eq!(filtered, vec!["/skills zzcompletion-beta".to_string()]);
+
+        state.input = "/skills zzcompletion-beta".to_string();
+        state.input_cursor = state.input.chars().count();
+        assert!(
+            suggestions_for(&state).is_empty(),
+            "a complete skill name is not re-offered as a completion"
+        );
+
+        state.input = "/skills zzcompletion-none".to_string();
+        state.input_cursor = state.input.chars().count();
+        assert!(suggestions_for(&state).is_empty());
+    }
+
+    #[test]
+    fn skills_completion_reuses_the_scan_until_the_skills_command_refreshes_it() {
+        let home = tempfile::tempdir().unwrap();
+        let alpha = home
+            .path()
+            .join(".claude")
+            .join("skills")
+            .join("zzcached-alpha");
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::write(alpha.join("SKILL.md"), "---\nname: zzcached-alpha\n---\n").unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        state.input = "/skills zzcached".to_string();
+        state.input_cursor = state.input.chars().count();
+        let offered: Vec<String> = suggestions_for(&state)
+            .into_iter()
+            .map(|suggestion| suggestion.insert)
+            .collect();
+        assert!(
+            offered.contains(&"/skills zzcached-alpha".to_string()),
+            "{offered:?}"
+        );
+
+        let gamma = home
+            .path()
+            .join(".claude")
+            .join("skills")
+            .join("zzcached-gamma");
+        std::fs::create_dir_all(&gamma).unwrap();
+        std::fs::write(gamma.join("SKILL.md"), "---\nname: zzcached-gamma\n---\n").unwrap();
+        state.suggestion_cache.borrow_mut().take();
+        let cached: Vec<String> = suggestions_for(&state)
+            .into_iter()
+            .map(|suggestion| suggestion.insert)
+            .collect();
+        assert!(
+            !cached.contains(&"/skills zzcached-gamma".to_string()),
+            "the completion reused the scan instead of walking the roots per keystroke: {cached:?}"
+        );
+
+        handle_command(&mut state, &store, &sender, "/skills");
+        state.overlay = Overlay::None;
+        state.input = "/skills zzcached".to_string();
+        state.input_cursor = state.input.chars().count();
+        state.suggestion_cache.borrow_mut().take();
+        let refreshed: Vec<String> = suggestions_for(&state)
+            .into_iter()
+            .map(|suggestion| suggestion.insert)
+            .collect();
+        assert!(
+            refreshed.contains(&"/skills zzcached-gamma".to_string()),
+            "the /skills command refreshed the completion rows: {refreshed:?}"
+        );
     }
 
     #[test]

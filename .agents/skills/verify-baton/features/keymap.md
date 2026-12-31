@@ -1,10 +1,10 @@
 # Keymap
 
 ## Sub-features
-- `/keymap` lists the seven rebindable global actions with their live bindings
+- `/keymap` lists the eight rebindable global actions with their live bindings
 - Enter starts key capture; `ctrl+<letter>` binds it and Esc cancels
 - Bindings are limited to Ctrl plus a letter; fixed shortcuts such as Ctrl+C and Ctrl+G are refused
-- The seven actions cannot share a key, but their defaults may be swapped
+- The eight actions cannot share a key, but their defaults may be swapped
 - The navigation actions open the model picker (Ctrl+P), the harness switch picker (Ctrl+E), the thread picker (Ctrl+R), and a new thread (Ctrl+N)
 - An unconfigured default moves to a free letter when a configured binding takes its key, so adding an action does not break an older config
 - A saved rebind updates the live handler and the transcript diff hint
@@ -12,8 +12,9 @@
 - An older config that already binds Ctrl+B to expand diffs or the palette keeps that binding; unset `open_terminal` moves to the first free default letter
 - If the terminal cannot fit beside the transcript, the action opens it full screen instead of focusing a hidden pane
 - The action is ignored while a review, activity, or orchestration report covers the screen
-- The picker reads `Keymap: n/7`, uses two-space columns, and windows the rows around the selection on a short terminal
+- The picker reads `Keymap: n/8`, uses two-space columns, and windows the rows around the selection on a short terminal
 - The four navigation actions run the same command path as `/model`, `/switch`, `/threads`, and `/new`
+- `toggle_vim_mode` starts unbound (`-`), flips the Vim composer mode live with `vim composer mode on; esc enters normal, i or a inserts` or `vim composer mode off`, and saves `keymap.toggle_vim_mode`
 
 ## How to get to it (user POV)
 Type `/keymap`, move with Up and Down, press Enter, then press `ctrl+<letter>`.
@@ -32,6 +33,7 @@ Type `/keymap`, move with Up and Down, press Enter, then press `ctrl+<letter>`.
   --expect "open the harness switch picker  ctrl+e" \
   --expect "open the thread picker  ctrl+r" \
   --expect "start a new thread  ctrl+n" \
+  --expect "toggle Vim composer mode  -" \
   --evidence-dir local_docs/verification/evidence
 ```
 

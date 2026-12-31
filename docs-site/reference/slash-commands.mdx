@@ -24,9 +24,9 @@ Type `/` to see the commands. A leading space before `/` still opens the list. T
 | `/doctor` | Report each installed harness's version, how it was installed, and the command that updates it; `/doctor <provider>` focuses one harness; `u` opens the update picker, Enter runs the exact command, and the report returns with the new version and the output tail; `/doctor update <provider>` runs one directly; `l` or `/doctor latest [provider]` compares each install with its channel's newest release and shows `update available` or `up to date`; after a space, completion offers `update`, `latest`, and the harness names |
 | `/orchestrate` | Switch modes, start a plan-only goal, or open recent runs; each worker checkout runs a trusted repository setup before its turn |
 | `/goal` | Set, pause, resume, or clear the goal on every open harness thread in this project; new threads inherit it |
-| `/settings` | Change the default session mode, the send shortcut, the terminal bell, the missed-run policy, the theme, and old tool call retention (`delete old tool calls`, off or on, with a `labs; runs over 1 GiB` hint), and inspect harness settings |
+| `/settings` | Change the default session mode, the send shortcut, the terminal bell, the missed-run policy, the theme, Vim composer mode (`vim composer mode`, off or on, with an `esc enters normal; i or a inserts` hint), and old tool call retention (`delete old tool calls`, off or on, with a `labs; runs over 1 GiB` hint), and inspect harness settings |
 | `/theme` | `auto`, `light`, or `dark`; bare `/theme` opens the settings picker on the theme row |
-| `/keymap` | Rebind the diff, palette, terminal, model, switch, thread, and new-thread keys; Enter starts key capture and Esc cancels |
+| `/keymap` | Rebind the diff, palette, terminal, model, switch, thread, new-thread, and Vim composer mode (`toggle_vim_mode`) keys; Enter starts key capture and Esc cancels |
 | `/roles` | Inspect the four roles, models, and prompt sources |
 | `/role` | Pin an empty thread to one role's prompt, harness, model, and effort; `/role off` clears the pin |
 

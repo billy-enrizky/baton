@@ -411,7 +411,9 @@ fn help_all_text(shortcut: SendShortcut) -> String {
     help.push_str(
         "\nctrl+tab or ctrl+shift+tab cycles tabs while a completion list is open\ntab also cycles from a draft",
     );
-    help.push_str("\na pasted multi-line prompt stays in the composer\ntyping during a turn steers it\n");
+    help.push_str(
+        "\na pasted multi-line prompt stays in the composer\ntyping during a turn steers it\n",
+    );
     help.push_str(&format!(
         "{} on an empty composer sends the next queued message",
         send_chord_label(shortcut)
@@ -432,7 +434,12 @@ fn help_lines(shortcut: SendShortcut) -> &'static [String] {
             SendShortcut::ShiftEnter,
             SendShortcut::CtrlEnterMultiline,
         ]
-        .map(|shortcut| help_all_text(shortcut).lines().map(str::to_string).collect())
+        .map(|shortcut| {
+            help_all_text(shortcut)
+                .lines()
+                .map(str::to_string)
+                .collect()
+        })
     });
     match shortcut {
         SendShortcut::Enter => &table[0],
@@ -2510,6 +2517,7 @@ enum SettingsAction {
     Bell,
     ScheduleMissedRun,
     Theme,
+    VimMode,
     DeleteOldToolCalls,
     ReadOnly,
 }
@@ -2523,6 +2531,7 @@ impl SettingsAction {
             SettingsAction::Bell => "bell",
             SettingsAction::ScheduleMissedRun => "schedule_missed_run",
             SettingsAction::Theme => "theme",
+            SettingsAction::VimMode => "vim_mode",
             SettingsAction::DeleteOldToolCalls => "delete_old_tool_calls",
             SettingsAction::ReadOnly => "read_only",
         }
@@ -2535,6 +2544,7 @@ impl SettingsAction {
             SettingsAction::Bell => crate::policy::SETTING_NOTIFICATIONS_BELL,
             SettingsAction::ScheduleMissedRun => crate::policy::SETTING_SCHEDULE_MISSED_RUN,
             SettingsAction::Theme => "",
+            SettingsAction::VimMode => "",
             SettingsAction::DeleteOldToolCalls => crate::policy::SETTING_DELETE_OLD_TOOL_CALLS,
             SettingsAction::ReadOnly => "",
         }
@@ -2547,6 +2557,7 @@ impl SettingsAction {
             SettingsAction::Bell => "notifications bell",
             SettingsAction::ScheduleMissedRun => "schedule missed run",
             SettingsAction::Theme => "theme",
+            SettingsAction::VimMode => "vim composer mode",
             SettingsAction::DeleteOldToolCalls => "delete old tool calls",
             SettingsAction::ReadOnly => "read-only setting",
         }
@@ -3111,6 +3122,8 @@ pub struct TuiState {
     bell_enabled: bool,
     /// Which key sends a composer prompt, from `/settings` and `sendShortcut`.
     send_shortcut: SendShortcut,
+    /// Modal Vim composer editing, from `vimMode` and the `/settings` row.
+    vim: crate::vim::VimState,
     /// Palette colors are stripped; selections use reverse video instead.
     monochrome: bool,
     /// Expands long diff cells in the transcript.
@@ -3698,6 +3711,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
     let (worktree_cleanup_sender, worktree_cleanup_receiver) = std::sync::mpsc::channel();
     let bell_enabled = crate::config::bell_enabled_with(&home, policy.as_ref());
     let send_shortcut = crate::config::send_shortcut(&home);
+    let vim = crate::vim::VimState::from_enabled(crate::config::vim_mode(&home));
     let (keymap, keymap_error) = crate::keymap::load(&home, policy.as_ref());
     let side_chat_of = store
         .lock()
@@ -3740,6 +3754,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
     let mut state = TuiState {
         bell_enabled,
         send_shortcut,
+        vim,
         monochrome: capability::color_mode_requested() == capability::ColorMode::Monochrome,
         expand_diffs: false,
         expand_tools: false,
@@ -17033,6 +17048,16 @@ fn handle_key(
                 }
                 return;
             }
+            Some("toggle_vim_mode") => {
+                let enabled = !state.vim.enabled;
+                state.vim.set_enabled(enabled);
+                state.notice = Some(if enabled {
+                    "vim composer mode on; esc enters normal, i or a inserts".into()
+                } else {
+                    "vim composer mode off".into()
+                });
+                return;
+            }
             _ => {}
         }
     }
@@ -28217,6 +28242,41 @@ fn handle_composer_key_inner(
     engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
     key: KeyEvent,
 ) {
+    // Vim mode owns the plain composer keys while it is on: Escape leaves
+    // insert mode for normal-mode motions, and normal-mode keys that the map
+    // does not claim fall through so sending, history, and switching keep
+    // working from both modes.
+    let plain_key = !key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    if state.vim.enabled
+        && state.vim.mode == crate::vim::VimMode::Insert
+        && plain_key
+        && key.code == KeyCode::Esc
+    {
+        state
+            .vim
+            .enter_normal(&state.input, &mut state.input_cursor);
+        state.suggestion_index = 0;
+        state.esc_primed = false;
+        state.prompt_history_index = None;
+        state.selection = None;
+        state.selection_anchor = None;
+        return;
+    }
+    if state.vim.enabled
+        && state.vim.mode == crate::vim::VimMode::Normal
+        && state
+            .vim
+            .handle_normal_key(&mut state.input, &mut state.input_cursor, &key)
+    {
+        state.suggestion_index = 0;
+        state.esc_primed = false;
+        state.prompt_history_index = None;
+        state.selection = None;
+        state.selection_anchor = None;
+        return;
+    }
     if state.secondary_diff.is_some() && state.diff_pane_visible.get() {
         let max = state.secondary_diff_scroll_max.get();
         match key.code {
@@ -28290,6 +28350,7 @@ fn handle_composer_key_inner(
     if enter_sends && is_exact_retry_turn(&typed) {
         state.set_input(String::new());
         handle_command(state, store, engine_command_sender, &typed);
+        state.vim.enter_insert();
         return;
     }
 
@@ -28356,6 +28417,7 @@ fn handle_composer_key_inner(
                 if exact || is_complete_command(&typed) {
                     state.set_input(String::new());
                     handle_command(state, store, engine_command_sender, &typed);
+                    state.vim.enter_insert();
                 } else if let Some(suggestion) = suggestions.get(clamped) {
                     apply_suggestion(state, suggestion);
                 }
@@ -28413,6 +28475,10 @@ fn handle_composer_key_inner(
             state.esc_primed = false;
             if !dispatch_message(state, store, engine_command_sender, text.clone(), true) {
                 state.set_input(text);
+            } else {
+                // A fresh composer after a send starts in insert mode, like
+                // Codex's composer.
+                state.vim.enter_insert();
             }
         }
         KeyCode::Backspace => {
@@ -29918,6 +29984,14 @@ fn settings_categories(state: &TuiState) -> Vec<SettingsCategory> {
             )),
         },
         SettingsCategory {
+            label: "vim composer mode".to_string(),
+            values: vec!["off".to_string(), "on".to_string()],
+            current: usize::from(state.vim.enabled),
+            action: SettingsAction::VimMode,
+            locked: locked_setting_label(state, SettingsAction::VimMode),
+            hint: Some("esc enters normal; i or a inserts".to_string()),
+        },
+        SettingsCategory {
             label: "delete old tool calls".to_string(),
             values: vec!["off".to_string(), "on".to_string()],
             current: usize::from(crate::config::delete_old_tool_calls_with(
@@ -30000,6 +30074,13 @@ fn write_global_setting(
                 format!("theme set to {}", choice.as_str())
             }
         }
+        SettingsAction::VimMode => {
+            if value == "on" {
+                "vim composer mode on; esc enters normal, i or a inserts".to_string()
+            } else {
+                "vim composer mode off; the composer types directly".to_string()
+            }
+        }
         SettingsAction::DeleteOldToolCalls => {
             let enabled = value == "on";
             format!(
@@ -30029,6 +30110,9 @@ fn write_global_setting(
                 let choice = crate::config::ThemeChoice::parse(value).expect("validated above");
                 file.theme = Some(choice.as_str().to_string());
             }
+            SettingsAction::VimMode => {
+                file.vim_mode = Some(value == "on");
+            }
             SettingsAction::DeleteOldToolCalls => {
                 file.delete_old_tool_calls = Some(value == "on");
             }
@@ -30045,6 +30129,9 @@ fn write_global_setting(
     }
     if action == SettingsAction::Theme {
         state.theme_choice = crate::config::ThemeChoice::parse(value).expect("validated above");
+    }
+    if action == SettingsAction::VimMode {
+        state.vim.set_enabled(value == "on");
     }
     let note = match record_settings_write(store, state, action, value) {
         Ok(()) => String::new(),
@@ -38346,7 +38433,7 @@ fn draw_settings_picker(
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-const KEYMAP_ACTIONS: [(&str, &str); 7] = [
+const KEYMAP_ACTIONS: [(&str, &str); 8] = [
     ("expand_diffs", "expand or collapse long diffs"),
     ("command_palette", "open the command palette"),
     ("open_terminal", "open or focus the terminal pane"),
@@ -38354,6 +38441,7 @@ const KEYMAP_ACTIONS: [(&str, &str); 7] = [
     ("open_switch", "open the harness switch picker"),
     ("open_threads", "open the thread picker"),
     ("new_thread", "start a new thread"),
+    ("toggle_vim_mode", "toggle Vim composer mode"),
 ];
 
 const MCP_PICKER_ACTIONS: [&str; 7] = [
@@ -52098,6 +52186,14 @@ fn draw_composer(
                 .fg(COLORS.warning)
                 .add_modifier(Modifier::BOLD),
         ))
+    } else if let Some(label) = state.vim.label() {
+        let style = match state.vim.mode {
+            crate::vim::VimMode::Normal => Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD),
+            crate::vim::VimMode::Insert => Style::default().fg(COLORS.muted),
+        };
+        block.title(Line::styled(format!(" {label} "), style))
     } else {
         block
     };
@@ -54590,6 +54686,7 @@ mod tests {
         TuiState {
             bell_enabled: crate::config::notifications(home).bell_enabled(),
             send_shortcut: crate::config::send_shortcut(home),
+            vim: crate::vim::VimState::from_enabled(crate::config::vim_mode(home)),
             monochrome: false,
             theme_choice: crate::config::ThemeChoice::Auto,
             detected_background: capability::Background::Dark,
@@ -65812,12 +65909,7 @@ mod tests {
                 detail: Some("README.md".into()),
             },
         );
-        apply_turn_event(
-            &mut state,
-            TurnEvent::TextDelta {
-                text: "ld".into(),
-            },
-        );
+        apply_turn_event(&mut state, TurnEvent::TextDelta { text: "ld".into() });
         apply_turn_event(
             &mut state,
             TurnEvent::TurnCompleted {
@@ -66036,12 +66128,7 @@ mod tests {
                 text: "First full".into(),
             },
         );
-        apply_turn_event(
-            &mut state,
-            TurnEvent::TextDelta {
-                text: "Sec".into(),
-            },
-        );
+        apply_turn_event(&mut state, TurnEvent::TextDelta { text: "Sec".into() });
         apply_turn_event(
             &mut state,
             TurnEvent::AssistantText {
@@ -72991,6 +73078,273 @@ JSON
     }
 
     #[test]
+    fn vim_mode_starts_normal_and_escape_returns_to_normal_from_insert() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            crate::config::config_path(home.path()),
+            r#"{"vimMode":true}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        assert!(state.vim.enabled);
+        assert_eq!(state.vim.mode, crate::vim::VimMode::Normal);
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(text.contains(" NORMAL "), "{text}");
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('i')),
+        );
+        assert_eq!(state.vim.mode, crate::vim::VimMode::Insert);
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(text.contains(" INSERT "), "{text}");
+        for character in "hello".chars() {
+            handle_key(
+                &mut state,
+                &store,
+                &engine_command_sender,
+                key(KeyCode::Char(character)),
+            );
+        }
+        assert_eq!(state.input, "hello");
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Esc),
+        );
+        assert_eq!(state.vim.mode, crate::vim::VimMode::Normal);
+        assert_eq!(
+            state.input, "hello",
+            "escape enters normal mode, it does not clear"
+        );
+        assert_eq!(state.input_cursor, 4);
+        assert!(state.notice.is_none());
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Esc),
+        );
+        assert_eq!(state.vim.mode, crate::vim::VimMode::Normal);
+        assert_eq!(
+            state.input, "",
+            "a second escape keeps the composer escape meaning"
+        );
+        assert_eq!(state.notice.as_deref(), Some("composer cleared"));
+    }
+
+    #[test]
+    fn vim_normal_mode_commands_edit_the_draft_without_inserting() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            crate::config::config_path(home.path()),
+            r#"{"vimMode":true}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.set_input("hello world".into());
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('z')),
+        );
+        assert_eq!(
+            state.input, "hello world",
+            "normal mode swallows plain typing"
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Backspace),
+        );
+        assert_eq!(
+            state.input, "hello world",
+            "backspace moves instead of deleting"
+        );
+
+        for code in [
+            KeyCode::Char('0'),
+            KeyCode::Char('~'),
+            KeyCode::Char('x'),
+            KeyCode::Char('u'),
+        ] {
+            handle_key(&mut state, &store, &engine_command_sender, key(code));
+        }
+        assert_eq!(state.input, "Hello world", "u restores the text before x");
+        assert_eq!(state.input_cursor, 0);
+
+        for code in [KeyCode::Char('3'), KeyCode::Char('l'), KeyCode::Char('x')] {
+            handle_key(&mut state, &store, &engine_command_sender, key(code));
+        }
+        assert_eq!(state.input, "Helo world");
+        assert_eq!(state.input_cursor, 3);
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('a')),
+        );
+        assert_eq!(state.vim.mode, crate::vim::VimMode::Insert);
+        assert_eq!(state.input_cursor, 4);
+    }
+
+    #[test]
+    fn vim_normal_mode_enter_sends_and_returns_to_insert() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            crate::config::config_path(home.path()),
+            r#"{"vimMode":true}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, mut engine_command_receiver) =
+            tokio::sync::mpsc::unbounded_channel();
+        state.set_input("first".into());
+        assert_eq!(state.vim.mode, crate::vim::VimMode::Normal);
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert_eq!(state.input, "");
+        assert_eq!(state.vim.mode, crate::vim::VimMode::Insert);
+        match engine_command_receiver.try_recv().expect("submit command") {
+            EngineCommand::Submit { text, .. } => assert_eq!(text, "first"),
+            _ => panic!("expected a submit command"),
+        }
+    }
+
+    #[test]
+    fn settings_picker_writes_the_vim_mode_setting() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        assert!(!state.vim.enabled);
+        handle_command(&mut state, &store, &engine_command_sender, "/settings");
+        settings_open_on(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            SettingsAction::VimMode,
+        );
+        let text = buffer_lines(&render_state(&state, 100, 40)).join("\n");
+        assert!(
+            text.contains("vim composer mode: off, esc enters normal; i or a inserts"),
+            "{text}"
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Right),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert!(crate::config::vim_mode(home.path()));
+        assert!(state.vim.enabled);
+        assert_eq!(state.vim.mode, crate::vim::VimMode::Normal);
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("vim composer mode on;"));
+        let events = store.lock().unwrap().list_audit_events(10).unwrap();
+        assert!(events
+            .iter()
+            .any(|event| event.target.as_deref() == Some("vim_mode")));
+
+        settings_open_on(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            SettingsAction::VimMode,
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Left),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert!(!crate::config::vim_mode(home.path()));
+        assert!(!state.vim.enabled);
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("vim composer mode off; the composer types directly")
+        );
+    }
+
+    #[test]
+    fn toggle_vim_mode_keymap_action_toggles_the_composer_mode() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            crate::config::config_path(home.path()),
+            r#"{"keymap":{"toggle_vim_mode":"ctrl+x"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (keymap, error) = crate::keymap::load(home.path(), None);
+        assert!(error.is_none());
+        state.keymap = keymap;
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        assert!(!state.vim.enabled);
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            modified_key(KeyCode::Char('x'), KeyModifiers::CONTROL),
+        );
+        assert!(state.vim.enabled);
+        assert_eq!(state.vim.mode, crate::vim::VimMode::Normal);
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("vim composer mode on; esc enters normal, i or a inserts")
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            modified_key(KeyCode::Char('x'), KeyModifiers::CONTROL),
+        );
+        assert!(!state.vim.enabled);
+        assert_eq!(state.vim.mode, crate::vim::VimMode::Insert);
+        assert_eq!(state.notice.as_deref(), Some("vim composer mode off"));
+
+        handle_command(&mut state, &store, &engine_command_sender, "/keymap");
+        let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(text.contains("Keymap: 1/8"), "{text}");
+        assert!(text.contains("toggle Vim composer mode  ctrl+x"), "{text}");
+    }
+
+    #[test]
     fn send_shortcut_ctrl_enter_multiline_sends_one_line_and_needs_the_chord_after_a_break() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -73775,13 +74129,17 @@ JSON
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         state.overlay = Overlay::KeymapPicker {
-            selected: 6,
+            selected: 7,
             capturing: false,
         };
         let text = buffer_lines(&render_state(&state, 80, 14)).join("\n");
-        assert!(text.contains("7/7"), "{text}");
-        assert!(text.contains("start a new thread"), "{text}");
-        assert!(text.contains("❯ start a new thread"), "{text}");
+        assert!(text.contains("8/8"), "{text}");
+        assert!(text.contains("toggle Vim composer mode"), "{text}");
+        assert!(text.contains("❯ toggle Vim composer mode"), "{text}");
+        assert!(
+            !text.contains("expand or collapse long diffs"),
+            "the window keeps the selection visible and hides the first row: {text}"
+        );
     }
 
     #[test]
@@ -73808,7 +74166,7 @@ JSON
         assert_eq!(state.held_modifiers, KeyModifiers::CONTROL);
         let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
         assert!(
-            text.contains("holding ctrl, 7 of 7 action bindings"),
+            text.contains("holding ctrl, 7 of 8 action bindings"),
             "{text}"
         );
         assert!(text.contains("start a new thread  ctrl+n *"), "{text}");
@@ -85752,7 +86110,7 @@ exit 1
             selected: 1,
             capturing: false,
         };
-        check(&mut state, "keymap", "Keymap: 2/7");
+        check(&mut state, "keymap", "Keymap: 2/8");
         let keymap = buffer_lines(&render_state(&state, 120, 34)).join("\n");
         assert!(keymap.contains("enter rebind, esc close"), "{keymap}");
         assert!(
@@ -85762,7 +86120,7 @@ exit 1
                 .all(|line| !line.contains('|')),
             "keymap header rows keep pipes: {keymap}"
         );
-        check_narrow_header(&mut state, "keymap", 50, "Keymap: 2/7");
+        check_narrow_header(&mut state, "keymap", 50, "Keymap: 2/8");
 
         state.overlay = Overlay::SessionBrowser {
             selected: 1,

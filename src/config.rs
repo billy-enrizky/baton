@@ -1606,6 +1606,10 @@ pub struct BatonConfigFile {
         skip_serializing_if = "Option::is_none"
     )]
     pub prompt_suggestions: Option<bool>,
+    /// Modal Vim composer editing: Escape leaves insert mode for normal-mode
+    /// motions and edits. Off unless set; `/settings` writes it.
+    #[serde(default, rename = "vimMode", skip_serializing_if = "Option::is_none")]
+    pub vim_mode: Option<bool>,
     /// Permanently delete old tool calls and reasoning from idle threads once
     /// the database is over 1 GiB. Off unless set.
     #[serde(
@@ -1949,6 +1953,13 @@ pub fn send_shortcut(home: &Path) -> SendShortcut {
 pub fn prompt_suggestions(home: &Path) -> bool {
     load_config_file(home)
         .and_then(|file| file.prompt_suggestions)
+        .unwrap_or(false)
+}
+
+/// Whether the composer uses modal Vim editing. Off unless `vimMode` is true.
+pub fn vim_mode(home: &Path) -> bool {
+    load_config_file(home)
+        .and_then(|file| file.vim_mode)
         .unwrap_or(false)
 }
 
@@ -3491,6 +3502,20 @@ mod tests {
     }
 
     #[test]
+    fn vim_mode_reads_the_config_and_defaults_off() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(!vim_mode(home.path()));
+        std::fs::write(config_path(home.path()), r#"{"vimMode":true}"#).unwrap();
+        assert!(vim_mode(home.path()));
+        std::fs::write(config_path(home.path()), r#"{"vimMode":false}"#).unwrap();
+        assert!(!vim_mode(home.path()));
+        std::fs::write(config_path(home.path()), r#"{"vimMode":"yes"}"#).unwrap();
+        assert!(!vim_mode(home.path()));
+        std::fs::write(config_path(home.path()), "{not json").unwrap();
+        assert!(!vim_mode(home.path()));
+    }
+
+    #[test]
     fn schedule_missed_run_policy_parses_and_falls_back() {
         let home = tempfile::tempdir().unwrap();
         assert_eq!(missed_run_policy(home.path()), MissedRunPolicy::Coalesce);
@@ -4937,6 +4962,7 @@ mod tests {
                 vec!["/opt/wrap".to_string(), "--profile".to_string()],
             )]),
             prompt_suggestions: Some(true),
+            vim_mode: Some(true),
             delete_old_tool_calls: Some(true),
         };
         let value = serde_json::to_value(&sample).unwrap();

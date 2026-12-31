@@ -334,6 +334,7 @@ fn resolve_config_precedence() {
             command_overrides: Default::default(),
             prompt_suggestions: None,
             delete_old_tool_calls: None,
+            vim_mode: None,
         },
     )
     .unwrap();

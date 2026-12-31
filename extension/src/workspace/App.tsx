@@ -242,6 +242,18 @@ import {
   taskStartRow,
   type TaskStartState,
 } from "./taskStart";
+import {
+  INITIAL_QUEUE_ACTION,
+  QUEUE_PAGE_KEY,
+  beginQueueAction,
+  isQueueActionCurrent,
+  queueActionDone,
+  queueActionFailed,
+  queueActionRow,
+  queueEntryKey,
+  type QueueAction,
+  type QueueActionState,
+} from "./queueAction";
 import { BusyLabel, LoadingLine, Spinner } from "./Spinner";
 import { helperPollDelay } from "./helperInstall";
 import {
@@ -1380,6 +1392,36 @@ function useTaskStartController() {
   };
 }
 
+/// Owns the queue Clear, Remove, and Save actions in a ref so each queued row
+/// keeps its own spinner and failure: a reply for an older action never clears
+/// a newer one, and two rows can act independently.
+function useQueueActionController() {
+  const stateRef = useRef<QueueActionState>(INITIAL_QUEUE_ACTION);
+  const [state, setState] = useState<QueueActionState>(INITIAL_QUEUE_ACTION);
+  function commit(next: QueueActionState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    begin(key: string, action: QueueAction) {
+      const next = beginQueueAction(stateRef.current, key, action);
+      commit(next.state);
+      return next.started ? next.requestId : null;
+    },
+    done(key: string, requestId: number) {
+      commit(queueActionDone(stateRef.current, key, requestId));
+    },
+    fail(key: string, requestId: number, action: QueueAction, message: string) {
+      commit(queueActionFailed(stateRef.current, key, requestId, action, message));
+    },
+    isCurrent(key: string, requestId: number) {
+      return isQueueActionCurrent(stateRef.current, key, requestId);
+    },
+  };
+}
+
 /// One row or page level schedule failure with a single Try again button, so a
 /// failed action stays on the control that failed instead of a global banner.
 function ScheduleError({
@@ -1700,8 +1742,7 @@ export function App() {
   const [prMergeError, setPrMergeError] = useState<string | null>(null);
   const [editingQueueId, setEditingQueueId] = useState<number | null>(null);
   const [editingQueueText, setEditingQueueText] = useState("");
-  const [queueEditBusy, setQueueEditBusy] = useState(false);
-  const [queueAction, setQueueAction] = useState<string | null>(null);
+  const queueActions = useQueueActionController();
   const [retryBusy, setRetryBusy] = useState(false);
   const [checkpointBusyTurn, setCheckpointBusyTurn] = useState<number | null>(null);
   const [quickCommandBusy, setQuickCommandBusy] = useState<string | null>(null);
@@ -2530,6 +2571,7 @@ export function App() {
     skillsQuery,
   );
   const schedulePage = scheduleActionRow(scheduleActions.state, SCHEDULE_PAGE_KEY);
+  const queuePage = queueActionRow(queueActions.state, QUEUE_PAGE_KEY);
   const schedulePageBusy = schedulePage.busy;
   const filesBusy = filesAction !== null;
   const scheduleStats = scheduleCounts(schedules);
@@ -5242,8 +5284,10 @@ export function App() {
   }
 
   async function deleteQueued(queueId: number) {
-    if (!thread || queueAction !== null) return;
-    setQueueAction(`delete:${queueId}`);
+    if (!thread) return;
+    const key = queueEntryKey(queueId);
+    const requestId = queueActions.begin(key, "delete");
+    if (requestId === null) return;
     setError(null);
     try {
       await request("queue-delete", {
@@ -5251,23 +5295,27 @@ export function App() {
         id: queueId,
         idempotency_key: crypto.randomUUID(),
       });
+      if (!queueActions.isCurrent(key, requestId)) return;
       if (editingQueueId === queueId) {
         setEditingQueueId(null);
         setEditingQueueText("");
       }
+      queueActions.done(key, requestId);
       await refreshQueue(thread.id);
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setQueueAction(null);
+      if (queueActions.isCurrent(key, requestId)) {
+        queueActions.fail(key, requestId, "delete", String(caught));
+      }
     }
   }
 
   async function saveQueuedEdit(entry: { id: number; text: string }) {
-    if (!thread || queueEditBusy) return;
+    if (!thread) return;
     const trimmed = editingQueueText.trim();
     if (!trimmed) return;
-    setQueueEditBusy(true);
+    const key = queueEntryKey(entry.id);
+    const requestId = queueActions.begin(key, "edit");
+    if (requestId === null) return;
     setError(null);
     try {
       const quote = replyQuoteOf(entry.text);
@@ -5279,13 +5327,15 @@ export function App() {
         text: quote ? withReplyQuote(saved, quote, agentLabelFor(selected)) : saved,
         idempotency_key: crypto.randomUUID(),
       });
+      if (!queueActions.isCurrent(key, requestId)) return;
       setEditingQueueId(null);
       setEditingQueueText("");
+      queueActions.done(key, requestId);
       await refreshQueue(thread.id);
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setQueueEditBusy(false);
+      if (queueActions.isCurrent(key, requestId)) {
+        queueActions.fail(key, requestId, "edit", String(caught));
+      }
     }
   }
 
@@ -5520,20 +5570,45 @@ export function App() {
   }
 
   async function clearQueue() {
-    if (!thread || queueAction !== null) return;
-    setQueueAction("clear");
+    if (!thread) return;
+    const requestId = queueActions.begin(QUEUE_PAGE_KEY, "clear");
+    if (requestId === null) return;
     setError(null);
     try {
       await request("queue-clear", {
         thread: thread.id,
         idempotency_key: crypto.randomUUID(),
       });
+      if (!queueActions.isCurrent(QUEUE_PAGE_KEY, requestId)) return;
+      setEditingQueueId(null);
+      setEditingQueueText("");
+      queueActions.done(QUEUE_PAGE_KEY, requestId);
       await refreshQueue(thread.id);
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setQueueAction(null);
+      if (queueActions.isCurrent(QUEUE_PAGE_KEY, requestId)) {
+        queueActions.fail(QUEUE_PAGE_KEY, requestId, "clear", String(caught));
+      }
     }
+  }
+
+  /// Replays the queue action that failed on this row or the Clear button,
+  /// using the action the user asked for rather than whatever the row shows
+  /// now.
+  function retryQueueAction(key: string) {
+    const failed = queueActionRow(queueActions.state, key).retryAction;
+    if (failed === null) return;
+    if (failed === "clear") {
+      void clearQueue();
+      return;
+    }
+    const entryId = Number(key.slice("entry:".length));
+    const entry = queue.find((item) => item.id === entryId);
+    if (!entry) return;
+    if (failed === "delete") {
+      void deleteQueued(entry.id);
+      return;
+    }
+    void saveQueuedEdit(entry);
   }
 
   function togglePin(threadId: string) {
@@ -13790,10 +13865,10 @@ export function App() {
                 type="button"
                 data-action="clear-queue"
                 onClick={() => void clearQueue()}
-                disabled={queueAction !== null}
-                aria-busy={queueAction === "clear" || undefined}
+                disabled={queuePage.busy}
+                aria-busy={(queuePage.action === "clear") || undefined}
               >
-                {queueAction === "clear" ? (
+                {queuePage.action === "clear" ? (
                   <BusyLabel>Clearing...</BusyLabel>
                 ) : (
                   "Clear queue"
@@ -13801,6 +13876,24 @@ export function App() {
               </button>
             ) : null}
           </div>
+          {queuePage.error ? (
+            <div
+              className="session-error queue__error"
+              role="alert"
+              data-queue-page-error
+            >
+              <span>{transportDetailMessage(queuePage.error)}</span>
+              <button
+                type="button"
+                className="session-error__retry"
+                data-action="retry-queue-action"
+                data-queue-retry={QUEUE_PAGE_KEY}
+                onClick={() => retryQueueAction(QUEUE_PAGE_KEY)}
+              >
+                Try again
+              </button>
+            </div>
+          ) : null}
           {queue.length === 0 ? (
             <p className="workspace__detail">No queued follow-ups.</p>
           ) : (
@@ -13809,6 +13902,9 @@ export function App() {
                 const editing = editingQueueId === entry.id;
                 const quote = replyQuoteOf(entry.text);
                 const queueBody = splitTabContexts(quote?.rest ?? entry.text).text;
+                const row = queueActionRow(queueActions.state, queueEntryKey(entry.id));
+                const saving = row.action === "edit";
+                const removing = row.action === "delete";
                 return (
                   <li key={entry.id} data-queue-id={entry.id}>
                     {editing ? (
@@ -13831,7 +13927,7 @@ export function App() {
                                   canSaveQueuedEdit(
                                     editingQueueText,
                                     queueBody,
-                                    queueEditBusy,
+                                    row.busy,
                                   )
                                 ) {
                                   void saveQueuedEdit(entry);
@@ -13851,18 +13947,18 @@ export function App() {
                                 !canSaveQueuedEdit(
                                   editingQueueText,
                                   queueBody,
-                                  queueEditBusy,
+                                  row.busy,
                                 )
                               }
                               onClick={() => void saveQueuedEdit(entry)}
-                              aria-busy={queueEditBusy || undefined}
+                              aria-busy={saving || undefined}
                             >
-                              {queueEditBusy ? <BusyLabel>Saving...</BusyLabel> : "Save"}
+                              {saving ? <BusyLabel>Saving...</BusyLabel> : "Save"}
                             </button>
                             <button
                               type="button"
                               data-action="cancel-queued-edit"
-                              disabled={queueEditBusy}
+                              disabled={row.busy}
                               onClick={() => {
                                 setEditingQueueId(null);
                                 setEditingQueueText("");
@@ -13885,6 +13981,7 @@ export function App() {
                           <button
                             type="button"
                             data-action="edit-queued"
+                            disabled={row.busy}
                             onClick={() => {
                               setEditingQueueId(entry.id);
                               setEditingQueueText(queueBody);
@@ -13896,18 +13993,32 @@ export function App() {
                             type="button"
                             data-action="delete-queued"
                             onClick={() => void deleteQueued(entry.id)}
-                            disabled={queueAction !== null}
-                            aria-busy={queueAction === `delete:${entry.id}` || undefined}
+                            disabled={row.busy}
+                            aria-busy={removing || undefined}
                           >
-                            {queueAction === `delete:${entry.id}` ? (
-                              <BusyLabel>Removing...</BusyLabel>
-                            ) : (
-                              "Remove"
-                            )}
+                            {removing ? <BusyLabel>Removing...</BusyLabel> : "Remove"}
                           </button>
                         </div>
                       </>
                     )}
+                    {row.error ? (
+                      <div
+                        className="session-error queue__error"
+                        role="alert"
+                        data-queue-action-error={entry.id}
+                      >
+                        <span>{transportDetailMessage(row.error)}</span>
+                        <button
+                          type="button"
+                          className="session-error__retry"
+                          data-action="retry-queue-action"
+                          data-queue-retry={queueEntryKey(entry.id)}
+                          onClick={() => retryQueueAction(queueEntryKey(entry.id))}
+                        >
+                          Try again
+                        </button>
+                      </div>
+                    ) : null}
                   </li>
                 );
               })}

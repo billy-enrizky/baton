@@ -1216,6 +1216,52 @@ async function setTaskGate(
   }, next);
 }
 
+async function setQueueGate(
+  page: import("playwright").Page,
+  next: {
+    mode?: "pass" | "holdBefore" | "holdReply";
+    command?: string | null;
+  },
+) {
+  await page.evaluate((patch) => {
+    const gate = (
+      window as unknown as {
+        __batonQueueGate?: { mode: string; command: string | null };
+      }
+    ).__batonQueueGate;
+    if (!gate) throw new Error("queue gate missing");
+    if (patch.mode !== undefined) gate.mode = patch.mode;
+    if (patch.command !== undefined) gate.command = patch.command;
+  }, next);
+}
+
+/// Fills the composer while a slow turn runs and clicks Queue prompt, then
+/// waits for the queued row and returns its locator.
+async function queuePromptWhileRunning(
+  page: import("playwright").Page,
+  promptInput: import("playwright").Locator,
+  text: string,
+) {
+  await promptInput.fill(text);
+  await page.waitForFunction(
+    () => {
+      const button = document.querySelector<HTMLButtonElement>('[data-action="send"]');
+      return (
+        button !== null &&
+        !button.disabled &&
+        button.getAttribute("data-send-state") === "queue" &&
+        button.textContent?.includes("Queue prompt") === true
+      );
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  await page.locator('[data-action="send"]').click();
+  const row = page.locator("[data-queue-id]", { hasText: text });
+  await row.waitFor({ timeout: 15000 });
+  return row;
+}
+
 async function selectHarness(page: import("playwright").Page, id: string) {
   await openComposerPicker(page);
   const option = page.locator(`[data-picker-harness="${id}"]`);
@@ -6308,6 +6354,295 @@ try {
   }
   await editedReplyRow.locator('[data-action="delete-queued"]').click();
   await editedReplyRow.waitFor({ state: "detached", timeout: 15000 });
+
+  // Queue action race: a held Remove on one queued row leaves the other row
+  // and Clear queue usable, each row keeps its own spinner and plain inline
+  // error with Try again, a failed Remove stays a Remove, and Clear queue
+  // fails and retries on the section instead of the workspace banner.
+  await waitForSendState(workspace, "ready");
+  await promptInput.fill("slow queue race base");
+  await workspace.locator('[data-action="send"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-action="send"]')
+        ?.textContent?.includes("Turn running") === true,
+    undefined,
+    { timeout: 15000 },
+  );
+  const queueRaceFirst = await queuePromptWhileRunning(
+    workspace,
+    promptInput,
+    "queue race first",
+  );
+  const queueRaceSecond = await queuePromptWhileRunning(
+    workspace,
+    promptInput,
+    "queue race second",
+  );
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    type QueueGate = {
+      original: (message: unknown) => Promise<unknown>;
+      mode: "pass" | "holdBefore" | "holdReply";
+      command: string | null;
+      held: Array<{ message: unknown; resolve: (value: unknown) => void }>;
+      pending: Array<() => void>;
+      seen: string[];
+      settled: string[];
+    };
+    const gate: QueueGate = {
+      original,
+      mode: "pass",
+      command: null,
+      held: [],
+      pending: [],
+      seen: [],
+      settled: [],
+    };
+    (window as unknown as { __batonQueueGate?: QueueGate }).__batonQueueGate = gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const command = (message as { request?: { command?: string } } | null)?.request
+        ?.command;
+      const gated =
+        command !== undefined && (gate.command === null || command === gate.command);
+      if (command !== undefined) gate.seen.push(command);
+      if (gated && gate.mode === "holdBefore") {
+        return await new Promise((resolve) => {
+          gate.held.push({ message, resolve });
+        });
+      }
+      if (gated && gate.mode === "holdReply") {
+        const pending = original(message);
+        return await new Promise((resolve, reject) => {
+          gate.pending.push(() => {
+            void pending.then(resolve, reject);
+          });
+        });
+      }
+      const result = await original(message);
+      if (command !== undefined) gate.settled.push(command);
+      return result;
+    }) as typeof runtime.sendMessage;
+  });
+  await setQueueGate(workspace, { mode: "holdBefore", command: "queue-delete" });
+  await queueRaceFirst.locator('[data-action="delete-queued"]').click();
+  await queueRaceFirst
+    .locator('[data-action="delete-queued"][aria-busy="true"]')
+    .waitFor({ timeout: 15000 });
+  const queueControlsWhileRemoving = await workspace.evaluate(() => {
+    const rows = [...document.querySelectorAll("[data-queue-id]")];
+    const first = rows.find((row) => row.textContent?.includes("queue race first"));
+    const second = rows.find((row) => row.textContent?.includes("queue race second"));
+    const clear = document.querySelector<HTMLButtonElement>('[data-action="clear-queue"]');
+    const button = (row: Element | undefined, action: string) =>
+      row?.querySelector<HTMLButtonElement>(`[data-action="${action}"]`) ?? null;
+    return {
+      firstRemoving:
+        button(first, "delete-queued")?.textContent?.includes("Removing...") ?? false,
+      firstSpinner: button(first, "delete-queued")?.querySelector("[data-spinner]") !== null,
+      secondDisabled: button(second, "delete-queued")?.disabled ?? null,
+      secondBusy: button(second, "delete-queued")?.getAttribute("aria-busy") ?? null,
+      clearDisabled: clear?.disabled ?? null,
+      clearBusy: clear?.getAttribute("aria-busy") ?? null,
+    };
+  });
+  if (
+    !queueControlsWhileRemoving.firstRemoving ||
+    !queueControlsWhileRemoving.firstSpinner ||
+    queueControlsWhileRemoving.secondDisabled !== false ||
+    queueControlsWhileRemoving.secondBusy !== null ||
+    queueControlsWhileRemoving.clearDisabled !== false ||
+    queueControlsWhileRemoving.clearBusy !== null
+  ) {
+    throw new Error(
+      `a held queue Remove blocked another row or Clear queue: ${JSON.stringify(queueControlsWhileRemoving)}`,
+    );
+  }
+  await queueRaceSecond.locator('[data-action="delete-queued"]').click();
+  await queueRaceSecond
+    .locator('[data-action="delete-queued"][aria-busy="true"]')
+    .waitFor({ timeout: 15000 });
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonQueueGate?: { held: Array<{ resolve: (value: unknown) => void }> };
+      }
+    ).__batonQueueGate;
+    const item = gate?.held.shift();
+    if (!item) throw new Error("missing held queue-delete request for the first row");
+    item.resolve({ ok: false, error: "Error: native host timed out (queue-delete)" });
+  });
+  await workspace.waitForFunction(
+    () =>
+      [...document.querySelectorAll("[data-queue-id]")].some(
+        (row) =>
+          row.textContent?.includes("queue race first") &&
+          row.querySelector("[data-queue-action-error]") !== null,
+      ),
+    undefined,
+    { timeout: 15000 },
+  );
+  const queueFailure = await workspace.evaluate(() => {
+    const rows = [...document.querySelectorAll("[data-queue-id]")];
+    const first = rows.find((row) => row.textContent?.includes("queue race first"));
+    const second = rows.find((row) => row.textContent?.includes("queue race second"));
+    const error = first?.querySelector("[data-queue-action-error]");
+    const remove = first?.querySelector<HTMLButtonElement>('[data-action="delete-queued"]');
+    const retry = error?.querySelector<HTMLButtonElement>('[data-action="retry-queue-action"]');
+    return {
+      text: error?.textContent?.trim() ?? "",
+      firstBusy: remove?.getAttribute("aria-busy") ?? null,
+      firstDisabled: remove?.disabled ?? null,
+      firstSpinner:
+        first?.querySelector('[data-action="delete-queued"] [data-spinner]') !== null,
+      secondErrors: second?.querySelectorAll("[data-queue-action-error]").length ?? -1,
+      secondBusy:
+        second
+          ?.querySelector('[data-action="delete-queued"]')
+          ?.getAttribute("aria-busy") ?? null,
+      retryLabel: retry?.textContent?.trim() ?? "",
+    };
+  });
+  if (
+    !queueFailure.text.includes("Baton Helper is not responding.") ||
+    queueFailure.text.includes("native host timed out") ||
+    queueFailure.firstBusy !== null ||
+    queueFailure.firstDisabled !== false ||
+    queueFailure.firstSpinner ||
+    queueFailure.secondErrors !== 0 ||
+    queueFailure.secondBusy !== "true" ||
+    queueFailure.retryLabel !== "Try again"
+  ) {
+    throw new Error(
+      `a failed queue Remove lost its own-row error or spinner state: ${JSON.stringify(queueFailure)}`,
+    );
+  }
+  if (process.env.BATON_E2E_QUEUE_ACTION_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({ path: process.env.BATON_E2E_QUEUE_ACTION_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace.evaluate(async () => {
+    const gate = (
+      window as unknown as {
+        __batonQueueGate?: {
+          original: (message: unknown) => Promise<unknown>;
+          held: Array<{ message: unknown; resolve: (value: unknown) => void }>;
+        };
+      }
+    ).__batonQueueGate;
+    if (!gate) throw new Error("queue gate missing");
+    const item = gate.held.shift();
+    if (!item) throw new Error("missing held queue-delete request for the second row");
+    item.resolve(await gate.original(item.message));
+  });
+  await queueRaceSecond.waitFor({ state: "detached", timeout: 15000 });
+  const queueFirstKept = await workspace.evaluate(() => {
+    const row = [...document.querySelectorAll("[data-queue-id]")].find((entry) =>
+      entry.textContent?.includes("queue race first"),
+    );
+    return {
+      error: row?.querySelector("[data-queue-action-error]")?.textContent?.trim() ?? "",
+      busy:
+        row?.querySelector('[data-action="delete-queued"]')?.getAttribute("aria-busy") ??
+        null,
+    };
+  });
+  if (
+    !queueFirstKept.error.includes("Baton Helper is not responding.") ||
+    queueFirstKept.busy !== null
+  ) {
+    throw new Error(
+      `the second row's queue reply cleared the first row's failure: ${JSON.stringify(queueFirstKept)}`,
+    );
+  }
+  await setQueueGate(workspace, { mode: "pass", command: null });
+  await queueRaceFirst.locator('[data-action="retry-queue-action"]').click();
+  await queueRaceFirst.waitFor({ state: "detached", timeout: 15000 });
+  const queueRaceThird = await queuePromptWhileRunning(
+    workspace,
+    promptInput,
+    "queue race third",
+  );
+  await setQueueGate(workspace, { mode: "holdBefore", command: "queue-clear" });
+  await workspace.locator('[data-action="clear-queue"]').click();
+  await workspace
+    .locator('[data-action="clear-queue"][aria-busy="true"]')
+    .waitFor({ timeout: 15000 });
+  const clearWhileHeld = await workspace.evaluate(() => {
+    const clear = document.querySelector<HTMLButtonElement>('[data-action="clear-queue"]');
+    const row = [...document.querySelectorAll("[data-queue-id]")].find((entry) =>
+      entry.textContent?.includes("queue race third"),
+    );
+    const remove = row?.querySelector<HTMLButtonElement>('[data-action="delete-queued"]');
+    return {
+      clearing: clear?.textContent?.includes("Clearing...") ?? false,
+      spinner: clear?.querySelector("[data-spinner]") !== null,
+      rowBusy: remove?.getAttribute("aria-busy") ?? null,
+      rowDisabled: remove?.disabled ?? null,
+    };
+  });
+  if (
+    !clearWhileHeld.clearing ||
+    !clearWhileHeld.spinner ||
+    clearWhileHeld.rowBusy !== null ||
+    clearWhileHeld.rowDisabled !== false
+  ) {
+    throw new Error(
+      `a held Clear queue blocked a queued row: ${JSON.stringify(clearWhileHeld)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonQueueGate?: { held: Array<{ resolve: (value: unknown) => void }> };
+      }
+    ).__batonQueueGate;
+    const item = gate?.held.shift();
+    if (!item) throw new Error("missing held queue-clear request");
+    item.resolve({ ok: false, error: "Error: native host timed out (queue-clear)" });
+  });
+  await workspace
+    .locator("[data-queue-page-error]")
+    .waitFor({ timeout: 15000 });
+  const clearFailure = await workspace.evaluate(() => {
+    const error = document.querySelector("[data-queue-page-error]");
+    const clear = document.querySelector<HTMLButtonElement>('[data-action="clear-queue"]');
+    const row = [...document.querySelectorAll("[data-queue-id]")].find((entry) =>
+      entry.textContent?.includes("queue race third"),
+    );
+    return {
+      text: error?.textContent?.trim() ?? "",
+      clearBusy: clear?.getAttribute("aria-busy") ?? null,
+      clearDisabled: clear?.disabled ?? null,
+      rowStillThere: row !== undefined,
+      rowErrors: row?.querySelectorAll("[data-queue-action-error]").length ?? -1,
+    };
+  });
+  if (
+    !clearFailure.text.includes("Baton Helper is not responding.") ||
+    clearFailure.text.includes("native host timed out") ||
+    clearFailure.clearBusy !== null ||
+    clearFailure.clearDisabled !== false ||
+    !clearFailure.rowStillThere ||
+    clearFailure.rowErrors !== 0
+  ) {
+    throw new Error(
+      `a failed Clear queue lost its section error or row state: ${JSON.stringify(clearFailure)}`,
+    );
+  }
+  await setQueueGate(workspace, { mode: "pass", command: null });
+  await workspace.locator('[data-queue-page-error] [data-action="retry-queue-action"]').click();
+  await workspace
+    .locator("[data-queue-page-error]")
+    .waitFor({ state: "detached", timeout: 15000 });
+  await queueRaceThird.waitFor({ state: "detached", timeout: 15000 });
 
   // Transcript follow: new output off screen raises Scroll to end; the button
   // returns to the end and hides the pill, follow keeps the end in view while

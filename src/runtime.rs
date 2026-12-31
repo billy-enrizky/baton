@@ -18,6 +18,16 @@ pub type SharedStore = Arc<Mutex<BatonStore>>;
 pub type SharedAdapter = Arc<tokio::sync::Mutex<Box<dyn BatonAdapter>>>;
 pub type ThreadTurnEventSender = std::sync::mpsc::Sender<(String, TurnEvent)>;
 
+/// Late events (a predicted next prompt, or a background roster clear from an
+/// idle pump) share the TUI channel with the turn's forwarder thread. They
+/// wait here until the forwarder has sent everything the turn queued, so an
+/// older running roster can never land after a newer clear.
+struct LateEventQueue {
+    drained: bool,
+    pending: Vec<(String, TurnEvent)>,
+    sender: ThreadTurnEventSender,
+}
+
 /// Runs every pending trusted setup for the turn's checkout before the
 /// provider starts. A marker survives cancellation or failure, so the next
 /// turn retries the same exact checkout instead of silently continuing on a
@@ -1278,18 +1288,16 @@ pub fn build_adapters(
             )) as Box<dyn crate::adapters::BatonAdapter>,
         )),
         crate::provider_runtime::build_codex_adapter(store, cwd),
-        Arc::new(tokio::sync::Mutex::new(
-            Box::new(
-                crate::adapters::acp::AcpAdapter::new_cursor(cursor_spawner)
-                    .with_prompt_suggestions(prompt_suggestions),
-            ) as Box<dyn crate::adapters::BatonAdapter>,
-        )),
-        Arc::new(tokio::sync::Mutex::new(
-            Box::new(
-                crate::adapters::acp::AcpAdapter::new_grok(grok_spawner)
-                    .with_prompt_suggestions(prompt_suggestions),
-            ) as Box<dyn crate::adapters::BatonAdapter>,
-        )),
+        Arc::new(tokio::sync::Mutex::new(Box::new(
+            crate::adapters::acp::AcpAdapter::new_cursor(cursor_spawner)
+                .with_prompt_suggestions(prompt_suggestions),
+        )
+            as Box<dyn crate::adapters::BatonAdapter>)),
+        Arc::new(tokio::sync::Mutex::new(Box::new(
+            crate::adapters::acp::AcpAdapter::new_grok(grok_spawner)
+                .with_prompt_suggestions(prompt_suggestions),
+        )
+            as Box<dyn crate::adapters::BatonAdapter>)),
         crate::provider_runtime::build_opencode_adapter(store, cwd),
         Arc::new(tokio::sync::Mutex::new(Box::new(
             crate::adapters::acp::AcpAdapter::new_antigravity_with_argv(
@@ -2602,11 +2610,7 @@ fn codex_model_listing(
     if provider != ProviderId::Codex {
         return None;
     }
-    codex_model_listing_in(
-        &crate::paths::codex_global_home(),
-        codex_profile,
-        model,
-    )
+    codex_model_listing_in(&crate::paths::codex_global_home(), codex_profile, model)
 }
 
 fn codex_model_listing_in(
@@ -2739,11 +2743,8 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                 } else {
                     model
                 };
-                let codex_listing = codex_model_listing(
-                    provider,
-                    provider_config.codex_profile.as_deref(),
-                    &model,
-                );
+                let codex_listing =
+                    codex_model_listing(provider, provider_config.codex_profile.as_deref(), &model);
                 reasoning_effort = effective_reasoning_effort(
                     provider,
                     &model,
@@ -3105,6 +3106,12 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
     let store_for_forwarder = store.clone();
     let model_for_forwarder = model.clone();
     let secrets_for_forwarder = secrets.clone();
+    let late_event_queue = std::sync::Arc::new(std::sync::Mutex::new(LateEventQueue {
+        drained: false,
+        pending: Vec::new(),
+        sender: turn_event_sender.clone(),
+    }));
+    let late_event_queue_for_forwarder = late_event_queue.clone();
     let forwarder = std::thread::spawn(move || {
         let mut pre_tool_text = String::new();
         // Bytes appended to `pre_tool_text` by deltas since the last complete
@@ -3349,6 +3356,17 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
         if let Err(error) = reasoning.flush(saw_tool, &event_thread_id, &mut reasoning_text) {
             record_reasoning_error(&reasoning_error_for_thread, error);
         }
+        // The turn's queue is drained: open the gate and send what waited
+        // behind it under the same lock late senders take, so no late event
+        // can overtake the roster this turn last queued.
+        let mut late = late_event_queue_for_forwarder
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let pending = std::mem::take(&mut late.pending);
+        late.drained = true;
+        for (event_thread, event) in pending {
+            let _ = late.sender.send((event_thread, event));
+        }
     });
 
     let session_ref = session.map(|session| crate::types::NativeSessionRef {
@@ -3357,16 +3375,21 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
     });
     // A provider can compute a predicted next prompt after the turn has
     // already settled. The closure carries this turn's thread and redaction
-    // keys, so a late event reaches the TUI exactly like an in-turn one.
+    // keys, so a late event reaches the TUI exactly like an in-turn one, and
+    // waits behind the turn's queue until the forwarder has drained it.
     let late_event_sender: crate::adapters::LateTurnEventSender = {
-        let tui_sender = std::sync::Mutex::new(turn_event_sender.clone());
+        let late_event_queue = late_event_queue.clone();
         let late_thread_id = thread_id.to_string();
         std::sync::Arc::new(move |mut event: TurnEvent| {
             redact_turn_event(&mut event, &secrets);
-            let sender = tui_sender
+            let mut late = late_event_queue
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let _ = sender.send((late_thread_id.clone(), event));
+            if late.drained {
+                let _ = late.sender.send((late_thread_id.clone(), event));
+            } else {
+                late.pending.push((late_thread_id.clone(), event));
+            }
         })
     };
     adapter_guard.set_late_event_sender(late_event_sender);
@@ -11886,6 +11909,60 @@ mod tests {
         }
     }
 
+    struct LateRosterClearAdapter {
+        late: Option<crate::adapters::LateTurnEventSender>,
+    }
+
+    #[async_trait::async_trait]
+    impl BatonAdapter for LateRosterClearAdapter {
+        fn id(&self) -> crate::types::ProviderKey {
+            ProviderId::Codex.into()
+        }
+
+        fn interrupt_handle(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+
+        fn set_late_event_sender(&mut self, sender: crate::adapters::LateTurnEventSender) {
+            self.late = Some(sender);
+        }
+
+        async fn start_turn(
+            &mut self,
+            _input: TurnStartInput,
+            _session: Option<crate::types::NativeSessionRef>,
+            emit: TurnEventSender,
+        ) -> Result<()> {
+            let _ = emit.send(TurnEvent::BackgroundTasks {
+                tasks: vec![crate::adapters::BackgroundTask {
+                    id: "bg-1".into(),
+                    kind: crate::adapters::BackgroundTaskKind::Command,
+                    description: Some("sleep 60".into()),
+                    awaited: false,
+                    needs_user_action: false,
+                    outcome: None,
+                }],
+            });
+            let _ = emit.send(TurnEvent::TurnCompleted {
+                final_text: "answer".into(),
+                usage: None,
+                native_session_id: None,
+                rollout_path: None,
+            });
+            // The idle pump sees the exit before the turn returns, so the
+            // clear reaches the late sender while the running roster is still
+            // queued for the forwarder thread.
+            if let Some(late) = self.late.take() {
+                late(TurnEvent::BackgroundTasks { tasks: Vec::new() });
+            }
+            Ok(())
+        }
+
+        async fn dispose(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
     struct SuggestionGateAdapter {
         started: tokio::sync::mpsc::UnboundedSender<bool>,
     }
@@ -11954,12 +12031,7 @@ mod tests {
         let mut suggestion = None;
         for _ in 0..50 {
             match turn_receiver.recv_timeout(std::time::Duration::from_millis(100)) {
-                Ok((
-                    _,
-                    TurnEvent::PromptSuggestion {
-                        text,
-                    },
-                )) => {
+                Ok((_, TurnEvent::PromptSuggestion { text })) => {
                     suggestion = Some(text);
                     break;
                 }
@@ -11971,6 +12043,45 @@ mod tests {
             suggestion.as_deref(),
             Some("use [redacted] next"),
             "a late suggestion reaches the TUI with the turn's secrets redacted"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_late_roster_clear_lands_after_the_turns_queued_roster() {
+        let home = tempfile::tempdir().unwrap();
+        let store: SharedStore = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "t".into(),
+                cwd: "/work".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        let (turn_sender, turn_receiver) = std::sync::mpsc::channel();
+        execute_turn_with_adapter(
+            &store,
+            home.path(),
+            &thread.id,
+            Box::new(LateRosterClearAdapter { late: None }),
+            &turn_sender,
+        )
+        .await
+        .expect("turn completes");
+        let rosters: Vec<usize> = turn_receiver
+            .try_iter()
+            .filter_map(|(_, event)| match event {
+                TurnEvent::BackgroundTasks { tasks } => Some(tasks.len()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            rosters,
+            vec![1, 0],
+            "the queued running roster lands before the late clear, so the row ends clear"
         );
     }
 
@@ -12369,10 +12480,7 @@ mod tests {
         assert!(diff.contains("partial.txt"), "{diff}");
     }
 
-    async fn checkpoint_phase_shows_the_turn_still_open(
-        mode: AdapterMode,
-        expected: TurnPhase,
-    ) {
+    async fn checkpoint_phase_shows_the_turn_still_open(mode: AdapterMode, expected: TurnPhase) {
         let repo = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
             let status = std::process::Command::new("git")
@@ -12392,8 +12500,7 @@ mod tests {
 
         let home = tempfile::tempdir().unwrap();
         let db_path = home.path().join("baton.sqlite");
-        let store: SharedStore =
-            Arc::new(Mutex::new(BatonStore::open(&db_path).unwrap()));
+        let store: SharedStore = Arc::new(Mutex::new(BatonStore::open(&db_path).unwrap()));
         let thread = store
             .lock()
             .unwrap()

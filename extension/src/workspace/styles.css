@@ -8757,6 +8757,12 @@ button:active:not(:disabled) {
   font-size: 11px;
 }
 
+.skills-mcp__publish-error {
+  margin: 0;
+  flex-wrap: wrap;
+  align-items: baseline;
+}
+
 @media (max-width: 860px) {
   .skills-mcp__grid,
   .skills-mcp__config-grid {

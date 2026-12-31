@@ -1235,6 +1235,25 @@ async function setQueueGate(
   }, next);
 }
 
+async function setSkillPublishGate(
+  page: import("playwright").Page,
+  next: {
+    mode?: "pass" | "holdBefore" | "holdReply";
+    command?: string | null;
+  },
+) {
+  await page.evaluate((patch) => {
+    const gate = (
+      window as unknown as {
+        __batonSkillPublishGate?: { mode: string; command: string | null };
+      }
+    ).__batonSkillPublishGate;
+    if (!gate) throw new Error("skill publish gate missing");
+    if (patch.mode !== undefined) gate.mode = patch.mode;
+    if (patch.command !== undefined) gate.command = patch.command;
+  }, next);
+}
+
 /// Fills the composer while a slow turn runs and clicks Queue prompt, then
 /// waits for the queued row and returns its locator.
 async function queuePromptWhileRunning(
@@ -2704,6 +2723,346 @@ try {
   }
   if (readFileSync(antigravitySkill, "utf8") !== sourceSkill) {
     throw new Error("skill publish to Antigravity copied different content");
+  }
+
+  // Skill publish races: a held publish on one skill leaves another skill's
+  // form and publish usable, each skill keeps its own spinner and plain inline
+  // error with Try again, a failed publish stays a publish with its exact
+  // target and replace flag, and another skill's success leaves the first
+  // skill's failure on screen.
+  const cursorFixtureRow = workspace.locator(
+    '[data-skill-name="cursor-fixture"][data-skill-source="cursor"]',
+  );
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    type SkillPublishGate = {
+      original: (message: unknown) => Promise<unknown>;
+      mode: "pass" | "holdBefore" | "holdReply";
+      command: string | null;
+      held: Array<{ message: unknown; resolve: (value: unknown) => void }>;
+      pending: Array<() => void>;
+      seen: string[];
+      settled: string[];
+    };
+    const gate: SkillPublishGate = {
+      original,
+      mode: "pass",
+      command: null,
+      held: [],
+      pending: [],
+      seen: [],
+      settled: [],
+    };
+    (window as unknown as { __batonSkillPublishGate?: SkillPublishGate }).__batonSkillPublishGate =
+      gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const command = (message as { request?: { command?: string } } | null)?.request
+        ?.command;
+      const gated =
+        command !== undefined && (gate.command === null || command === gate.command);
+      if (command !== undefined) gate.seen.push(command);
+      if (gated && gate.mode === "holdBefore") {
+        return await new Promise((resolve) => {
+          gate.held.push({ message, resolve });
+        });
+      }
+      if (gated && gate.mode === "holdReply") {
+        const pending = original(message);
+        return await new Promise((resolve, reject) => {
+          gate.pending.push(() => {
+            void pending.then(resolve, reject);
+          });
+        });
+      }
+      const result = await original(message);
+      if (command !== undefined) gate.settled.push(command);
+      return result;
+    }) as typeof runtime.sendMessage;
+  });
+  await setSkillPublishGate(workspace, {
+    mode: "holdBefore",
+    command: "skill-publish",
+  });
+  await publishRow.locator('[data-action="open-skill-publish"]').click();
+  await publishConfirm.waitFor({ timeout: 15000 });
+  await publishSelect.selectOption("cursor");
+  await publishConfirm.locator('input[name="skillPublishReplace"]').check();
+  await publishConfirm.locator('[data-action="confirm-skill-publish"]').click();
+  await publishRow
+    .locator('[data-action="confirm-skill-publish"][aria-busy="true"]')
+    .waitFor({ timeout: 15000 });
+  const skillControlsWhilePublishing = await workspace.evaluate(() => {
+    const local = document.querySelector(
+      '[data-skill-name="local-fixture"][data-skill-source="claude"]',
+    );
+    const confirm = local?.querySelector<HTMLButtonElement>(
+      '[data-action="confirm-skill-publish"]',
+    );
+    const cancel = local?.querySelector<HTMLButtonElement>(
+      '[data-action="cancel-skill-publish"]',
+    );
+    const select = local?.querySelector<HTMLSelectElement>(
+      'select[name="skillPublishTarget"]',
+    );
+    const replace = local?.querySelector<HTMLInputElement>(
+      'input[name="skillPublishReplace"]',
+    );
+    const gate = (
+      window as unknown as { __batonSkillPublishGate?: { held: unknown[] } }
+    ).__batonSkillPublishGate;
+    return {
+      publishing: confirm?.textContent?.includes("Publishing...") ?? false,
+      spinner: confirm?.querySelector("[data-spinner]") !== null,
+      confirmDisabled: confirm?.disabled ?? null,
+      cancelDisabled: cancel?.disabled ?? null,
+      selectDisabled: select?.disabled ?? null,
+      replaceDisabled: replace?.disabled ?? null,
+      held: gate?.held.length ?? -1,
+    };
+  });
+  if (
+    !skillControlsWhilePublishing.publishing ||
+    !skillControlsWhilePublishing.spinner ||
+    skillControlsWhilePublishing.confirmDisabled !== true ||
+    skillControlsWhilePublishing.cancelDisabled !== true ||
+    skillControlsWhilePublishing.selectDisabled !== true ||
+    skillControlsWhilePublishing.replaceDisabled !== true ||
+    skillControlsWhilePublishing.held !== 1
+  ) {
+    throw new Error(
+      `a held skill publish lost its own controls: ${JSON.stringify(skillControlsWhilePublishing)}`,
+    );
+  }
+  await cursorFixtureRow.locator('[data-action="open-skill-publish"]').click();
+  const cursorPublishConfirm = cursorFixtureRow.locator(".skills-mcp__publish-confirm");
+  await cursorPublishConfirm.waitFor({ timeout: 15000 });
+  const formWhileFirstHeld = await workspace.evaluate(() => {
+    const local = document.querySelector(
+      '[data-skill-name="local-fixture"][data-skill-source="claude"]',
+    );
+    const other = document.querySelector(
+      '[data-skill-name="cursor-fixture"][data-skill-source="cursor"]',
+    );
+    const otherConfirm = other?.querySelector<HTMLButtonElement>(
+      '[data-action="confirm-skill-publish"]',
+    );
+    return {
+      localBusy:
+        local
+          ?.querySelector('[data-action="confirm-skill-publish"]')
+          ?.getAttribute("aria-busy") ?? null,
+      otherConfirmDisabled: otherConfirm?.disabled ?? null,
+      otherSelectValue:
+        other?.querySelector<HTMLSelectElement>('select[name="skillPublishTarget"]')
+          ?.value ?? "",
+    };
+  });
+  if (
+    formWhileFirstHeld.localBusy !== "true" ||
+    formWhileFirstHeld.otherConfirmDisabled !== false ||
+    formWhileFirstHeld.otherSelectValue !== "claude"
+  ) {
+    throw new Error(
+      `a held skill publish blocked another skill's form: ${JSON.stringify(formWhileFirstHeld)}`,
+    );
+  }
+  await cursorPublishConfirm.locator('[data-action="confirm-skill-publish"]').click();
+  await cursorFixtureRow
+    .locator('[data-action="confirm-skill-publish"][aria-busy="true"]')
+    .waitFor({ timeout: 15000 });
+  const bothHeld = await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonSkillPublishGate?: { held: unknown[] } }
+    ).__batonSkillPublishGate;
+    return gate?.held.length ?? -1;
+  });
+  if (bothHeld !== 2) {
+    throw new Error(`two skill publishes should be held independently, saw ${bothHeld}`);
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonSkillPublishGate?: { held: Array<{ resolve: (value: unknown) => void }> };
+      }
+    ).__batonSkillPublishGate;
+    const item = gate?.held.shift();
+    if (!item) throw new Error("missing held skill-publish request for the first skill");
+    item.resolve({ ok: false, error: "Error: native host timed out (skill-publish)" });
+  });
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector(
+        '[data-skill-name="local-fixture"] [data-skill-publish-error]',
+      ) !== null,
+    undefined,
+    { timeout: 15000 },
+  );
+  const skillPublishFailure = await workspace.evaluate(() => {
+    const local = document.querySelector(
+      '[data-skill-name="local-fixture"][data-skill-source="claude"]',
+    );
+    const other = document.querySelector(
+      '[data-skill-name="cursor-fixture"][data-skill-source="cursor"]',
+    );
+    const error = local?.querySelector("[data-skill-publish-error]");
+    const retry = error?.querySelector<HTMLButtonElement>(
+      '[data-action="retry-skill-publish"]',
+    );
+    const confirm = local?.querySelector<HTMLButtonElement>(
+      '[data-action="confirm-skill-publish"]',
+    );
+    const otherConfirm = other?.querySelector<HTMLButtonElement>(
+      '[data-action="confirm-skill-publish"]',
+    );
+    const globalError = document.querySelector("[data-global-error]");
+    return {
+      text: error?.textContent?.trim() ?? "",
+      retryLabel: retry?.textContent?.trim() ?? "",
+      localBusy: confirm?.getAttribute("aria-busy") ?? null,
+      localDisabled: confirm?.disabled ?? null,
+      localSpinner: confirm?.querySelector("[data-spinner]") !== null,
+      localTarget:
+        local?.querySelector<HTMLSelectElement>('select[name="skillPublishTarget"]')
+          ?.value ?? "",
+      localReplace:
+        local?.querySelector<HTMLInputElement>('input[name="skillPublishReplace"]')
+          ?.checked ?? null,
+      otherBusy: otherConfirm?.getAttribute("aria-busy") ?? null,
+      otherSpinner: otherConfirm?.querySelector("[data-spinner]") !== null,
+      otherErrors:
+        other?.querySelectorAll("[data-skill-publish-error]").length ?? -1,
+      globalError: globalError?.textContent?.trim() ?? "",
+    };
+  });
+  if (
+    !skillPublishFailure.text.includes("Baton Helper is not responding.") ||
+    skillPublishFailure.text.includes("native host timed out") ||
+    skillPublishFailure.retryLabel !== "Try again" ||
+    skillPublishFailure.localBusy !== null ||
+    skillPublishFailure.localDisabled !== false ||
+    skillPublishFailure.localSpinner ||
+    skillPublishFailure.localTarget !== "cursor" ||
+    skillPublishFailure.localReplace !== true ||
+    skillPublishFailure.otherBusy !== "true" ||
+    !skillPublishFailure.otherSpinner ||
+    skillPublishFailure.otherErrors !== 0 ||
+    skillPublishFailure.globalError.includes("Baton Helper")
+  ) {
+    throw new Error(
+      `a failed skill publish lost its own row state: ${JSON.stringify(skillPublishFailure)}`,
+    );
+  }
+  if (process.env.BATON_E2E_SKILL_PUBLISH_RACE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await publishRow.scrollIntoViewIfNeeded();
+    await settleTransitions(workspace);
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_SKILL_PUBLISH_RACE_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace.evaluate(async () => {
+    const gate = (
+      window as unknown as {
+        __batonSkillPublishGate?: {
+          original: (message: unknown) => Promise<unknown>;
+          held: Array<{ message: unknown; resolve: (value: unknown) => void }>;
+        };
+      }
+    ).__batonSkillPublishGate;
+    if (!gate) throw new Error("skill publish gate missing");
+    const item = gate.held.shift();
+    if (!item) throw new Error("missing held skill-publish request for the second skill");
+    item.resolve(await gate.original(item.message));
+  });
+  await workspace.waitForFunction(
+    () =>
+      (
+        document.querySelector(
+          '[data-skill-name="cursor-fixture"] [data-skill-publish-result]',
+        )?.textContent ?? ""
+      ).includes("Published cursor-fixture"),
+    undefined,
+    { timeout: 30000 },
+  );
+  const otherPublishedSkill = join(claudeConfigDir, "skills", "cursor-fixture", "SKILL.md");
+  if (!existsSync(otherPublishedSkill)) {
+    throw new Error("skill publish did not write the Claude skill root for the other skill");
+  }
+  const afterOtherSuccess = await workspace.evaluate(() => {
+    const local = document.querySelector(
+      '[data-skill-name="local-fixture"][data-skill-source="claude"]',
+    );
+    const other = document.querySelector(
+      '[data-skill-name="cursor-fixture"][data-skill-source="cursor"]',
+    );
+    return {
+      localError: local?.querySelector("[data-skill-publish-error]")?.textContent?.trim() ?? "",
+      localForm: local?.querySelector(".skills-mcp__publish-confirm") !== null,
+      localBusy:
+        local
+          ?.querySelector('[data-action="confirm-skill-publish"]')
+          ?.getAttribute("aria-busy") ?? null,
+      otherErrors: other?.querySelectorAll("[data-skill-publish-error]").length ?? -1,
+      otherForm: other?.querySelector(".skills-mcp__publish-confirm") !== null,
+    };
+  });
+  if (
+    !afterOtherSuccess.localError.includes("Baton Helper is not responding.") ||
+    !afterOtherSuccess.localForm ||
+    afterOtherSuccess.localBusy !== null ||
+    afterOtherSuccess.otherErrors !== 0 ||
+    afterOtherSuccess.otherForm
+  ) {
+    throw new Error(
+      `another skill's success cleared the first skill's failure: ${JSON.stringify(afterOtherSuccess)}`,
+    );
+  }
+  await setSkillPublishGate(workspace, { mode: "pass", command: null });
+  await publishRow.locator('[data-action="retry-skill-publish"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector(
+        '[data-skill-name="local-fixture"] [data-skill-publish-error]',
+      ) === null &&
+      (
+        document.querySelector(
+          '[data-skill-name="local-fixture"] [data-skill-publish-result]',
+        )?.textContent ?? ""
+      ).includes("Published local-fixture"),
+    undefined,
+    { timeout: 30000 },
+  );
+  const retriedPublish = await workspace.evaluate(() => {
+    const local = document.querySelector(
+      '[data-skill-name="local-fixture"][data-skill-source="claude"]',
+    );
+    return {
+      text: local?.querySelector("[data-skill-publish-result]")?.textContent?.trim() ?? "",
+      form: local?.querySelector(".skills-mcp__publish-confirm") !== null,
+      error: local?.querySelector("[data-skill-publish-error]") !== null,
+    };
+  });
+  if (
+    !retriedPublish.text.includes("Published local-fixture") ||
+    !retriedPublish.text.includes("Cursor") ||
+    retriedPublish.form ||
+    retriedPublish.error
+  ) {
+    throw new Error(
+      `skill publish Try again did not replay the exact target: ${JSON.stringify(retriedPublish)}`,
+    );
+  }
+  const cursorSkill = join(cursorHome, "skills", "local-fixture", "SKILL.md");
+  if (!existsSync(cursorSkill)) {
+    throw new Error("skill publish Try again did not write the Cursor skill root");
+  }
+  if (readFileSync(cursorSkill, "utf8") !== sourceSkill) {
+    throw new Error("skill publish Try again copied different content");
   }
 
   // Automations page: create, list, search, pause, resume, remove, and audit.

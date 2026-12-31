@@ -65,12 +65,21 @@ class Env:
     def __init__(self, root: Path):
         self.root = root
         self.home = root / "baton"
+        self.user_home = root / "user"
         self.claude = root / "claude"
         self.codex = root / "codex"
         self.xdg = root / "xdg"
         self.store = root / "store"
         self.bin = root / "bin"
-        for path in (self.home, self.claude, self.codex, self.xdg, self.store, self.bin):
+        for path in (
+            self.home,
+            self.user_home,
+            self.claude,
+            self.codex,
+            self.xdg,
+            self.store,
+            self.bin,
+        ):
             path.mkdir(parents=True)
         self.security = self.bin / "security"
         self.security.write_text(FAKE_SECURITY)
@@ -91,6 +100,9 @@ class Env:
     def child_env(self) -> dict[str, str]:
         env = os.environ.copy()
         env["BATON_HOME"] = str(self.home)
+        env["HOME"] = str(self.user_home)
+        env["CURSOR_HOME"] = str(self.user_home / ".cursor")
+        env["GROK_HOME"] = str(self.user_home / ".grok")
         env["CLAUDE_CONFIG_DIR"] = str(self.claude)
         env["CODEX_HOME"] = str(self.codex)
         env["XDG_CONFIG_HOME"] = str(self.xdg)
@@ -113,13 +125,16 @@ def run_sync(binary: Path, env: Env, workdir: Path, args) -> tuple[bool, str]:
             return False, screen_text(transcript, args.width, args.height)
         os.write(master, b"/mcp\r")
         wait_for(master, "MCP servers", args.timeout, transcript, args.width, args.height)
-        for _ in range(5):
+        # The MCP action picker's last row is "sync to all harnesses".
+        for _ in range(6):
             os.write(master, b"\x1b[B")
             pump(master, 0.05, transcript)
         os.write(master, b"\r")
-        wait_for(master, "MCP sync complete", args.timeout, transcript, args.width, args.height)
+        synced = wait_for(
+            master, "MCP sync complete", args.timeout, transcript, args.width, args.height
+        )
         pump(master, 0.3, transcript)
-        return True, screen_text(transcript, args.width, args.height)
+        return synced, screen_text(transcript, args.width, args.height)
     finally:
         try:
             os.write(master, b"/quit\r")
@@ -157,11 +172,14 @@ def run_manager(
         os.write(master, b"\r")
         if not wait_for(master, "MCP secrets:", args.timeout, transcript, args.width, args.height):
             return False, screen_text(transcript, args.width, args.height)
-        wait_for(master, "TOKEN |", args.timeout, transcript, args.width, args.height)
+        wait_for(master, "TOKEN  ", args.timeout, transcript, args.width, args.height)
         if set_value is not None:
             os.write(master, b"s")
             if not wait_for(master, "MCP secret: TOKEN", args.timeout, transcript, args.width, args.height):
                 return False, screen_text(transcript, args.width, args.height)
+            # The activation key stays guarded for a second after the view
+            # changes, so wait it out before typing a value that starts with s.
+            pump(master, 1.1, transcript)
             os.write(master, set_value.encode())
             pump(master, 0.2, transcript)
             os.write(master, b"\r")
@@ -203,7 +221,7 @@ def run_manager_reload(binary: Path, env: Env, workdir: Path, args) -> tuple[boo
             os.write(master, b"\x1b[B")
             pump(master, 0.05, transcript)
         os.write(master, b"\r")
-        if not wait_for(master, "TOKEN | missing", args.timeout, transcript, args.width, args.height):
+        if not wait_for(master, "TOKEN  missing", args.timeout, transcript, args.width, args.height):
             return False, screen_text(transcript, args.width, args.height)
         result = subprocess.run(
             [str(binary), "secret", "set", "TOKEN"],
@@ -216,7 +234,7 @@ def run_manager_reload(binary: Path, env: Env, workdir: Path, args) -> tuple[boo
         if result.returncode != 0:
             return False, screen_text(transcript, args.width, args.height)
         os.write(master, b"r")
-        ok = wait_for(master, "TOKEN | stored", args.timeout, transcript, args.width, args.height)
+        ok = wait_for(master, "TOKEN  stored", args.timeout, transcript, args.width, args.height)
         return ok, screen_text(transcript, args.width, args.height)
     finally:
         try:
@@ -248,7 +266,7 @@ def main() -> int:
     try:
         missing = Env(root / "missing")
         ok, screen = run_manager(binary, missing, workdir, args)
-        checks["manager missing picker"] = ok and "TOKEN | missing" in screen
+        checks["manager missing picker"] = ok and "TOKEN  missing" in screen
         ok, screen = run_sync(binary, missing, workdir, args)
         checks["missing sync ran"] = ok
         checks["missing secret named"] = "missing MCP secret TOKEN" in screen

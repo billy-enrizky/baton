@@ -29,7 +29,7 @@
 - `/mcp` reads and writes `~/.baton/mcp.json`; a stdio entry carries `command`, `args`, `env`, and `enabled`, and a remote entry carries `url`, `headers`, and `enabled`
 - `/mcp sync` expands `${NAME}`, `${NAME:-default}`, and `${env:NAME}` in command, args, env, url, and header values, skips disabled or incomplete servers, and names them in the notice
 - `/mcp add <name> --url <url> [--header Name=value]...` adds a remote HTTP server; `/mcp add <name> <command> [args...]` keeps the stdio form, and the completions offer both flags
-- Claude receives a remote server as `type: http` with `url` and `headers`; Codex receives `url` and `http_headers`; OpenCode writes every server under `mcp.servers`, with a remote entry as `type: remote` and a stdio entry as `type: local` with `command` as an argv array and `environment`
+- Claude receives a remote server as `type: http` with `url` and `headers`; Codex receives `url` and `http_headers`; Cursor receives `url` with `headers` in `~/.cursor/mcp.json`; Grok receives `url` and `headers` in `~/.grok/config.toml`; OpenCode writes every server under `mcp.servers`, with a remote entry as `type: remote` and a stdio entry as `type: local` with `command` as an argv array and `environment`
 - With `CLAUDE_CONFIG_DIR` set, the Claude state file is `$CLAUDE_CONFIG_DIR/.claude.json`; otherwise it is `~/.claude.json`
 - MCP server names start with a lowercase ASCII letter and use at most 48 lowercase letters, digits, `-`, and `_`
 - `/mcp toggle <name>` and the picker flip an entry between enabled and disabled and save the registry
@@ -65,7 +65,7 @@ default thread for tools that omit `thread`.
 
 ## Registry sync
 
-`/mcp` manages the servers Baton copies into Claude, Codex, and OpenCode configs.
+`/mcp` manages the servers Baton copies into Claude, Codex, Cursor, Grok, and OpenCode configs.
 The registry is `~/.baton/mcp.json`. A server sets exactly one transport:
 
 - stdio: `command`, optional `args` and `env`
@@ -89,13 +89,16 @@ Harness projections:
 |---|---|---|
 | Claude | `command`, `args`, `env` | `type: http`, `url`, `headers` |
 | Codex | `command`, `args`, `env` | `url`, `http_headers` |
+| Cursor (`~/.cursor/mcp.json`) | `command`, `args`, `env` | `url`, `headers` |
+| Grok (`~/.grok/config.toml`) | `command`, `args`, `env` | `url`, `headers` |
 | OpenCode (under `mcp.servers`) | `type: local`, `command` argv array, `environment` | `type: remote`, `url`, `headers` |
 
 The Claude state file is `$CLAUDE_CONFIG_DIR/.claude.json` when that variable
-is set, and `~/.claude.json` otherwise. OpenCode keeps `mcp.timeout` and any
-skipped entry's existing shape. A Codex update edits the existing
-`mcp_servers.<name>` table, so a second sync does not append a duplicate
-section.
+is set, and `~/.claude.json` otherwise. Cursor and Grok read their homes from
+`CURSOR_HOME` and `GROK_HOME`, falling back to `~/.cursor` and `~/.grok`.
+OpenCode keeps `mcp.timeout` and any skipped entry's existing shape. A Codex or
+Grok update edits the existing `mcp_servers.<name>` table, so a second sync
+does not append a duplicate section.
 
 The unit tests are:
 
@@ -108,6 +111,9 @@ cargo test --locked --lib sync::tests::mcp_registry_requires_exactly_one_transpo
 cargo test --locked --lib sync::tests::mcp_registry_validates_remote_urls_and_header_names
 cargo test --locked --lib sync::tests::mcp_sync_codex_writes_remote_url_and_headers
 cargo test --locked --lib sync::tests::mcp_sync_opencode_writes_a_command_array_and_remote_entries
+cargo test --locked --lib sync::tests::mcp_sync_cursor_writes_mcp_servers_and_preserves_other_state
+cargo test --locked --lib sync::tests::mcp_sync_grok_writes_mcp_servers_and_preserves_other_config
+cargo test --locked --lib sync::tests::mcp_sync_harness_paths_cover_every_supported_harness
 cargo test --locked --lib sync::tests::claude_state_path_follows_the_config_directory
 cargo test --locked --lib sync::tests::mcp_registry_refuses_malformed_json_instead_of_loading_an_empty_registry
 cargo test --locked --lib sync::tests::mcp_registry_is_saved_with_private_permissions
@@ -187,7 +193,7 @@ Add `--async` to start, stop the MCP server before waiting, and prove the
 detached process settles the run through `baton runs wait`. The async formal
 gate is `local_docs/verification/mcp-orchestration-async-state-machine`.
 
-The sync probe seeds a stdio server and a remote server, drives `/mcp sync` in the real TUI, and then asks the installed Codex, Claude Code, and OpenCode CLIs to read their own config. A missing CLI is reported as skipped:
+The sync probe seeds a stdio server and a remote server, drives `/mcp sync` in the real TUI in an isolated `HOME`, `CURSOR_HOME`, and `GROK_HOME`, asserts the Cursor and Grok configs it wrote, and then asks the installed Codex, Claude Code, Cursor, Grok, and OpenCode CLIs to read their own config. A missing CLI is reported as skipped:
 
 ```sh
 .agents/skills/verify-baton/scripts/mcp_sync_probe.py --binary target/debug/baton

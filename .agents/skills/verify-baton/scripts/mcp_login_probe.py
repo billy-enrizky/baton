@@ -95,7 +95,7 @@ def main() -> int:
         )
         + "\n"
     )
-    for harness in ("codex", "claude", "opencode"):
+    for harness in ("codex", "claude", "cursor-agent", "grok", "opencode"):
         fake = bin_dir / harness
         fake.write_text(FAKE_HARNESS.replace("NAME", harness))
         fake.chmod(0o755)
@@ -160,20 +160,50 @@ def main() -> int:
             "opencode mcp auth remote"
         )
 
-        before_cursor = calls()
         cursor = run_tui(
             binary,
             home,
             project,
             env,
             "/mcp login remote",
-            ["no MCP login for Cursor"],
+            ["MCP login for remote finished"],
             Path(args.evidence_dir),
             provider="cursor",
         )
         evidence_paths.append(cursor["evidence"])
-        checks["cursor refused"] = cursor["passed"]
-        checks["cursor ran nothing"] = calls() == before_cursor
+        checks["cursor login ran"] = cursor["passed"] and calls().strip().splitlines()[-1] == (
+            "cursor-agent mcp login remote"
+        )
+
+        grok = run_tui(
+            binary,
+            home,
+            project,
+            env,
+            "/mcp login remote",
+            ["MCP login for remote finished"],
+            Path(args.evidence_dir),
+            provider="grok",
+        )
+        evidence_paths.append(grok["evidence"])
+        checks["grok login ran"] = grok["passed"] and calls().strip().splitlines()[-1] == (
+            "grok mcp login remote"
+        )
+
+        before_antigravity = calls()
+        antigravity = run_tui(
+            binary,
+            home,
+            project,
+            env,
+            "/mcp login remote",
+            ["no MCP login for Antigravity"],
+            Path(args.evidence_dir),
+            provider="antigravity",
+        )
+        evidence_paths.append(antigravity["evidence"])
+        checks["antigravity refused"] = antigravity["passed"]
+        checks["antigravity ran nothing"] = calls() == before_antigravity
 
         before_stdio = calls()
         refused = run_tui(
@@ -218,7 +248,7 @@ def main() -> int:
         "error": error,
         "tui_evidence": evidence_paths,
         "binary": binary_identity(binary),
-        "passed": error is None and len(checks) == 10 and all(checks.values()),
+        "passed": error is None and len(checks) == 12 and all(checks.values()),
         "evidence": str(evidence),
     }
     (evidence / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")

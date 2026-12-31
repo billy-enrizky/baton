@@ -19440,7 +19440,7 @@ fn handle_key(
                     state.overlay = Overlay::None;
                     state.set_input("/mcp login ".into());
                     state.notice = Some(
-                        "type the name of an HTTP MCP server; Codex owns the login token".into(),
+                        "type the name of an HTTP MCP server; the active harness owns the login token".into(),
                     );
                 }
                 6 => {
@@ -58450,6 +58450,16 @@ mod tests {
                 "Codex",
             ),
             (
+                ProviderId::Cursor,
+                vec!["cursor-agent", "mcp", "login", "remote"],
+                "Cursor",
+            ),
+            (
+                ProviderId::Grok,
+                vec!["grok", "mcp", "login", "remote"],
+                "Grok",
+            ),
+            (
                 ProviderId::OpenCode,
                 vec!["opencode", "mcp", "auth", "remote"],
                 "OpenCode",
@@ -58477,27 +58487,21 @@ mod tests {
             );
         }
 
-        for provider in [
-            ProviderId::Cursor,
-            ProviderId::Grok,
-            ProviderId::Antigravity,
-        ] {
-            point_thread_at_harness(&mut state, provider);
-            state.pending_login = None;
-            handle_command(
-                &mut state,
-                &store,
-                &engine_command_sender,
-                "/mcp login remote",
-            );
-            assert!(state.pending_login.is_none(), "{provider}");
-            let notice = state.notice.clone().unwrap_or_default();
-            assert!(
-                notice.contains("no MCP login for")
-                    && notice.contains("Codex, Claude Code, and OpenCode"),
-                "{provider}: {notice}"
-            );
-        }
+        let provider = ProviderId::Antigravity;
+        point_thread_at_harness(&mut state, provider);
+        state.pending_login = None;
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/mcp login remote",
+        );
+        assert!(state.pending_login.is_none(), "{provider}");
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(
+            notice.contains("no MCP login for") && notice.contains(crate::cli::MCP_LOGIN_HARNESSES),
+            "{provider}: {notice}"
+        );
 
         state.thread.provider_key = crate::types::ProviderKey::from_stored("my-agent");
         state.pending_login = None;
@@ -58532,18 +58536,19 @@ mod tests {
                 .collect()
         };
 
-        for provider in [ProviderId::Claude, ProviderId::Codex, ProviderId::OpenCode] {
+        for provider in [
+            ProviderId::Claude,
+            ProviderId::Codex,
+            ProviderId::Cursor,
+            ProviderId::Grok,
+            ProviderId::OpenCode,
+        ] {
             point_thread_at_harness(&mut state, provider);
             assert_eq!(logins(&state), vec!["/mcp login remote"], "{provider}");
         }
-        for provider in [
-            ProviderId::Cursor,
-            ProviderId::Grok,
-            ProviderId::Antigravity,
-        ] {
-            point_thread_at_harness(&mut state, provider);
-            assert!(logins(&state).is_empty(), "{provider}");
-        }
+        let provider = ProviderId::Antigravity;
+        point_thread_at_harness(&mut state, provider);
+        assert!(logins(&state).is_empty(), "{provider}");
         state.thread.provider_key = crate::types::ProviderKey::from_stored("my-agent");
         assert!(logins(&state).is_empty());
     }

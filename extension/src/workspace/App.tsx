@@ -255,6 +255,19 @@ import {
   type QueueActionState,
 } from "./queueAction";
 import {
+  INITIAL_MCP_ACTION,
+  beginMcpAction,
+  clearMcpActionNotice,
+  closeMcpAction,
+  mcpActionDone,
+  mcpActionFailed,
+  mcpActionView,
+  openMcpAction,
+  type McpActionKind,
+  type McpActionNotice,
+  type McpActionState,
+} from "./mcpAction";
+import {
   INITIAL_SKILL_PUBLISH,
   beginSkillPublish,
   closeSkillPublish,
@@ -1437,6 +1450,46 @@ function useQueueActionController() {
   };
 }
 
+/// Owns the Skills & MCP bulk MCP actions and their confirmation forms in a
+/// ref so each action keeps its own form, spinner, failure, and notice.
+function useMcpActionController() {
+  const stateRef = useRef<McpActionState>(INITIAL_MCP_ACTION);
+  const [state, setState] = useState<McpActionState>(INITIAL_MCP_ACTION);
+  function commit(next: McpActionState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    open(kind: McpActionKind) {
+      commit(openMcpAction(stateRef.current, kind));
+    },
+    close(kind: McpActionKind) {
+      commit(closeMcpAction(stateRef.current, kind));
+    },
+    clearNotice(kind: McpActionKind) {
+      commit(clearMcpActionNotice(stateRef.current, kind));
+    },
+    begin(kind: McpActionKind, harnesses: McpSyncHarnessId[]) {
+      const next = beginMcpAction(stateRef.current, kind, harnesses);
+      commit(next.state);
+      return next.started ? next.requestId : null;
+    },
+    done(kind: McpActionKind, requestId: number, notice: McpActionNotice) {
+      commit(mcpActionDone(stateRef.current, kind, requestId, notice));
+    },
+    fail(
+      kind: McpActionKind,
+      requestId: number,
+      message: string,
+      harnesses: McpSyncHarnessId[],
+    ) {
+      commit(mcpActionFailed(stateRef.current, kind, requestId, message, harnesses));
+    },
+  };
+}
+
 /// Owns the Skills & MCP publish actions and per-skill confirmation forms in a
 /// ref so each skill keeps its own spinner, form, failure, and notice.
 function useSkillPublishController() {
@@ -1824,10 +1877,13 @@ export function App() {
   const filesLoadSeq = useRef(0);
   const fileActionSeq = useRef(0);
   const fileOpenSeq = useRef(0);
+  const mcpAction = useMcpActionController();
   const fileEdit = useFileEditorController();
   const fileCreate = useFileCreateController();
   const fileEditor = fileEditorView(fileEdit.state);
   const newFile = fileCreateView(fileCreate.state);
+  const mcpSync = mcpActionView(mcpAction.state, "sync");
+  const mcpRestore = mcpActionView(mcpAction.state, "restore");
   const [promptCursor, setPromptCursor] = useState(0);
   const [mentionFiles, setMentionFiles] = useState<string[]>([]);
   const [mentionTabs, setMentionTabs] = useState<TabInfo[]>([]);
@@ -1964,24 +2020,12 @@ export function App() {
   const [localImport, setLocalImport] = useState<LocalImportReport | null>(null);
   const [localImportBusy, setLocalImportBusy] = useState(false);
   const [skillsQuery, setSkillsQuery] = useState("");
-  const [mcpSyncOpen, setMcpSyncOpen] = useState(false);
   const [mcpSyncTargets, setMcpSyncTargets] = useState<McpSyncHarnessId[]>(() =>
     defaultMcpSyncHarnesses(),
   );
-  const [mcpSyncBusy, setMcpSyncBusy] = useState(false);
-  const [mcpRestoreOpen, setMcpRestoreOpen] = useState(false);
   const [mcpRestoreTargets, setMcpRestoreTargets] = useState<McpSyncHarnessId[]>(() =>
     defaultMcpSyncHarnesses(),
   );
-  const [mcpRestoreBusy, setMcpRestoreBusy] = useState(false);
-  const [mcpRestoreNotice, setMcpRestoreNotice] = useState<{
-    tone: "ok" | "error";
-    message: string;
-  } | null>(null);
-  const [mcpSyncNotice, setMcpSyncNotice] = useState<{
-    tone: "ok" | "error";
-    message: string;
-  } | null>(null);
   const [skillTargets, setSkillTargets] = useState<SkillTarget[] | null>(null);
   const [skillTargetsLoading, setSkillTargetsLoading] = useState(false);
   const [schedules, setSchedules] = useState<ScheduleRow[]>([]);
@@ -4018,7 +4062,7 @@ export function App() {
   }
 
   function toggleMcpSyncHarness(id: McpSyncHarnessId) {
-    setMcpSyncNotice(null);
+    mcpAction.clearNotice("sync");
     setMcpSyncTargets((current) => {
       const next = current.includes(id)
         ? current.filter((entry) => entry !== id)
@@ -4029,34 +4073,32 @@ export function App() {
     });
   }
 
-  async function syncMcpServers() {
-    if (mcpSyncBusy) return;
-    if (mcpSyncTargets.length === 0) {
-      setMcpSyncNotice({
-        tone: "error",
-        message: "Choose at least one harness to sync into.",
-      });
-      return;
-    }
-    setMcpSyncBusy(true);
+  async function runMcpAction(kind: McpActionKind, harnesses: McpSyncHarnessId[]) {
+    if (harnesses.length === 0) return;
+    const requestId = mcpAction.begin(kind, harnesses);
+    if (requestId === null) return;
     setError(null);
-    setMcpSyncNotice(null);
     try {
-      const result = await request<McpSyncResult>("mcp-sync", {
-        harnesses: mcpSyncTargets,
-      });
-      setMcpSyncNotice(mcpSyncSummary(result));
-      setMcpSyncOpen(false);
-      await refreshLocalImport();
+      if (kind === "sync") {
+        const result = await request<McpSyncResult>("mcp-sync", { harnesses });
+        await refreshLocalImport();
+        mcpAction.done(kind, requestId, mcpSyncSummary(result));
+      } else {
+        const result = await request<McpRestoreResult>("mcp-restore", { harnesses });
+        await refreshLocalImport();
+        mcpAction.done(kind, requestId, mcpRestoreSummary(result));
+      }
     } catch (caught) {
-      setMcpSyncNotice({ tone: "error", message: String(caught) });
-    } finally {
-      setMcpSyncBusy(false);
+      mcpAction.fail(kind, requestId, String(caught), harnesses);
     }
   }
 
+  function syncMcpServers() {
+    void runMcpAction("sync", mcpSyncTargets);
+  }
+
   function toggleMcpRestoreHarness(id: McpSyncHarnessId) {
-    setMcpRestoreNotice(null);
+    mcpAction.clearNotice("restore");
     setMcpRestoreTargets((current) => {
       const next = current.includes(id)
         ? current.filter((entry) => entry !== id)
@@ -4067,30 +4109,16 @@ export function App() {
     });
   }
 
-  async function restoreMcpBackups() {
-    if (mcpRestoreBusy) return;
-    if (mcpRestoreTargets.length === 0) {
-      setMcpRestoreNotice({
-        tone: "error",
-        message: "Choose at least one harness to restore.",
-      });
-      return;
-    }
-    setMcpRestoreBusy(true);
-    setError(null);
-    setMcpRestoreNotice(null);
-    try {
-      const result = await request<McpRestoreResult>("mcp-restore", {
-        harnesses: mcpRestoreTargets,
-      });
-      setMcpRestoreNotice(mcpRestoreSummary(result));
-      setMcpRestoreOpen(false);
-      await refreshLocalImport();
-    } catch (caught) {
-      setMcpRestoreNotice({ tone: "error", message: String(caught) });
-    } finally {
-      setMcpRestoreBusy(false);
-    }
+  function restoreMcpBackups() {
+    void runMcpAction("restore", mcpRestoreTargets);
+  }
+
+  function retryMcpAction(kind: McpActionKind) {
+    const failure = mcpActionView(mcpAction.state, kind).failure;
+    if (!failure) return;
+    if (kind === "sync") setMcpSyncTargets(failure.harnesses);
+    else setMcpRestoreTargets(failure.harnesses);
+    void runMcpAction(kind, failure.harnesses);
   }
 
   async function refreshSkillTargets() {
@@ -11703,7 +11731,7 @@ export function App() {
                   </ul>
                 )}
                 <div className="skills-mcp__sync" data-mcp-sync>
-                  {mcpSyncOpen ? (
+                  {mcpSync.formOpen ? (
                     <div
                       className="skills-mcp__sync-confirm"
                       role="group"
@@ -11721,7 +11749,7 @@ export function App() {
                               value={choice.id}
                               checked={mcpSyncTargets.includes(choice.id)}
                               onChange={() => toggleMcpSyncHarness(choice.id)}
-                              disabled={mcpSyncBusy}
+                              disabled={mcpSync.busy}
                             />
                             {choice.label}
                           </label>
@@ -11736,20 +11764,17 @@ export function App() {
                         <button
                           type="button"
                           data-action="confirm-mcp-sync"
-                          onClick={() => void syncMcpServers()}
-                          disabled={mcpSyncBusy || mcpSyncTargets.length === 0}
-                          aria-busy={mcpSyncBusy || undefined}
+                          onClick={() => syncMcpServers()}
+                          disabled={mcpSync.busy || mcpSyncTargets.length === 0}
+                          aria-busy={mcpSync.busy || undefined}
                         >
-                          {mcpSyncBusy ? <BusyLabel>Syncing...</BusyLabel> : "Confirm sync"}
+                          {mcpSync.busy ? <BusyLabel>Syncing...</BusyLabel> : "Confirm sync"}
                         </button>
                         <button
                           type="button"
                           data-action="cancel-mcp-sync"
-                          onClick={() => {
-                            setMcpSyncOpen(false);
-                            setMcpSyncNotice(null);
-                          }}
-                          disabled={mcpSyncBusy}
+                          onClick={() => mcpAction.close("sync")}
+                          disabled={mcpSync.busy}
                         >
                           Cancel
                         </button>
@@ -11759,11 +11784,8 @@ export function App() {
                     <button
                       type="button"
                       data-action="open-mcp-sync"
-                      onClick={() => {
-                        setMcpSyncOpen(true);
-                        setMcpSyncNotice(null);
-                      }}
-                      disabled={localCounts.mcpServers === 0 || mcpSyncBusy}
+                      onClick={() => mcpAction.open("sync")}
+                      disabled={localCounts.mcpServers === 0 || mcpSync.busy}
                       title={
                         localCounts.mcpServers === 0
                           ? "Import MCP servers from a local harness first."
@@ -11774,22 +11796,39 @@ export function App() {
                       Sync to harnesses
                     </button>
                   )}
-                  {mcpSyncNotice ? (
+                  {mcpSync.failure ? (
+                    <div
+                      className="session-error skills-mcp__publish-error"
+                      role="alert"
+                      data-mcp-sync-error
+                      data-mcp-sync-result
+                    >
+                      <span>{transportDetailMessage(mcpSync.failure.message)}</span>
+                      <button
+                        type="button"
+                        className="session-error__retry"
+                        data-action="retry-mcp-sync"
+                        onClick={() => retryMcpAction("sync")}
+                      >
+                        Try again
+                      </button>
+                    </div>
+                  ) : mcpSync.notice ? (
                     <p
                       className={
-                        mcpSyncNotice.tone === "error"
+                        mcpSync.notice.tone === "error"
                           ? "workspace__error"
                           : "skills-mcp__sync-result"
                       }
-                      role={mcpSyncNotice.tone === "error" ? "alert" : "status"}
+                      role={mcpSync.notice.tone === "error" ? "alert" : "status"}
                       data-mcp-sync-result
                     >
-                      {transportDetailMessage(mcpSyncNotice.message)}
+                      {transportDetailMessage(mcpSync.notice.message)}
                     </p>
                   ) : null}
                 </div>
                 <div className="skills-mcp__sync" data-mcp-restore>
-                  {mcpRestoreOpen ? (
+                  {mcpRestore.formOpen ? (
                     <div
                       className="skills-mcp__sync-confirm"
                       role="group"
@@ -11807,7 +11846,7 @@ export function App() {
                               value={choice.id}
                               checked={mcpRestoreTargets.includes(choice.id)}
                               onChange={() => toggleMcpRestoreHarness(choice.id)}
-                              disabled={mcpRestoreBusy}
+                              disabled={mcpRestore.busy}
                             />
                             {choice.label}
                           </label>
@@ -11822,11 +11861,11 @@ export function App() {
                         <button
                           type="button"
                           data-action="confirm-mcp-restore"
-                          onClick={() => void restoreMcpBackups()}
-                          disabled={mcpRestoreBusy || mcpRestoreTargets.length === 0}
-                          aria-busy={mcpRestoreBusy || undefined}
+                          onClick={() => restoreMcpBackups()}
+                          disabled={mcpRestore.busy || mcpRestoreTargets.length === 0}
+                          aria-busy={mcpRestore.busy || undefined}
                         >
-                          {mcpRestoreBusy ? (
+                          {mcpRestore.busy ? (
                             <BusyLabel>Restoring...</BusyLabel>
                           ) : (
                             "Confirm restore"
@@ -11835,11 +11874,8 @@ export function App() {
                         <button
                           type="button"
                           data-action="cancel-mcp-restore"
-                          onClick={() => {
-                            setMcpRestoreOpen(false);
-                            setMcpRestoreNotice(null);
-                          }}
-                          disabled={mcpRestoreBusy}
+                          onClick={() => mcpAction.close("restore")}
+                          disabled={mcpRestore.busy}
                         >
                           Cancel
                         </button>
@@ -11849,28 +11885,42 @@ export function App() {
                     <button
                       type="button"
                       data-action="open-mcp-restore"
-                      onClick={() => {
-                        setMcpRestoreOpen(true);
-                        setMcpRestoreNotice(null);
-                      }}
-                      disabled={mcpRestoreBusy}
+                      onClick={() => mcpAction.open("restore")}
+                      disabled={mcpRestore.busy}
                       title="Restore a harness config from the .bak copy Baton kept before the last sync."
                     >
                       <ReloadIcon aria-hidden width={13} height={13} />
                       Restore from backup
                     </button>
                   )}
-                  {mcpRestoreNotice ? (
+                  {mcpRestore.failure ? (
+                    <div
+                      className="session-error skills-mcp__publish-error"
+                      role="alert"
+                      data-mcp-restore-error
+                      data-mcp-restore-result
+                    >
+                      <span>{transportDetailMessage(mcpRestore.failure.message)}</span>
+                      <button
+                        type="button"
+                        className="session-error__retry"
+                        data-action="retry-mcp-restore"
+                        onClick={() => retryMcpAction("restore")}
+                      >
+                        Try again
+                      </button>
+                    </div>
+                  ) : mcpRestore.notice ? (
                     <p
                       className={
-                        mcpRestoreNotice.tone === "error"
+                        mcpRestore.notice.tone === "error"
                           ? "workspace__error"
                           : "skills-mcp__sync-result"
                       }
-                      role={mcpRestoreNotice.tone === "error" ? "alert" : "status"}
+                      role={mcpRestore.notice.tone === "error" ? "alert" : "status"}
                       data-mcp-restore-result
                     >
-                      {transportDetailMessage(mcpRestoreNotice.message)}
+                      {transportDetailMessage(mcpRestore.notice.message)}
                     </p>
                   ) : null}
                 </div>

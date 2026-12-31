@@ -2598,6 +2598,273 @@ try {
     if (previous) await workspace.setViewportSize(previous);
   }
 
+  // MCP action races: a held sync leaves the restore form and confirm usable,
+  // both actions spin independently, a failed sync keeps its own plain inline
+  // error with Try again and its exact harnesses, and the held restore can
+  // settle while the sync failure stays on screen.
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    type McpActionGate = {
+      original: (message: unknown) => Promise<unknown>;
+      mode: "pass" | "holdBefore";
+      held: Array<{ message: unknown; resolve: (value: unknown) => void }>;
+    };
+    const gate: McpActionGate = {
+      original,
+      mode: "holdBefore",
+      held: [],
+    };
+    (window as unknown as { __batonMcpActionGate?: McpActionGate }).__batonMcpActionGate =
+      gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const command = (message as { request?: { command?: string } } | null)?.request
+        ?.command;
+      if (
+        gate.mode === "holdBefore" &&
+        (command === "mcp-sync" || command === "mcp-restore")
+      ) {
+        return await new Promise((resolve) => {
+          gate.held.push({ message, resolve });
+        });
+      }
+      return await original(message);
+    }) as typeof runtime.sendMessage;
+  });
+  await workspace.locator('[data-action="open-mcp-sync"]').click();
+  const syncRaceConfirm = workspace.locator("[data-mcp-sync] .skills-mcp__sync-confirm");
+  await syncRaceConfirm.waitFor({ timeout: 15000 });
+  await workspace.locator('[data-action="confirm-mcp-sync"]').click();
+  await workspace
+    .locator('[data-action="confirm-mcp-sync"][aria-busy="true"]')
+    .waitFor({ timeout: 15000 });
+  const syncHeldState = await workspace.evaluate(() => {
+    const confirm = document.querySelector<HTMLButtonElement>(
+      '[data-action="confirm-mcp-sync"]',
+    );
+    const cancel = document.querySelector<HTMLButtonElement>(
+      '[data-action="cancel-mcp-sync"]',
+    );
+    const box = document.querySelector<HTMLInputElement>('input[name="mcpSyncHarness"]');
+    const restoreOpen = document.querySelector<HTMLButtonElement>(
+      '[data-action="open-mcp-restore"]',
+    );
+    const gate = (
+      window as unknown as { __batonMcpActionGate?: { held: unknown[] } }
+    ).__batonMcpActionGate;
+    return {
+      label: confirm?.textContent?.trim() ?? "",
+      spinner: confirm?.querySelector("[data-spinner]") !== null,
+      confirmDisabled: confirm?.disabled ?? null,
+      cancelDisabled: cancel?.disabled ?? null,
+      boxDisabled: box?.disabled ?? null,
+      restoreDisabled: restoreOpen?.disabled ?? null,
+      held: gate?.held.length ?? -1,
+    };
+  });
+  if (
+    !syncHeldState.label.includes("Syncing...") ||
+    !syncHeldState.spinner ||
+    syncHeldState.confirmDisabled !== true ||
+    syncHeldState.cancelDisabled !== true ||
+    syncHeldState.boxDisabled !== true ||
+    syncHeldState.restoreDisabled !== false ||
+    syncHeldState.held !== 1
+  ) {
+    throw new Error(
+      `a held MCP sync lost its own controls: ${JSON.stringify(syncHeldState)}`,
+    );
+  }
+  await workspace.locator('[data-action="open-mcp-restore"]').click();
+  const restoreRaceConfirm = workspace.locator(
+    "[data-mcp-restore] .skills-mcp__sync-confirm",
+  );
+  await restoreRaceConfirm.waitFor({ timeout: 15000 });
+  await workspace.locator('[data-action="confirm-mcp-restore"]').click();
+  await workspace
+    .locator('[data-action="confirm-mcp-restore"][aria-busy="true"]')
+    .waitFor({ timeout: 15000 });
+  const bothMcpHeld = await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonMcpActionGate?: { held: unknown[] } }
+    ).__batonMcpActionGate;
+    const restoreConfirm = document.querySelector<HTMLButtonElement>(
+      '[data-action="confirm-mcp-restore"]',
+    );
+    return {
+      held: gate?.held.length ?? -1,
+      restoreSpinner: restoreConfirm?.querySelector("[data-spinner]") !== null,
+      syncBusy:
+        document
+          .querySelector('[data-action="confirm-mcp-sync"]')
+          ?.getAttribute("aria-busy") ?? null,
+    };
+  });
+  if (
+    bothMcpHeld.held !== 2 ||
+    !bothMcpHeld.restoreSpinner ||
+    bothMcpHeld.syncBusy !== "true"
+  ) {
+    throw new Error(
+      `two MCP actions should be held independently: ${JSON.stringify(bothMcpHeld)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonMcpActionGate?: { held: Array<{ resolve: (value: unknown) => void }> };
+      }
+    ).__batonMcpActionGate;
+    const item = gate?.held.shift();
+    if (!item) throw new Error("missing held mcp-sync request");
+    item.resolve({ ok: false, error: "Error: native host timed out (mcp-sync)" });
+  });
+  await workspace.waitForFunction(
+    () => document.querySelector("[data-mcp-sync-error]") !== null,
+    undefined,
+    { timeout: 15000 },
+  );
+  const mcpFailure = await workspace.evaluate(() => {
+    const error = document.querySelector("[data-mcp-sync-error]");
+    const retry = error?.querySelector<HTMLButtonElement>('[data-action="retry-mcp-sync"]');
+    const confirm = document.querySelector<HTMLButtonElement>(
+      '[data-action="confirm-mcp-sync"]',
+    );
+    const restoreConfirm = document.querySelector<HTMLButtonElement>(
+      '[data-action="confirm-mcp-restore"]',
+    );
+    const globalError = document.querySelector("[data-global-error]");
+    return {
+      text: error?.textContent?.trim() ?? "",
+      retryLabel: retry?.textContent?.trim() ?? "",
+      syncBusy: confirm?.getAttribute("aria-busy") ?? null,
+      syncDisabled: confirm?.disabled ?? null,
+      syncSpinner: confirm?.querySelector("[data-spinner]") !== null,
+      syncBoxesChecked: document.querySelectorAll<HTMLInputElement>(
+        'input[name="mcpSyncHarness"]:checked',
+      ).length,
+      restoreBusy: restoreConfirm?.getAttribute("aria-busy") ?? null,
+      restoreSpinner: restoreConfirm?.querySelector("[data-spinner]") !== null,
+      restoreErrors: document.querySelectorAll("[data-mcp-restore-error]").length,
+      globalError: globalError?.textContent?.trim() ?? "",
+    };
+  });
+  if (
+    !mcpFailure.text.includes("Baton Helper is not responding.") ||
+    mcpFailure.text.includes("native host timed out") ||
+    mcpFailure.retryLabel !== "Try again" ||
+    mcpFailure.syncBusy !== null ||
+    mcpFailure.syncDisabled !== false ||
+    mcpFailure.syncSpinner ||
+    mcpFailure.syncBoxesChecked !== 3 ||
+    mcpFailure.restoreBusy !== "true" ||
+    !mcpFailure.restoreSpinner ||
+    mcpFailure.restoreErrors !== 0 ||
+    mcpFailure.globalError.includes("Baton Helper")
+  ) {
+    throw new Error(
+      `a failed MCP sync lost its own state: ${JSON.stringify(mcpFailure)}`,
+    );
+  }
+  if (process.env.BATON_E2E_MCP_ACTION_RACE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.locator("[data-mcp-list]").scrollIntoViewIfNeeded();
+    await settleTransitions(workspace);
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_MCP_ACTION_RACE_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace.evaluate(async () => {
+    const gate = (
+      window as unknown as {
+        __batonMcpActionGate?: {
+          original: (message: unknown) => Promise<unknown>;
+          held: Array<{ message: unknown; resolve: (value: unknown) => void }>;
+        };
+      }
+    ).__batonMcpActionGate;
+    if (!gate) throw new Error("MCP action gate missing");
+    const item = gate.held.shift();
+    if (!item) throw new Error("missing held mcp-restore request");
+    item.resolve(await gate.original(item.message));
+  });
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonMcpActionGate?: { mode: string } }
+    ).__batonMcpActionGate;
+    if (gate) gate.mode = "pass";
+  });
+  await workspace.waitForFunction(
+    () => document.querySelector("[data-mcp-restore-error]") !== null,
+    undefined,
+    { timeout: 30000 },
+  );
+  const afterRestoreHeld = await workspace.evaluate(() => ({
+    syncError: document.querySelector("[data-mcp-sync-error]")?.textContent?.trim() ?? "",
+    restoreError:
+      document.querySelector("[data-mcp-restore-error]")?.textContent?.trim() ?? "",
+    restoreBusy:
+      document
+        .querySelector('[data-action="confirm-mcp-restore"]')
+        ?.getAttribute("aria-busy") ?? null,
+  }));
+  if (
+    !afterRestoreHeld.syncError.includes("Baton Helper is not responding.") ||
+    !afterRestoreHeld.restoreError.includes("MCP restore failed") ||
+    afterRestoreHeld.restoreBusy !== null
+  ) {
+    throw new Error(
+      `an MCP restore reply cleared the sync failure: ${JSON.stringify(afterRestoreHeld)}`,
+    );
+  }
+  await workspace.locator('[data-action="retry-mcp-sync"]').click();
+  await workspace.waitForFunction(
+    () =>
+      (document.querySelector("[data-mcp-sync-result]")?.textContent ?? "").includes(
+        "updated Claude Code, Codex, OpenCode",
+      ),
+    undefined,
+    { timeout: 30000 },
+  );
+  const afterMcpRetry = await workspace.evaluate(() => ({
+    formOpen: document.querySelector('[data-action="confirm-mcp-sync"]') !== null,
+    syncError: document.querySelector("[data-mcp-sync-error]") !== null,
+    restoreError:
+      document.querySelector("[data-mcp-restore-error]")?.textContent?.trim() ?? "",
+  }));
+  if (
+    afterMcpRetry.formOpen ||
+    afterMcpRetry.syncError ||
+    !afterMcpRetry.restoreError.includes("MCP restore failed")
+  ) {
+    throw new Error(
+      `an MCP retry did not settle its own form: ${JSON.stringify(afterMcpRetry)}`,
+    );
+  }
+  if (
+    !readFileSync(join(codexHome, "config.toml"), "utf8").includes(
+      "[mcp_servers.antigravity-fixture]",
+    )
+  ) {
+    throw new Error("an MCP retry did not write the Codex config");
+  }
+  await workspace.locator('[data-action="retry-mcp-restore"]').click();
+  await workspace.waitForFunction(
+    () =>
+      (document.querySelector("[data-mcp-restore-result]")?.textContent ?? "").includes(
+        "Restored harness configs from backup",
+      ),
+    undefined,
+    { timeout: 30000 },
+  );
+  if (existsSync(join(codexHome, "config.toml.bak"))) {
+    throw new Error("an MCP restore retry left the Codex backup behind");
+  }
+
   // Skill publish: default target is the other primary harness, the copy lands
   // in the target global skills root, a repeat publish leaves it untouched,
   // an explicit target writes that harness root, and every result is audited.

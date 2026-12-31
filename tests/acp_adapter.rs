@@ -7807,3 +7807,420 @@ async fn acp_wake_turn_ends_on_the_agent_own_idle_state() {
         "the wake turn completes with its streamed reply: {events:?}"
     );
 }
+
+struct StopGraceSteps {
+    trailing: Arc<tokio::sync::Notify>,
+    late: Arc<tokio::sync::Notify>,
+}
+
+async fn fake_acp_agent_stop_grace(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+    steps: Arc<StopGraceSteps>,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    let mut prompt_id: Option<Value> = None;
+    let update = |value: Value| {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": { "sessionId": "acp-session-1", "update": value }
+        })
+    };
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let id = frame.get("id").cloned();
+        match method.as_str() {
+            "initialize" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "protocolVersion": 2, "authMethods": [] }
+                    }),
+                )
+                .await;
+            }
+            "session/new" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "sessionId": "acp-session-1" } }),
+                )
+                .await;
+            }
+            "session/resume"
+            | "session/load"
+            | "session/set_mode"
+            | "session/set_config_option"
+            | "session/set_model" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+            }
+            "session/prompt" => {
+                prompt_id = id;
+            }
+            "session/cancel" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    update(json!({
+                        "sessionUpdate": "state_update",
+                        "state": "idle",
+                        "stopReason": "cancelled"
+                    })),
+                )
+                .await;
+                if let Some(prompt_id) = prompt_id.take() {
+                    send(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": prompt_id,
+                            "result": { "stopReason": "cancelled" }
+                        }),
+                    )
+                    .await;
+                }
+                steps.trailing.notified().await;
+                send(
+                    &mut write,
+                    update(json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "TRAILING_AFTER_STOP" }
+                    })),
+                )
+                .await;
+                steps.late.notified().await;
+                send(
+                    &mut write,
+                    update(json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "LATE_WAKE" }
+                    })),
+                )
+                .await;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_wake_turn_keeps_frames_that_trail_a_stop_out() {
+    let steps = Arc::new(StopGraceSteps {
+        trailing: Arc::new(tokio::sync::Notify::new()),
+        late: Arc::new(tokio::sync::Notify::new()),
+    });
+    let spawner: HalvesSpawner = {
+        let steps = steps.clone();
+        Arc::new(move |_auth_env: &[(String, String)]| {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_acp_agent_stop_grace(
+                server_read,
+                server_write,
+                steps.clone(),
+            ));
+            Ok(halves)
+        })
+    };
+    let mut adapter = AcpAdapter::new(ProviderId::Grok, spawner)
+        .with_wake_quiet(Duration::from_millis(100), Duration::from_millis(100))
+        .with_wake_stop_grace(Duration::from_millis(300));
+    adapter.set_late_event_sender(Arc::new(|_| {}));
+    adapter.set_wake_sender(Arc::new(|_| {}));
+    let interrupt = adapter.interrupt_handle();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        interrupt();
+    });
+    let stopped_at = std::time::Instant::now();
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        adapter.start_turn(wake_prompt(1), None, event_sender),
+    )
+    .await
+    .expect("a cancelled prompt turn returns")
+    .expect("cancellation is not a provider failure");
+    let events: Vec<TurnEvent> = event_receiver.try_iter().collect();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::TurnInterrupted { .. })),
+        "the stopped prompt turn ends interrupted: {events:?}"
+    );
+
+    // A frame that trails the Stop is the stopped work's, not new work.
+    steps.trailing.notify_one();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        !adapter.has_pending_wake("thread"),
+        "a frame that trails a Stop opens no wake turn while the grace holds"
+    );
+
+    // After the grace, a self-started update is new work again.
+    let grace_left = Duration::from_millis(300).saturating_sub(stopped_at.elapsed());
+    tokio::time::sleep(grace_left + Duration::from_millis(80)).await;
+    steps.late.notify_one();
+    assert!(
+        wait_for_wake(&adapter, "thread", Duration::from_secs(3)).await,
+        "after the stop grace a self-started update opens a wake turn"
+    );
+    let (wake_sender, wake_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        adapter.wake_turn(wake_input("thread", 2), wake_sender),
+    )
+    .await
+    .expect("the wake turn settles on quiet")
+    .expect("the wake turn completes");
+    let wake_events: Vec<TurnEvent> = wake_receiver.try_iter().collect();
+    assert!(
+        wake_events.iter().any(|event| matches!(
+            event,
+            TurnEvent::TurnCompleted { final_text, .. } if final_text == "LATE_WAKE"
+        )),
+        "the wake turn carries the update after the grace: {wake_events:?}"
+    );
+    let trailing_shown = wake_events.iter().any(|event| match event {
+        TurnEvent::TextDelta { text } => text.contains("TRAILING_AFTER_STOP"),
+        TurnEvent::TurnCompleted { final_text, .. } => final_text.contains("TRAILING_AFTER_STOP"),
+        _ => false,
+    });
+    assert!(
+        !trailing_shown,
+        "the trailing frame stays out of the wake turn: {wake_events:?}"
+    );
+    let _ = adapter.dispose().await;
+}
+
+async fn fake_acp_agent_new_send_clears_stop_grace(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    let mut prompt_id: Option<Value> = None;
+    let mut prompts = 0;
+    let update = |value: Value| {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": { "sessionId": "acp-session-1", "update": value }
+        })
+    };
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let id = frame.get("id").cloned();
+        match method.as_str() {
+            "initialize" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "protocolVersion": 2, "authMethods": [] }
+                    }),
+                )
+                .await;
+            }
+            "session/new" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "sessionId": "acp-session-1" } }),
+                )
+                .await;
+            }
+            "session/resume"
+            | "session/load"
+            | "session/set_mode"
+            | "session/set_config_option"
+            | "session/set_model" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+            }
+            "session/prompt" => {
+                prompts += 1;
+                if prompts == 1 {
+                    prompt_id = id;
+                } else {
+                    send(
+                        &mut write,
+                        update(json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": "SECOND_PROMPT_REPLY" }
+                        })),
+                    )
+                    .await;
+                    send(
+                        &mut write,
+                        update(json!({
+                            "sessionUpdate": "state_update",
+                            "state": "idle",
+                            "stopReason": "end_turn"
+                        })),
+                    )
+                    .await;
+                    send(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "stopReason": "end_turn" }
+                        }),
+                    )
+                    .await;
+                    send(
+                        &mut write,
+                        update(json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": "AFTER_NEW_SEND_WAKE" }
+                        })),
+                    )
+                    .await;
+                }
+            }
+            "session/cancel" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    update(json!({
+                        "sessionUpdate": "state_update",
+                        "state": "idle",
+                        "stopReason": "cancelled"
+                    })),
+                )
+                .await;
+                if let Some(prompt_id) = prompt_id.take() {
+                    send(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": prompt_id,
+                            "result": { "stopReason": "cancelled" }
+                        }),
+                    )
+                    .await;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_new_send_clears_the_wake_stop_grace() {
+    let spawner: HalvesSpawner = Arc::new(move |_auth_env: &[(String, String)]| {
+        let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+        tokio::spawn(fake_acp_agent_new_send_clears_stop_grace(
+            server_read,
+            server_write,
+        ));
+        Ok(halves)
+    });
+    let mut adapter = AcpAdapter::new(ProviderId::Grok, spawner)
+        .with_wake_quiet(Duration::from_millis(100), Duration::from_millis(100))
+        .with_wake_stop_grace(Duration::from_secs(5));
+    adapter.set_late_event_sender(Arc::new(|_| {}));
+    adapter.set_wake_sender(Arc::new(|_| {}));
+    let interrupt = adapter.interrupt_handle();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        interrupt();
+    });
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        adapter.start_turn(wake_prompt(1), None, event_sender),
+    )
+    .await
+    .expect("a cancelled prompt turn returns")
+    .expect("cancellation is not a provider failure");
+    let events: Vec<TurnEvent> = event_receiver.try_iter().collect();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::TurnInterrupted { .. })),
+        "the stopped prompt turn ends interrupted: {events:?}"
+    );
+
+    // A new send supersedes the Stop grace, so the self-started update right
+    // after the second prompt opens a wake turn well inside the 5 s window.
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        adapter.start_turn(wake_prompt(2), None, event_sender),
+    )
+    .await
+    .expect("the second prompt returns")
+    .expect("the second prompt completes");
+    let events: Vec<TurnEvent> = event_receiver.try_iter().collect();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            TurnEvent::TurnCompleted { final_text, .. } if final_text == "SECOND_PROMPT_REPLY"
+        )),
+        "the second prompt completes: {events:?}"
+    );
+    assert!(
+        wait_for_wake(&adapter, "thread", Duration::from_secs(2)).await,
+        "a new send supersedes the stop grace"
+    );
+    let (wake_sender, wake_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        adapter.wake_turn(wake_input("thread", 3), wake_sender),
+    )
+    .await
+    .expect("the wake turn settles on quiet")
+    .expect("the wake turn completes");
+    let wake_events: Vec<TurnEvent> = wake_receiver.try_iter().collect();
+    assert!(
+        wake_events.iter().any(|event| matches!(
+            event,
+            TurnEvent::TurnCompleted { final_text, .. } if final_text == "AFTER_NEW_SEND_WAKE"
+        )),
+        "the wake turn completes with the self-started reply: {wake_events:?}"
+    );
+    let _ = adapter.dispose().await;
+}

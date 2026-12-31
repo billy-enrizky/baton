@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
 use crate::adapters::{
@@ -87,8 +87,10 @@ const WAKE_QUIET: Duration = Duration::from_secs(20);
 /// A running call may be a slow command; past this the call continues as a
 /// background task and the wake turn settles.
 const WAKE_CALL_QUIET: Duration = Duration::from_secs(120);
+/// Frames that trail a Stop are the stopped work's, not new work.
+const WAKE_STOP_GRACE: Duration = Duration::from_secs(5);
 
-fn wake_quiet(name: &str, fallback: Duration) -> Duration {
+fn wake_timer(name: &str, fallback: Duration) -> Duration {
     std::env::var(name)
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
@@ -159,6 +161,10 @@ struct IdleBackgroundSeed {
     wake: Arc<AtomicBool>,
     wake_thread: Arc<Mutex<Option<String>>>,
     wake_sender: Option<WakeTurnSender>,
+    /// When the last turn ended on Stop; frames that trail it open no wake
+    /// turn while the stop grace holds.
+    stopped_at: Arc<Mutex<Option<Instant>>>,
+    stop_grace: Duration,
 }
 
 /// The notification receiver and rosters an idle pump returns when it stops.
@@ -231,6 +237,10 @@ pub struct AcpAdapter {
     /// grace while a tool call is still running.
     wake_quiet: Duration,
     wake_call_quiet: Duration,
+    /// A Stop arms this grace so frames that trail the stopped work open no
+    /// wake turn. A new send clears it.
+    wake_stop_grace: Duration,
+    wake_stopped_at: Arc<Mutex<Option<Instant>>>,
     /// Watches a background roster after the turn settled with tasks still
     /// running, so a later terminal exit clears the row and releases the
     /// background sleep inhibitor.
@@ -3259,6 +3269,22 @@ fn apply_wake_update(
     }
 }
 
+/// True while frames that trail a Stop still belong to the stopped work. An
+/// elapsed grace is dropped from the shared slot.
+fn in_wake_stop_grace(stopped_at: &Mutex<Option<Instant>>, grace: Duration) -> bool {
+    let mut slot = stopped_at
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match *slot {
+        Some(at) if at.elapsed() < grace => true,
+        Some(_) => {
+            *slot = None;
+            false
+        }
+        None => false,
+    }
+}
+
 /// Resolves when the turn is cancelled. A dropped sender means no one can
 /// cancel this turn any more, so it waits forever instead of stopping it.
 async fn wait_wake_cancel(cancel: &mut tokio::sync::watch::Receiver<bool>) {
@@ -3347,6 +3373,8 @@ async fn idle_background_pump(
         wake,
         wake_thread,
         wake_sender,
+        stopped_at,
+        stop_grace,
     } = seed;
     // A connection that is already dead has no running task left.
     if *exit.borrow() {
@@ -3388,8 +3416,9 @@ async fn idle_background_pump(
                 };
                 // A self-started substantive update opens an inferred wake
                 // turn. Hand the update to the wake turn and let the runtime
-                // know, instead of dropping it as stale turn content.
-                if acp_wake_update(update) {
+                // know, instead of dropping it as stale turn content. A frame
+                // that trails a Stop is the stopped work's, not new work.
+                if acp_wake_update(update) && !in_wake_stop_grace(&stopped_at, stop_grace) {
                     if let (Some(state), Some(sender)) = (sessions.get(session_id), wake_sender.as_ref()) {
                         let thread_id = state.thread_id.clone();
                         *wake_thread.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
@@ -3952,6 +3981,8 @@ impl AcpAdapter {
             wake_sender: None,
             wake_quiet: WAKE_QUIET,
             wake_call_quiet: WAKE_CALL_QUIET,
+            wake_stop_grace: WAKE_STOP_GRACE,
+            wake_stopped_at: Arc::new(Mutex::new(None)),
             idle_background_pump: None,
             runtime_generation: 0,
             lifecycle: AdapterLifecycle::new(),
@@ -4025,6 +4056,8 @@ impl AcpAdapter {
             wake_sender: None,
             wake_quiet: WAKE_QUIET,
             wake_call_quiet: WAKE_CALL_QUIET,
+            wake_stop_grace: WAKE_STOP_GRACE,
+            wake_stopped_at: Arc::new(Mutex::new(None)),
             idle_background_pump: None,
             runtime_generation: 0,
             lifecycle: AdapterLifecycle::new(),
@@ -4051,6 +4084,22 @@ impl AcpAdapter {
         self.wake_quiet = quiet;
         self.wake_call_quiet = call_quiet;
         self
+    }
+
+    /// Test seam for the stop grace: how long frames that trail a Stop are
+    /// kept from opening a wake turn.
+    pub fn with_wake_stop_grace(mut self, grace: Duration) -> Self {
+        self.wake_stop_grace = grace;
+        self
+    }
+
+    /// Records that the turn ended on Stop, so the grace holds while the
+    /// stopped work's trailing frames reach the idle pump.
+    fn note_cancelled_turn(&self) {
+        *self
+            .wake_stopped_at
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now());
     }
 
     /// Stops the idle background pump and restores the notification receiver
@@ -4087,6 +4136,7 @@ impl AcpAdapter {
         let wake = Arc::new(AtomicBool::new(false));
         let wake_thread = Arc::new(Mutex::new(None));
         let (stop, stop_receiver) = tokio::sync::oneshot::channel();
+        let stop_grace = wake_timer("BATON_ACP_WAKE_STOP_GRACE_MS", self.wake_stop_grace);
         let handle = tokio::spawn(idle_background_pump(
             IdleBackgroundSeed {
                 receiver,
@@ -4096,6 +4146,8 @@ impl AcpAdapter {
                 wake: wake.clone(),
                 wake_thread: wake_thread.clone(),
                 wake_sender: self.wake_sender.clone(),
+                stopped_at: self.wake_stopped_at.clone(),
+                stop_grace,
             },
             exit,
             stop_receiver,
@@ -4757,6 +4809,11 @@ impl BatonAdapter for AcpAdapter {
         let _turn_guard = AdapterTurnGuard::new(self.lifecycle.clone());
         self.lifecycle.starting(&input.thread_id);
         let idle_restore = self.stop_idle_background_pump().await;
+        // A new send supersedes the Stop grace.
+        *self
+            .wake_stopped_at
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         let runtime = self.ensure_runtime(&input.auth_env).await?;
         // A replaced runtime (changed auth env or a dead process) cannot
         // still be running anything the old rosters listed: clear the rows
@@ -5354,7 +5411,11 @@ impl BatonAdapter for AcpAdapter {
         // Whatever the turn ended with (completed, cancelled, or failed),
         // keep watching the session: the next terminal exit or a dead
         // connection must clear the rows and the sleep inhibitor, and a
-        // self-started update opens an inferred wake turn.
+        // self-started update opens an inferred wake turn. A cancelled turn
+        // arms the stop grace first, so its trailing frames open none.
+        if stop_reason.as_deref() == Some("cancelled") {
+            self.note_cancelled_turn();
+        }
         let mut resting = idle_sessions;
         if running_background_tasks(&background_tasks) > 0 || self.wake_sender.is_some() {
             if let Some(late) = self.late_event_sender.clone() {
@@ -5528,8 +5589,8 @@ impl BatonAdapter for AcpAdapter {
         for update in deferred.remove(&session_id).unwrap_or_default() {
             apply_acp_idle_metadata(&update, &session_id, &self.key, &self.session_modes, &emit);
         }
-        let quiet = wake_quiet("BATON_ACP_WAKE_QUIET_MS", self.wake_quiet);
-        let call_quiet = wake_quiet("BATON_ACP_WAKE_CALL_QUIET_MS", self.wake_call_quiet);
+        let quiet = wake_timer("BATON_ACP_WAKE_QUIET_MS", self.wake_quiet);
+        let call_quiet = wake_timer("BATON_ACP_WAKE_CALL_QUIET_MS", self.wake_call_quiet);
         let mut state = WakeTurnState {
             reply: AcpReply::default(),
             usage: None,
@@ -5637,7 +5698,12 @@ impl BatonAdapter for AcpAdapter {
         self.notification_receiver = Some(receiver);
         *runtime.active_session.lock().await = None;
         // Keep watching the session for the next self-started update and for
-        // background task exits.
+        // background task exits. A Stop arms the grace so frames that trail
+        // it open no wake turn.
+        let cancelled_turn = cancelled || state.stop_reason.as_deref() == Some("cancelled");
+        if cancelled_turn {
+            self.note_cancelled_turn();
+        }
         let mut resting = sessions;
         if let Some(late) = self.late_event_sender.clone() {
             resting.insert(
@@ -6738,6 +6804,8 @@ mod tests {
                 wake: Arc::new(AtomicBool::new(false)),
                 wake_thread: Arc::new(Mutex::new(None)),
                 wake_sender: None,
+                stopped_at: Arc::new(Mutex::new(None)),
+                stop_grace: WAKE_STOP_GRACE,
             },
             exit.subscribe(),
             stop_receiver,

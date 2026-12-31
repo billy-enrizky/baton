@@ -913,15 +913,15 @@ pub fn login_browser_note(provider: ProviderId) -> &'static str {
     }
 }
 
-/// The harnesses `/mcp sync` writes MCP servers to. `/mcp login` runs only
-/// through these harnesses because the others have no synced server to
-/// authenticate.
+/// The harnesses with a native MCP login command. `/mcp login` runs only
+/// through these harnesses; Antigravity and configured agents have no MCP
+/// login even though `/mcp sync` writes Antigravity's config.
 pub const MCP_LOGIN_HARNESSES: &str = "Codex, Claude Code, Cursor, Grok, and OpenCode";
 
 /// The harness-owned MCP OAuth login for one server. Codex, Claude Code,
 /// Cursor, Grok, and OpenCode each keep the token and refresh it, so Baton
-/// never stores a short-lived bearer header. Antigravity has no synced server
-/// and no MCP login command.
+/// never stores a short-lived bearer header. Antigravity's `agy mcp` has no
+/// login subcommand.
 pub fn mcp_login_command(provider: ProviderId, server: &str) -> Option<Vec<String>> {
     let prefix: &[&str] = match provider {
         ProviderId::Codex => &["codex", "mcp", "login"],

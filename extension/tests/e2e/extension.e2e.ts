@@ -14948,6 +14948,142 @@ try {
   await workspace.locator('[data-rail="tasks"]').click();
   await workspace.locator("[data-tasks]").waitFor({ timeout: 15000 });
   await workspace.locator('[data-task-pr="34"]').waitFor({ timeout: 30000 });
+  // Tasks refresh races: one cwd owns one in-flight tasks-list refresh, the
+  // listing stays on screen while Refresh spins, a timeout shows a plain
+  // inline error with Try again (never the workspace banner), and Try again
+  // clears it on success without losing the listing or its own cwd scope.
+  await setTaskGate(workspace, { mode: "holdBefore", command: "tasks-list" });
+  await workspace.locator('[data-action="refresh-tasks"]').click();
+  await workspace
+    .locator('[data-action="refresh-tasks"][aria-busy="true"]')
+    .waitFor({ timeout: 15000 });
+  const taskRefreshBusy = await workspace.evaluate(() => {
+    const button = document.querySelector<HTMLButtonElement>(
+      '[data-action="refresh-tasks"]',
+    );
+    const gate = (
+      window as unknown as { __batonTaskGate?: { held: unknown[] } }
+    ).__batonTaskGate;
+    return {
+      ariaBusy: button?.getAttribute("aria-busy") ?? null,
+      disabled: button?.disabled ?? null,
+      spinner: button?.querySelector("[data-spinner]") !== null,
+      held: gate?.held.length ?? -1,
+      prVisible: document.querySelector('[data-task-pr="34"]') !== null,
+    };
+  });
+  if (
+    taskRefreshBusy.ariaBusy !== "true" ||
+    taskRefreshBusy.disabled !== true ||
+    !taskRefreshBusy.spinner ||
+    taskRefreshBusy.held !== 1 ||
+    !taskRefreshBusy.prVisible
+  ) {
+    throw new Error(
+      `a tasks refresh lost its spinner or hid the report: ${JSON.stringify(taskRefreshBusy)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonTaskGate?: { held: Array<(value: unknown) => void> } }
+    ).__batonTaskGate;
+    const resolve = gate?.held.shift();
+    if (!resolve) throw new Error("missing held tasks-list request");
+    resolve({ ok: false, error: "Error: native host timed out (tasks-list)" });
+  });
+  await workspace
+    .locator("[data-tasks-refresh-error]")
+    .waitFor({ timeout: 15000 });
+  const taskRefreshFailure = await workspace.evaluate(() => {
+    const error = document.querySelector("[data-tasks-refresh-error]");
+    const button = document.querySelector<HTMLButtonElement>(
+      '[data-action="refresh-tasks"]',
+    );
+    return {
+      text: error?.textContent?.trim() ?? "",
+      ariaBusy: button?.getAttribute("aria-busy") ?? null,
+      disabled: button?.disabled ?? null,
+      spinner: button?.querySelector("[data-spinner]") !== null,
+      prVisible: document.querySelector('[data-task-pr="34"]') !== null,
+      globalError: document.querySelector("[data-global-error]")?.textContent ?? "",
+    };
+  });
+  if (
+    !taskRefreshFailure.text.includes("Baton Helper is not responding.") ||
+    !taskRefreshFailure.text.includes("Try again") ||
+    taskRefreshFailure.text.includes("native host timed out") ||
+    taskRefreshFailure.ariaBusy !== null ||
+    taskRefreshFailure.disabled !== false ||
+    taskRefreshFailure.spinner ||
+    !taskRefreshFailure.prVisible ||
+    taskRefreshFailure.globalError.includes("tasks-list")
+  ) {
+    throw new Error(
+      `a failed tasks refresh lost its inline error or report: ${JSON.stringify(taskRefreshFailure)}`,
+    );
+  }
+  if (process.env.BATON_E2E_TASKS_REFRESH_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.evaluate(() => window.scrollTo(0, 0));
+    await settleTransitions(workspace);
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_TASKS_REFRESH_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await setTaskGate(workspace, { mode: "pass", command: null });
+  await workspace.locator('[data-action="retry-tasks-refresh"]').click();
+  await workspace.waitForFunction(
+    () =>
+      !document.querySelector("[data-tasks-refresh-error]") &&
+      document
+        .querySelector('[data-action="refresh-tasks"]')
+        ?.getAttribute("aria-busy") !== "true",
+    undefined,
+    { timeout: 30000 },
+  );
+  await workspace.locator('[data-task-pr="34"]').waitFor({ timeout: 15000 });
+  // A non-transport host error keeps its own text and Try again in the same
+  // inline spot, and another retry settles normally.
+  await setTaskGate(workspace, { mode: "holdBefore", command: "tasks-list" });
+  await workspace.locator('[data-action="refresh-tasks"]').click();
+  await workspace
+    .locator('[data-action="refresh-tasks"][aria-busy="true"]')
+    .waitFor({ timeout: 15000 });
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonTaskGate?: { held: Array<(value: unknown) => void> } }
+    ).__batonTaskGate;
+    const resolve = gate?.held.shift();
+    if (!resolve) throw new Error("missing held tasks-list request");
+    resolve({ ok: false, error: "tasks-list failed: gh is not logged in" });
+  });
+  await workspace
+    .locator("[data-tasks-refresh-error]")
+    .waitFor({ timeout: 15000 });
+  const taskRefreshHostError = await workspace.locator(
+    "[data-tasks-refresh-error]",
+  ).textContent();
+  if (
+    !taskRefreshHostError?.includes("tasks-list failed: gh is not logged in") ||
+    !taskRefreshHostError.includes("Try again") ||
+    taskRefreshHostError.includes("Baton Helper is not responding.")
+  ) {
+    throw new Error(`a tasks host error was rewritten: ${taskRefreshHostError}`);
+  }
+  await setTaskGate(workspace, { mode: "pass", command: null });
+  await workspace.locator('[data-action="retry-tasks-refresh"]').click();
+  await workspace.waitForFunction(
+    () =>
+      !document.querySelector("[data-tasks-refresh-error]") &&
+      document
+        .querySelector('[data-action="refresh-tasks"]')
+        ?.getAttribute("aria-busy") !== "true",
+    undefined,
+    { timeout: 30000 },
+  );
+  await workspace.locator('[data-task-pr="34"]').waitFor({ timeout: 15000 });
   Bun.spawnSync(
     [
       "git",

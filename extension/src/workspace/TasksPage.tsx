@@ -29,6 +29,8 @@ import {
 type TasksPageProps = {
   report: TaskReport | null;
   busy: boolean;
+  loading: boolean;
+  error: string | null;
   query: string;
   taskStarts: TaskStartState;
   notice: string | null;
@@ -46,6 +48,8 @@ const TASK_TABS: TaskTab[] = ["pull-requests", "issues"];
 export function TasksPage({
   report,
   busy,
+  loading,
+  error,
   query,
   taskStarts,
   notice,
@@ -90,7 +94,7 @@ export function TasksPage({
             {issues.length} of {total}
           </span>
         </div>
-        {busy && !report ? (
+        {loading ? (
           <p className="tasks__empty loading-line" role="status" aria-busy="true">
             <Spinner />
             Loading issues...
@@ -290,245 +294,266 @@ export function TasksPage({
         creates a worktree, a new thread, and fills the composer with the issue
         prompt.
       </p>
-      <div
-        className="tasks__summary"
-        data-tasks-summary
-        data-repo={report?.repo ?? ""}
-        data-pull-request-count={pullRequestCount}
-        data-github-count={counts.github}
-        data-gitlab-count={counts.gitlab}
-        data-linear-count={counts.linear}
-      >
-        <div>
-          <strong>{report?.repo || "No repository"}</strong>
-          <span>Repository</span>
-        </div>
-        <div>
-          <strong>{pullRequestCount === "unsupported" ? "-" : counts.pullRequests}</strong>
-          <span>{forge === "gitlab" ? "Open MRs" : "Open PRs"}</span>
-        </div>
-        <div>
-          <strong>{counts.github}</strong>
-          <span>GitHub open</span>
-        </div>
-        <div>
-          <strong>{counts.gitlab}</strong>
-          <span>GitLab open</span>
-        </div>
-        <div>
-          <strong>{counts.linear}</strong>
-          <span>Linear assigned</span>
-        </div>
-      </div>
-      <div
-        className="tasks__tabs"
-        role="tablist"
-        aria-label="Tasks views"
-        onKeyDown={onTabKeyDown}
-      >
-        <button
-          type="button"
-          role="tab"
-          id="tasks-tab-pull-requests"
-          aria-selected={tab === "pull-requests"}
-          aria-controls="tasks-panel-pull-requests"
-          tabIndex={tab === "pull-requests" ? 0 : -1}
-          data-action="tasks-tab"
-          data-tab="pull-requests"
-          onClick={() => setTab("pull-requests")}
+      {error ? (
+        <div
+          className="session-error tasks__refresh-error"
+          role="alert"
+          data-tasks-refresh-error
         >
-          PRs
-        </button>
-        <button
-          type="button"
-          role="tab"
-          id="tasks-tab-issues"
-          aria-selected={tab === "issues"}
-          aria-controls="tasks-panel-issues"
-          tabIndex={tab === "issues" ? 0 : -1}
-          data-action="tasks-tab"
-          data-tab="issues"
-          onClick={() => setTab("issues")}
-        >
-          Issues
-        </button>
-      </div>
-      <label className="tasks__search">
-        <MagnifyingGlassIcon aria-hidden width={15} height={15} />
-        <input
-          name="taskQuery"
-          type="search"
-          value={query}
-          placeholder="Search tasks"
-          aria-label="Search tasks"
-          onChange={(event) => onQuery(event.target.value)}
-        />
-        {query ? (
+          <span>{transportDetailMessage(error)}</span>
           <button
             type="button"
-            data-action="clear-task-query"
-            onClick={() => onQuery("")}
+            className="session-error__retry"
+            data-action="retry-tasks-refresh"
+            onClick={onRefresh}
           >
-            Clear
+            Try again
           </button>
-        ) : null}
-      </label>
-      {tab === "pull-requests" ? (
-        <section
-          id="tasks-panel-pull-requests"
-          role="tabpanel"
-          aria-labelledby="tasks-tab-pull-requests"
-          className="tasks__panel tasks__panel--table"
-          data-task-panel="pull-requests"
-          data-forge={forge}
-        >
-          {report && !pullRequestListingAvailable ? (
-            <p className="tasks__empty" data-tasks-unsupported="pull-requests">
-              The running Baton host does not provide this listing yet. Restart
-              or update the host.
-            </p>
-          ) : busy && !report ? (
-            <p className="tasks__empty loading-line" role="status" aria-busy="true">
-              <Spinner />
-              Loading pull requests...
-            </p>
-          ) : report?.pull_requests_error ? (
-            <p className="tasks__empty" data-tasks-error="pull-requests">
-              {report.pull_requests_error}
-            </p>
-          ) : pullRequests.length === 0 ? (
-            <p className="tasks__empty">
-              {counts.pullRequests === 0
-                ? `No open ${pullRequestNoun}s for this repository.`
-                : "No tasks match this search."}
-            </p>
+        </div>
+      ) : null}
+      {report !== null || loading ? (
+        <>
+          <div
+            className="tasks__summary"
+            data-tasks-summary
+            data-repo={report?.repo ?? ""}
+            data-pull-request-count={pullRequestCount}
+            data-github-count={counts.github}
+            data-gitlab-count={counts.gitlab}
+            data-linear-count={counts.linear}
+          >
+            <div>
+              <strong>{report?.repo || "No repository"}</strong>
+              <span>Repository</span>
+            </div>
+            <div>
+              <strong>{pullRequestCount === "unsupported" ? "-" : counts.pullRequests}</strong>
+              <span>{forge === "gitlab" ? "Open MRs" : "Open PRs"}</span>
+            </div>
+            <div>
+              <strong>{counts.github}</strong>
+              <span>GitHub open</span>
+            </div>
+            <div>
+              <strong>{counts.gitlab}</strong>
+              <span>GitLab open</span>
+            </div>
+            <div>
+              <strong>{counts.linear}</strong>
+              <span>Linear assigned</span>
+            </div>
+          </div>
+          <div
+            className="tasks__tabs"
+            role="tablist"
+            aria-label="Tasks views"
+            onKeyDown={onTabKeyDown}
+          >
+            <button
+              type="button"
+              role="tab"
+              id="tasks-tab-pull-requests"
+              aria-selected={tab === "pull-requests"}
+              aria-controls="tasks-panel-pull-requests"
+              tabIndex={tab === "pull-requests" ? 0 : -1}
+              data-action="tasks-tab"
+              data-tab="pull-requests"
+              onClick={() => setTab("pull-requests")}
+            >
+              PRs
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id="tasks-tab-issues"
+              aria-selected={tab === "issues"}
+              aria-controls="tasks-panel-issues"
+              tabIndex={tab === "issues" ? 0 : -1}
+              data-action="tasks-tab"
+              data-tab="issues"
+              onClick={() => setTab("issues")}
+            >
+              Issues
+            </button>
+          </div>
+          <label className="tasks__search">
+            <MagnifyingGlassIcon aria-hidden width={15} height={15} />
+            <input
+              name="taskQuery"
+              type="search"
+              value={query}
+              placeholder="Search tasks"
+              aria-label="Search tasks"
+              onChange={(event) => onQuery(event.target.value)}
+            />
+            {query ? (
+              <button
+                type="button"
+                data-action="clear-task-query"
+                onClick={() => onQuery("")}
+              >
+                Clear
+              </button>
+            ) : null}
+          </label>
+          {tab === "pull-requests" ? (
+            <section
+              id="tasks-panel-pull-requests"
+              role="tabpanel"
+              aria-labelledby="tasks-tab-pull-requests"
+              className="tasks__panel tasks__panel--table"
+              data-task-panel="pull-requests"
+              data-forge={forge}
+            >
+              {report && !pullRequestListingAvailable ? (
+                <p className="tasks__empty" data-tasks-unsupported="pull-requests">
+                  The running Baton host does not provide this listing yet. Restart
+                  or update the host.
+                </p>
+              ) : loading ? (
+                <p className="tasks__empty loading-line" role="status" aria-busy="true">
+                  <Spinner />
+                  Loading pull requests...
+                </p>
+              ) : report?.pull_requests_error ? (
+                <p className="tasks__empty" data-tasks-error="pull-requests">
+                  {report.pull_requests_error}
+                </p>
+              ) : pullRequests.length === 0 ? (
+                <p className="tasks__empty">
+                  {counts.pullRequests === 0
+                    ? `No open ${pullRequestNoun}s for this repository.`
+                    : "No tasks match this search."}
+                </p>
+              ) : (
+                <div className="tasks__table-wrap">
+                  <table className="tasks__table" aria-label={`Open ${pullRequestNoun}s`}>
+                    <thead>
+                      <tr>
+                        <th scope="col">ID</th>
+                        <th scope="col">Title</th>
+                        <th scope="col">Reviewers</th>
+                        <th scope="col">Checks</th>
+                        <th scope="col">Merge</th>
+                        <th scope="col">Updated</th>
+                      </tr>
+                    </thead>
+                    <tbody>{pullRequests.map(pullRequestRow)}</tbody>
+                  </table>
+                </div>
+              )}
+            </section>
           ) : (
-            <div className="tasks__table-wrap">
-              <table className="tasks__table" aria-label={`Open ${pullRequestNoun}s`}>
-                <thead>
-                  <tr>
-                    <th scope="col">ID</th>
-                    <th scope="col">Title</th>
-                    <th scope="col">Reviewers</th>
-                    <th scope="col">Checks</th>
-                    <th scope="col">Merge</th>
-                    <th scope="col">Updated</th>
-                  </tr>
-                </thead>
-                <tbody>{pullRequests.map(pullRequestRow)}</tbody>
-              </table>
+            <div
+              id="tasks-panel-issues"
+              role="tabpanel"
+              aria-labelledby="tasks-tab-issues"
+              className="tasks__grid"
+              data-task-panel="issues"
+            >
+              {issuePanel("github")}
+              {issuePanel("gitlab")}
+              <section
+                className="tasks__panel"
+                aria-labelledby="tasks-linear-heading"
+                data-task-source="linear"
+              >
+                <div className="tasks__panel-head">
+                  <h3 id="tasks-linear-heading">
+                    <LightningBoltIcon aria-hidden width={14} height={14} />
+                    Linear issues
+                  </h3>
+                  <span>
+                    {linear.length} of {counts.linear}
+                  </span>
+                </div>
+                {loading ? (
+                  <p className="tasks__empty loading-line" role="status" aria-busy="true">
+                    <Spinner />
+                    Loading issues...
+                  </p>
+                ) : report?.linear_error ? (
+                  <p className="tasks__empty" data-tasks-error="linear">
+                    {report.linear_error}
+                  </p>
+                ) : linear.length === 0 ? (
+                  <p className="tasks__empty">
+                    {counts.linear === 0
+                      ? "No open Linear issues assigned to you."
+                      : "No tasks match this search."}
+                  </p>
+                ) : (
+                  <ul className="tasks__list">
+                    {linear.map((issue) => {
+                      const target: TaskStart = { linear: issue.identifier };
+                      const key = taskKey(target);
+                      const row = taskStartRow(taskStarts, key);
+                      return (
+                        <li key={issue.identifier} data-task-linear={issue.identifier}>
+                          <div className="tasks__item-head">
+                            <strong>{issue.title}</strong>
+                            <span className="tasks__ref">{issue.identifier}</span>
+                          </div>
+                          {issue.state_name ? (
+                            <div className="tasks__labels">
+                              <span className="tasks__pill">{issue.state_name}</span>
+                            </div>
+                          ) : null}
+                          <div className="tasks__actions">
+                            {issue.url ? (
+                              <a
+                                className="tasks__link"
+                                href={issue.url}
+                                target="_blank"
+                                rel="noreferrer noopener"
+                              >
+                                <ExternalLinkIcon aria-hidden width={12} height={12} />
+                                Open issue
+                              </a>
+                            ) : null}
+                            <button
+                              type="button"
+                              data-action="start-task"
+                              data-task-key={key}
+                              disabled={row.busy}
+                              aria-busy={row.busy || undefined}
+                              onClick={() => onStart(target)}
+                            >
+                              {row.busy ? (
+                                <BusyLabel>Starting...</BusyLabel>
+                              ) : (
+                                "Start task"
+                              )}
+                            </button>
+                          </div>
+                          {row.error ? (
+                            <div
+                              className="session-error tasks__error"
+                              role="alert"
+                              data-task-action-error={key}
+                            >
+                              <span>{transportDetailMessage(row.error)}</span>
+                              <button
+                                type="button"
+                                className="session-error__retry"
+                                data-action="retry-task-start"
+                                data-task-key={key}
+                                onClick={() => onRetry(key)}
+                              >
+                                Try again
+                              </button>
+                            </div>
+                          ) : null}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </section>
             </div>
           )}
-        </section>
-      ) : (
-        <div
-          id="tasks-panel-issues"
-          role="tabpanel"
-          aria-labelledby="tasks-tab-issues"
-          className="tasks__grid"
-          data-task-panel="issues"
-        >
-          {issuePanel("github")}
-          {issuePanel("gitlab")}
-          <section
-            className="tasks__panel"
-            aria-labelledby="tasks-linear-heading"
-            data-task-source="linear"
-          >
-            <div className="tasks__panel-head">
-              <h3 id="tasks-linear-heading">
-                <LightningBoltIcon aria-hidden width={14} height={14} />
-                Linear issues
-              </h3>
-              <span>
-                {linear.length} of {counts.linear}
-              </span>
-            </div>
-            {busy && !report ? (
-              <p className="tasks__empty loading-line" role="status" aria-busy="true">
-                <Spinner />
-                Loading issues...
-              </p>
-            ) : report?.linear_error ? (
-              <p className="tasks__empty" data-tasks-error="linear">
-                {report.linear_error}
-              </p>
-            ) : linear.length === 0 ? (
-              <p className="tasks__empty">
-                {counts.linear === 0
-                  ? "No open Linear issues assigned to you."
-                  : "No tasks match this search."}
-              </p>
-            ) : (
-              <ul className="tasks__list">
-                {linear.map((issue) => {
-                  const target: TaskStart = { linear: issue.identifier };
-                  const key = taskKey(target);
-                  const row = taskStartRow(taskStarts, key);
-                  return (
-                    <li key={issue.identifier} data-task-linear={issue.identifier}>
-                      <div className="tasks__item-head">
-                        <strong>{issue.title}</strong>
-                        <span className="tasks__ref">{issue.identifier}</span>
-                      </div>
-                      {issue.state_name ? (
-                        <div className="tasks__labels">
-                          <span className="tasks__pill">{issue.state_name}</span>
-                        </div>
-                      ) : null}
-                      <div className="tasks__actions">
-                        {issue.url ? (
-                          <a
-                            className="tasks__link"
-                            href={issue.url}
-                            target="_blank"
-                            rel="noreferrer noopener"
-                          >
-                            <ExternalLinkIcon aria-hidden width={12} height={12} />
-                            Open issue
-                          </a>
-                        ) : null}
-                        <button
-                          type="button"
-                          data-action="start-task"
-                          data-task-key={key}
-                          disabled={row.busy}
-                          aria-busy={row.busy || undefined}
-                          onClick={() => onStart(target)}
-                        >
-                          {row.busy ? (
-                            <BusyLabel>Starting...</BusyLabel>
-                          ) : (
-                            "Start task"
-                          )}
-                        </button>
-                      </div>
-                      {row.error ? (
-                        <div
-                          className="session-error tasks__error"
-                          role="alert"
-                          data-task-action-error={key}
-                        >
-                          <span>{transportDetailMessage(row.error)}</span>
-                          <button
-                            type="button"
-                            className="session-error__retry"
-                            data-action="retry-task-start"
-                            data-task-key={key}
-                            onClick={() => onRetry(key)}
-                          >
-                            Try again
-                          </button>
-                        </div>
-                      ) : null}
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </section>
-        </div>
-      )}
+        </>
+      ) : null}
       {notice ? (
         <p className="workspace__detail" role="status" data-task-notice>
           {notice}

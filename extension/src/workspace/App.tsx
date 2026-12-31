@@ -243,6 +243,15 @@ import {
   type TaskStartState,
 } from "./taskStart";
 import {
+  INITIAL_TASKS_REFRESH,
+  beginTasksRefresh,
+  isTasksRefreshCurrent,
+  tasksRefreshDone,
+  tasksRefreshFailed,
+  tasksRefreshView,
+  type TasksRefreshState,
+} from "./tasksRefresh";
+import {
   INITIAL_QUEUE_ACTION,
   QUEUE_PAGE_KEY,
   beginQueueAction,
@@ -1471,6 +1480,36 @@ function useTaskStartController() {
   };
 }
 
+/// Owns the Tasks page listing refreshes in a ref so each cwd keeps its own
+/// spinner, report, and failure: a repeat Refresh for a busy cwd is dropped,
+/// another cwd can start independently, and a stale reply changes nothing.
+function useTasksRefreshController() {
+  const stateRef = useRef<TasksRefreshState>(INITIAL_TASKS_REFRESH);
+  const [state, setState] = useState<TasksRefreshState>(INITIAL_TASKS_REFRESH);
+  function commit(next: TasksRefreshState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    begin(key: string) {
+      const next = beginTasksRefresh(stateRef.current, key);
+      commit(next.state);
+      return next.started ? next.requestId : null;
+    },
+    done(key: string, requestId: number, report: TaskReport) {
+      commit(tasksRefreshDone(stateRef.current, key, requestId, report));
+    },
+    fail(key: string, requestId: number, message: string) {
+      commit(tasksRefreshFailed(stateRef.current, key, requestId, message));
+    },
+    isCurrent(key: string, requestId: number) {
+      return isTasksRefreshCurrent(stateRef.current, key, requestId);
+    },
+  };
+}
+
 /// Owns the queue Clear, Remove, and Save actions in a ref so each queued row
 /// keeps its own spinner and failure: a reply for an older action never clears
 /// a newer one, and two rows can act independently.
@@ -1911,16 +1950,9 @@ export function App() {
   const [attachBusy, setAttachBusy] = useState(false);
   const attachInputRef = useRef<HTMLInputElement>(null);
   const [draftPermission, setDraftPermission] = useState("default");
-  const [taskReport, setTaskReport] = useState<{
-    cwd: string;
-    report: TaskReport;
-  } | null>(null);
-  const taskRequestSeq = useRef(0);
-  const taskCwdRef = useRef("");
-  const [tasksBusy, setTasksBusy] = useState(false);
   const [taskQuery, setTaskQuery] = useState("");
   const [taskNotice, setTaskNotice] = useState<string | null>(null);
-  const [tasksLoadedCwd, setTasksLoadedCwd] = useState("");
+  const tasksRefresh = useTasksRefreshController();
   const [grantCeiling, setGrantCeiling] = useState("default");
   const [permissionBusy, setPermissionBusy] = useState(false);
   const goalAction = useGoalActionController();
@@ -2779,11 +2811,7 @@ export function App() {
       : "") ||
     ""
   ).trim();
-  const currentTaskReport =
-    taskReport && taskReport.cwd === taskCwd ? taskReport.report : null;
-  useLayoutEffect(() => {
-    taskCwdRef.current = taskCwd;
-  }, [taskCwd]);
+  const tasksView = tasksRefreshView(tasksRefresh.state, taskCwd);
   const activeProjectSettings = projectSettings[activeProjectRoot];
   const projectLabel =
     activeProjectSettings?.name?.trim() || workspaceName(activeProjectRoot);
@@ -3765,9 +3793,9 @@ export function App() {
 
   useEffect(() => {
     if (!workspaceReady || workspaceSection !== "tasks" || !taskCwd) return;
-    if (tasksLoadedCwd === taskCwd) return;
+    if (!tasksView.needsLoad) return;
     void refreshTasks();
-  }, [workspaceReady, workspaceSection, taskCwd, tasksLoadedCwd]);
+  }, [workspaceReady, workspaceSection, taskCwd, tasksView.needsLoad]);
 
   useEffect(() => {
     if (!workspaceReady || workspaceSection !== "skills") return;
@@ -4377,23 +4405,15 @@ export function App() {
   async function refreshTasks() {
     const cwdForTasks = taskCwd;
     if (!cwdForTasks) return;
-    const seq = ++taskRequestSeq.current;
-    setTasksBusy(true);
-    setError(null);
+    const requestId = tasksRefresh.begin(cwdForTasks);
+    if (requestId === null) return;
     try {
       const report = await request<TaskReport>("tasks-list", { cwd: cwdForTasks });
-      if (seq !== taskRequestSeq.current || cwdForTasks !== taskCwdRef.current) {
-        return;
-      }
-      setTaskReport({ cwd: cwdForTasks, report });
-      setTasksLoadedCwd(cwdForTasks);
+      if (!tasksRefresh.isCurrent(cwdForTasks, requestId)) return;
+      tasksRefresh.done(cwdForTasks, requestId, report);
     } catch (caught) {
-      if (seq !== taskRequestSeq.current || cwdForTasks !== taskCwdRef.current) {
-        return;
-      }
-      setError(String(caught));
-    } finally {
-      if (seq === taskRequestSeq.current) setTasksBusy(false);
+      if (!tasksRefresh.isCurrent(cwdForTasks, requestId)) return;
+      tasksRefresh.fail(cwdForTasks, requestId, String(caught));
     }
   }
 
@@ -12936,8 +12956,10 @@ export function App() {
       ) : null}
       {!chooseProjectView && workspaceSection === "tasks" ? (
         <TasksPage
-          report={currentTaskReport}
-          busy={tasksBusy}
+          report={tasksView.report}
+          busy={tasksView.busy}
+          loading={tasksView.loading}
+          error={tasksView.error}
           query={taskQuery}
           taskStarts={taskStarts.state}
           notice={taskNotice}

@@ -1146,6 +1146,19 @@ async function hostGoalRequest(
   );
 }
 
+async function setGoalGateMode(
+  page: import("playwright").Page,
+  mode: "pass" | "holdBefore" | "holdReply",
+) {
+  await page.evaluate((next) => {
+    const gate = (
+      window as unknown as { __batonGoalGate?: { mode: string } }
+    ).__batonGoalGate;
+    if (!gate) throw new Error("goal gate missing");
+    gate.mode = next;
+  }, mode);
+}
+
 async function selectHarness(page: import("playwright").Page, id: string) {
   await openComposerPicker(page);
   const option = page.locator(`[data-picker-harness="${id}"]`);
@@ -3589,7 +3602,7 @@ try {
     { timeout: 15000 },
   );
   const conflictNotice =
-    (await workspace.locator(".workspace__error").textContent())?.trim() ?? "";
+    (await workspace.locator("[data-goal-action-error]").textContent())?.trim() ?? "";
   if (!conflictNotice.includes("goal changed")) {
     throw new Error(`stale goal action did not report a conflict: ${conflictNotice}`);
   }
@@ -3695,6 +3708,301 @@ try {
   if (goalAuditRows < 4) {
     throw new Error(`expected at least 4 thread.goal audit rows, got ${goalAuditRows}`);
   }
+
+  // Goal action race: a goal change on one thread must not disable another
+  // thread's goal controls, a set started from a thread's popover must be
+  // allowed while the first thread is still working, a reply that lands after
+  // switching threads must not close the new thread's goal menu or change its
+  // banner, and a failed goal action shows a plain error with Try again under
+  // its own banner and the retry replays the action.
+  const goalActionThreadA = goalThreadId;
+  await goalTrigger.click();
+  await workspace.locator("[data-goal-menu]").waitFor({ timeout: 15000 });
+  await workspace.locator("[data-goal-input]").fill("Goal on the imported thread");
+  await workspace.locator('[data-goal-menu] [data-goal-action="set"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector("[data-goal-banner]")?.getAttribute("data-goal-state") ===
+      "active",
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator("[data-goal-menu]").waitFor({ state: "detached", timeout: 15000 });
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    type GoalGate = {
+      original: typeof original;
+      mode: "pass" | "holdBefore" | "holdReply";
+      held: Array<(value: unknown) => void>;
+      pending: Array<() => void>;
+    };
+    const gate: GoalGate = { original, mode: "pass", held: [], pending: [] };
+    (window as unknown as { __batonGoalGate?: GoalGate }).__batonGoalGate = gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const command = (message as { request?: { command?: string } } | null)
+        ?.request?.command;
+      if (command === "thread-goal") {
+        if (gate.mode === "holdBefore") {
+          return await new Promise((resolve) => {
+            gate.held.push(resolve);
+          });
+        }
+        if (gate.mode === "holdReply") {
+          const pending = original(message);
+          return await new Promise((resolve, reject) => {
+            gate.pending.push(() => {
+              void pending.then(resolve, reject);
+            });
+          });
+        }
+      }
+      return original(message);
+    }) as typeof runtime.sendMessage;
+  });
+  await setGoalGateMode(workspace, "holdReply");
+  await goalTrigger.click();
+  await workspace.locator("[data-goal-menu]").waitFor({ timeout: 15000 });
+  await workspace.locator('[data-goal-menu] [data-goal-action="pause"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-goal-menu] [data-goal-action="pause"]')
+        ?.getAttribute("aria-busy") === "true",
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace
+    .locator(".sidebar [data-thread-id]", { hasText: "Codex local prompt" })
+    .first()
+    .click();
+  await workspace
+    .locator(".transcript")
+    .getByText("Codex local prompt")
+    .waitFor({ timeout: 15000 });
+  const goalActionThreadB = await activeThreadId(workspace);
+  if (goalActionThreadB === goalActionThreadA) {
+    throw new Error("the goal race block did not switch threads");
+  }
+  const goalBIdleWhileAHeld = await workspace.evaluate(() => {
+    const trigger = document.querySelector<HTMLButtonElement>(
+      '[data-action="open-goal-menu"]',
+    );
+    return {
+      goal: trigger?.getAttribute("data-goal") ?? null,
+      disabled: trigger?.disabled ?? null,
+      busy: trigger?.getAttribute("aria-busy") ?? null,
+      banner: document.querySelector("[data-goal-banner]") !== null,
+    };
+  });
+  if (
+    goalBIdleWhileAHeld.goal !== "none" ||
+    goalBIdleWhileAHeld.disabled !== false ||
+    goalBIdleWhileAHeld.busy !== null ||
+    goalBIdleWhileAHeld.banner
+  ) {
+    throw new Error(
+      `another thread's goal control was blocked while a goal action was working: ${JSON.stringify(goalBIdleWhileAHeld)}`,
+    );
+  }
+  await goalTrigger.click();
+  await workspace.locator("[data-goal-menu]").waitFor({ timeout: 15000 });
+  await workspace.locator("[data-goal-input]").fill("Goal on the codex thread");
+  await workspace.locator('[data-goal-menu] [data-goal-action="set"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-goal-menu] [data-goal-action="set"]')
+        ?.getAttribute("aria-busy") === "true",
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonGoalGate?: { pending: Array<() => void> } }
+    ).__batonGoalGate;
+    const release = gate?.pending.shift();
+    if (!release) throw new Error("missing held imported-thread goal request");
+    release();
+  });
+  await Bun.sleep(250);
+  const goalMenuAfterAHeldReply = await workspace.evaluate(() => {
+    const trigger = document.querySelector('[data-action="open-goal-menu"]');
+    return {
+      menu: document.querySelector("[data-goal-menu]") !== null,
+      busy:
+        document
+          .querySelector('[data-goal-menu] [data-goal-action="set"]')
+          ?.getAttribute("aria-busy") === "true",
+      goal: trigger?.getAttribute("data-goal") ?? null,
+    };
+  });
+  if (
+    !goalMenuAfterAHeldReply.menu ||
+    !goalMenuAfterAHeldReply.busy ||
+    goalMenuAfterAHeldReply.goal !== "none"
+  ) {
+    throw new Error(
+      `a late goal reply closed or changed another thread's goal menu: ${JSON.stringify(goalMenuAfterAHeldReply)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonGoalGate?: { pending: Array<() => void> } }
+    ).__batonGoalGate;
+    const release = gate?.pending.shift();
+    if (!release) throw new Error("missing held codex-thread goal request");
+    release();
+  });
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector("[data-goal-banner]")?.getAttribute("data-goal-state") ===
+        "active" &&
+      document
+        .querySelector('[data-action="open-goal-menu"]')
+        ?.getAttribute("data-goal") === "active",
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator("[data-goal-menu]").waitFor({ state: "detached", timeout: 15000 });
+  await setGoalGateMode(workspace, "pass");
+  await workspace.locator('[data-goal-banner] [data-goal-action="clear"]').click();
+  await workspace.locator("[data-goal-banner]").waitFor({ state: "detached", timeout: 15000 });
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector('[data-action="open-goal-menu"]')?.getAttribute("data-goal") ===
+      "none",
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace
+    .locator(".sidebar [data-thread-id]", { hasText: "Imported local prompt" })
+    .first()
+    .click();
+  await workspace
+    .locator(".transcript")
+    .getByText("Imported local prompt")
+    .waitFor({ timeout: 15000 });
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector("[data-goal-banner]")?.getAttribute("data-goal-state") ===
+      "paused",
+    undefined,
+    { timeout: 15000 },
+  );
+  await setGoalGateMode(workspace, "holdBefore");
+  await workspace.locator('[data-goal-banner] [data-goal-action="resume"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-goal-banner]")
+        ?.getAttribute("aria-busy") === "true" &&
+      document
+        .querySelector('[data-goal-banner] [data-goal-action="resume"]')
+        ?.getAttribute("aria-busy") === "true",
+    undefined,
+    { timeout: 15000 },
+  );
+  const goalBusyState = await workspace.evaluate(() => {
+    const resume = document.querySelector<HTMLButtonElement>(
+      '[data-goal-banner] [data-goal-action="resume"]',
+    );
+    const trigger = document.querySelector<HTMLButtonElement>(
+      '[data-action="open-goal-menu"]',
+    );
+    return {
+      disabled: resume?.disabled ?? false,
+      spinner: resume?.querySelector("[data-spinner]") !== null,
+      triggerBusy: trigger?.getAttribute("aria-busy") === "true",
+      triggerSpinner: trigger?.querySelector("[data-spinner]") !== null,
+    };
+  });
+  if (
+    !goalBusyState.disabled ||
+    !goalBusyState.spinner ||
+    !goalBusyState.triggerBusy ||
+    !goalBusyState.triggerSpinner
+  ) {
+    throw new Error(
+      `the goal action lost its spinner or disabled state: ${JSON.stringify(goalBusyState)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonGoalGate?: { held: Array<(value: unknown) => void> } }
+    ).__batonGoalGate;
+    const resolve = gate?.held.shift();
+    if (!resolve) throw new Error("missing held goal request");
+    resolve({ ok: false, error: "Error: native host timed out (thread-goal)" });
+  });
+  await workspace.waitForFunction(
+    () => document.querySelector("[data-goal-action-error]") !== null,
+    undefined,
+    { timeout: 15000 },
+  );
+  await Bun.sleep(200);
+  const goalFailed = await workspace.evaluate(() => {
+    const error = document.querySelector("[data-goal-action-error]");
+    return {
+      text: error?.textContent?.trim() ?? null,
+      raw: /native host timed out/i.test(document.body.innerText),
+      busy: document.querySelector("[data-goal-banner] [aria-busy='true']") !== null,
+      state:
+        document.querySelector("[data-goal-banner]")?.getAttribute("data-goal-state") ?? null,
+    };
+  });
+  if (
+    !goalFailed.text?.includes("Baton Helper is not responding.") ||
+    !goalFailed.text.includes("Try again") ||
+    goalFailed.raw ||
+    goalFailed.busy ||
+    goalFailed.state !== "paused"
+  ) {
+    throw new Error(
+      `the failed goal action did not show a plain banner error: ${JSON.stringify(goalFailed)}`,
+    );
+  }
+  if (process.env.BATON_E2E_GOAL_ACTION_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({ path: process.env.BATON_E2E_GOAL_ACTION_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await setGoalGateMode(workspace, "pass");
+  await workspace.locator('[data-action="retry-goal-action"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector("[data-goal-banner]")?.getAttribute("data-goal-state") ===
+        "active" && document.querySelector("[data-goal-action-error]") === null,
+    undefined,
+    { timeout: 15000 },
+  );
+  const goalRetried = await workspace.evaluate(() => ({
+    busy: document.querySelector("[data-goal-banner] [aria-busy='true']") !== null,
+  }));
+  if (goalRetried.busy) {
+    throw new Error("the retried goal action left a spinner");
+  }
+  await workspace.locator('[data-goal-banner] [data-goal-action="clear"]').click();
+  await workspace.locator("[data-goal-banner]").waitFor({ state: "detached", timeout: 15000 });
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector('[data-action="open-goal-menu"]')?.getAttribute("data-goal") ===
+      "none",
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as { sendMessage: unknown };
+    const gate = (
+      window as unknown as { __batonGoalGate?: { original?: unknown } }
+    ).__batonGoalGate;
+    if (gate?.original) runtime.sendMessage = gate.original;
+    delete (window as unknown as { __batonGoalGate?: unknown }).__batonGoalGate;
+  });
 
   // The sidebar brand is a static label, not a home link.
   if ((await workspace.locator('[data-action="home"]').count()) !== 0) {

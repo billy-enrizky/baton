@@ -154,4 +154,57 @@ describe("goal banner last check DOM", () => {
     expect(resume?.querySelector("[data-spinner]")).not.toBeNull();
     await act(async () => root.unmount());
   });
+
+  test("a failed goal action shows a plain error with Try again under the banner", async () => {
+    const model = goalBannerModel(
+      {
+        goal: "Ship the release",
+        goal_paused: false,
+        goal_status: "active",
+        goal_started_at: "2026-12-25T12:00:00.000Z",
+        goal_paused_at: null,
+      },
+      NOW,
+    );
+    if (!model) throw new Error("expected a banner model");
+    const root = createRoot(document.getElementById("root")!);
+    let retried = 0;
+    await act(async () => {
+      root.render(
+        <GoalBanner
+          model={model}
+          error="Baton Helper is not responding."
+          onRetry={() => {
+            retried += 1;
+          }}
+          onPause={() => {}}
+          onResume={() => {}}
+          onClear={() => {}}
+        />,
+      );
+    });
+    const errorRow = document.querySelector<HTMLElement>("[data-goal-action-error]");
+    expect(errorRow?.getAttribute("role")).toBe("alert");
+    expect(errorRow?.textContent).toContain("Baton Helper is not responding.");
+    expect(errorRow?.textContent).toContain("Try again");
+    expect(errorRow?.querySelector('[data-goal-action="clear"]')).toBeNull();
+    await act(async () => {
+      errorRow
+        ?.querySelector<HTMLElement>('[data-action="retry-goal-action"]')
+        ?.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+    });
+    expect(retried).toBe(1);
+    await act(async () => {
+      root.render(
+        <GoalBanner
+          model={model}
+          onPause={() => {}}
+          onResume={() => {}}
+          onClear={() => {}}
+        />,
+      );
+    });
+    expect(document.querySelector("[data-goal-action-error]")).toBeNull();
+    await act(async () => root.unmount());
+  });
 });

@@ -19,6 +19,8 @@ type GoalBannerProps = {
   model: GoalBannerModel;
   busy?: boolean;
   busyAction?: GoalAction | null;
+  error?: string | null;
+  onRetry?: () => void;
   onPause: () => void;
   onResume: () => void;
   onClear: () => void;
@@ -28,6 +30,8 @@ export function GoalBanner({
   model,
   busy = false,
   busyAction = null,
+  error = null,
+  onRetry,
   onPause,
   onResume,
   onClear,
@@ -140,6 +144,25 @@ export function GoalBanner({
           </button>
         </div>
       </div>
+      {error ? (
+        <div
+          className="session-error session-error--goal"
+          role="alert"
+          data-goal-action-error
+        >
+          <span>{error}</span>
+          {onRetry ? (
+            <button
+              type="button"
+              className="session-error__retry"
+              data-action="retry-goal-action"
+              onClick={onRetry}
+            >
+              Try again
+            </button>
+          ) : null}
+        </div>
+      ) : null}
       {expanded && lastCheck ? (
         <div className="goal-banner__last-check" data-goal-last-check>
           <p className="goal-banner__last-check-label">Last goal check</p>

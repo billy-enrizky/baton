@@ -310,6 +310,15 @@ import {
   type CheckpointDiffState,
 } from "./checkpointDiff";
 import {
+  INITIAL_QUICK_COMMAND,
+  beginQuickCommand,
+  isQuickCommandCurrent,
+  quickCommandDone,
+  quickCommandFailed,
+  quickCommandRow,
+  type QuickCommandState,
+} from "./quickCommand";
+import {
   INITIAL_SKILL_PUBLISH,
   beginSkillPublish,
   closeSkillPublish,
@@ -1615,6 +1624,35 @@ function useCheckpointDiffController() {
   };
 }
 
+/// Owns the workspace quick command runs in a ref so every saved command
+/// keeps its own spinner, failure, and Try again.
+function useQuickCommandController() {
+  const stateRef = useRef<QuickCommandState>(INITIAL_QUICK_COMMAND);
+  const [state, setState] = useState<QuickCommandState>(INITIAL_QUICK_COMMAND);
+  function commit(next: QuickCommandState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    begin(id: string, command: string) {
+      const next = beginQuickCommand(stateRef.current, id, command);
+      commit(next.state);
+      return next.started ? next.requestId : null;
+    },
+    done(id: string, requestId: number) {
+      commit(quickCommandDone(stateRef.current, id, requestId));
+    },
+    fail(id: string, requestId: number, command: string, message: string) {
+      commit(quickCommandFailed(stateRef.current, id, requestId, command, message));
+    },
+    isCurrent(id: string, requestId: number) {
+      return isQuickCommandCurrent(stateRef.current, id, requestId);
+    },
+  };
+}
+
 /// Owns the Skills & MCP bulk MCP actions and their confirmation forms in a
 /// ref so each action keeps its own form, spinner, failure, and notice.
 function useMcpActionController() {
@@ -2010,7 +2048,7 @@ export function App() {
   const [editingQueueText, setEditingQueueText] = useState("");
   const queueActions = useQueueActionController();
   const [retryBusy, setRetryBusy] = useState(false);
-  const [quickCommandBusy, setQuickCommandBusy] = useState<string | null>(null);
+  const quickCommandActions = useQuickCommandController();
   const threadArchive = useThreadArchiveController();
   const [fileQuery, setFileQuery] = useState("");
   const [fileListing, setFileListing] = useState<FileListing | null>(null);
@@ -4641,9 +4679,8 @@ export function App() {
   }
 
   async function runQuickCommand(entry: { id: string; command: string }) {
-    if (quickCommandBusy !== null) return;
-    setQuickCommandBusy(entry.id);
-    setError(null);
+    const requestId = quickCommandActions.begin(entry.id, entry.command);
+    if (requestId === null) return;
     try {
       openTerminalPanel();
       let id: string | null = null;
@@ -4656,14 +4693,23 @@ export function App() {
         await new Promise((resolve) => setTimeout(resolve, 100));
       }
       if (!id) {
-        setError("the terminal did not open a PTY");
+        if (quickCommandActions.isCurrent(entry.id, requestId)) {
+          quickCommandActions.fail(
+            entry.id,
+            requestId,
+            entry.command,
+            "the terminal did not open a PTY",
+          );
+        }
         return;
       }
       await request("pty-write", { id, data: encodeBase64(`${entry.command}\n`) });
+      if (!quickCommandActions.isCurrent(entry.id, requestId)) return;
+      quickCommandActions.done(entry.id, requestId);
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setQuickCommandBusy(null);
+      if (quickCommandActions.isCurrent(entry.id, requestId)) {
+        quickCommandActions.fail(entry.id, requestId, entry.command, String(caught));
+      }
     }
   }
 
@@ -14491,32 +14537,50 @@ export function App() {
               <p className="workspace__detail">No quick commands saved.</p>
             ) : (
               <ul className="grant-list">
-                {quickCommands.map((entry) => (
-                  <li key={entry.id} data-command-id={entry.id}>
-                    <span>{entry.label}</span>
-                    <span className="tab-origin">{entry.command}</span>
-                    <button
-                      type="button"
-                      data-action="run-quick-command"
-                      onClick={() => void runQuickCommand(entry)}
-                      disabled={quickCommandBusy !== null}
-                      aria-busy={quickCommandBusy === entry.id || undefined}
-                    >
-                      {quickCommandBusy === entry.id ? (
-                        <BusyLabel>Running...</BusyLabel>
-                      ) : (
-                        "Run"
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      data-action="delete-quick-command"
-                      onClick={() => deleteQuickCommand(entry.id)}
-                    >
-                      Delete
-                    </button>
-                  </li>
-                ))}
+                {quickCommands.map((entry) => {
+                  const quickView = quickCommandRow(quickCommandActions.state, entry.id);
+                  return (
+                    <li key={entry.id} data-command-id={entry.id} className="quick-command-row">
+                      <div className="quick-command-row__head">
+                        <span>{entry.label}</span>
+                        <span className="tab-origin">{entry.command}</span>
+                        <button
+                          type="button"
+                          data-action="run-quick-command"
+                          onClick={() => void runQuickCommand(entry)}
+                          disabled={quickView.busy}
+                          aria-busy={quickView.busy || undefined}
+                        >
+                          {quickView.busy ? <BusyLabel>Running...</BusyLabel> : "Run"}
+                        </button>
+                        <button
+                          type="button"
+                          data-action="delete-quick-command"
+                          onClick={() => deleteQuickCommand(entry.id)}
+                        >
+                          Delete
+                        </button>
+                      </div>
+                      {quickView.failure ? (
+                        <div
+                          className="session-error"
+                          role="alert"
+                          data-quick-command-error={entry.id}
+                        >
+                          <span>{transportDetailMessage(quickView.failure.message)}</span>
+                          <button
+                            type="button"
+                            className="session-error__retry"
+                            data-action="retry-quick-command"
+                            onClick={() => void runQuickCommand(entry)}
+                          >
+                            Try again
+                          </button>
+                        </div>
+                      ) : null}
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </div>

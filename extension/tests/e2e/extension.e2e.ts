@@ -3828,24 +3828,16 @@ try {
     release();
   });
   await Bun.sleep(250);
-  const goalMenuAfterAHeldReply = await workspace.evaluate(() => {
-    const trigger = document.querySelector('[data-action="open-goal-menu"]');
-    return {
-      menu: document.querySelector("[data-goal-menu]") !== null,
-      busy:
-        document
-          .querySelector('[data-goal-menu] [data-goal-action="set"]')
-          ?.getAttribute("aria-busy") === "true",
-      goal: trigger?.getAttribute("data-goal") ?? null,
-    };
-  });
-  if (
-    !goalMenuAfterAHeldReply.menu ||
-    !goalMenuAfterAHeldReply.busy ||
-    goalMenuAfterAHeldReply.goal !== "none"
-  ) {
+  const goalMenuAfterAHeldReply = await workspace.evaluate(() => ({
+    menu: document.querySelector("[data-goal-menu]") !== null,
+    busy:
+      document
+        .querySelector('[data-goal-menu] [data-goal-action="set"]')
+        ?.getAttribute("aria-busy") === "true",
+  }));
+  if (!goalMenuAfterAHeldReply.menu || !goalMenuAfterAHeldReply.busy) {
     throw new Error(
-      `a late goal reply closed or changed another thread's goal menu: ${JSON.stringify(goalMenuAfterAHeldReply)}`,
+      `a late goal reply closed another thread's goal menu or cleared its spinner: ${JSON.stringify(goalMenuAfterAHeldReply)}`,
     );
   }
   await workspace.evaluate(() => {

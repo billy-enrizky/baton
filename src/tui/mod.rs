@@ -474,6 +474,7 @@ type SuggestionCacheKey = (
     Option<usize>,
     String,
     ProviderId,
+    crate::types::ProviderKey,
     Option<String>,
     usize,
     usize,
@@ -11015,6 +11016,7 @@ fn suggestions_for(state: &TuiState) -> Vec<CommandSuggestion> {
         state.mention_anchor,
         state.thread.id.clone(),
         state.thread.current_provider,
+        state.thread.provider_key.clone(),
         state.thread.current_model.clone(),
         state.history.len(),
         state.file_ref.entries.len(),
@@ -12499,7 +12501,11 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                         &format!("toggle {name}"),
                         format!("enable or disable MCP server {name}"),
                     );
-                    if server.url.is_some() {
+                    let native_login =
+                        state.thread.provider_key.builtin().is_some_and(|provider| {
+                            crate::cli::mcp_login_command(provider, name).is_some()
+                        });
+                    if server.url.is_some() && native_login {
                         push_suggestion(
                             &mut suggestions,
                             command,
@@ -36821,19 +36827,32 @@ fn handle_mcp_command(state: &mut TuiState, action: &str, args: &[String]) {
                 return;
             }
             // The harness owns the OAuth token and its refresh. It reads the
-            // server from its own config, which /mcp sync writes.
-            state.pending_login = Some(PendingLogin::McpCommand {
-                server: name.clone(),
-                command: vec![
-                    "codex".to_string(),
-                    "mcp".to_string(),
-                    "login".to_string(),
-                    name.clone(),
-                ],
-            });
-            state.notice = Some(format!(
-                "waiting for Codex to log in to MCP server {name}; run /mcp sync first if Codex does not know it"
-            ));
+            // server from its own config, which /mcp sync writes, so the
+            // thread's harness decides which login command can run.
+            let provider = state.thread.provider_key.builtin();
+            let harness = match provider {
+                Some(provider) => crate::host_catalog::provider_label(provider),
+                None => state.thread.provider_key.as_str(),
+            };
+            let command =
+                provider.and_then(|provider| crate::cli::mcp_login_command(provider, name));
+            match command {
+                Some(command) => {
+                    state.pending_login = Some(PendingLogin::McpCommand {
+                        server: name.clone(),
+                        command,
+                    });
+                    state.notice = Some(format!(
+                        "waiting for {harness} to log in to MCP server {name}; run /mcp sync first if {harness} does not know it"
+                    ));
+                }
+                None => {
+                    state.notice = Some(format!(
+                        "no MCP login for {harness}: /mcp sync writes MCP servers to {} only, so switch harness before logging in",
+                        crate::cli::MCP_LOGIN_HARNESSES
+                    ));
+                }
+            }
         }
         "sync" => match sync::sync_mcp_to_all(&registry) {
             Ok(report) => {
@@ -55482,6 +55501,11 @@ mod tests {
         state.thread.current_model = None;
     }
 
+    fn point_thread_at_harness(state: &mut TuiState, provider: ProviderId) {
+        state.thread.current_provider = provider;
+        state.thread.provider_key = provider.into();
+    }
+
     fn state_with_prior_turn(home: &std::path::Path, store: &Arc<Mutex<BatonStore>>) -> TuiState {
         let state = test_state(home, store, Vec::new());
         {
@@ -58352,6 +58376,7 @@ mod tests {
         .unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
+        point_thread_at_harness(&mut state, ProviderId::Codex);
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
 
         handle_command(
@@ -58399,6 +58424,128 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("no MCP server named ghost"));
+    }
+
+    #[test]
+    fn mcp_login_uses_the_active_thread_harness() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            sync::mcp_registry_path(home.path()),
+            r#"{"remote":{"url":"https://example.com/mcp"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        for (provider, expected_command, expected_harness) in [
+            (
+                ProviderId::Claude,
+                vec!["claude", "mcp", "login", "remote"],
+                "Claude Code",
+            ),
+            (
+                ProviderId::Codex,
+                vec!["codex", "mcp", "login", "remote"],
+                "Codex",
+            ),
+            (
+                ProviderId::OpenCode,
+                vec!["opencode", "mcp", "auth", "remote"],
+                "OpenCode",
+            ),
+        ] {
+            point_thread_at_harness(&mut state, provider);
+            state.pending_login = None;
+            handle_command(
+                &mut state,
+                &store,
+                &engine_command_sender,
+                "/mcp login remote",
+            );
+            match &state.pending_login {
+                Some(PendingLogin::McpCommand { server, command }) => {
+                    assert_eq!(server, "remote");
+                    assert_eq!(command, &expected_command, "{provider}");
+                }
+                _ => panic!("{provider}: expected an MCP login command"),
+            }
+            let notice = state.notice.clone().unwrap_or_default();
+            assert!(
+                notice.contains(&format!("waiting for {expected_harness}")),
+                "{provider}: {notice}"
+            );
+        }
+
+        for provider in [
+            ProviderId::Cursor,
+            ProviderId::Grok,
+            ProviderId::Antigravity,
+        ] {
+            point_thread_at_harness(&mut state, provider);
+            state.pending_login = None;
+            handle_command(
+                &mut state,
+                &store,
+                &engine_command_sender,
+                "/mcp login remote",
+            );
+            assert!(state.pending_login.is_none(), "{provider}");
+            let notice = state.notice.clone().unwrap_or_default();
+            assert!(
+                notice.contains("no MCP login for")
+                    && notice.contains("Codex, Claude Code, and OpenCode"),
+                "{provider}: {notice}"
+            );
+        }
+
+        state.thread.provider_key = crate::types::ProviderKey::from_stored("my-agent");
+        state.pending_login = None;
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/mcp login remote",
+        );
+        assert!(state.pending_login.is_none());
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("no MCP login for my-agent"), "{notice}");
+    }
+
+    #[test]
+    fn mcp_login_completion_follows_the_active_thread_harness() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            sync::mcp_registry_path(home.path()),
+            r#"{"remote":{"url":"https://example.com/mcp"},"local":{"command":"db","args":[]}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.input = "/mcp ".into();
+
+        let logins = |state: &TuiState| -> Vec<String> {
+            argument_suggestions(state, "/mcp")
+                .into_iter()
+                .map(|suggestion| suggestion.insert)
+                .filter(|insert| insert.starts_with("/mcp login "))
+                .collect()
+        };
+
+        for provider in [ProviderId::Claude, ProviderId::Codex, ProviderId::OpenCode] {
+            point_thread_at_harness(&mut state, provider);
+            assert_eq!(logins(&state), vec!["/mcp login remote"], "{provider}");
+        }
+        for provider in [
+            ProviderId::Cursor,
+            ProviderId::Grok,
+            ProviderId::Antigravity,
+        ] {
+            point_thread_at_harness(&mut state, provider);
+            assert!(logins(&state).is_empty(), "{provider}");
+        }
+        state.thread.provider_key = crate::types::ProviderKey::from_stored("my-agent");
+        assert!(logins(&state).is_empty());
     }
 
     #[test]

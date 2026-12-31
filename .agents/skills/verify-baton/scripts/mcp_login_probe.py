@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prove /mcp login delegates an HTTP server to the Codex login."""
+"""Prove /mcp login runs the active thread's harness login for an HTTP server."""
 
 from __future__ import annotations
 
@@ -17,9 +17,12 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from tui_probe import binary_identity  # noqa: E402
 
-FAKE_CODEX = r'''#!/bin/sh
-printf '%s\n' "$*" >> "$BATON_MCP_LOGIN_LOG"
-echo "fake codex login complete"
+FAKE_HARNESS = r'''#!/bin/sh
+case "$1 $2" in
+  "mcp login"|"mcp auth") printf '%s %s\n' "NAME" "$*" >> "$BATON_MCP_LOGIN_LOG" ;;
+  *) exit 0 ;;
+esac
+echo "fake NAME login complete"
 case "$*" in
   *broken*) exit 1 ;;
 esac
@@ -35,23 +38,27 @@ def run_tui(
     command: str,
     expect: list[str],
     evidence_dir: Path,
+    provider: str | None = None,
 ) -> dict:
+    args = [
+        sys.executable,
+        str(HERE / "tui_probe.py"),
+        "--binary",
+        str(binary),
+        "--home",
+        str(home),
+        "--cwd",
+        str(project),
+        "--command",
+        command,
+        *sum((["--expect", value] for value in expect), []),
+        "--evidence-dir",
+        str(evidence_dir),
+    ]
+    if provider is not None:
+        args += ["--arg=--provider", f"--arg={provider}"]
     output = subprocess.run(
-        [
-            sys.executable,
-            str(HERE / "tui_probe.py"),
-            "--binary",
-            str(binary),
-            "--home",
-            str(home),
-            "--cwd",
-            str(project),
-            "--command",
-            command,
-            *sum((["--expect", value] for value in expect), []),
-            "--evidence-dir",
-            str(evidence_dir),
-        ],
+        args,
         capture_output=True,
         text=True,
         timeout=40,
@@ -88,10 +95,11 @@ def main() -> int:
         )
         + "\n"
     )
-    fake = bin_dir / "codex"
-    fake.write_text(FAKE_CODEX)
-    fake.chmod(0o755)
-    log = root / "codex-args.log"
+    for harness in ("codex", "claude", "opencode"):
+        fake = bin_dir / harness
+        fake.write_text(FAKE_HARNESS.replace("NAME", harness))
+        fake.chmod(0o755)
+    log = root / "login-args.log"
     env = os.environ.copy()
     env.update(
         {
@@ -101,6 +109,10 @@ def main() -> int:
         }
     )
     checks: dict[str, bool] = {}
+
+    def calls() -> str:
+        return log.read_text() if log.exists() else ""
+
     evidence_paths: list[str] = []
     error = None
     try:
@@ -112,12 +124,58 @@ def main() -> int:
             "/mcp login remote",
             ["MCP login for remote finished"],
             Path(args.evidence_dir),
+            provider="codex",
         )
         evidence_paths.append(login["evidence"])
         checks["login notice shown"] = login["passed"]
-        calls = log.read_text() if log.exists() else ""
-        checks["codex login ran"] = calls.strip() == "mcp login remote"
+        checks["codex login ran"] = calls().strip().splitlines()[-1] == "codex mcp login remote"
 
+        claude = run_tui(
+            binary,
+            home,
+            project,
+            env,
+            "/mcp login remote",
+            ["MCP login for remote finished"],
+            Path(args.evidence_dir),
+            provider="claude",
+        )
+        evidence_paths.append(claude["evidence"])
+        checks["claude login ran"] = claude["passed"] and calls().strip().splitlines()[-1] == (
+            "claude mcp login remote"
+        )
+
+        opencode = run_tui(
+            binary,
+            home,
+            project,
+            env,
+            "/mcp login remote",
+            ["MCP login for remote finished"],
+            Path(args.evidence_dir),
+            provider="opencode",
+        )
+        evidence_paths.append(opencode["evidence"])
+        checks["opencode login ran"] = opencode["passed"] and calls().strip().splitlines()[-1] == (
+            "opencode mcp auth remote"
+        )
+
+        before_cursor = calls()
+        cursor = run_tui(
+            binary,
+            home,
+            project,
+            env,
+            "/mcp login remote",
+            ["no MCP login for Cursor"],
+            Path(args.evidence_dir),
+            provider="cursor",
+        )
+        evidence_paths.append(cursor["evidence"])
+        checks["cursor refused"] = cursor["passed"]
+        checks["cursor ran nothing"] = calls() == before_cursor
+
+        before_stdio = calls()
         refused = run_tui(
             binary,
             home,
@@ -126,12 +184,11 @@ def main() -> int:
             "/mcp login local",
             ["needs an HTTP server"],
             Path(args.evidence_dir),
+            provider="codex",
         )
         evidence_paths.append(refused["evidence"])
         checks["stdio server refused"] = refused["passed"]
-        checks["codex was not rerun"] = (
-            (log.read_text() if log.exists() else "").strip() == "mcp login remote"
-        )
+        checks["codex was not rerun"] = calls() == before_stdio
 
         failed = run_tui(
             binary,
@@ -144,13 +201,11 @@ def main() -> int:
                 "run /mcp toggle broken to turn it off",
             ],
             Path(args.evidence_dir),
+            provider="codex",
         )
         evidence_paths.append(failed["evidence"])
         checks["failure notice names the toggle"] = failed["passed"]
-        checks["broken login ran"] = (
-            (log.read_text() if log.exists() else "").strip()
-            == "mcp login remote\nmcp login broken"
-        )
+        checks["broken login ran"] = calls().strip().splitlines()[-1] == "codex mcp login broken"
     except Exception as failure:
         error = str(failure)
     finally:
@@ -163,7 +218,7 @@ def main() -> int:
         "error": error,
         "tui_evidence": evidence_paths,
         "binary": binary_identity(binary),
-        "passed": error is None and len(checks) == 6 and all(checks.values()),
+        "passed": error is None and len(checks) == 10 and all(checks.values()),
         "evidence": str(evidence),
     }
     (evidence / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")

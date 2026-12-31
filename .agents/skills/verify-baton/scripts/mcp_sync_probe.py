@@ -2,10 +2,10 @@
 """Prove `/mcp sync` writes a config each harness CLI accepts.
 
 The probe seeds a stdio server and a remote HTTP server in an isolated
-`BATON_HOME`, drives `/mcp sync` in the real TUI, then checks the Codex,
-Claude Code, Cursor, Grok, and OpenCode configs the sync wrote and asks the
-installed CLIs to read their own config. A missing harness CLI is reported as
-skipped, not failed. No model call is made.
+`BATON_HOME`, drives `/mcp sync` in the real TUI, then checks the Antigravity,
+Codex, Claude Code, Cursor, Grok, and OpenCode configs the sync wrote and asks
+the installed CLIs to read their own config. A missing harness CLI is reported
+as skipped, not failed. No model call is made.
 """
 
 import argparse
@@ -52,6 +52,7 @@ def run(binary: str, timeout: float, evidence: Path) -> dict:
             "HOME": str(home),
             "CURSOR_HOME": str(home / ".cursor"),
             "GROK_HOME": str(home / ".grok"),
+            "GEMINI_HOME": str(home / ".gemini"),
             "CLAUDE_CONFIG_DIR": str(claude_dir),
             "CODEX_HOME": str(codex_home),
             "XDG_CONFIG_HOME": str(xdg),
@@ -157,7 +158,21 @@ def run(binary: str, timeout: float, evidence: Path) -> dict:
         assert "headers" in text and "Authorization" in text, text
         result["harnesses"]["grok_config"] = "ok"
 
+        antigravity_config = home / ".gemini" / "config" / "mcp_config.json"
+        assert antigravity_config.is_file(), antigravity_config
+        parsed = json.loads(antigravity_config.read_text())
+        servers = parsed.get("mcpServers", {})
+        assert servers["stdio-probe"]["command"] == "/bin/echo", servers
+        assert servers["stdio-probe"]["args"] == ["ok"], servers
+        assert servers["remote-probe"]["url"] == "http://127.0.0.1:1/mcp", servers
+        assert (
+            servers["remote-probe"]["headers"]["Authorization"] == "Bearer probe"
+        ), servers
+        assert "type" not in servers["remote-probe"], servers
+        result["harnesses"]["antigravity_config"] = "ok"
+
         checks = {
+            "antigravity": (["agy", "mcp", "list"], "stdio-probe", "remote-probe"),
             "codex": (["codex", "mcp", "list", "--json"], "stdio-probe", "remote-probe"),
             "claude": (["claude", "mcp", "list"], "stdio-probe", "remote-probe"),
             "cursor": (["cursor-agent", "mcp", "list"], "stdio-probe", "remote-probe"),

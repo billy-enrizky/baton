@@ -36848,7 +36848,7 @@ fn handle_mcp_command(state: &mut TuiState, action: &str, args: &[String]) {
                 }
                 None => {
                     state.notice = Some(format!(
-                        "no MCP login for {harness}: /mcp sync writes MCP servers to {} only, so switch harness before logging in",
+                        "no MCP login for {harness}: /mcp login runs only on {}, so switch harness before logging in",
                         crate::cli::MCP_LOGIN_HARNESSES
                     ));
                 }

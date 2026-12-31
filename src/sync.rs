@@ -82,7 +82,14 @@ pub struct McpSyncReport {
 }
 
 /// The harness configs an explicit MCP sync can write into.
-pub const MCP_SYNC_HARNESSES: [&str; 5] = ["claude", "codex", "cursor", "grok", "opencode"];
+pub const MCP_SYNC_HARNESSES: [&str; 6] = [
+    "antigravity",
+    "claude",
+    "codex",
+    "cursor",
+    "grok",
+    "opencode",
+];
 
 /// One harness config's result from an explicit MCP sync.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1555,9 +1562,10 @@ pub fn sync_mcp_to_cursor(
     )
 }
 
-/// Cursor reads `mcpServers` from `~/.cursor/mcp.json`; a remote entry carries
-/// `url` and `headers`, and a stdio entry carries `command`, `args`, and `env`.
-fn cursor_mcp_server_json(server: &McpServerConfig) -> Value {
+/// Cursor and Antigravity read `mcpServers` from a JSON config; a remote entry
+/// carries `url` and `headers`, and a stdio entry carries `command`, `args`,
+/// and `env`.
+fn json_mcp_servers_entry(server: &McpServerConfig) -> Value {
     if let Some(url) = &server.url {
         let mut value = serde_json::json!({ "url": url });
         if !server.headers.is_empty() {
@@ -1572,7 +1580,7 @@ fn cursor_mcp_server_json(server: &McpServerConfig) -> Value {
     })
 }
 
-fn sync_mcp_to_cursor_at(
+fn sync_mcp_to_json_servers_at(
     path: &Path,
     registry: &BatonMcpRegistry,
     preserve: &BTreeSet<String>,
@@ -1587,7 +1595,7 @@ fn sync_mcp_to_cursor_at(
     };
     let mut mcp_json = preserved_json_servers(&state, "mcpServers", preserve);
     for (name, server) in &registry.servers {
-        mcp_json.insert(name.clone(), cursor_mcp_server_json(server));
+        mcp_json.insert(name.clone(), json_mcp_servers_entry(server));
     }
     if let Value::Object(map) = &mut state {
         map.insert("mcpServers".to_string(), serde_json::to_value(mcp_json)?);
@@ -1599,6 +1607,35 @@ fn sync_mcp_to_cursor_at(
     }
     write_json_mode_0600(path, &state)?;
     Ok(names)
+}
+
+fn sync_mcp_to_cursor_at(
+    path: &Path,
+    registry: &BatonMcpRegistry,
+    preserve: &BTreeSet<String>,
+) -> Result<Vec<String>> {
+    sync_mcp_to_json_servers_at(path, registry, preserve)
+}
+
+pub fn sync_mcp_to_antigravity(
+    registry: &BatonMcpRegistry,
+    preserve: &BTreeSet<String>,
+) -> Result<Vec<String>> {
+    sync_mcp_to_antigravity_at(
+        &crate::paths::gemini_global_home().join("config/mcp_config.json"),
+        registry,
+        preserve,
+    )
+}
+
+/// Antigravity's `agy` CLI reads `mcpServers` from `~/.gemini/config/mcp_config.json`,
+/// the same file Baton adopts from and links into its isolated profile.
+fn sync_mcp_to_antigravity_at(
+    path: &Path,
+    registry: &BatonMcpRegistry,
+    preserve: &BTreeSet<String>,
+) -> Result<Vec<String>> {
+    sync_mcp_to_json_servers_at(path, registry, preserve)
 }
 
 pub fn harness_mcp_server_present(name: &str) -> Vec<(&'static str, bool)> {
@@ -1801,6 +1838,7 @@ fn sync_mcp_to_opencode_at(
 
 fn mcp_harness_config_path(harness: &str) -> Result<PathBuf> {
     match harness {
+        "antigravity" => Ok(crate::paths::gemini_global_home().join("config/mcp_config.json")),
         "claude" => Ok(claude_global_state_path()),
         "codex" => Ok(crate::paths::codex_global_home().join("config.toml")),
         "cursor" => Ok(crate::paths::cursor_global_home().join("mcp.json")),
@@ -1849,6 +1887,7 @@ fn sync_mcp_targets(registry: &BatonMcpRegistry, targets: &[(&str, PathBuf)]) ->
         .map(|(harness, path)| {
             let before = std::fs::read(path).ok();
             let result = match *harness {
+                "antigravity" => sync_mcp_to_antigravity_at(path, &resolved, &preserve),
                 "claude" => sync_mcp_to_claude_at(path, &resolved, &preserve),
                 "codex" => sync_mcp_to_codex_at(path, &resolved, &disabled),
                 "cursor" => sync_mcp_to_cursor_at(path, &resolved, &preserve),
@@ -1910,6 +1949,10 @@ pub fn sync_mcp_to_all(registry: &BatonMcpRegistry) -> Result<McpSyncReport> {
         servers: plan.servers,
     };
     let mut harnesses = Vec::new();
+    match sync_mcp_to_antigravity(&resolved, &preserve) {
+        Ok(names) => harnesses.push(("antigravity".to_string(), names)),
+        Err(error) => harnesses.push(("antigravity".to_string(), vec![format!("error: {error}")])),
+    }
     match sync_mcp_to_claude(&resolved, &preserve) {
         Ok(names) => harnesses.push(("claude".to_string(), names)),
         Err(error) => harnesses.push(("claude".to_string(), vec![format!("error: {error}")])),
@@ -4310,6 +4353,82 @@ mod tests {
     }
 
     #[test]
+    fn mcp_sync_antigravity_writes_mcp_servers_and_preserves_other_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp_config.json");
+        let original = r#"{"theme":"dark","mcpServers":{"keep":{"command":"old-keep"},"stale":{"command":"stale"},"inline":{"command":"old-inline"}}}"#;
+        std::fs::write(&path, original).unwrap();
+        let mut registry = BatonMcpRegistry::default();
+        let mut local = server("/bin/echo");
+        local.args.push("--flag".to_string());
+        local.env.insert("TOKEN".to_string(), "value".to_string());
+        registry.servers.insert("local".to_string(), local);
+        let mut remote = McpServerConfig::remote("https://example.com/mcp");
+        remote
+            .headers
+            .insert("Authorization".to_string(), "Bearer x".to_string());
+        registry.servers.insert("remote".to_string(), remote);
+        registry.servers.insert(
+            "inline".to_string(),
+            McpServerConfig::remote("https://example.com/inline"),
+        );
+
+        let preserve = BTreeSet::from(["keep".to_string()]);
+        let names = sync_mcp_to_antigravity_at(&path, &registry, &preserve).unwrap();
+        assert_eq!(names, ["inline", "local", "remote"]);
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["theme"], "dark");
+        assert_eq!(value["mcpServers"]["keep"]["command"], "old-keep");
+        assert!(value["mcpServers"].get("stale").is_none(), "{value}");
+        assert_eq!(value["mcpServers"]["local"]["command"], "/bin/echo");
+        assert_eq!(value["mcpServers"]["local"]["args"][0], "--flag");
+        assert_eq!(value["mcpServers"]["local"]["env"]["TOKEN"], "value");
+        assert!(value["mcpServers"]["local"].get("type").is_none());
+        assert_eq!(
+            value["mcpServers"]["remote"]["url"],
+            "https://example.com/mcp"
+        );
+        assert_eq!(
+            value["mcpServers"]["remote"]["headers"]["Authorization"],
+            "Bearer x"
+        );
+        assert!(value["mcpServers"]["remote"].get("type").is_none());
+        assert_eq!(
+            value["mcpServers"]["inline"]["url"],
+            "https://example.com/inline"
+        );
+
+        let parsed = read_json_mcp_servers(&path, "mcpServers");
+        let remote = parsed
+            .iter()
+            .find(|(name, _)| name == "remote")
+            .expect("remote server round-trips through adoption");
+        assert_eq!(remote.1.url.as_deref(), Some("https://example.com/mcp"));
+        assert_eq!(
+            remote.1.headers.get("Authorization").map(String::as_str),
+            Some("Bearer x")
+        );
+        let local = parsed
+            .iter()
+            .find(|(name, _)| name == "local")
+            .expect("local server round-trips through adoption");
+        assert_eq!(local.1.command, "/bin/echo");
+        assert_eq!(local.1.args, ["--flag"]);
+        assert_eq!(local.1.env["TOKEN"], "value");
+
+        let backup = dir.path().join("mcp_config.json.bak");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
+        sync_mcp_to_antigravity_at(&path, &registry, &preserve).unwrap();
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "harness config holds expanded secrets");
+        }
+    }
+
+    #[test]
     fn mcp_sync_grok_writes_mcp_servers_and_preserves_other_config() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -4386,6 +4505,10 @@ mod tests {
         assert_eq!(
             mcp_harness_config_path("grok").unwrap(),
             crate::paths::grok_global_home().join("config.toml")
+        );
+        assert_eq!(
+            mcp_harness_config_path("antigravity").unwrap(),
+            crate::paths::gemini_global_home().join("config/mcp_config.json")
         );
     }
 
@@ -6368,6 +6491,7 @@ headers = { "X-Key" = "grok-header" }
         let codex = dir.path().join("config.toml");
         let cursor = dir.path().join("cursor-mcp.json");
         let grok = dir.path().join("grok-config.toml");
+        let antigravity = dir.path().join("antigravity-mcp.json");
         let opencode = dir.path().join("opencode.json");
         std::fs::write(
             &claude,
@@ -6377,6 +6501,7 @@ headers = { "X-Key" = "grok-header" }
         std::fs::write(&codex, "model = \"keep\"\n").unwrap();
         std::fs::write(&cursor, "{\"theme\":\"dark\"}\n").unwrap();
         std::fs::write(&grok, "[cli]\ninstaller = \"internal\"\n").unwrap();
+        std::fs::write(&antigravity, "{\"theme\":\"dark\"}\n").unwrap();
         std::fs::write(&opencode, "{\"model\":\"oc-keep\"}\n").unwrap();
         let mut registry = BatonMcpRegistry::default();
         registry
@@ -6389,6 +6514,7 @@ headers = { "X-Key" = "grok-header" }
         registry.servers.insert("beta".to_string(), remote);
         let targets = || {
             vec![
+                ("antigravity", antigravity.clone()),
                 ("claude", claude.clone()),
                 ("codex", codex.clone()),
                 ("cursor", cursor.clone()),
@@ -6428,6 +6554,12 @@ headers = { "X-Key" = "grok-header" }
         assert!(std::fs::read_to_string(&grok)
             .unwrap()
             .contains("installer = \"internal\""));
+        assert!(std::fs::read_to_string(&antigravity)
+            .unwrap()
+            .contains("\"alpha\""));
+        assert!(std::fs::read_to_string(&antigravity)
+            .unwrap()
+            .contains("\"theme\": \"dark\""));
         assert!(std::fs::read_to_string(&opencode)
             .unwrap()
             .contains("\"servers\""));

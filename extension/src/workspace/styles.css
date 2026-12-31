@@ -198,7 +198,12 @@ body {
 }
 
 .session-error--row {
-  padding: 0 8px 4px;
+  flex: 1 0 100%;
+  padding: 4px 8px 2px;
+}
+
+.thread-row-wrap:has(> .session-error--row) {
+  flex-wrap: wrap;
 }
 
 .session-error__retry {

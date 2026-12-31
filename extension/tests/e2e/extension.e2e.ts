@@ -2904,6 +2904,282 @@ try {
     .waitFor({ timeout: 15000 });
   await settledToggle.click();
 
+  // Settled row action race: archiving the thread that is on screen must not
+  // reset a thread opened before the reply lands, a row that is working keeps
+  // its own spinner and disabled button without disabling the other rows, and
+  // a failure shows under its own row with Try again.
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    type ArchiveGate = {
+      original: typeof original;
+      mode: "pass" | "holdBefore" | "holdReply";
+      held: Array<(value: unknown) => void>;
+      pending: Array<() => void>;
+    };
+    const gate: ArchiveGate = { original, mode: "pass", held: [], pending: [] };
+    (window as unknown as { __batonArchiveGate?: ArchiveGate }).__batonArchiveGate =
+      gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const command = (message as { request?: { command?: string } } | null)
+        ?.request?.command;
+      if (command === "thread-archive" || command === "thread-unarchive") {
+        if (gate.mode === "holdBefore") {
+          return await new Promise((resolve) => {
+            gate.held.push(resolve);
+          });
+        }
+        if (gate.mode === "holdReply") {
+          const pending = original(message);
+          return await new Promise((resolve, reject) => {
+            gate.pending.push(() => {
+              void pending.then(resolve, reject);
+            });
+          });
+        }
+      }
+      return original(message);
+    }) as typeof runtime.sendMessage;
+  });
+
+  // A: the archive reply for the active thread lands after another thread is
+  // opened. The newly opened thread keeps its transcript and the archived row
+  // moves to Settled.
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonArchiveGate?: { mode: string } }
+    ).__batonArchiveGate;
+    if (!gate) throw new Error("archive gate missing");
+    gate.mode = "holdReply";
+  });
+  await workspace
+    .locator(
+      '.sidebar .thread-row-wrap:has(.thread-row[aria-current="true"]) [data-action="archive-thread"]',
+    )
+    .click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector(
+          '.sidebar .thread-row-wrap:has(.thread-row[aria-current="true"]) [data-action="archive-thread"]',
+        )
+        ?.getAttribute("aria-busy") === "true",
+    undefined,
+    { timeout: 15000 },
+  );
+  const otherRowSettleDisabled = await workspace
+    .locator(
+      '.sidebar .thread-row-wrap:has(.thread-row:has-text("Grok local prompt")) [data-action="archive-thread"]',
+    )
+    .isDisabled();
+  if (otherRowSettleDisabled) {
+    throw new Error(
+      "another row's Settle control was disabled while one row was working",
+    );
+  }
+  await workspace
+    .locator(".sidebar [data-thread-id]", { hasText: "Codex local prompt" })
+    .first()
+    .click();
+  await workspace
+    .locator(".transcript")
+    .getByText("Codex local prompt")
+    .waitFor({ timeout: 15000 });
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonArchiveGate?: { mode: string; pending: Array<() => void> };
+      }
+    ).__batonArchiveGate;
+    for (const release of gate?.pending.splice(0) ?? []) release();
+  });
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonArchiveGate?: { mode: string } }
+    ).__batonArchiveGate;
+    if (!gate) throw new Error("archive gate missing");
+    gate.mode = "pass";
+  });
+  await Bun.sleep(250);
+  const afterArchiveReply = await workspace.evaluate(() => ({
+    heading: document.querySelector(".workspace__header h1")?.textContent?.trim() ?? null,
+    codex: document.querySelector(".transcript")?.textContent?.includes("Codex local prompt") ?? false,
+    busy: document.querySelector(".sidebar [data-action='archive-thread'][aria-busy='true']") !== null,
+  }));
+  if (
+    afterArchiveReply.heading !== "Codex local prompt" ||
+    !afterArchiveReply.codex ||
+    afterArchiveReply.busy
+  ) {
+    throw new Error(
+      `archiving the active thread reset another thread: ${JSON.stringify(afterArchiveReply)}`,
+    );
+  }
+  await workspace.waitForFunction(
+    (expected) =>
+      Number(document.querySelector("[data-settled-count]")?.textContent?.trim()) ===
+      expected,
+    settledBefore + 1,
+    { timeout: 15000 },
+  );
+  await workspace.locator("[data-settled-section]").waitFor({ timeout: 15000 });
+  const settledImported = workspace.locator(
+    '.sidebar [data-settled-section] .thread-row-wrap:has(.thread-row:has-text("Imported local prompt"))',
+  );
+  await settledImported.waitFor({ timeout: 15000 });
+  await settledImported.locator('[data-action="unarchive-thread"]').click();
+  await workspace.waitForFunction(
+    (expected) =>
+      Number(document.querySelector("[data-settled-count]")?.textContent?.trim()) ===
+      expected,
+    settledBefore,
+    { timeout: 15000 },
+  );
+  await settledToggle.click();
+
+  // B: a failed settle shows a plain error under that row with Try again, the
+  // row stops spinning, and Try again settles it.
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonArchiveGate?: { mode: string } }
+    ).__batonArchiveGate;
+    if (!gate) throw new Error("archive gate missing");
+    gate.mode = "holdBefore";
+  });
+  const grokSettle = '.sidebar .thread-row-wrap:has(.thread-row:has-text("Grok local prompt")) [data-action="archive-thread"]';
+  await workspace.locator(grokSettle).click();
+  await workspace.waitForFunction(
+    () => {
+      const wrap = [...document.querySelectorAll(".sidebar .thread-row-wrap")].find(
+        (candidate) =>
+          candidate.querySelector(".thread-row")?.textContent?.includes("Grok local prompt"),
+      );
+      return (
+        wrap
+          ?.querySelector('[data-action="archive-thread"]')
+          ?.getAttribute("aria-busy") === "true"
+      );
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  const grokBusy = await workspace.evaluate(() => {
+    const wrap = [...document.querySelectorAll(".sidebar .thread-row-wrap")].find(
+      (candidate) =>
+        candidate.querySelector(".thread-row")?.textContent?.includes("Grok local prompt"),
+    );
+    const button = wrap?.querySelector(
+      '[data-action="archive-thread"]',
+    ) as HTMLButtonElement | null;
+    return {
+      disabled: button?.disabled ?? false,
+      spinner: button?.querySelector("[data-spinner]") !== null,
+    };
+  });
+  if (!grokBusy.disabled || !grokBusy.spinner) {
+    throw new Error(
+      `the settling row lost its disabled state or spinner: ${JSON.stringify(grokBusy)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonArchiveGate?: { held: Array<(value: unknown) => void> } }
+    ).__batonArchiveGate;
+    const resolve = gate?.held.shift();
+    if (!resolve) throw new Error("missing held archive request");
+    resolve({ ok: false, error: "Error: native host timed out (thread-archive)" });
+  });
+  await Bun.sleep(200);
+  const grokFailed = await workspace.evaluate(() => {
+    const error = document.querySelector("[data-thread-archive-error]");
+    return {
+      text: error?.textContent?.trim() ?? null,
+      raw: /native host timed out/i.test(document.body.innerText),
+      busy:
+        document.querySelector(
+          ".sidebar [data-action='archive-thread'][aria-busy='true']",
+        ) !== null,
+    };
+  });
+  if (
+    !grokFailed.text?.includes("Baton Helper is not responding.") ||
+    !grokFailed.text.includes("Try again") ||
+    grokFailed.raw ||
+    grokFailed.busy
+  ) {
+    throw new Error(
+      `the failed settle did not show a plain row error: ${JSON.stringify(grokFailed)}`,
+    );
+  }
+  if (process.env.BATON_E2E_ARCHIVE_RACE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_ARCHIVE_RACE_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonArchiveGate?: { mode: string } }
+    ).__batonArchiveGate;
+    if (!gate) throw new Error("archive gate missing");
+    gate.mode = "pass";
+  });
+  await workspace.locator('[data-action="retry-thread-archive"]').click();
+  await workspace.waitForFunction(
+    (expected) =>
+      Number(document.querySelector("[data-settled-count]")?.textContent?.trim()) ===
+      expected,
+    settledBefore + 1,
+    { timeout: 15000 },
+  );
+  const grokRetried = await workspace.evaluate(() => ({
+    error: document.querySelector("[data-thread-archive-error]") === null,
+    busy:
+      document.querySelector(
+        ".sidebar [data-action='archive-thread'][aria-busy='true']",
+      ) !== null,
+  }));
+  if (!grokRetried.error || grokRetried.busy) {
+    throw new Error(
+      `the settle retry left an error or a spinner: ${JSON.stringify(grokRetried)}`,
+    );
+  }
+  await workspace.locator("[data-settled-section]").waitFor({ timeout: 15000 });
+  const settledGrok = workspace.locator(
+    '.sidebar [data-settled-section] .thread-row-wrap:has(.thread-row:has-text("Grok local prompt"))',
+  );
+  await settledGrok.waitFor({ timeout: 15000 });
+  await settledGrok.locator('[data-action="unarchive-thread"]').click();
+  await workspace.waitForFunction(
+    (expected) =>
+      Number(document.querySelector("[data-settled-count]")?.textContent?.trim()) ===
+      expected,
+    settledBefore,
+    { timeout: 15000 },
+  );
+  await settledToggle.click();
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as { sendMessage: unknown };
+    const gate = (
+      window as unknown as { __batonArchiveGate?: { original?: unknown } }
+    ).__batonArchiveGate;
+    if (gate?.original) runtime.sendMessage = gate.original;
+    delete (window as unknown as { __batonArchiveGate?: unknown }).__batonArchiveGate;
+  });
+  await workspace
+    .locator(".sidebar [data-thread-id]", { hasText: "Imported local prompt" })
+    .first()
+    .click();
+  await workspace
+    .locator(".transcript")
+    .getByText("Imported local prompt")
+    .waitFor({ timeout: 15000 });
+
   // Permission chip: the real grant ceiling gates the modes, a pick persists
   // through the host, and the host writes a thread.permission audit row.
   const permissionTrigger = workspace.locator('[data-action="open-permission-menu"]');

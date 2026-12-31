@@ -195,6 +195,15 @@ import {
   resetListLoad,
   type ListLoadState,
 } from "./listLoad";
+import {
+  INITIAL_THREAD_ARCHIVE,
+  beginThreadArchive,
+  isThreadArchiveCurrent,
+  threadArchiveDone,
+  threadArchiveFailed,
+  threadArchiveRow,
+  type ThreadArchiveState,
+} from "./threadArchive";
 import { BusyLabel, LoadingLine, Spinner } from "./Spinner";
 import { helperPollDelay } from "./helperInstall";
 import {
@@ -1158,6 +1167,36 @@ function useListLoadController(initial: ListLoadState = INITIAL_LIST_LOAD) {
   };
 }
 
+/// Owns the sidebar Settle and Unsettle row actions in a ref so a reply for an
+/// older request never clears a newer row spinner or sets an error, and two
+/// rows can settle independently.
+function useThreadArchiveController() {
+  const stateRef = useRef<ThreadArchiveState>(INITIAL_THREAD_ARCHIVE);
+  const [state, setState] = useState<ThreadArchiveState>(INITIAL_THREAD_ARCHIVE);
+  function commit(next: ThreadArchiveState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    begin(threadId: string, archive: boolean) {
+      const next = beginThreadArchive(stateRef.current, threadId, archive);
+      commit(next.state);
+      return next.started ? next.requestId : null;
+    },
+    done(threadId: string, requestId: number) {
+      commit(threadArchiveDone(stateRef.current, threadId, requestId));
+    },
+    fail(threadId: string, requestId: number, message: string) {
+      commit(threadArchiveFailed(stateRef.current, threadId, requestId, message));
+    },
+    isCurrent(threadId: string, requestId: number) {
+      return isThreadArchiveCurrent(stateRef.current, threadId, requestId);
+    },
+  };
+}
+
 /// Owns the open preview's edit, save, and delete phases in a ref so a save or
 /// delete reply for another preview is dropped before it paints or closes.
 function useFileEditorController() {
@@ -1449,7 +1488,7 @@ export function App() {
   const [retryBusy, setRetryBusy] = useState(false);
   const [checkpointBusyTurn, setCheckpointBusyTurn] = useState<number | null>(null);
   const [quickCommandBusy, setQuickCommandBusy] = useState<string | null>(null);
-  const [archiveBusyId, setArchiveBusyId] = useState<string | null>(null);
+  const threadArchive = useThreadArchiveController();
   const [fileQuery, setFileQuery] = useState("");
   const [fileListing, setFileListing] = useState<FileListing | null>(null);
   const [fileSearch, setFileSearch] = useState<{
@@ -1926,6 +1965,12 @@ export function App() {
   useEffect(() => {
     transcriptVisibleRef.current = transcriptVisible;
   }, [transcriptVisible]);
+  // A row action reply decides whether to clear the workspace from the thread
+  // on screen at reply time, never from the thread the click started on.
+  const activeThreadIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    activeThreadIdRef.current = thread?.id ?? null;
+  }, [thread?.id]);
 
   // A thread switch follows the end again, and entering the transcript
   // resumes the end when follow was on.
@@ -2315,6 +2360,7 @@ export function App() {
     const isPinned = pinnedThreads.includes(entry.id);
     const pendingApprovals = entry.pending_approvals ?? 0;
     const pendingQuestions = entry.pending_questions ?? 0;
+    const archive = threadArchiveRow(threadArchive.state, entry.id);
     return (
       <li
         key={entry.id}
@@ -2401,11 +2447,11 @@ export function App() {
           data-thread-id={entry.id}
           aria-label={`${entry.archived ? "Unsettle" : "Settle"} ${entry.title}`}
           title={entry.archived ? "Move out of Settled" : "Settle thread"}
-          disabled={archiveBusyId !== null}
-          aria-busy={archiveBusyId === entry.id || undefined}
+          disabled={archive.busy}
+          aria-busy={archive.busy || undefined}
           onClick={() => void setThreadArchived(entry, !entry.archived)}
         >
-          {archiveBusyId === entry.id ? (
+          {archive.busy ? (
             <Spinner />
           ) : (
             <ArchiveIcon aria-hidden width={13} height={13} />
@@ -2415,6 +2461,24 @@ export function App() {
           title={entry.title}
           onDelete={(opener) => openThreadDelete(entry, opener)}
         />
+        {archive.error ? (
+          <div
+            className="session-error session-error--row"
+            role="alert"
+            data-thread-archive-error={entry.id}
+          >
+            <span>{transportDetailMessage(archive.error)}</span>
+            <button
+              type="button"
+              className="session-error__retry"
+              data-action="retry-thread-archive"
+              data-thread-id={entry.id}
+              onClick={() => void setThreadArchived(entry, !entry.archived)}
+            >
+              Try again
+            </button>
+          </div>
+        ) : null}
       </li>
     );
   };
@@ -5242,23 +5306,28 @@ export function App() {
     });
   }
 
+  /// Settles or restores one sidebar row through the per-row archive machine:
+  /// a repeat click on the row that is working is dropped, another row can
+  /// settle at the same time, a failure shows under its own row with Try
+  /// again, and the workspace clears only when the archived thread is still
+  /// the one on screen when the reply lands.
   async function setThreadArchived(entry: ThreadSummary, archived: boolean) {
-    if (archiveBusyId !== null) return;
-    setArchiveBusyId(entry.id);
-    setError(null);
+    const requestId = threadArchive.begin(entry.id, archived);
+    if (requestId === null) return;
     try {
       await request(archived ? "thread-archive" : "thread-unarchive", {
         thread: entry.id,
       });
-      if (archived && thread?.id === entry.id) {
-        resetThread(thread ? threadProjectRoot(thread) : undefined);
+      if (threadArchive.isCurrent(entry.id, requestId)) {
+        threadArchive.done(entry.id, requestId);
+        if (archived) setSettledOpen(true);
       }
-      if (archived) setSettledOpen(true);
+      if (archived && activeThreadIdRef.current === entry.id) {
+        resetThread(threadProjectRoot(entry));
+      }
       await refreshThreads();
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setArchiveBusyId(null);
+      threadArchive.fail(entry.id, requestId, String(caught));
     }
   }
 

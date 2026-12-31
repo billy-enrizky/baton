@@ -161,6 +161,33 @@ body {
   font-size: 13px;
 }
 
+.side-chat__error {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--diff-del);
+  font-size: 13px;
+}
+
+.side-chat__retry {
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  padding: 2px 4px;
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color var(--motion-fast) var(--ease-standard);
+}
+
+.side-chat__retry:hover,
+.side-chat__retry:focus-visible {
+  color: var(--canvas-text);
+}
+
 .picker-row select:focus-visible,
 .picker-row input:focus-visible,
 .picker-row button:focus-visible,

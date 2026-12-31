@@ -293,6 +293,22 @@ import {
   type SideChatState,
 } from "./sideChatLoad";
 import {
+  INITIAL_SESSION_LOAD,
+  beginSessionImport,
+  beginSessionList,
+  closeSessionResume,
+  isSessionImportCurrent,
+  isSessionListCurrent,
+  openSessionResume,
+  sessionImportDone,
+  sessionImportFailed,
+  sessionKey,
+  sessionListFailed,
+  sessionListLoaded,
+  sessionLoadView,
+  type SessionLoadState,
+} from "./sessionLoad";
+import {
   INITIAL_TURN_POLL,
   beginTurnPoll,
   ensureTurnPoll,
@@ -1000,6 +1016,58 @@ function useTranscriptLoadController() {
   };
 }
 
+/// Owns the Agents session list and import state in a ref and publishes its
+/// projection to React. The ref is the source of truth for async reply
+/// checks, so a stale sessions or session-import reply is dropped before it
+/// paints the list, clears a spinner, or opens the wrong thread.
+function useSessionLoadController() {
+  const stateRef = useRef<SessionLoadState>(INITIAL_SESSION_LOAD);
+  const [state, setState] = useState<SessionLoadState>(INITIAL_SESSION_LOAD);
+  function commit(next: SessionLoadState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    beginList() {
+      const next = beginSessionList(stateRef.current);
+      commit(next.state);
+      return next.requestId;
+    },
+    listLoaded(requestId: number) {
+      commit(sessionListLoaded(stateRef.current, requestId));
+    },
+    listFailed(requestId: number, error: string) {
+      commit(sessionListFailed(stateRef.current, requestId, error));
+    },
+    isListCurrent(requestId: number) {
+      return isSessionListCurrent(stateRef.current, requestId);
+    },
+    beginImport(key: string, fromResume: boolean) {
+      const next = beginSessionImport(stateRef.current, key, fromResume);
+      if (!next) return null;
+      commit(next.state);
+      return next.requestId;
+    },
+    importDone(requestId: number) {
+      commit(sessionImportDone(stateRef.current, requestId));
+    },
+    importFailed(requestId: number, error: string) {
+      commit(sessionImportFailed(stateRef.current, requestId, error));
+    },
+    isImportCurrent(requestId: number) {
+      return isSessionImportCurrent(stateRef.current, requestId);
+    },
+    openResume() {
+      commit(openSessionResume(stateRef.current));
+    },
+    closeResume() {
+      commit(closeSessionResume(stateRef.current));
+    },
+  };
+}
+
 export function App() {
   const version = chrome.runtime.getManifest().version;
   const [hostHealth, dispatchHostHealth] = useReducer(
@@ -1112,8 +1180,8 @@ export function App() {
   const [queue, setQueue] = useState<QueueEntry[]>([]);
   const [retryable, setRetryable] = useState<RetryableTurn[]>([]);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
-  const [resumeOpen, setResumeOpen] = useState(false);
-  const [resumeBusy, setResumeBusy] = useState(false);
+  const sessionLoad = useSessionLoadController();
+  const sessionsView = sessionLoadView(sessionLoad.state);
   const [agentQuery, setAgentQuery] = useState("");
   const [sideThread, setSideThread] = useState<ThreadSummary | null>(null);
   const [workerRunId, setWorkerRunId] = useState<string | null>(null);
@@ -4394,17 +4462,16 @@ export function App() {
     }
   }
 
-  async function loadSessions(openResume = true) {
-    setResumeBusy(true);
-    setError(null);
+  async function loadSessions() {
+    const requestId = sessionLoad.beginList();
     try {
       const result = await request<{ sessions: SessionSummary[] }>("sessions", {});
+      if (!sessionLoad.isListCurrent(requestId)) return;
       setSessions(result.sessions);
-      if (openResume) setResumeOpen(true);
+      sessionLoad.listLoaded(requestId);
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setResumeBusy(false);
+      if (!sessionLoad.isListCurrent(requestId)) return;
+      sessionLoad.listFailed(requestId, errorText(caught));
     }
   }
 
@@ -4412,19 +4479,21 @@ export function App() {
     if (firstRunLanding) dismissProviderOnboarding();
     setSidebarOpen(true);
     void chrome.storage.local.set({ sidebarOpen: true });
+    sessionLoad.openResume();
     void loadSessions();
   }
 
-  async function resumeSession(session: SessionSummary) {
-    setResumeBusy(true);
-    setError(null);
+  async function resumeSession(session: SessionSummary, fromResume = false) {
+    const requestId = sessionLoad.beginImport(sessionKey(session), fromResume);
+    if (requestId === null) return;
     try {
       const result = await request<{ thread: Thread }>("session-import", {
         provider: session.provider,
         session_id: session.native_session_id,
         cwd: cwd || undefined,
       });
-      setResumeOpen(false);
+      if (!sessionLoad.isImportCurrent(requestId)) return;
+      sessionLoad.importDone(requestId);
       openThread({
         id: result.thread.id,
         title: result.thread.title,
@@ -4435,11 +4504,11 @@ export function App() {
         running_turns: 0,
         archived: false,
       });
+      void loadSessions();
       await refreshThreads();
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setResumeBusy(false);
+      if (!sessionLoad.isImportCurrent(requestId)) return;
+      sessionLoad.importFailed(requestId, errorText(caught));
     }
   }
 
@@ -7017,7 +7086,7 @@ export function App() {
 
   useEffect(() => {
     if (workspaceReady && rightPanelOpen && rightPanelTab === "agents") {
-      void loadSessions(false);
+      void loadSessions();
     }
   }, [workspaceReady, rightPanelOpen, rightPanelTab]);
 
@@ -7802,6 +7871,64 @@ export function App() {
     ),
   );
 
+  /// One Local sessions row shared by the Agents panel and the sidebar resume
+  /// panel: the importing row keeps its spinner, a failed import leaves a
+  /// plain error with a retry under that row, and a repeat click on the same
+  /// row is dropped by the session controller.
+  const sessionRow = (session: SessionSummary, fromResume: boolean) => {
+    const key = sessionKey(session);
+    const importing = sessionsView.importingKey === key;
+    const failed = sessionsView.importErrorKey === key;
+    return (
+      <li key={key}>
+        <button
+          type="button"
+          className="thread-row"
+          {...(fromResume
+            ? { "data-session-id": session.native_session_id }
+            : { "data-agent-session": session.native_session_id })}
+          disabled={importing}
+          aria-busy={importing || undefined}
+          onClick={() => void resumeSession(session, fromResume)}
+        >
+          <span className="thread-row__title">
+            {session.title || session.native_session_id}
+          </span>
+          {importing ? (
+            <span className="thread-row__busy">
+              <BusyLabel>Importing...</BusyLabel>
+            </span>
+          ) : (
+            <span className="thread-row__provider">
+              {fromResume
+                ? session.provider
+                : [session.provider, session.cwd].filter(Boolean).join(", ")}
+            </span>
+          )}
+        </button>
+        {failed ? (
+          <div
+            className="session-error session-error--row"
+            role="alert"
+            {...(fromResume
+              ? { "data-resume-session-error": session.native_session_id }
+              : { "data-agent-session-error": session.native_session_id })}
+          >
+            <span>{transportDetailMessage(sessionsView.importError ?? "")}</span>
+            <button
+              type="button"
+              className="session-error__retry"
+              data-action="retry-session-import"
+              onClick={() => void resumeSession(session, fromResume)}
+            >
+              Try again
+            </button>
+          </div>
+        ) : null}
+      </li>
+    );
+  };
+
   const surfaces = (
     <>
       {rightPanelOpen && workerRun ? (
@@ -7973,11 +8100,11 @@ export function App() {
           <button
             type="button"
             data-action="refresh-agents"
-            onClick={() => void loadSessions(false)}
-            disabled={resumeBusy}
-            aria-busy={resumeBusy || undefined}
+            onClick={() => void loadSessions()}
+            disabled={sessionsView.listBusy}
+            aria-busy={sessionsView.listBusy || undefined}
           >
-            {resumeBusy ? <BusyLabel>Scanning...</BusyLabel> : "Refresh"}
+            {sessionsView.listBusy ? <BusyLabel>Scanning...</BusyLabel> : "Refresh"}
           </button>
         </div>
         <label className="agent-search">
@@ -8024,29 +8151,29 @@ export function App() {
           </ul>
         )}
         <h3>Local sessions</h3>
-        {resumeBusy ? (
+        {sessionsView.listBusy ? (
           <LoadingLine>Scanning sessions...</LoadingLine>
-        ) : agentSessions.length === 0 ? (
-          <p className="workspace__detail">No unimported sessions.</p>
-        ) : (
-          <ul className="thread-list" data-agent-sessions>
-            {agentSessions.map((session) => (
-              <li key={`${session.provider}:${session.native_session_id}`}>
-                <button
-                  type="button"
-                  className="thread-row"
-                  data-agent-session={session.native_session_id}
-                  onClick={() => void resumeSession(session)}
-                >
-                  <span className="thread-row__title">{session.title}</span>
-                  <span className="thread-row__provider">
-                    {[session.provider, session.cwd].filter(Boolean).join(", ")}
-                  </span>
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
+        ) : sessionsView.listError ? (
+          <div className="session-error" role="alert" data-agent-sessions-error>
+            <span>{transportDetailMessage(sessionsView.listError)}</span>
+            <button
+              type="button"
+              className="session-error__retry"
+              data-action="retry-agent-sessions"
+              onClick={() => void loadSessions()}
+            >
+              Try again
+            </button>
+          </div>
+        ) : sessionsView.listReady ? (
+          agentSessions.length === 0 ? (
+            <p className="workspace__detail">No unimported sessions.</p>
+          ) : (
+            <ul className="thread-list" data-agent-sessions>
+              {agentSessions.map((session) => sessionRow(session, false))}
+            </ul>
+          )
+        ) : null}
       </section>
       ) : null}
       <section
@@ -9471,36 +9598,36 @@ export function App() {
             </button>
           </div>
         </div>
-        {resumeOpen ? (
+        {sessionsView.resumeOpen ? (
           <section className="resume-panel" aria-label="Resume local session">
             <h3>Resume local session</h3>
-            {resumeBusy ? (
+            {sessionsView.listBusy ? (
               <LoadingLine className="sidebar__empty">Loading sessions...</LoadingLine>
-            ) : sessions.length === 0 ? (
-              <p className="sidebar__empty">No unimported sessions.</p>
-            ) : (
-              <ul className="thread-list">
-                {sessions.map((session) => (
-                  <li key={`${session.provider}:${session.native_session_id}`}>
-                    <button
-                      type="button"
-                      className="thread-row"
-                      data-session-id={session.native_session_id}
-                      onClick={() => void resumeSession(session)}
-                    >
-                      <span className="thread-row__title">
-                        {session.title || session.native_session_id}
-                      </span>
-                      <span className="thread-row__provider">{session.provider}</span>
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
+            ) : sessionsView.listError ? (
+              <div className="session-error" role="alert" data-resume-sessions-error>
+                <span>{transportDetailMessage(sessionsView.listError)}</span>
+                <button
+                  type="button"
+                  className="session-error__retry"
+                  data-action="retry-resume-sessions"
+                  onClick={() => void loadSessions()}
+                >
+                  Try again
+                </button>
+              </div>
+            ) : sessionsView.listReady ? (
+              sessions.length === 0 ? (
+                <p className="sidebar__empty">No unimported sessions.</p>
+              ) : (
+                <ul className="thread-list">
+                  {sessions.map((session) => sessionRow(session, true))}
+                </ul>
+              )
+            ) : null}
             <button
               type="button"
               data-action="close-resume"
-              onClick={() => setResumeOpen(false)}
+              onClick={() => sessionLoad.closeResume()}
             >
               Close
             </button>

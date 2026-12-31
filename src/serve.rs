@@ -14659,6 +14659,13 @@ exit 1
 
         let (_dir, store) = claimed_store();
         let home = tempfile::tempdir().unwrap();
+        // Pin a provider default in this home's config so the resolved model
+        // never depends on the developer's own harness settings.
+        std::fs::write(
+            crate::config::config_path(home.path()),
+            r#"{"defaultModels":{"claude":"claude-opus-5-5"}}"#,
+        )
+        .unwrap();
         let work = tempfile::tempdir().unwrap();
         let thread = scheduled_thread(&store, work.path());
         let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
@@ -14834,7 +14841,7 @@ exit 1
         .model;
         assert_eq!(
             row["model"], expected,
-            "the listing resolves the harness default for an inherited model"
+            "the listing resolves the configured provider default for an inherited model"
         );
         assert_ne!(
             row["model"], "claude-sonnet-5-5",

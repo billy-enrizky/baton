@@ -299,6 +299,17 @@ import {
   type GitActionState,
 } from "./gitAction";
 import {
+  INITIAL_CHECKPOINT_DIFF,
+  beginCheckpointDiff,
+  checkpointDiffDone,
+  checkpointDiffFailed,
+  checkpointDiffRow,
+  clearCheckpointDiffTransportErrors,
+  isCheckpointDiffCurrent,
+  resetCheckpointDiff,
+  type CheckpointDiffState,
+} from "./checkpointDiff";
+import {
   INITIAL_SKILL_PUBLISH,
   beginSkillPublish,
   closeSkillPublish,
@@ -1569,6 +1580,41 @@ function useGitActionController() {
   };
 }
 
+/// Owns the Changes panel checkpoint diff requests in a ref so every turn
+/// keeps its own spinner, loaded diff, and Try again.
+function useCheckpointDiffController() {
+  const stateRef = useRef<CheckpointDiffState>(INITIAL_CHECKPOINT_DIFF);
+  const [state, setState] = useState<CheckpointDiffState>(INITIAL_CHECKPOINT_DIFF);
+  function commit(next: CheckpointDiffState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    begin(turn: number) {
+      const next = beginCheckpointDiff(stateRef.current, turn);
+      commit(next.state);
+      return next.started ? next.requestId : null;
+    },
+    done(turn: number, requestId: number, diff: CheckpointDiff) {
+      commit(checkpointDiffDone(stateRef.current, turn, requestId, diff));
+    },
+    fail(turn: number, requestId: number, message: string) {
+      commit(checkpointDiffFailed(stateRef.current, turn, requestId, message));
+    },
+    isCurrent(turn: number, requestId: number) {
+      return isCheckpointDiffCurrent(stateRef.current, turn, requestId);
+    },
+    clearTransportErrors(isTransport: (message: string) => boolean) {
+      commit(clearCheckpointDiffTransportErrors(stateRef.current, isTransport));
+    },
+    reset() {
+      commit(resetCheckpointDiff(stateRef.current));
+    },
+  };
+}
+
 /// Owns the Skills & MCP bulk MCP actions and their confirmation forms in a
 /// ref so each action keeps its own form, spinner, failure, and notice.
 function useMcpActionController() {
@@ -1932,7 +1978,7 @@ export function App() {
   const activityLoad = usePanelLoadController();
   const [latestDiff, setLatestDiff] = useState<LatestDiff | null>(null);
   const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
-  const [checkpointDiff, setCheckpointDiff] = useState<CheckpointDiff | null>(null);
+  const checkpointDiffActions = useCheckpointDiffController();
   const [reviewNotes, setReviewNotes] = useState<ReviewNote[]>([]);
   const reviewActions = useReviewActionController();
   const reviewSend = reviewActionRow(reviewActions.state, REVIEW_PAGE_KEY);
@@ -1964,7 +2010,6 @@ export function App() {
   const [editingQueueText, setEditingQueueText] = useState("");
   const queueActions = useQueueActionController();
   const [retryBusy, setRetryBusy] = useState(false);
-  const [checkpointBusyTurn, setCheckpointBusyTurn] = useState<number | null>(null);
   const [quickCommandBusy, setQuickCommandBusy] = useState<string | null>(null);
   const threadArchive = useThreadArchiveController();
   const [fileQuery, setFileQuery] = useState("");
@@ -2243,7 +2288,7 @@ export function App() {
     activityLoad.reset();
     setLatestDiff(null);
     setCheckpoints([]);
-    setCheckpointDiff(null);
+    checkpointDiffActions.reset();
     setReviewNotes([]);
     reviewActions.reset();
     setChecksReport(null);
@@ -3876,6 +3921,7 @@ export function App() {
     clear(setOpenBrowserMessage);
     clear(setBranchError);
     gitActions.clearTransportErrors(isTransportError);
+    checkpointDiffActions.clearTransportErrors(isTransportError);
     threadsLoad.clearErrorIf(isTransportError);
     clear(setThreadDeleteError);
     for (const load of [
@@ -5231,20 +5277,20 @@ export function App() {
   }
 
   async function viewCheckpoint(turn: number) {
-    if (!thread || checkpointBusyTurn !== null) return;
-    setCheckpointBusyTurn(turn);
-    setError(null);
+    if (!thread) return;
+    const requestId = checkpointDiffActions.begin(turn);
+    if (requestId === null) return;
     try {
-      setCheckpointDiff(
-        await request<CheckpointDiff>("checkpoint-diff", {
-          thread: thread.id,
-          turn,
-        }),
-      );
+      const diff = await request<CheckpointDiff>("checkpoint-diff", {
+        thread: thread.id,
+        turn,
+      });
+      if (!checkpointDiffActions.isCurrent(turn, requestId)) return;
+      checkpointDiffActions.done(turn, requestId, diff);
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setCheckpointBusyTurn(null);
+      if (checkpointDiffActions.isCurrent(turn, requestId)) {
+        checkpointDiffActions.fail(turn, requestId, String(caught));
+      }
     }
   }
 
@@ -9666,33 +9712,61 @@ export function App() {
             <p className="workspace__detail">No checkpoints recorded.</p>
           ) : (
             <ul className="grant-list" data-checkpoints>
-              {checkpoints.map((checkpoint) => (
-                <li key={checkpoint.turn}>
-                  <span>Turn {checkpoint.turn}</span>
-                  <button
-                    type="button"
-                    data-action="view-checkpoint"
-                    data-turn={checkpoint.turn}
-                    onClick={() => void viewCheckpoint(checkpoint.turn)}
-                    disabled={checkpointBusyTurn !== null}
-                    aria-busy={checkpointBusyTurn === checkpoint.turn || undefined}
-                  >
-                    {checkpointBusyTurn === checkpoint.turn ? (
-                      <BusyLabel>Loading...</BusyLabel>
-                    ) : (
-                      "View diff"
-                    )}
-                  </button>
-                </li>
-              ))}
+              {checkpoints.map((checkpoint) => {
+                const checkpointView = checkpointDiffRow(
+                  checkpointDiffActions.state,
+                  checkpoint.turn,
+                );
+                return (
+                  <li key={checkpoint.turn} className="checkpoint-row">
+                    <div className="checkpoint-row__head">
+                      <span>Turn {checkpoint.turn}</span>
+                      <button
+                        type="button"
+                        data-action="view-checkpoint"
+                        data-turn={checkpoint.turn}
+                        onClick={() => void viewCheckpoint(checkpoint.turn)}
+                        disabled={checkpointView.busy}
+                        aria-busy={checkpointView.busy || undefined}
+                      >
+                        {checkpointView.busy ? (
+                          <BusyLabel>Loading...</BusyLabel>
+                        ) : (
+                          "View diff"
+                        )}
+                      </button>
+                    </div>
+                    {checkpointView.failure ? (
+                      <div
+                        className="session-error"
+                        role="alert"
+                        data-checkpoint-diff-error={checkpoint.turn}
+                      >
+                        <span>{transportDetailMessage(checkpointView.failure.message)}</span>
+                        <button
+                          type="button"
+                          className="session-error__retry"
+                          data-action="retry-checkpoint-diff"
+                          data-turn={checkpoint.turn}
+                          onClick={() => void viewCheckpoint(checkpoint.turn)}
+                        >
+                          Try again
+                        </button>
+                      </div>
+                    ) : null}
+                    {checkpointView.diff ? (
+                      <pre data-checkpoint-diff={checkpoint.turn}>
+                        {checkpointView.diff.diff || "No changes."}
+                      </pre>
+                    ) : null}
+                  </li>
+                );
+              })}
             </ul>
           )
         ) : changesView.loading || changesView.error ? null : (
           <p className="workspace__detail">No checkpoints recorded.</p>
         )}
-        {checkpointDiff ? (
-          <pre data-checkpoint-diff>{checkpointDiff.diff || "No changes."}</pre>
-        ) : null}
         <details className="commit-box" data-commit-section>
           <summary>
             <ChevronRightIcon aria-hidden width={12} height={12} className="disclosure-chevron" />

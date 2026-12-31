@@ -13341,6 +13341,374 @@ try {
   await gitRaceCommit.locator("summary").click();
   await gitRaceCommit.locator("[data-commit-confirm]").waitFor({ state: "detached", timeout: 10000 });
 
+  // Checkpoint diffs: viewing one checkpoint keeps the other checkpoint
+  // clickable and spinning on its own, a timeout shows inline with Try again
+  // on that checkpoint only, a sibling success clears the transport error
+  // because the host answered, and a loaded diff stays under its own row when
+  // a reload fails.
+  const checkpointDb = openWriteDb();
+  for (const turn of [1, 2]) {
+    checkpointDb
+      .query(
+        "insert into checkpoints (thread_id, turn, git_ref, created_at) values (?, ?, ?, ?) on conflict(thread_id, turn) do update set git_ref = excluded.git_ref",
+      )
+      .run(
+        archiveTarget.id,
+        turn,
+        `refs/baton/checkpoints/${archiveTarget.id}/${turn}`,
+        new Date().toISOString(),
+      );
+  }
+  checkpointDb.close();
+  await workspace.locator('[data-action="refresh-changes"]').click();
+  await workspace.waitForFunction(
+    () => document.querySelectorAll('[data-action="view-checkpoint"]').length === 2,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    type CheckpointGate = {
+      original: (message: unknown) => Promise<unknown>;
+      mode: "pass" | "holdBefore";
+      commands: Set<string>;
+      held: Array<{ message: unknown; resolve: (value: unknown) => void }>;
+    };
+    const gate: CheckpointGate = {
+      original,
+      mode: "holdBefore",
+      commands: new Set(["checkpoint-diff"]),
+      held: [],
+    };
+    (window as unknown as { __batonCheckpointGate?: CheckpointGate }).__batonCheckpointGate =
+      gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const command = (message as { request?: { command?: string } } | null)?.request
+        ?.command;
+      if (
+        gate.mode === "holdBefore" &&
+        command !== undefined &&
+        gate.commands.has(command)
+      ) {
+        return await new Promise((resolve) => {
+          gate.held.push({ message, resolve });
+        });
+      }
+      return await original(message);
+    }) as typeof runtime.sendMessage;
+  });
+  const checkpointOne = workspace.locator(
+    '[data-action="view-checkpoint"][data-turn="1"]',
+  );
+  const checkpointTwo = workspace.locator(
+    '[data-action="view-checkpoint"][data-turn="2"]',
+  );
+  await checkpointOne.click();
+  await workspace
+    .locator('[data-action="view-checkpoint"][data-turn="1"][aria-busy="true"]')
+    .waitFor({ timeout: 15000 });
+  const checkpointFirstHeld = await workspace.evaluate(() => {
+    const first = document.querySelector<HTMLButtonElement>(
+      '[data-action="view-checkpoint"][data-turn="1"]',
+    );
+    const second = document.querySelector<HTMLButtonElement>(
+      '[data-action="view-checkpoint"][data-turn="2"]',
+    );
+    const gate = (
+      window as unknown as { __batonCheckpointGate?: { held: unknown[] } }
+    ).__batonCheckpointGate;
+    return {
+      firstLabel: first?.textContent?.trim() ?? "",
+      firstSpinner: first?.querySelector("[data-spinner]") !== null,
+      firstDisabled: first?.disabled ?? null,
+      secondLabel: second?.textContent?.trim() ?? "",
+      secondDisabled: second?.disabled ?? null,
+      held: gate?.held.length ?? -1,
+    };
+  });
+  if (
+    !checkpointFirstHeld.firstLabel.includes("Loading...") ||
+    !checkpointFirstHeld.firstSpinner ||
+    checkpointFirstHeld.firstDisabled !== true ||
+    checkpointFirstHeld.secondLabel !== "View diff" ||
+    checkpointFirstHeld.secondDisabled !== false ||
+    checkpointFirstHeld.held !== 1
+  ) {
+    throw new Error(
+      `a held checkpoint diff blocked another checkpoint: ${JSON.stringify(checkpointFirstHeld)}`,
+    );
+  }
+  await checkpointTwo.click();
+  await workspace
+    .locator('[data-action="view-checkpoint"][data-turn="2"][aria-busy="true"]')
+    .waitFor({ timeout: 15000 });
+  const checkpointBothHeld = await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonCheckpointGate?: { held: unknown[] } }
+    ).__batonCheckpointGate;
+    const busy = document.querySelectorAll(
+      '[data-action="view-checkpoint"][aria-busy="true"]',
+    ).length;
+    return { held: gate?.held.length ?? -1, busy };
+  });
+  if (checkpointBothHeld.held !== 2 || checkpointBothHeld.busy !== 2) {
+    throw new Error(
+      `two checkpoint diffs should be held independently: ${JSON.stringify(checkpointBothHeld)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonCheckpointGate?: { held: Array<{ resolve: (value: unknown) => void }> };
+      }
+    ).__batonCheckpointGate;
+    const item = gate?.held.shift();
+    if (!item) throw new Error("missing held checkpoint-diff request");
+    item.resolve({ ok: false, error: "Error: native host timed out (checkpoint-diff)" });
+  });
+  await workspace
+    .locator('[data-checkpoint-diff-error="1"]')
+    .waitFor({ timeout: 15000 });
+  const checkpointFailure = await workspace.evaluate(() => {
+    const error = document.querySelector('[data-checkpoint-diff-error="1"]');
+    const retry = error?.querySelector<HTMLButtonElement>(
+      '[data-action="retry-checkpoint-diff"]',
+    );
+    const first = document.querySelector<HTMLButtonElement>(
+      '[data-action="view-checkpoint"][data-turn="1"]',
+    );
+    const second = document.querySelector<HTMLButtonElement>(
+      '[data-action="view-checkpoint"][data-turn="2"]',
+    );
+    const errors = document.querySelectorAll("[data-checkpoint-diff-error]").length;
+    const globalError = document.querySelector("[data-global-error]");
+    return {
+      text: error?.textContent?.trim() ?? "",
+      retryLabel: retry?.textContent?.trim() ?? "",
+      firstBusy: first?.getAttribute("aria-busy") ?? null,
+      firstDisabled: first?.disabled ?? null,
+      firstSpinner: first?.querySelector("[data-spinner]") !== null,
+      secondBusy: second?.getAttribute("aria-busy") ?? null,
+      secondSpinner: second?.querySelector("[data-spinner]") !== null,
+      errors,
+      globalError: globalError?.textContent?.trim() ?? "",
+    };
+  });
+  if (
+    !checkpointFailure.text.includes("Baton Helper is not responding.") ||
+    checkpointFailure.text.includes("native host timed out") ||
+    checkpointFailure.retryLabel !== "Try again" ||
+    checkpointFailure.firstBusy !== null ||
+    checkpointFailure.firstDisabled !== false ||
+    checkpointFailure.firstSpinner ||
+    checkpointFailure.secondBusy !== "true" ||
+    !checkpointFailure.secondSpinner ||
+    checkpointFailure.errors !== 1 ||
+    checkpointFailure.globalError.includes("Baton Helper")
+  ) {
+    throw new Error(
+      `a failed checkpoint diff lost its own state: ${JSON.stringify(checkpointFailure)}`,
+    );
+  }
+  if (process.env.BATON_E2E_CHECKPOINT_DIFF_RACE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.locator("[data-checkpoints]").scrollIntoViewIfNeeded();
+    await settleTransitions(workspace);
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_CHECKPOINT_DIFF_RACE_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  // The second checkpoint's success proves the helper is reachable again, so
+  // the turn 1 timeout clears while its diff lands under turn 2 only.
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonCheckpointGate?: {
+          held: Array<{ message: unknown; resolve: (value: unknown) => void }>;
+        };
+      }
+    ).__batonCheckpointGate;
+    const item = gate?.held.shift();
+    if (!item) throw new Error("missing held checkpoint-diff request");
+    item.resolve({
+      ok: true,
+      response: {
+        ok: true,
+        result: {
+          thread_id: "checkpoint-race",
+          turn: 2,
+          git_ref: "refs/baton/checkpoints/checkpoint-race/2",
+          diff: "diff --git a/demo.txt b/demo.txt\n@@ -1 +1 @@\n-checkpoint 2 old\n+checkpoint 2 new\n",
+          truncated: false,
+        },
+      },
+    });
+  });
+  await workspace
+    .locator('[data-checkpoint-diff="2"]')
+    .waitFor({ timeout: 15000 });
+  const checkpointSecondDone = await workspace.evaluate(() => ({
+    secondDiff: document.querySelector('[data-checkpoint-diff="2"]')?.textContent?.trim() ?? "",
+    firstDiff: document.querySelector('[data-checkpoint-diff="1"]') !== null,
+    firstError:
+      document.querySelector('[data-checkpoint-diff-error="1"]') !== null,
+    firstDisabled:
+      document.querySelector<HTMLButtonElement>(
+        '[data-action="view-checkpoint"][data-turn="1"]',
+      )?.disabled ?? null,
+    secondBusy:
+      document
+        .querySelector('[data-action="view-checkpoint"][data-turn="2"]')
+        ?.getAttribute("aria-busy") ?? null,
+  }));
+  if (
+    !checkpointSecondDone.secondDiff.includes("checkpoint 2 new") ||
+    checkpointSecondDone.firstDiff ||
+    checkpointSecondDone.firstError ||
+    checkpointSecondDone.firstDisabled !== false ||
+    checkpointSecondDone.secondBusy !== null
+  ) {
+    throw new Error(
+      `a checkpoint success cleared the wrong turn: ${JSON.stringify(checkpointSecondDone)}`,
+    );
+  }
+  // Retrying turn 1 lands its diff under its own row and keeps turn 2's diff.
+  await checkpointOne.click();
+  await workspace
+    .locator('[data-action="view-checkpoint"][data-turn="1"][aria-busy="true"]')
+    .waitFor({ timeout: 15000 });
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonCheckpointGate?: {
+          held: Array<{ message: unknown; resolve: (value: unknown) => void }>;
+        };
+      }
+    ).__batonCheckpointGate;
+    const item = gate?.held.shift();
+    if (!item) throw new Error("missing held checkpoint-diff request");
+    item.resolve({
+      ok: true,
+      response: {
+        ok: true,
+        result: {
+          thread_id: "checkpoint-race",
+          turn: 1,
+          git_ref: "refs/baton/checkpoints/checkpoint-race/1",
+          diff: "diff --git a/demo.txt b/demo.txt\n@@ -1 +1 @@\n-checkpoint 1 old\n+checkpoint 1 new\n",
+          truncated: false,
+        },
+      },
+    });
+  });
+  await workspace
+    .locator('[data-checkpoint-diff="1"]')
+    .waitFor({ timeout: 15000 });
+  const checkpointRetried = await workspace.evaluate(() => ({
+    firstDiff: document.querySelector('[data-checkpoint-diff="1"]')?.textContent?.trim() ?? "",
+    secondDiff: document.querySelector('[data-checkpoint-diff="2"]')?.textContent?.trim() ?? "",
+  }));
+  if (
+    !checkpointRetried.firstDiff.includes("checkpoint 1 new") ||
+    !checkpointRetried.secondDiff.includes("checkpoint 2 new")
+  ) {
+    throw new Error(
+      `the checkpoint retry lost a diff: ${JSON.stringify(checkpointRetried)}`,
+    );
+  }
+  // A reload failure on a loaded checkpoint keeps its diff and shows the real
+  // error inline; another checkpoint's success leaves that real error alone.
+  await checkpointOne.click();
+  await workspace
+    .locator('[data-action="view-checkpoint"][data-turn="1"][aria-busy="true"]')
+    .waitFor({ timeout: 15000 });
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonCheckpointGate?: { held: Array<{ resolve: (value: unknown) => void }> };
+      }
+    ).__batonCheckpointGate;
+    const item = gate?.held.shift();
+    if (!item) throw new Error("missing held checkpoint-diff request");
+    item.resolve({ ok: false, error: "no checkpoint for turn 1" });
+  });
+  await workspace
+    .locator('[data-checkpoint-diff-error="1"]')
+    .waitFor({ timeout: 15000 });
+  const checkpointReloadFailed = await workspace.evaluate(() => ({
+    error: document.querySelector('[data-checkpoint-diff-error="1"]')?.textContent?.trim() ?? "",
+    diff: document.querySelector('[data-checkpoint-diff="1"]')?.textContent?.trim() ?? "",
+  }));
+  if (
+    !checkpointReloadFailed.error.includes("no checkpoint for turn 1") ||
+    !checkpointReloadFailed.diff.includes("checkpoint 1 new")
+  ) {
+    throw new Error(
+      `a failed checkpoint reload lost its diff or error: ${JSON.stringify(checkpointReloadFailed)}`,
+    );
+  }
+  await checkpointTwo.click();
+  await workspace
+    .locator('[data-action="view-checkpoint"][data-turn="2"][aria-busy="true"]')
+    .waitFor({ timeout: 15000 });
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonCheckpointGate?: { held: Array<{ resolve: (value: unknown) => void }> };
+      }
+    ).__batonCheckpointGate;
+    const item = gate?.held.shift();
+    if (!item) throw new Error("missing held checkpoint-diff request");
+    item.resolve({
+      ok: true,
+      response: {
+        ok: true,
+        result: {
+          thread_id: "checkpoint-race",
+          turn: 2,
+          git_ref: "refs/baton/checkpoints/checkpoint-race/2",
+          diff: "diff --git a/demo.txt b/demo.txt\n@@ -1 +1 @@\n-checkpoint 2 old\n+checkpoint 2 newer\n",
+          truncated: false,
+        },
+      },
+    });
+  });
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-checkpoint-diff="2"]')
+        ?.textContent?.includes("checkpoint 2 newer") === true,
+    undefined,
+    { timeout: 15000 },
+  );
+  const checkpointOtherDone = await workspace.evaluate(() => ({
+    firstError:
+      document.querySelector('[data-checkpoint-diff-error="1"]') !== null,
+    firstDiff: document.querySelector('[data-checkpoint-diff="1"]') !== null,
+    secondDiff: document.querySelector('[data-checkpoint-diff="2"]')?.textContent?.trim() ?? "",
+  }));
+  if (
+    !checkpointOtherDone.firstError ||
+    !checkpointOtherDone.firstDiff ||
+    !checkpointOtherDone.secondDiff.includes("checkpoint 2 newer")
+  ) {
+    throw new Error(
+      `another checkpoint's success spoke for the failed turn: ${JSON.stringify(checkpointOtherDone)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonCheckpointGate?: { mode: string } }
+    ).__batonCheckpointGate;
+    if (!gate) throw new Error("checkpoint gate missing");
+    gate.mode = "pass";
+  });
+
   // Local commit flow in Changes and Checks tab in the right panel.
   writeFileSync(join(projectDir, "commit-e2e.txt"), "committed from changes panel\n");
   const commitSection = workspace.locator("[data-commit-section]").first();

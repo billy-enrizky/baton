@@ -188,6 +188,37 @@ body {
   color: var(--canvas-text);
 }
 
+.session-error {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--diff-del);
+  font-size: 12px;
+}
+
+.session-error--row {
+  padding: 0 8px 4px;
+}
+
+.session-error__retry {
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  padding: 2px 4px;
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color var(--motion-fast) var(--ease-standard);
+}
+
+.session-error__retry:hover,
+.session-error__retry:focus-visible {
+  color: var(--canvas-text);
+}
+
 .picker-row select:focus-visible,
 .picker-row input:focus-visible,
 .picker-row button:focus-visible,
@@ -5452,6 +5483,23 @@ button:active:not(:disabled) {
   flex: 0 0 auto;
   color: var(--muted);
   font-size: 11px;
+  opacity: 1;
+}
+
+.thread-row__busy {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.thread-row:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.thread-row:disabled[aria-busy="true"] {
   opacity: 1;
 }
 

@@ -12293,6 +12293,489 @@ try {
   });
   await workspace.locator('[data-action="close-side-thread"]').click();
 
+  // Agents session load race: the Local sessions list and its imports run as
+  // two separate sequenced phases. Hold an older sessions reply across a
+  // newer list load, assert the stale reply never paints over the newer rows
+  // or clears the newer spinner, then fail the list and retry. Double-click a
+  // session row (one import only), supersede its held import with another
+  // row, and release the stale import so it cannot open its thread. Finally
+  // fail an import and assert the plain inline error with a retry.
+  for (const entry of [
+    { id: "session-race-a", prompt: "Session race A prompt", reply: "Session race A reply" },
+    { id: "session-race-b", prompt: "Session race B prompt", reply: "Session race B reply" },
+    { id: "session-race-c", prompt: "Session race C prompt", reply: "Session race C reply" },
+  ]) {
+    writeFileSync(
+      join(claudeConfigDir, "projects", "fixture", `${entry.id}.jsonl`),
+      [
+        JSON.stringify({
+          type: "user",
+          sessionId: entry.id,
+          cwd: projectDir,
+          message: { content: entry.prompt },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          message: { content: entry.reply },
+        }),
+      ].join("\n"),
+    );
+  }
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    type Held = { release: () => void };
+    const gate: {
+      original: typeof original;
+      mode: string;
+      held: Held[];
+      importRequests: string[];
+      staleListPending: boolean;
+      freshListPending: boolean;
+      releaseStaleList: null | ((value: unknown) => void);
+    } = {
+      original,
+      mode: "pass",
+      held: [],
+      importRequests: [],
+      staleListPending: false,
+      freshListPending: false,
+      releaseStaleList: null,
+    };
+    (
+      window as unknown as { __batonSessionGate?: typeof gate }
+    ).__batonSessionGate = gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const request = (
+        message as { request?: { command?: string; args?: { session_id?: string } } }
+      ).request;
+      if (request?.command === "sessions") {
+        if (gate.mode === "hold-list") {
+          if (gate.staleListPending) {
+            gate.staleListPending = false;
+            return await new Promise((resolve) => {
+              gate.releaseStaleList = resolve;
+            });
+          }
+          if (gate.freshListPending) {
+            gate.freshListPending = false;
+            const pending = original(message);
+            return await new Promise((resolve, reject) => {
+              gate.held.push({ release: () => pending.then(resolve, reject) });
+            });
+          }
+        }
+        if (gate.mode === "error-list") {
+          return {
+            ok: true,
+            response: {
+              ok: false,
+              error: { message: "The host could not scan sessions" },
+            },
+          };
+        }
+      }
+      if (request?.command === "session-import") {
+        const sessionId = request.args?.session_id ?? "";
+        gate.importRequests.push(sessionId);
+        if (gate.mode === "hold-import-a" && sessionId === "session-race-a") {
+          const pending = original(message);
+          return await new Promise((resolve, reject) => {
+            gate.held.push({ release: () => pending.then(resolve, reject) });
+          });
+        }
+        if (gate.mode === "error-import-c" && sessionId === "session-race-c") {
+          return {
+            ok: true,
+            response: {
+              ok: false,
+              error: { message: "The host could not import this session" },
+            },
+          };
+        }
+      }
+      return original(message);
+    }) as typeof runtime.sendMessage;
+  });
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonSessionGate?: { mode: string; staleListPending: boolean };
+      }
+    ).__batonSessionGate;
+    if (!gate) throw new Error("session gate missing");
+    gate.mode = "hold-list";
+    gate.staleListPending = true;
+  });
+  await workspace.locator('[data-action="refresh-agents"]').click();
+  await workspace.waitForFunction(
+    () =>
+      typeof (
+        window as unknown as { __batonSessionGate?: { releaseStaleList: unknown } }
+      ).__batonSessionGate?.releaseStaleList === "function",
+    undefined,
+    { timeout: 15000 },
+  );
+  const sessionListLoading = await workspace.evaluate(() => {
+    const button = document.querySelector(
+      '[data-action="refresh-agents"]',
+    ) as HTMLButtonElement | null;
+    const line = document.querySelector("[data-agents] .loading-line");
+    return {
+      disabled: button?.disabled ?? null,
+      label: button?.textContent?.trim() ?? "",
+      buttonSpinner: button?.querySelector("[data-spinner]") !== null,
+      lineText: line?.textContent?.trim() ?? "",
+      lineSpinner: line?.querySelector("[data-spinner]") !== null,
+      lineBusy: line?.getAttribute("aria-busy") ?? null,
+    };
+  });
+  if (
+    !sessionListLoading.disabled ||
+    sessionListLoading.label !== "Scanning..." ||
+    !sessionListLoading.buttonSpinner ||
+    sessionListLoading.lineText !== "Scanning sessions..." ||
+    !sessionListLoading.lineSpinner ||
+    sessionListLoading.lineBusy !== "true"
+  ) {
+    throw new Error(
+      `the sessions list loading line lost its spinner: ${JSON.stringify(sessionListLoading)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonSessionGate?: { freshListPending: boolean };
+      }
+    ).__batonSessionGate;
+    if (!gate) throw new Error("session gate missing");
+    gate.freshListPending = true;
+  });
+  await workspace.locator('[data-right-tab="files"]').click();
+  await workspace
+    .locator('.right-panel [data-surface="files"]')
+    .waitFor({ timeout: 15000 });
+  await workspace.locator('[data-right-tab="agents"]').click();
+  await workspace.waitForFunction(
+    () =>
+      (window as unknown as { __batonSessionGate?: { held: unknown[] } })
+        .__batonSessionGate?.held.length === 1,
+    undefined,
+    { timeout: 15000 },
+  );
+  const sessionReloadLoading = await workspace.evaluate(() => {
+    const line = document.querySelector("[data-agents] .loading-line");
+    return {
+      lineText: line?.textContent?.trim() ?? "",
+      lineSpinner: line?.querySelector("[data-spinner]") !== null,
+    };
+  });
+  if (
+    sessionReloadLoading.lineText !== "Scanning sessions..." ||
+    !sessionReloadLoading.lineSpinner
+  ) {
+    throw new Error(
+      `the newer sessions list load lost its spinner: ${JSON.stringify(sessionReloadLoading)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonSessionGate?: { held: Array<{ release: () => void }> };
+      }
+    ).__batonSessionGate;
+    for (const entry of gate?.held ?? []) entry.release();
+  });
+  await workspace
+    .locator('[data-agent-session="session-race-b"]')
+    .waitFor({ timeout: 15000 });
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonSessionGate?: {
+          held: Array<{ release: () => void }>;
+          releaseStaleList: null | ((value: unknown) => void);
+        };
+      }
+    ).__batonSessionGate;
+    if (!gate) throw new Error("session gate missing");
+    gate.held.length = 0;
+    gate.releaseStaleList?.({
+      ok: true,
+      response: {
+        ok: true,
+        result: {
+          sessions: [
+            {
+              provider: "claude",
+              native_session_id: "stale-session-race",
+              title: "Stale session race",
+              model: null,
+              cwd: null,
+              last_active_ms: 1,
+              messages: 1,
+            },
+          ],
+        },
+      },
+    });
+  });
+  await workspace.waitForTimeout(200);
+  const sessionsAfterStale = await workspace.evaluate(() => {
+    const section = document.querySelector("[data-agents]");
+    return {
+      stale: section?.textContent?.includes("Stale session race") ?? false,
+      fresh: section?.textContent?.includes("Session race B prompt") ?? false,
+      loadingLine: section?.querySelector(".loading-line")?.textContent?.trim() ?? null,
+      spinner: section?.querySelector("[data-spinner]") !== null,
+      error:
+        section?.querySelector("[data-agent-sessions-error]")?.textContent?.trim() ??
+        null,
+    };
+  });
+  if (
+    sessionsAfterStale.stale ||
+    !sessionsAfterStale.fresh ||
+    sessionsAfterStale.loadingLine !== null ||
+    sessionsAfterStale.spinner ||
+    sessionsAfterStale.error !== null
+  ) {
+    throw new Error(
+      `an older sessions reply painted or cleared the newer list: ${JSON.stringify(sessionsAfterStale)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonSessionGate?: { mode: string } }
+    ).__batonSessionGate;
+    if (!gate) throw new Error("session gate missing");
+    gate.mode = "error-list";
+  });
+  await workspace.locator('[data-action="refresh-agents"]').click();
+  await workspace
+    .locator("[data-agent-sessions-error]")
+    .waitFor({ timeout: 15000 });
+  const sessionListFailed = await workspace.evaluate(() => {
+    const error = document.querySelector("[data-agent-sessions-error]");
+    const section = document.querySelector("[data-agents]");
+    return {
+      errorText: error?.textContent?.trim() ?? null,
+      retry: error?.querySelector('[data-action="retry-agent-sessions"]') !== null,
+      loadingLine: section?.querySelector(".loading-line")?.textContent?.trim() ?? null,
+      spinner: section?.querySelector("[data-spinner]") !== null,
+    };
+  });
+  if (
+    !sessionListFailed.errorText?.includes("The host could not scan sessions") ||
+    !sessionListFailed.retry ||
+    sessionListFailed.loadingLine !== null ||
+    sessionListFailed.spinner
+  ) {
+    throw new Error(
+      `the sessions list did not show a plain error with retry: ${JSON.stringify(sessionListFailed)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonSessionGate?: { mode: string } }
+    ).__batonSessionGate;
+    if (!gate) throw new Error("session gate missing");
+    gate.mode = "pass";
+  });
+  await workspace.locator('[data-action="retry-agent-sessions"]').click();
+  await workspace
+    .locator('[data-agent-session="session-race-b"]')
+    .waitFor({ timeout: 15000 });
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonSessionGate?: { mode: string } }
+    ).__batonSessionGate;
+    if (!gate) throw new Error("session gate missing");
+    gate.mode = "hold-import-a";
+  });
+  await workspace.locator('[data-agent-session="session-race-a"]').dblclick();
+  await workspace.waitForFunction(
+    () =>
+      (window as unknown as { __batonSessionGate?: { held: unknown[] } })
+        .__batonSessionGate?.held.length === 1,
+    undefined,
+    { timeout: 15000 },
+  );
+  const sessionImporting = await workspace.evaluate(() => {
+    const row = document.querySelector(
+      '[data-agent-session="session-race-a"]',
+    ) as HTMLButtonElement | null;
+    const rowB = document.querySelector(
+      '[data-agent-session="session-race-b"]',
+    ) as HTMLButtonElement | null;
+    const refresh = document.querySelector(
+      '[data-action="refresh-agents"]',
+    ) as HTMLButtonElement | null;
+    return {
+      disabled: row?.disabled ?? null,
+      rowBusy: row?.getAttribute("aria-busy") ?? null,
+      rowText: row?.textContent?.trim() ?? "",
+      rowSpinner: row?.querySelector("[data-spinner]") !== null,
+      rowBDisabled: rowB?.disabled ?? null,
+      refreshDisabled: refresh?.disabled ?? null,
+      refreshText: refresh?.textContent?.trim() ?? "",
+      loadLine:
+        document.querySelector("[data-agents] .loading-line")?.textContent?.trim() ??
+        null,
+      importARequests: (
+        window as unknown as { __batonSessionGate?: { importRequests: string[] } }
+      ).__batonSessionGate?.importRequests.filter(
+        (id) => id === "session-race-a",
+      ).length,
+    };
+  });
+  if (
+    sessionImporting.disabled !== true ||
+    sessionImporting.rowBusy !== "true" ||
+    !sessionImporting.rowText.includes("Importing...") ||
+    !sessionImporting.rowSpinner ||
+    sessionImporting.rowBDisabled !== false ||
+    sessionImporting.refreshDisabled !== false ||
+    sessionImporting.refreshText !== "Refresh" ||
+    sessionImporting.loadLine !== null ||
+    sessionImporting.importARequests !== 1
+  ) {
+    throw new Error(
+      `the session row lost its import spinner or the list raced it: ${JSON.stringify(sessionImporting)}`,
+    );
+  }
+  if (process.env.BATON_E2E_SESSION_RACE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_SESSION_RACE_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace.locator('[data-agent-session="session-race-b"]').click();
+  await workspace
+    .locator(".transcript")
+    .getByText("Session race B prompt")
+    .waitFor({ timeout: 15000 });
+  await workspace
+    .locator('[data-agent-session="session-race-b"]')
+    .waitFor({ state: "detached", timeout: 15000 });
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonSessionGate?: { held: Array<{ release: () => void }> };
+      }
+    ).__batonSessionGate;
+    for (const entry of gate?.held ?? []) entry.release();
+    if (gate) gate.held.length = 0;
+  });
+  await workspace.waitForTimeout(200);
+  const sessionAfterStaleImport = await workspace.evaluate(() => {
+    const transcript = document.querySelector(".transcript")?.textContent ?? "";
+    const section = document.querySelector("[data-agents]");
+    return {
+      transcriptB: transcript.includes("Session race B prompt"),
+      transcriptA: transcript.includes("Session race A prompt"),
+      importing: section?.textContent?.includes("Importing...") ?? false,
+      spinner: section?.querySelector("[data-spinner]") !== null,
+    };
+  });
+  if (
+    !sessionAfterStaleImport.transcriptB ||
+    sessionAfterStaleImport.transcriptA ||
+    sessionAfterStaleImport.importing ||
+    sessionAfterStaleImport.spinner
+  ) {
+    throw new Error(
+      `a stale session import opened its thread or left a spinner: ${JSON.stringify(sessionAfterStaleImport)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonSessionGate?: { mode: string } }
+    ).__batonSessionGate;
+    if (!gate) throw new Error("session gate missing");
+    gate.mode = "error-import-c";
+  });
+  await workspace
+    .locator('[data-agent-session="session-race-c"]')
+    .waitFor({ timeout: 15000 });
+  await workspace.locator('[data-agent-session="session-race-c"]').click();
+  await workspace
+    .locator('[data-agent-session-error="session-race-c"]')
+    .waitFor({ timeout: 15000 });
+  const sessionImportFailed = await workspace.evaluate(() => {
+    const error = document.querySelector(
+      '[data-agent-session-error="session-race-c"]',
+    );
+    const row = document.querySelector(
+      '[data-agent-session="session-race-c"]',
+    ) as HTMLButtonElement | null;
+    const transcript = document.querySelector(".transcript")?.textContent ?? "";
+    return {
+      errorText: error?.textContent?.trim() ?? null,
+      retry:
+        error?.querySelector('[data-action="retry-session-import"]') !== null,
+      rowDisabled: row?.disabled ?? null,
+      rowSpinner: row?.querySelector("[data-spinner]") !== null,
+      transcriptB: transcript.includes("Session race B prompt"),
+      transcriptC: transcript.includes("Session race C prompt"),
+    };
+  });
+  if (
+    !sessionImportFailed.errorText?.includes(
+      "The host could not import this session",
+    ) ||
+    !sessionImportFailed.retry ||
+    sessionImportFailed.rowDisabled !== false ||
+    sessionImportFailed.rowSpinner ||
+    !sessionImportFailed.transcriptB ||
+    sessionImportFailed.transcriptC
+  ) {
+    throw new Error(
+      `the failed session import did not show a plain inline error: ${JSON.stringify(sessionImportFailed)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonSessionGate?: { mode: string } }
+    ).__batonSessionGate;
+    if (!gate) throw new Error("session gate missing");
+    gate.mode = "pass";
+  });
+  await workspace
+    .locator(
+      '[data-agent-session-error="session-race-c"] [data-action="retry-session-import"]',
+    )
+    .click();
+  await workspace
+    .locator(".transcript")
+    .getByText("Session race C prompt")
+    .waitFor({ timeout: 15000 });
+  const sessionImportRetried = await workspace.evaluate(() => ({
+    error:
+      document
+        .querySelector('[data-agent-session-error="session-race-c"]')
+        ?.textContent?.trim() ?? null,
+    spinner: document.querySelector("[data-agents] [data-spinner]") !== null,
+  }));
+  if (sessionImportRetried.error !== null || sessionImportRetried.spinner) {
+    throw new Error(
+      `the session import retry left an error or spinner: ${JSON.stringify(sessionImportRetried)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as { sendMessage: unknown };
+    const gate = (
+      window as unknown as { __batonSessionGate?: { original?: unknown } }
+    ).__batonSessionGate;
+    if (gate?.original) runtime.sendMessage = gate.original;
+    delete (window as unknown as { __batonSessionGate?: unknown }).__batonSessionGate;
+  });
+
   // Start without a folder: reset to the chooser, then open the host-managed
   // scratch workspace. It lands on the new-thread composer with the Connect
   // AI sheet, stays private, and is registered with the host.

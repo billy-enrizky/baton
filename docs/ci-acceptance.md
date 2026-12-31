@@ -1,3 +1,9 @@
+## 2026-12-31 Library timing map refresh
+
+`ci/test-timings-lib.tsv` predated 236 tests added since the previous seed, so the planner assigned 236 tests without a timing. Refresh it from the serial nextest recording in workflow_dispatch run `53039008447` on branch `ci/parallel-frontend` at `dd57c4211`, the same source as main after PR #2550: 4,024 unique rows, 164.2 seconds of test time against 214 seconds of wall time, and the lib-1 summary reports `4024 tests run: 4024 passed (1 leaky), 0 skipped`. Before the refresh the planner warned that 236 tests had no timing and the shards' real workload in the new timings was 42.7, 40.3, 39.6, and 41.7 seconds (shards 1 to 4). After it the planner loads are 41.06 seconds in each shard with 1,006 tests each. The observed shard run phase in the #2550 pull-request run `53040283882` was 12.3 to 18.3 seconds.
+
+Cost: no new run, the map comes from a dispatch already recorded for the parallel frontend; no paid runner and nothing new that needs an account, secret, or increased spend.
+
 ## 2026-12-31 Parallel rustc frontend for the test build
 
 The lib test build was one crate in one rustc invocation, so the single-threaded frontend, not codegen, set the test shard floor. The Test step now wraps the workspace crate's rustc in a `RUSTC_WORKSPACE_WRAPPER` script that runs it with `RUSTC_BOOTSTRAP=1` and `-Zthreads="$(nproc)"`. Dependencies are not wrapped, so the restored Cargo cache and dependency fingerprints stay valid; the wrapper is applied to the focused and full lib paths and to the integration shards in the same step.

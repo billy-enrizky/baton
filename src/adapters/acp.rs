@@ -3076,6 +3076,9 @@ struct AcpReply {
     final_text: String,
     message_id: Option<String>,
     since_tool: String,
+    /// Bytes of `since_tool` appended by chunks of the current message since
+    /// its last complete snapshot. A snapshot replaces exactly this suffix.
+    streamed_prefix_len: usize,
     last_flushed: Option<String>,
     running_tools: Vec<String>,
 }
@@ -3095,8 +3098,23 @@ impl AcpReply {
         };
         if self.message_id.as_deref() != Some(id) {
             self.final_text.clear();
+            self.streamed_prefix_len = 0;
             self.message_id = Some(id.to_string());
         }
+    }
+
+    /// A complete snapshot replaces the streamed prefix of its own message:
+    /// every earlier message buffered since the last tool stays intact and
+    /// only the chunks streamed for this one are swapped.
+    fn apply_snapshot(&mut self, text: &str) {
+        let keep = self
+            .since_tool
+            .len()
+            .saturating_sub(self.streamed_prefix_len);
+        self.since_tool.truncate(keep);
+        self.since_tool.push_str(text);
+        self.streamed_prefix_len = 0;
+        self.final_text = text.to_string();
     }
 
     /// A tool start is a reply boundary only when it opens a new running tool.
@@ -3131,6 +3149,7 @@ impl AcpReply {
             return None;
         }
         let text = std::mem::take(&mut self.since_tool);
+        self.streamed_prefix_len = 0;
         self.last_flushed = Some(text.clone());
         if self.final_text.is_empty() || text.ends_with(&self.final_text) {
             self.final_text.clear();
@@ -3244,6 +3263,7 @@ fn handle_session_update(
             if !text.is_empty() {
                 reply.final_text.push_str(text);
                 reply.since_tool.push_str(text);
+                reply.streamed_prefix_len += text.len();
                 let _ = emit.send(TurnEvent::TextDelta {
                     text: text.to_string(),
                 });
@@ -3258,8 +3278,7 @@ fn handle_session_update(
                     .collect::<Vec<_>>()
                     .join("");
                 if !text.is_empty() {
-                    reply.final_text = text;
-                    reply.since_tool = reply.final_text.clone();
+                    reply.apply_snapshot(&text);
                     let _ = emit.send(TurnEvent::AssistantText {
                         text: reply.final_text.clone(),
                     });
@@ -4533,7 +4552,24 @@ impl BatonAdapter for AcpAdapter {
                             }
                         }
                         _ => {
-                            if !reply_seen {
+                            if reply_seen {
+                                // Session-scoped state the agent reports after
+                                // its prompt reply still applies; turn content
+                                // and compaction reports belong to the next
+                                // turn.
+                                if matches!(
+                                    variant,
+                                    "session_info_update" | "usage_update" | "goal_updated"
+                                ) {
+                                    handle_session_update(
+                                        &update,
+                                        &self.key,
+                                        &emit,
+                                        &mut reply,
+                                        tool_cwd.as_deref(), &session_id,
+                                    );
+                                }
+                            } else {
                                 emit_acp_compaction(&update, &emit, &mut reply);
                                 handle_session_update(
                                     &update,
@@ -6485,6 +6521,73 @@ mod tests {
             reply.completion_text(),
             "after",
             "text after the boundary starts a new reply instead of merging into the snapshot"
+        );
+    }
+
+    #[test]
+    fn two_snapshot_messages_keep_both_in_the_pre_tool_buffer() {
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        let provider = crate::types::ProviderKey::from(crate::types::ProviderId::Grok);
+        let mut reply = AcpReply::default();
+        for update in [
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "m1",
+                "content": { "text": "First" },
+            }),
+            json!({
+                "sessionUpdate": "agent_message",
+                "messageId": "m1",
+                "content": [{ "type": "text", "text": "First full" }],
+            }),
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "m2",
+                "content": { "text": "Sec" },
+            }),
+            json!({
+                "sessionUpdate": "agent_message",
+                "messageId": "m2",
+                "content": [{ "type": "text", "text": "Second full" }],
+            }),
+        ] {
+            handle_session_update(&update, &provider, &sender, &mut reply, None, "");
+        }
+        emit_acp_compaction(
+            &json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "c1",
+                "status": "in_progress",
+            }),
+            &sender,
+            &mut reply,
+        );
+        assert_eq!(
+            reply.last_flushed.as_deref(),
+            Some("First fullSecond full"),
+            "each snapshot replaces only its own message's streamed prefix"
+        );
+        assert_eq!(
+            reply.completion_text(),
+            "First fullSecond full",
+            "the boundary closes both messages in order"
+        );
+        handle_session_update(
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "m3",
+                "content": { "text": "after" },
+            }),
+            &provider,
+            &sender,
+            &mut reply,
+            None,
+            "",
+        );
+        assert_eq!(
+            reply.completion_text(),
+            "after",
+            "text after the boundary starts a new reply"
         );
     }
 

@@ -6021,3 +6021,190 @@ async fn acp_compaction_report_sent_after_the_prompt_reply_does_not_reach_the_tu
     );
     adapter.dispose().await.unwrap();
 }
+
+async fn fake_acp_agent_post_reply_metadata_hold(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let id = frame.get("id").cloned();
+        let update = |value: Value| {
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": { "sessionId": "post-reply-session", "update": value }
+            })
+        };
+        match method.as_str() {
+            "initialize" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "protocolVersion": 2, "authMethods": [] }
+                    }),
+                )
+                .await;
+            }
+            "session/new" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "sessionId": "post-reply-session" }
+                    }),
+                )
+                .await;
+            }
+            "session/resume"
+            | "session/load"
+            | "session/set_mode"
+            | "session/set_config_option"
+            | "session/set_model" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+            }
+            "session/prompt" => {
+                // A background terminal keeps the turn open after the reply,
+                // so metadata the agent reports then still belongs to it.
+                send_frames(
+                    &mut write,
+                    &[
+                        update(json!({
+                            "sessionUpdate": "terminal_update",
+                            "terminalId": "term-1",
+                            "command": "sleep 60"
+                        })),
+                        update(json!({
+                            "sessionUpdate": "state_update",
+                            "state": "idle",
+                            "stopReason": "end_turn",
+                            "background": [ { "type": "terminal", "terminalId": "term-1" } ]
+                        })),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "stopReason": "end_turn" }
+                        }),
+                        update(json!({
+                            "sessionUpdate": "session_info_update",
+                            "_meta": {
+                                "opencode/goal": { "objective": "held goal", "status": "active" }
+                            }
+                        })),
+                        update(json!({
+                            "sessionUpdate": "usage_update",
+                            "used": 42,
+                            "size": 200000
+                        })),
+                        update(json!({
+                            "sessionUpdate": "compaction_update",
+                            "compactionId": "after",
+                            "status": "in_progress"
+                        })),
+                        update(json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "text": "after-reply text" }
+                        })),
+                    ],
+                )
+                .await;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_session_metadata_after_the_prompt_reply_still_reaches_a_held_turn() {
+    let spawner: HalvesSpawner = Arc::new(
+        |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_acp_agent_post_reply_metadata_hold(
+                server_read,
+                server_write,
+            ));
+            Ok(halves)
+        },
+    );
+    let mut adapter = AcpAdapter::new(ProviderId::Antigravity, spawner)
+        .with_background_hold_grace(Duration::from_millis(250));
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.start_turn(
+            baton::adapters::TurnStartInput {
+                turn: 1,
+                thread_id: "bt".into(),
+                cwd: "/work".into(),
+                model: "model".into(),
+                effort: None,
+                prompt: "start a server".into(),
+                permission_mode: PermissionMode::Default,
+                auth_env: vec![],
+                prompt_suggestions: false,
+            },
+            None,
+            event_sender,
+        ),
+    )
+    .await
+    .expect("the held turn settles within 5s")
+    .expect("the held turn does not fail");
+    let events: Vec<TurnEvent> = event_receiver.try_iter().collect();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            TurnEvent::ThreadGoal { goal: Some(goal), status: GoalStatus::Active }
+                if goal == "held goal"
+        )),
+        "a goal reported after the prompt reply still reaches the held turn: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::ContextUsed { tokens: 42 })),
+        "a context reading reported after the prompt reply still reaches the held turn: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::ContextWindow { tokens: 200000 })),
+        "a context window reported after the prompt reply still reaches the held turn: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            TurnEvent::ToolStarted { tool, .. } if tool == "compact"
+        )),
+        "a compaction report sent after the prompt reply must not add a row: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            TurnEvent::TextDelta { text } if text.contains("after-reply text")
+        )),
+        "a message chunk sent after the prompt reply stays out of the held turn: {events:?}"
+    );
+    adapter.dispose().await.unwrap();
+}

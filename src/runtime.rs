@@ -3107,6 +3107,9 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
     let secrets_for_forwarder = secrets.clone();
     let forwarder = std::thread::spawn(move || {
         let mut pre_tool_text = String::new();
+        // Bytes appended to `pre_tool_text` by deltas since the last complete
+        // snapshot: a snapshot replaces exactly this suffix of its own message.
+        let mut pre_tool_streamed_len = 0usize;
         let mut reasoning_text = String::new();
         let mut saw_tool = false;
         let reasoning = ReasoningSink {
@@ -3262,6 +3265,7 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                         *last_flushed_reply_for_thread.lock().unwrap() = None;
                     }
                     pre_tool_text.push_str(text);
+                    pre_tool_streamed_len += text.len();
                     let _ = tui_sender.send((event_thread_id.clone(), event));
                 }
                 TurnEvent::AssistantText { text } => {
@@ -3271,10 +3275,13 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                         record_reasoning_error(&reasoning_error_for_thread, error);
                     }
                     if !text.is_empty() {
-                        // A complete snapshot replaces the streamed prefix for
-                        // this message, so the pre-tool buffer must close with
-                        // the snapshot text at the next boundary.
-                        pre_tool_text = text.clone();
+                        // A complete snapshot replaces the streamed prefix of
+                        // its own message, so an earlier message buffered since
+                        // the last tool stays intact for the next boundary.
+                        let keep = pre_tool_text.len().saturating_sub(pre_tool_streamed_len);
+                        pre_tool_text.truncate(keep);
+                        pre_tool_text.push_str(text);
+                        pre_tool_streamed_len = 0;
                         // A complete message is a new assistant reply even when
                         // its text matches the reply already flushed at a tool.
                         if saw_tool {
@@ -3328,6 +3335,7 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                             }
                         }
                         pre_tool_text.clear();
+                        pre_tool_streamed_len = 0;
                     }
                     record_tool_event(&mut tools_for_thread.lock().unwrap(), &event);
                     let _ = tui_sender.send((event_thread_id.clone(), event));
@@ -4727,6 +4735,7 @@ mod tests {
         ToolProgressUpdate,
         SnapshotAtBoundary,
         SnapshotThenTextAfterBoundary,
+        TwoSnapshotsBeforeTool,
         Reasoning,
     }
 
@@ -4974,9 +4983,7 @@ mod tests {
                         tool: "Read".into(),
                         detail: Some("README.md".into()),
                     });
-                    let _ = emit.send(TurnEvent::TextDelta {
-                        text: "ld".into(),
-                    });
+                    let _ = emit.send(TurnEvent::TextDelta { text: "ld".into() });
                     let _ = emit.send(TurnEvent::ToolCompleted {
                         id: Some("t1".into()),
                         tool: "Read".into(),
@@ -5023,6 +5030,39 @@ mod tests {
                     });
                     let _ = emit.send(TurnEvent::AssistantText {
                         text: "prefix rest".into(),
+                    });
+                    let _ = emit.send(TurnEvent::ToolStarted {
+                        id: Some("t1".into()),
+                        tool: "compact".into(),
+                        detail: Some("compacting context".into()),
+                    });
+                    let _ = emit.send(TurnEvent::ToolCompleted {
+                        id: Some("t1".into()),
+                        tool: "compact".into(),
+                        detail: Some("context compacted".into()),
+                        exit_code: Some(0),
+                        declined: false,
+                    });
+                    let _ = emit.send(TurnEvent::TextDelta {
+                        text: "after".into(),
+                    });
+                    let _ = emit.send(TurnEvent::TurnCompleted {
+                        final_text: "after".into(),
+                        usage: None,
+                        native_session_id: None,
+                        rollout_path: None,
+                    });
+                }
+                AdapterMode::TwoSnapshotsBeforeTool => {
+                    let _ = emit.send(TurnEvent::TextDelta {
+                        text: "First".into(),
+                    });
+                    let _ = emit.send(TurnEvent::AssistantText {
+                        text: "First full".into(),
+                    });
+                    let _ = emit.send(TurnEvent::TextDelta { text: "Sec".into() });
+                    let _ = emit.send(TurnEvent::AssistantText {
+                        text: "Second full".into(),
                     });
                     let _ = emit.send(TurnEvent::ToolStarted {
                         id: Some("t1".into()),
@@ -11527,6 +11567,24 @@ mod tests {
             assistants,
             vec!["prefix rest", "after"],
             "the boundary closes the snapshot and later text is its own reply"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_snapshot_messages_before_a_tool_are_stored_together() {
+        let (store, thread_id, result) =
+            run_scripted_turn(AdapterMode::TwoSnapshotsBeforeTool).await;
+        result.expect("two snapshot turn completes");
+        let messages = store.lock().unwrap().list_messages(&thread_id).unwrap();
+        let assistants: Vec<&str> = messages
+            .iter()
+            .filter(|message| message.role == "assistant")
+            .map(|message| message.text.as_str())
+            .collect();
+        assert_eq!(
+            assistants,
+            vec!["First fullSecond full", "after"],
+            "a snapshot replaces only its own message's streamed prefix"
         );
     }
 

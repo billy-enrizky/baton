@@ -2914,6 +2914,9 @@ struct ThreadRunState {
     submit_pending: bool,
     queued_provider: Option<crate::types::ProviderKey>,
     streaming_text: String,
+    /// Bytes of `streaming_text` appended by deltas since the last complete
+    /// `AssistantText` snapshot. A snapshot replaces exactly this suffix.
+    streaming_prefix_len: usize,
     /// Text that closed before a tool started, keyed by the tool index it
     /// precedes. The renderer interleaves these blocks with the tool rows.
     pre_tool_blocks: Vec<(usize, String)>,
@@ -2928,6 +2931,13 @@ struct ThreadRunState {
     /// The engine's turn number for the running turn. The secondary pane uses
     /// it to tell history loaded from the store apart from live blocks.
     turn: Option<i64>,
+}
+
+impl ThreadRunState {
+    fn clear_streaming(&mut self) {
+        self.streaming_text.clear();
+        self.streaming_prefix_len = 0;
+    }
 }
 
 /// A sign-out confirmed while a turn was running. The interrupted thread must
@@ -3254,6 +3264,9 @@ pub struct TuiState {
     warmed_provider: Option<crate::types::ProviderKey>,
     queued_provider: Option<crate::types::ProviderKey>,
     streaming_text: String,
+    /// Bytes of `streaming_text` appended by deltas since the last complete
+    /// `AssistantText` snapshot. A snapshot replaces exactly this suffix.
+    streaming_prefix_len: usize,
     /// Text that closed before a tool started, keyed by the tool index it
     /// precedes. The renderer interleaves these blocks with the tool rows.
     pre_tool_blocks: Vec<(usize, String)>,
@@ -3812,6 +3825,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         warmed_provider: None,
         queued_provider: None,
         streaming_text: String::new(),
+        streaming_prefix_len: 0,
         pre_tool_blocks: Vec::new(),
         assistant_text_since_tool: false,
         reasoning_text: String::new(),
@@ -6283,7 +6297,7 @@ fn apply_engine_event(
                     run.provider_finished = false;
                     run.submit_pending = false;
                     run.queued_provider = Some(provider.clone());
-                    run.streaming_text.clear();
+                    run.clear_streaming();
                     run.pre_tool_blocks.clear();
                     run.assistant_text_since_tool = false;
                     run.tool_lines.clear();
@@ -6297,7 +6311,7 @@ fn apply_engine_event(
                 "queued for {provider}; waiting for that provider's active turn to finish"
             ));
             state.queued_provider = Some(provider);
-            state.streaming_text.clear();
+            state.clear_streaming();
             state.pre_tool_blocks.clear();
             state.assistant_text_since_tool = false;
             state.tool_lines.clear();
@@ -6324,7 +6338,7 @@ fn apply_engine_event(
                     run.provider_finished = false;
                     run.submit_pending = false;
                     run.queued_provider = None;
-                    run.streaming_text.clear();
+                    run.clear_streaming();
                     run.pre_tool_blocks.clear();
                     run.assistant_text_since_tool = false;
                     run.tool_lines.clear();
@@ -6335,7 +6349,7 @@ fn apply_engine_event(
             state.running = true;
             state.provider_finished = false;
             state.queued_provider = None;
-            state.streaming_text.clear();
+            state.clear_streaming();
             state.pre_tool_blocks.clear();
             state.assistant_text_since_tool = false;
             state.reasoning_text.clear();
@@ -6406,7 +6420,7 @@ fn apply_engine_event(
                     run.provider_finished = false;
                     run.submit_pending = false;
                     run.queued_provider = None;
-                    run.streaming_text.clear();
+                    run.clear_streaming();
                     run.pre_tool_blocks.clear();
                     run.assistant_text_since_tool = false;
                     run.tool_lines.clear();
@@ -6511,7 +6525,7 @@ fn apply_engine_event(
                 .retain(|(thread, _)| thread != &active_thread);
             state.provider_finished = false;
             state.queued_provider = None;
-            state.streaming_text.clear();
+            state.clear_streaming();
             state.pre_tool_blocks.clear();
             state.assistant_text_since_tool = false;
             state.live_turn = None;
@@ -7052,7 +7066,7 @@ fn apply_engine_event(
                     state.running = false;
                     state.provider_finished = false;
                     state.queued_provider = None;
-                    state.streaming_text.clear();
+                    state.clear_streaming();
                     state.pre_tool_blocks.clear();
                     state.assistant_text_since_tool = false;
                     state.live_turn = None;
@@ -7102,7 +7116,7 @@ fn apply_engine_event(
                     run.provider_finished = false;
                     run.submit_pending = false;
                     run.queued_provider = None;
-                    run.streaming_text.clear();
+                    run.clear_streaming();
                     run.pre_tool_blocks.clear();
                     run.assistant_text_since_tool = false;
                     run.tool_lines.clear();
@@ -7510,11 +7524,13 @@ fn apply_orchestration_event(
                     state.running = true;
                     state.provider_finished = false;
                     push_text_delta(&mut state.streaming_text, &text);
+                    state.streaming_prefix_len += text.len();
                 } else {
                     let run = state.background_runs.entry(thread_id).or_default();
                     run.running = true;
                     run.provider_finished = false;
                     push_text_delta(&mut run.streaming_text, &text);
+                    run.streaming_prefix_len += text.len();
                 }
             }
             OrchestrationProgress::WorkerStarted {
@@ -7585,7 +7601,7 @@ fn apply_orchestration_event(
                                 state.history.extend(fresh);
                             }
                             state.history_older = older;
-                            state.streaming_text.clear();
+                            state.clear_streaming();
                             state.pre_tool_blocks.clear();
                             state.assistant_text_since_tool = false;
                             state.tool_lines.clear();
@@ -7688,9 +7704,17 @@ fn apply_orchestration_event(
                 }
                 if let Some(thread_id) = thread_id {
                     if state.thread.id == thread_id {
-                        push_worker_message(&mut state.streaming_text, &text);
+                        push_worker_message(
+                            &mut state.streaming_text,
+                            &mut state.streaming_prefix_len,
+                            &text,
+                        );
                     } else if let Some(run) = state.background_runs.get_mut(&thread_id) {
-                        push_worker_message(&mut run.streaming_text, &text);
+                        push_worker_message(
+                            &mut run.streaming_text,
+                            &mut run.streaming_prefix_len,
+                            &text,
+                        );
                     }
                 }
             }
@@ -8879,35 +8903,25 @@ fn pre_tool_block_lines_for(
 }
 
 /// A secondary pane loads stored history when it opens. A pre-tool reply the
-/// runtime stored before that load is already in the history, so the live
-/// block with the same turn and text must not render again. Blocks stored
-/// after the pane opened are absent from the history and still render.
-fn loaded_pre_tool_blocks(
-    history: &[MessageRow],
-    turn: i64,
-) -> std::collections::HashMap<String, usize> {
-    let mut loaded = std::collections::HashMap::new();
-    for message in history {
-        if message.role == "assistant" && message.turn == turn {
-            let text = crate::sanitize::sanitize_for_markdown(&message.text).into_owned();
-            *loaded.entry(text).or_insert(0) += 1;
-        }
-    }
-    loaded
+/// runtime stored before that load is already in the history, so the matching
+/// live block must not render again. Both append in tool order, and the
+/// runtime stores redacted text while the live block still holds separately
+/// streamed deltas, so the stored count decides which leading blocks are
+/// already on screen. Blocks stored after the pane opened are absent from the
+/// history and still render.
+fn loaded_pre_tool_block_count(history: &[MessageRow], turn: i64) -> usize {
+    history
+        .iter()
+        .filter(|message| message.role == "assistant" && message.turn == turn)
+        .count()
 }
 
-fn skip_loaded_pre_tool_block(
-    loaded: &mut std::collections::HashMap<String, usize>,
-    text: &str,
-) -> bool {
-    let text = crate::sanitize::sanitize_for_markdown(text);
-    match loaded.get_mut(text.as_ref()) {
-        Some(count) if *count > 0 => {
-            *count -= 1;
-            true
-        }
-        _ => false,
+fn skip_loaded_pre_tool_block(loaded: &mut usize) -> bool {
+    if *loaded == 0 {
+        return false;
     }
+    *loaded -= 1;
+    true
 }
 
 fn push_text_delta(streaming_text: &mut String, text: &str) {
@@ -8916,9 +8930,28 @@ fn push_text_delta(streaming_text: &mut String, text: &str) {
     streaming_text.push_str(text);
 }
 
-fn set_terminal_text(streaming_text: &mut String, final_text: String) {
+/// A complete `AssistantText` snapshot replaces the streamed prefix of its own
+/// message. Text buffered from an earlier message since the last tool stays in
+/// front of it.
+fn replace_streamed_prefix(
+    streaming_text: &mut String,
+    streamed_prefix_len: &mut usize,
+    snapshot: &str,
+) {
+    let keep = streaming_text.len().saturating_sub(*streamed_prefix_len);
+    streaming_text.truncate(keep);
+    streaming_text.push_str(snapshot);
+    *streamed_prefix_len = 0;
+}
+
+fn set_terminal_text(
+    streaming_text: &mut String,
+    streamed_prefix_len: &mut usize,
+    final_text: String,
+) {
     if !final_text.is_empty() {
         *streaming_text = crate::sanitize::sanitize_for_markdown(&final_text).into_owned();
+        *streamed_prefix_len = 0;
     }
 }
 
@@ -8943,11 +8976,12 @@ fn terminal_text_already_shown(
 
 /// A worker that sends no text delta can still send more than one whole
 /// assistant message. Keep each message separate in the live fallback.
-fn push_worker_message(streaming_text: &mut String, text: &str) {
+fn push_worker_message(streaming_text: &mut String, streamed_prefix_len: &mut usize, text: &str) {
     if !streaming_text.is_empty() && !streaming_text.ends_with('\n') {
         streaming_text.push('\n');
     }
-    push_text_delta(streaming_text, text);
+    streaming_text.push_str(text);
+    *streamed_prefix_len = 0;
 }
 
 /// A terminal turn owns no running tool after it settles. A provider that ends
@@ -9383,6 +9417,7 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
             state.provider_finished = false;
             state.retry_by_thread.remove(&state.thread.id);
             push_text_delta(&mut state.streaming_text, &text);
+            state.streaming_prefix_len += text.len();
         }
         TurnEvent::ReasoningDelta { text } => {
             state.provider_finished = false;
@@ -9391,7 +9426,11 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
         }
         TurnEvent::AssistantText { text } => {
             if !text.is_empty() {
-                state.streaming_text = text;
+                replace_streamed_prefix(
+                    &mut state.streaming_text,
+                    &mut state.streaming_prefix_len,
+                    &text,
+                );
                 state.assistant_text_since_tool = true;
             }
         }
@@ -9430,6 +9469,7 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
                     tool_count,
                     &mut state.streaming_text,
                 );
+                state.streaming_prefix_len = 0;
                 if had_text {
                     state.assistant_text_since_tool = false;
                 }
@@ -9568,7 +9608,11 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
                 );
                 state.assistant_text_since_tool = false;
                 if !already_shown {
-                    set_terminal_text(&mut state.streaming_text, final_text);
+                    set_terminal_text(
+                        &mut state.streaming_text,
+                        &mut state.streaming_prefix_len,
+                        final_text,
+                    );
                 }
                 state.provider_finished = true;
             }
@@ -9681,7 +9725,7 @@ fn background_queue_advance(
     run.running = true;
     run.provider_finished = false;
     run.queued_provider = None;
-    run.streaming_text.clear();
+    run.clear_streaming();
     run.pre_tool_blocks.clear();
     run.assistant_text_since_tool = false;
     run.tool_lines.clear();
@@ -9751,6 +9795,7 @@ fn apply_background_turn_event(state: &mut TuiState, thread_id: &str, event: Tur
         TurnEvent::TextDelta { text } => {
             run.provider_finished = false;
             push_text_delta(&mut run.streaming_text, &text);
+            run.streaming_prefix_len += text.len();
         }
         TurnEvent::ReasoningDelta { text } => {
             run.provider_finished = false;
@@ -9758,7 +9803,11 @@ fn apply_background_turn_event(state: &mut TuiState, thread_id: &str, event: Tur
         }
         TurnEvent::AssistantText { text } => {
             if !text.is_empty() {
-                run.streaming_text = text;
+                replace_streamed_prefix(
+                    &mut run.streaming_text,
+                    &mut run.streaming_prefix_len,
+                    &text,
+                );
                 run.assistant_text_since_tool = true;
             }
         }
@@ -9772,6 +9821,7 @@ fn apply_background_turn_event(state: &mut TuiState, thread_id: &str, event: Tur
                     tool_count,
                     &mut run.streaming_text,
                 );
+                run.streaming_prefix_len = 0;
                 if had_text {
                     run.assistant_text_since_tool = false;
                 }
@@ -9814,7 +9864,11 @@ fn apply_background_turn_event(state: &mut TuiState, thread_id: &str, event: Tur
             );
             run.assistant_text_since_tool = false;
             if !already_shown {
-                set_terminal_text(&mut run.streaming_text, final_text);
+                set_terminal_text(
+                    &mut run.streaming_text,
+                    &mut run.streaming_prefix_len,
+                    final_text,
+                );
             }
             stop_running_tools(&mut run.tool_lines);
             run.live_subagents.clear();
@@ -28948,7 +29002,7 @@ fn dispatch_submit(
         state.provider_finished = false;
         state.submit_pending = true;
         state.queued_provider = None;
-        state.streaming_text.clear();
+        state.clear_streaming();
         state.pre_tool_blocks.clear();
         state.assistant_text_since_tool = false;
         state.tool_lines.clear();
@@ -50239,7 +50293,7 @@ fn submit_question_follow_up(
         run.running = true;
         run.provider_finished = false;
         run.queued_provider = None;
-        run.streaming_text.clear();
+        run.clear_streaming();
         run.pre_tool_blocks.clear();
         run.assistant_text_since_tool = false;
         run.tool_lines.clear();
@@ -52351,8 +52405,8 @@ fn draw_secondary_body(
     let skip = state.secondary_history.len().saturating_sub(50);
     let mut loaded_pre_tool = run
         .and_then(|run| run.turn)
-        .map(|turn| loaded_pre_tool_blocks(&state.secondary_history[skip..], turn))
-        .unwrap_or_default();
+        .map(|turn| loaded_pre_tool_block_count(&state.secondary_history[skip..], turn))
+        .unwrap_or(0);
     for message in state.secondary_history.iter().skip(skip) {
         match message.role.as_str() {
             "tool" => {
@@ -52465,7 +52519,7 @@ fn draw_secondary_body(
             });
         for (index, tool_line) in run.tool_lines.iter().enumerate() {
             for (_, text) in run.pre_tool_blocks.iter().filter(|(at, _)| *at == index) {
-                if skip_loaded_pre_tool_block(&mut loaded_pre_tool, text) {
+                if skip_loaded_pre_tool_block(&mut loaded_pre_tool) {
                     continue;
                 }
                 lines.extend(pre_tool_block_lines_for(
@@ -52501,7 +52555,7 @@ fn draw_secondary_body(
             .iter()
             .filter(|(at, _)| *at >= run.tool_lines.len())
         {
-            if skip_loaded_pre_tool_block(&mut loaded_pre_tool, text) {
+            if skip_loaded_pre_tool_block(&mut loaded_pre_tool) {
                 continue;
             }
             lines.extend(pre_tool_block_lines_for(
@@ -52978,6 +53032,11 @@ impl ConfigCache {
 }
 
 impl TuiState {
+    fn clear_streaming(&mut self) {
+        self.streaming_text.clear();
+        self.streaming_prefix_len = 0;
+    }
+
     fn configured_agents(
         &self,
     ) -> std::collections::BTreeMap<crate::types::ProviderKey, crate::config::ConfiguredAgent> {
@@ -53793,6 +53852,7 @@ impl TuiState {
             submit_pending: self.submit_pending,
             queued_provider: self.queued_provider.clone(),
             streaming_text: std::mem::take(&mut self.streaming_text),
+            streaming_prefix_len: std::mem::take(&mut self.streaming_prefix_len),
             pre_tool_blocks: std::mem::take(&mut self.pre_tool_blocks),
             assistant_text_since_tool: self.assistant_text_since_tool,
             reasoning_text: std::mem::take(&mut self.reasoning_text),
@@ -53834,6 +53894,7 @@ impl TuiState {
                 self.submit_pending = run.submit_pending;
                 self.queued_provider = run.queued_provider;
                 self.streaming_text = run.streaming_text;
+                self.streaming_prefix_len = run.streaming_prefix_len;
                 self.pre_tool_blocks = run.pre_tool_blocks;
                 self.assistant_text_since_tool = run.assistant_text_since_tool;
                 self.reasoning_text = run.reasoning_text;
@@ -53848,7 +53909,7 @@ impl TuiState {
                 self.provider_finished = false;
                 self.submit_pending = false;
                 self.queued_provider = None;
-                self.streaming_text.clear();
+                self.clear_streaming();
                 self.pre_tool_blocks.clear();
                 self.assistant_text_since_tool = false;
                 self.reasoning_text.clear();
@@ -54582,6 +54643,7 @@ mod tests {
             warmed_provider: None,
             queued_provider: None,
             streaming_text: String::new(),
+            streaming_prefix_len: 0,
             pre_tool_blocks: Vec::new(),
             assistant_text_since_tool: false,
             reasoning_text: String::new(),
@@ -64956,6 +65018,7 @@ mod tests {
                 submit_pending: false,
                 queued_provider: None,
                 streaming_text: String::new(),
+                streaming_prefix_len: 0,
                 pre_tool_blocks: Vec::new(),
                 assistant_text_since_tool: false,
                 reasoning_text: String::new(),
@@ -65749,6 +65812,57 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_replaces_only_its_own_message_before_a_tool() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.running = true;
+        apply_turn_event(
+            &mut state,
+            TurnEvent::TextDelta {
+                text: "First".into(),
+            },
+        );
+        apply_turn_event(
+            &mut state,
+            TurnEvent::AssistantText {
+                text: "First full".into(),
+            },
+        );
+        apply_turn_event(
+            &mut state,
+            TurnEvent::TextDelta {
+                text: "Sec".into(),
+            },
+        );
+        apply_turn_event(
+            &mut state,
+            TurnEvent::AssistantText {
+                text: "Second full".into(),
+            },
+        );
+        assert_eq!(
+            state.streaming_text, "First fullSecond full",
+            "the second snapshot must not erase the first message"
+        );
+        apply_turn_event(
+            &mut state,
+            TurnEvent::ToolStarted {
+                id: Some("t1".into()),
+                tool: "compact".into(),
+                detail: Some("compacting context".into()),
+            },
+        );
+        assert_eq!(
+            state.pre_tool_blocks,
+            vec![(0, "First fullSecond full".to_string())],
+            "the boundary closes both messages in order"
+        );
+        assert!(state.streaming_text.is_empty());
+        assert_eq!(state.streaming_prefix_len, 0);
+    }
+
+    #[test]
     fn the_secondary_pane_does_not_repeat_a_pre_tool_block_loaded_from_history() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -65839,6 +65953,67 @@ mod tests {
             text.matches("later reply").count(),
             1,
             "a block stored after the pane opened still renders: {text}"
+        );
+    }
+
+    #[test]
+    fn the_secondary_pane_skips_a_loaded_block_whose_live_text_was_redacted() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, _first, second) = two_thread_state(home.path(), &store);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::UserEcho {
+                thread_id: second.clone(),
+                turn: 2,
+                text: "hello".into(),
+                provider: ProviderId::Codex.into(),
+                model: Some("gpt-5".into()),
+                drain_id: None,
+            },
+            &sender,
+        );
+        apply_turn_event_for_thread(
+            &mut state,
+            second.clone(),
+            TurnEvent::TextDelta {
+                text: "sk-live".into(),
+            },
+        );
+        apply_turn_event_for_thread(
+            &mut state,
+            second.clone(),
+            TurnEvent::ToolStarted {
+                id: Some("t1".into()),
+                tool: "Read".into(),
+                detail: Some("README.md".into()),
+            },
+        );
+        // The runtime redacts the assembled text before it stores the reply.
+        store
+            .lock()
+            .unwrap()
+            .add_message(
+                &second,
+                2,
+                "assistant",
+                Some("codex"),
+                Some("gpt-5"),
+                "[redacted]",
+            )
+            .unwrap();
+        handle_command(&mut state, &store, &sender, &format!("/pane open {second}"));
+        let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert_eq!(
+            text.matches("[redacted]").count(),
+            1,
+            "the stored redacted reply renders once: {text}"
+        );
+        assert!(
+            !text.contains("sk-live"),
+            "the loaded block is skipped even though the live text differs: {text}"
         );
     }
 
@@ -103864,6 +104039,7 @@ exit 1
                 submit_pending: false,
                 queued_provider: None,
                 streaming_text: String::new(),
+                streaming_prefix_len: 0,
                 pre_tool_blocks: Vec::new(),
                 assistant_text_since_tool: false,
                 reasoning_text: String::new(),

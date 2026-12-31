@@ -252,6 +252,17 @@ import {
   type TasksRefreshState,
 } from "./tasksRefresh";
 import {
+  INITIAL_LOCAL_IMPORT_SCAN,
+  clearLocalImportScanFailure,
+  isLocalImportScanCurrent,
+  localImportScanDone,
+  localImportScanFailed,
+  localImportScanView,
+  mergeLocalImportReport,
+  requestLocalImportScan,
+  type LocalImportScanState,
+} from "./localImportRefresh";
+import {
   INITIAL_BRANCH_SWITCH,
   beginBranchSwitch,
   branchSwitchDone,
@@ -1560,6 +1571,59 @@ function useTasksRefreshController() {
   };
 }
 
+/// Owns the local import scan (`local-import`) in a ref so a reply for an
+/// older scan never clears a newer spinner or shows a stale error, a repeat
+/// scan while one runs is dropped, and Try again replays the exact cwd.
+function useLocalImportScanController() {
+  const stateRef = useRef<LocalImportScanState>(INITIAL_LOCAL_IMPORT_SCAN);
+  const [state, setState] = useState<LocalImportScanState>(
+    INITIAL_LOCAL_IMPORT_SCAN,
+  );
+  const idleWaitersRef = useRef<Array<() => void>>([]);
+  function commit(next: LocalImportScanState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+    if (next.pending === null && idleWaitersRef.current.length > 0) {
+      const waiters = idleWaitersRef.current;
+      idleWaitersRef.current = [];
+      for (const wake of waiters) wake();
+    }
+  }
+  return {
+    state,
+    request(cwd: string, afterPending: boolean) {
+      const decision = requestLocalImportScan(
+        stateRef.current,
+        cwd,
+        afterPending,
+      );
+      if (decision.kind === "start") commit(decision.state);
+      return decision;
+    },
+    done(requestId: number) {
+      commit(localImportScanDone(stateRef.current, requestId));
+    },
+    fail(requestId: number, message: string) {
+      commit(localImportScanFailed(stateRef.current, requestId, message));
+    },
+    isCurrent(requestId: number) {
+      return isLocalImportScanCurrent(stateRef.current, requestId);
+    },
+    clearFailure() {
+      commit(clearLocalImportScanFailure(stateRef.current));
+    },
+    /// Resolves once no scan is in flight so a background rescan can start
+    /// instead of being dropped by the scan that is already running.
+    whenIdle() {
+      if (stateRef.current.pending === null) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        idleWaitersRef.current.push(resolve);
+      });
+    },
+  };
+}
+
 /// Owns the queue Clear, Remove, and Save actions in a ref so each queued row
 /// keeps its own spinner and failure: a reply for an older action never clears
 /// a newer one, and two rows can act independently.
@@ -2003,6 +2067,7 @@ export function App() {
   const [taskQuery, setTaskQuery] = useState("");
   const [taskNotice, setTaskNotice] = useState<string | null>(null);
   const tasksRefresh = useTasksRefreshController();
+  const localImportScan = useLocalImportScanController();
   const [grantCeiling, setGrantCeiling] = useState("default");
   const [permissionBusy, setPermissionBusy] = useState(false);
   const goalAction = useGoalActionController();
@@ -2294,7 +2359,6 @@ export function App() {
   } | null>(null);
   const [sessionsGranted, setSessionsGranted] = useState(false);
   const [localImport, setLocalImport] = useState<LocalImportReport | null>(null);
-  const [localImportBusy, setLocalImportBusy] = useState(false);
   const [skillsQuery, setSkillsQuery] = useState("");
   const [mcpSyncTargets, setMcpSyncTargets] = useState<McpSyncHarnessId[]>(() =>
     defaultMcpSyncHarnesses(),
@@ -2863,6 +2927,7 @@ export function App() {
     ""
   ).trim();
   const tasksView = tasksRefreshView(tasksRefresh.state, taskCwd);
+  const localImportView = localImportScanView(localImportScan.state);
   const activeProjectSettings = projectSettings[activeProjectRoot];
   const projectLabel =
     activeProjectSettings?.name?.trim() || workspaceName(activeProjectRoot);
@@ -3371,17 +3436,7 @@ export function App() {
           void refreshSubagents(savedThread.id);
         }
 
-        void request<LocalImportReport>("local-import", {})
-          .then(async (report) => {
-            if (!active) return;
-            setLocalImport(report);
-            await refreshThreads();
-          })
-          .catch((caught) => {
-            if (active && !isTransportError(String(caught))) {
-              setError(String(caught));
-            }
-          });
+        void runLocalImportScan("", { afterPending: true });
 
         // OpenBrowser is optional and its installer can run for minutes. The
         // host runs it off the store lock, and it never blocks the chooser.
@@ -3397,31 +3452,9 @@ export function App() {
               .then((result) => {
                 if (!active) return;
                 setOpenBrowser(result.status);
-                void request<LocalImportReport>("local-import", {})
-                  .then((report) => {
-                    if (!active) return;
-                    setLocalImport((current) => {
-                      if (!current) return report;
-                      const threads = new Map(
-                        current.threads.map((entry) => [entry.id, entry]),
-                      );
-                      for (const entry of report.threads) threads.set(entry.id, entry);
-                      return {
-                        ...report,
-                        sessions_found: current.sessions_found + report.sessions_found,
-                        sessions_imported:
-                          current.sessions_imported + report.sessions_imported,
-                        sessions_failed: [
-                          ...current.sessions_failed,
-                          ...report.sessions_failed,
-                        ],
-                        threads: Array.from(threads.values()).slice(0, 200),
-                      };
-                    });
-                  })
-                  .catch(() => {
-                    // The next rescan refreshes the list if this one is dropped.
-                  });
+                // The boot scan may still be in flight; wait for it to settle
+                // so this rescan is not dropped and the new MCP entry shows.
+                void runLocalImportScan("", { afterPending: true });
                 if (result.ok) {
                   setOpenBrowserMessage("OpenBrowser CLI and MCP are ready.");
                   return;
@@ -4291,34 +4324,47 @@ export function App() {
     await fetchThreadList();
   }
 
-  async function refreshLocalImport() {
-    if (localImportBusy) return null;
-    setLocalImportBusy(true);
-    setError(null);
+  async function runLocalImportScan(
+    targetCwd = viewRef.current.cwd,
+    options?: { afterPending?: boolean },
+  ): Promise<LocalImportReport | null> {
+    let decision = localImportScan.request(
+      targetCwd,
+      options?.afterPending === true,
+    );
+    while (decision.kind === "wait") {
+      await localImportScan.whenIdle();
+      decision = localImportScan.request(targetCwd, true);
+    }
+    if (decision.kind !== "start") return null;
+    const requestId = decision.requestId;
+    const args: Record<string, unknown> = {};
+    if (targetCwd) args.cwd = targetCwd;
     try {
-      const report = await request<LocalImportReport>("local-import", {
-        cwd: thread?.cwd || cwd || undefined,
-      });
-      setLocalImport((current) => {
-        if (!current) return report;
-        const threads = new Map(current.threads.map((entry) => [entry.id, entry]));
-        for (const entry of report.threads) threads.set(entry.id, entry);
-        return {
-          ...report,
-          sessions_found: current.sessions_found + report.sessions_found,
-          sessions_imported: current.sessions_imported + report.sessions_imported,
-          sessions_failed: [...current.sessions_failed, ...report.sessions_failed],
-          threads: Array.from(threads.values()).slice(0, 200),
-        };
-      });
+      const report = await request<LocalImportReport>("local-import", args);
+      if (!localImportScan.isCurrent(requestId)) return null;
+      localImportScan.done(requestId);
+      setLocalImport((current) => mergeLocalImportReport(current, report));
       await refreshThreads();
       return report;
     } catch (caught) {
-      setError(String(caught));
+      if (localImportScan.isCurrent(requestId)) {
+        localImportScan.fail(requestId, String(caught));
+      }
       return null;
-    } finally {
-      setLocalImportBusy(false);
     }
+  }
+
+  function refreshLocalImport(options?: { afterPending?: boolean }) {
+    return runLocalImportScan(viewRef.current.cwd, options);
+  }
+
+  /// Replays the scan that failed with the exact cwd it used, rather than
+  /// re-deriving the target from the current project.
+  function retryLocalImport() {
+    const retryCwd = localImportScanView(localImportScan.state).retryCwd;
+    if (retryCwd === null) return;
+    void runLocalImportScan(retryCwd);
   }
 
   function toggleMcpSyncHarness(id: McpSyncHarnessId) {
@@ -4341,11 +4387,11 @@ export function App() {
     try {
       if (kind === "sync") {
         const result = await request<McpSyncResult>("mcp-sync", { harnesses });
-        await refreshLocalImport();
+        await refreshLocalImport({ afterPending: true });
         mcpAction.done(kind, requestId, mcpSyncSummary(result));
       } else {
         const result = await request<McpRestoreResult>("mcp-restore", { harnesses });
-        await refreshLocalImport();
+        await refreshLocalImport({ afterPending: true });
         mcpAction.done(kind, requestId, mcpRestoreSummary(result));
       }
     } catch (caught) {
@@ -4425,7 +4471,7 @@ export function App() {
         requestId,
         skillPublishSummary(result, skillTargetLabel),
       );
-      await refreshLocalImport();
+      await refreshLocalImport({ afterPending: true });
     } catch (caught) {
       if (skillPublishActions.isCurrent(key, requestId)) {
         skillPublishActions.fail(key, requestId, String(caught));
@@ -8434,6 +8480,10 @@ export function App() {
   }, [workspaceReady, thread?.id, thread?.cwd, cwd]);
 
   useEffect(() => {
+    localImportScan.clearFailure();
+  }, [activeCwd]);
+
+  useEffect(() => {
     if (paletteOpen) return;
     setPaletteQuery("");
     setPaletteFiles([]);
@@ -11916,10 +11966,10 @@ export function App() {
               data-action="refresh-skills-mcp"
               title="Runs the same idempotent local import used at startup. New sessions and configs are discovered, and secrets never leave the host."
               onClick={() => void refreshLocalImport()}
-              disabled={localImportBusy}
-              aria-busy={localImportBusy || undefined}
+              disabled={localImportView.busy}
+              aria-busy={localImportView.busy || undefined}
             >
-              {localImportBusy ? <BusyLabel>Scanning...</BusyLabel> : "Rescan"}
+              {localImportView.busy ? <BusyLabel>Scanning...</BusyLabel> : "Rescan"}
             </button>
           </div>
         </div>
@@ -11929,6 +11979,25 @@ export function App() {
           idempotent local import used at startup and never returns secret
           values.
         </p>
+        {localImportView.error ? (
+          <div
+            className="session-error skills-mcp__error"
+            role="alert"
+            data-local-import-error
+          >
+            <span>{transportDetailMessage(localImportView.error)}</span>
+            {localImportView.retryCwd !== null ? (
+              <button
+                type="button"
+                className="session-error__retry"
+                data-action="retry-local-import"
+                onClick={retryLocalImport}
+              >
+                Try again
+              </button>
+            ) : null}
+          </div>
+        ) : null}
         <div
           className="skills-mcp__summary"
           data-local-state-summary

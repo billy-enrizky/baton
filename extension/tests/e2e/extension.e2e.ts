@@ -10334,6 +10334,364 @@ try {
   }
   await quickCommands.locator("summary").click();
 
+  // Quick command races: two saved commands run independently, a timeout
+  // shows a plain error with Try again under that command only while the
+  // other keeps its spinner, a sibling success clears the timeout because the
+  // host answered, Try again replays the command, and a real error stays after
+  // another command succeeds.
+  await quickCommands.locator("summary").click();
+  await workspace.locator('input[name="quickLabel"]').fill("Race one");
+  await workspace.locator('input[name="quickCommand"]').fill("echo race-one");
+  await workspace.locator('[data-action="add-quick-command"]').click();
+  await workspace.locator('input[name="quickLabel"]').fill("Race two");
+  await workspace.locator('input[name="quickCommand"]').fill("echo race-two");
+  await workspace.locator('[data-action="add-quick-command"]').click();
+  const quickRaceOne = workspace.locator('li[data-command-id]', { hasText: "Race one" });
+  const quickRaceTwo = workspace.locator('li[data-command-id]', { hasText: "Race two" });
+  await quickRaceOne.waitFor({ timeout: 15000 });
+  await quickRaceTwo.waitFor({ timeout: 15000 });
+  const quickRaceOneId = (await quickRaceOne.getAttribute("data-command-id")) ?? "";
+  const quickRaceTwoId = (await quickRaceTwo.getAttribute("data-command-id")) ?? "";
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    type QuickGate = {
+      original: (message: unknown) => Promise<unknown>;
+      mode: "pass" | "holdBefore";
+      commands: Set<string>;
+      held: Array<{ message: unknown; resolve: (value: unknown) => void }>;
+    };
+    const gate: QuickGate = {
+      original,
+      mode: "holdBefore",
+      commands: new Set(["pty-write"]),
+      held: [],
+    };
+    (window as unknown as { __batonQuickGate?: QuickGate }).__batonQuickGate = gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const command = (message as { request?: { command?: string } } | null)?.request
+        ?.command;
+      if (
+        gate.mode === "holdBefore" &&
+        command !== undefined &&
+        gate.commands.has(command)
+      ) {
+        return await new Promise((resolve) => {
+          gate.held.push({ message, resolve });
+        });
+      }
+      return await original(message);
+    }) as typeof runtime.sendMessage;
+  });
+  await quickRaceOne.locator('[data-action="run-quick-command"]').click();
+  await quickRaceOne
+    .locator('[data-action="run-quick-command"][aria-busy="true"]')
+    .waitFor({ timeout: 15000 });
+  const quickFirstHeld = await workspace.evaluate(
+    (ids) => {
+      const row = document.querySelector(`li[data-command-id="${ids.one}"]`);
+      const run = row?.querySelector<HTMLButtonElement>('[data-action="run-quick-command"]');
+      const otherRun = document
+        .querySelector(`li[data-command-id="${ids.two}"]`)
+        ?.querySelector<HTMLButtonElement>('[data-action="run-quick-command"]');
+      const gate = (
+        window as unknown as { __batonQuickGate?: { held: unknown[] } }
+      ).__batonQuickGate;
+      return {
+        label: run?.textContent?.trim() ?? "",
+        spinner: run?.querySelector("[data-spinner]") !== null,
+        disabled: run?.disabled ?? null,
+        otherLabel: otherRun?.textContent?.trim() ?? "",
+        otherDisabled: otherRun?.disabled ?? null,
+        held: gate?.held.length ?? -1,
+      };
+    },
+    { one: quickRaceOneId, two: quickRaceTwoId },
+  );
+  if (
+    !quickFirstHeld.label.includes("Running...") ||
+    !quickFirstHeld.spinner ||
+    quickFirstHeld.disabled !== true ||
+    quickFirstHeld.otherLabel !== "Run" ||
+    quickFirstHeld.otherDisabled !== false ||
+    quickFirstHeld.held !== 1
+  ) {
+    throw new Error(
+      `a held quick command blocked another command: ${JSON.stringify(quickFirstHeld)}`,
+    );
+  }
+  await quickRaceTwo.locator('[data-action="run-quick-command"]').click();
+  await quickRaceTwo
+    .locator('[data-action="run-quick-command"][aria-busy="true"]')
+    .waitFor({ timeout: 15000 });
+  const quickBothHeld = await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonQuickGate?: { held: unknown[] } }
+    ).__batonQuickGate;
+    const busy = document.querySelectorAll(
+      '[data-quick-commands] [data-action="run-quick-command"][aria-busy="true"]',
+    ).length;
+    return { held: gate?.held.length ?? -1, busy };
+  });
+  if (quickBothHeld.held !== 2 || quickBothHeld.busy !== 2) {
+    throw new Error(
+      `two quick commands should be held independently: ${JSON.stringify(quickBothHeld)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonQuickGate?: { held: Array<{ resolve: (value: unknown) => void }> };
+      }
+    ).__batonQuickGate;
+    const item = gate?.held.shift();
+    if (!item) throw new Error("missing held pty-write request");
+    item.resolve({ ok: false, error: "Error: native host timed out (pty-write)" });
+  });
+  await workspace.locator("[data-quick-command-error]").waitFor({ timeout: 15000 });
+  const quickFailure = await workspace.evaluate(
+    (ids) => {
+      const row = document.querySelector(`li[data-command-id="${ids.one}"]`);
+      const error = row?.querySelector("[data-quick-command-error]");
+      const retry = error?.querySelector<HTMLButtonElement>(
+        '[data-action="retry-quick-command"]',
+      );
+      const run = row?.querySelector<HTMLButtonElement>('[data-action="run-quick-command"]');
+      const otherRun = document
+        .querySelector(`li[data-command-id="${ids.two}"]`)
+        ?.querySelector<HTMLButtonElement>('[data-action="run-quick-command"]');
+      const errors = document.querySelectorAll("[data-quick-command-error]").length;
+      const globalError = document.querySelector("[data-global-error]");
+      return {
+        text: error?.textContent?.trim() ?? "",
+        retryLabel: retry?.textContent?.trim() ?? "",
+        busy: run?.getAttribute("aria-busy") ?? null,
+        disabled: run?.disabled ?? null,
+        spinner: run?.querySelector("[data-spinner]") !== null,
+        otherBusy: otherRun?.getAttribute("aria-busy") ?? null,
+        otherSpinner: otherRun?.querySelector("[data-spinner]") !== null,
+        errors,
+        globalError: globalError?.textContent?.trim() ?? "",
+      };
+    },
+    { one: quickRaceOneId, two: quickRaceTwoId },
+  );
+  if (
+    !quickFailure.text.includes("Baton Helper is not responding.") ||
+    quickFailure.text.includes("native host timed out") ||
+    quickFailure.retryLabel !== "Try again" ||
+    quickFailure.busy !== null ||
+    quickFailure.disabled !== false ||
+    quickFailure.spinner ||
+    quickFailure.otherBusy !== "true" ||
+    !quickFailure.otherSpinner ||
+    quickFailure.errors !== 1 ||
+    quickFailure.globalError.includes("Baton Helper")
+  ) {
+    throw new Error(
+      `a failed quick command lost its own state: ${JSON.stringify(quickFailure)}`,
+    );
+  }
+  if (process.env.BATON_E2E_QUICK_COMMAND_RACE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.locator("[data-quick-commands]").scrollIntoViewIfNeeded();
+    await settleTransitions(workspace);
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_QUICK_COMMAND_RACE_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  // The second command's success keeps its own row clean and leaves the first
+  // command's timeout error and Try again in place.
+  await workspace.evaluate(async () => {
+    const gate = (
+      window as unknown as {
+        __batonQuickGate?: {
+          mode: string;
+          original: (message: unknown) => Promise<unknown>;
+          held: Array<{ message: unknown; resolve: (value: unknown) => void }>;
+        };
+      }
+    ).__batonQuickGate;
+    if (!gate) throw new Error("quick command gate missing");
+    gate.mode = "pass";
+    const item = gate.held.shift();
+    if (!item) throw new Error("missing held pty-write request");
+    item.resolve(await gate.original(item.message));
+  });
+  await workspace.waitForFunction(
+    (two) =>
+      document
+        .querySelector(`li[data-command-id="${two}"] [data-action="run-quick-command"]`)
+        ?.getAttribute("aria-busy") === null,
+    quickRaceTwoId,
+    { timeout: 15000 },
+  );
+  const quickSecondDone = await workspace.evaluate(
+    (ids) => {
+      const one = document.querySelector(`li[data-command-id="${ids.one}"]`);
+      const two = document.querySelector(`li[data-command-id="${ids.two}"]`);
+      return {
+        firstError: one?.querySelector("[data-quick-command-error]") !== null,
+        firstRunBusy:
+          one
+            ?.querySelector('[data-action="run-quick-command"]')
+            ?.getAttribute("aria-busy") ?? null,
+        secondError: two?.querySelector("[data-quick-command-error]") !== null,
+        secondBusy:
+          two
+            ?.querySelector('[data-action="run-quick-command"]')
+            ?.getAttribute("aria-busy") ?? null,
+      };
+    },
+    { one: quickRaceOneId, two: quickRaceTwoId },
+  );
+  if (
+    !quickSecondDone.firstError ||
+    quickSecondDone.firstRunBusy !== null ||
+    quickSecondDone.secondError ||
+    quickSecondDone.secondBusy !== null
+  ) {
+    throw new Error(
+      `another quick command's success cleared the failed row: ${JSON.stringify(quickSecondDone)}`,
+    );
+  }
+  // Try again replays the command into the terminal.
+  await quickRaceOne.locator('[data-action="retry-quick-command"]').click();
+  await quickRaceOne
+    .locator('[data-action="run-quick-command"][aria-busy="true"]')
+    .waitFor({ timeout: 15000 });
+  await workspace.waitForFunction(
+    (one) =>
+      document
+        .querySelector(`li[data-command-id="${one}"] [data-action="run-quick-command"]`)
+        ?.getAttribute("aria-busy") === null,
+    quickRaceOneId,
+    { timeout: 15000 },
+  );
+  await workspace.locator(".xterm").scrollIntoViewIfNeeded();
+  await workspace.waitForFunction(
+    () => document.querySelector(".xterm-rows")?.textContent?.includes("race-one"),
+    undefined,
+    { timeout: 15000 },
+  );
+  const quickRetried = await workspace.evaluate(
+    (one) => ({
+      error:
+        document.querySelector(`li[data-command-id="${one}"] [data-quick-command-error]`) !==
+        null,
+    }),
+    quickRaceOneId,
+  );
+  if (quickRetried.error) {
+    throw new Error("the quick command retry left its error behind");
+  }
+  // A real error stays on its command while another command succeeds.
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonQuickGate?: { mode: string; commands: Set<string> } }
+    ).__batonQuickGate;
+    if (!gate) throw new Error("quick command gate missing");
+    gate.mode = "holdBefore";
+    gate.commands = new Set(["pty-write"]);
+  });
+  await quickRaceOne.locator('[data-action="run-quick-command"]').click();
+  await quickRaceOne
+    .locator('[data-action="run-quick-command"][aria-busy="true"]')
+    .waitFor({ timeout: 15000 });
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonQuickGate?: { held: Array<{ resolve: (value: unknown) => void }> };
+      }
+    ).__batonQuickGate;
+    const item = gate?.held.shift();
+    if (!item) throw new Error("missing held pty-write request");
+    item.resolve({ ok: false, error: "the terminal did not open a PTY" });
+  });
+  await quickRaceOne
+    .locator("[data-quick-command-error]")
+    .waitFor({ timeout: 15000 });
+  const quickRealError = await workspace.evaluate((one) => {
+    const error = document.querySelector(
+      `li[data-command-id="${one}"] [data-quick-command-error]`,
+    );
+    return {
+      text: error?.textContent?.trim() ?? "",
+      retry: error?.querySelector('[data-action="retry-quick-command"]')?.textContent?.trim() ?? "",
+    };
+  }, quickRaceOneId);
+  if (
+    !quickRealError.text.includes("the terminal did not open a PTY") ||
+    quickRealError.text.includes("Baton Helper is not responding.") ||
+    quickRealError.retry !== "Try again"
+  ) {
+    throw new Error(
+      `a real quick command error was rewritten: ${JSON.stringify(quickRealError)}`,
+    );
+  }
+  await quickRaceTwo.locator('[data-action="run-quick-command"]').click();
+  await quickRaceTwo
+    .locator('[data-action="run-quick-command"][aria-busy="true"]')
+    .waitFor({ timeout: 15000 });
+  await workspace.evaluate(async () => {
+    const gate = (
+      window as unknown as {
+        __batonQuickGate?: {
+          mode: string;
+          original: (message: unknown) => Promise<unknown>;
+          held: Array<{ message: unknown; resolve: (value: unknown) => void }>;
+        };
+      }
+    ).__batonQuickGate;
+    if (!gate) throw new Error("quick command gate missing");
+    gate.mode = "pass";
+    const item = gate.held.shift();
+    if (!item) throw new Error("missing held pty-write request");
+    item.resolve(await gate.original(item.message));
+  });
+  await workspace.waitForFunction(
+    (two) =>
+      document
+        .querySelector(`li[data-command-id="${two}"] [data-action="run-quick-command"]`)
+        ?.getAttribute("aria-busy") === null,
+    quickRaceTwoId,
+    { timeout: 15000 },
+  );
+  const quickOtherDone = await workspace.evaluate(
+    (ids) => ({
+      firstError:
+        document.querySelector(
+          `li[data-command-id="${ids.one}"] [data-quick-command-error]`,
+        ) !== null,
+      secondError:
+        document.querySelector(
+          `li[data-command-id="${ids.two}"] [data-quick-command-error]`,
+        ) !== null,
+    }),
+    { one: quickRaceOneId, two: quickRaceTwoId },
+  );
+  if (!quickOtherDone.firstError || quickOtherDone.secondError) {
+    throw new Error(
+      `another quick command's success spoke for the failed one: ${JSON.stringify(quickOtherDone)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonQuickGate?: { mode: string } }
+    ).__batonQuickGate;
+    if (!gate) throw new Error("quick command gate missing");
+    gate.mode = "pass";
+  });
+  await quickRaceOne.locator('[data-action="delete-quick-command"]').click();
+  await quickRaceOne.waitFor({ state: "detached", timeout: 15000 });
+  await quickRaceTwo.locator('[data-action="delete-quick-command"]').click();
+  await quickRaceTwo.waitFor({ state: "detached", timeout: 15000 });
+  await quickCommands.locator("summary").click();
+
   await workspace.reload();
   await workspace.waitForLoadState("domcontentloaded");
   await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });

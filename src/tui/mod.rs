@@ -6532,20 +6532,12 @@ fn apply_engine_event(
             state.tool_lines.clear();
             {
                 let guard = store.lock().unwrap();
-                let last = state.history.last().map(|message| message.id).unwrap_or(0);
-                if last == 0 {
-                    state.history = guard
-                        .list_recent_messages(&state.thread.id, HISTORY_PAGE)
-                        .unwrap_or_default();
-                    state.history_older = (state.history.len() == HISTORY_PAGE)
-                        .then(|| state.history.first().map(|message| message.id))
-                        .flatten();
-                } else {
-                    let fresh = guard
-                        .list_messages_after(&state.thread.id, last, HISTORY_PAGE * 5)
-                        .unwrap_or_default();
-                    state.history.extend(fresh);
-                }
+                merge_stored_history(
+                    &guard,
+                    &state.thread.id,
+                    &mut state.history,
+                    &mut state.history_older,
+                );
                 if let Some(fresh) = guard.get_thread(&state.thread.id).unwrap_or(None) {
                     remember_open_thread(state, &fresh);
                     state.thread = fresh;
@@ -7574,39 +7566,20 @@ fn apply_orchestration_event(
                 view.last_activity = Some(std::time::Instant::now());
                 if let Some(thread_id) = thread_id {
                     if state.thread.id == thread_id {
-                        let history = {
+                        {
                             let guard = store.lock().unwrap();
-                            let last = state.history.last().map(|message| message.id).unwrap_or(0);
-                            if last == 0 {
-                                guard
-                                    .list_recent_messages(&thread_id, HISTORY_PAGE)
-                                    .ok()
-                                    .map(|rows| {
-                                        let older = (rows.len() == HISTORY_PAGE)
-                                            .then(|| rows.first().map(|row| row.id))
-                                            .flatten();
-                                        (rows, older)
-                                    })
-                            } else {
-                                guard
-                                    .list_messages_after(&thread_id, last, HISTORY_PAGE * 5)
-                                    .ok()
-                                    .map(|fresh| (fresh, state.history_older))
-                            }
-                        };
-                        if let Some((fresh, older)) = history {
-                            if state.history.last().map(|message| message.id).unwrap_or(0) == 0 {
-                                state.history = fresh;
-                            } else {
-                                state.history.extend(fresh);
-                            }
-                            state.history_older = older;
-                            state.clear_streaming();
-                            state.pre_tool_blocks.clear();
-                            state.assistant_text_since_tool = false;
-                            state.tool_lines.clear();
-                            state.live_subagents.clear();
+                            merge_stored_history(
+                                &guard,
+                                &thread_id,
+                                &mut state.history,
+                                &mut state.history_older,
+                            );
                         }
+                        state.clear_streaming();
+                        state.pre_tool_blocks.clear();
+                        state.assistant_text_since_tool = false;
+                        state.tool_lines.clear();
+                        state.live_subagents.clear();
                         state.running = false;
                         state.submit_pending = false;
                         state.queued_provider = None;
@@ -27286,20 +27259,14 @@ fn apply_shell_event(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, event
         }
     };
     if event.thread_id == state.thread.id {
-        let last = state.history.last().map(|message| message.id).unwrap_or(0);
-        if last == 0 {
-            // `history_window` takes the store lock itself, so it must run
-            // outside this borrow.
-            let (rows, older) = history_window(store, &state.thread.id).unwrap_or_default();
-            state.history = rows;
-            state.history_older = older;
-        } else {
-            let fresh = store
-                .lock()
-                .unwrap()
-                .list_messages_after(&state.thread.id, last, HISTORY_PAGE * 5)
-                .unwrap_or_default();
-            state.history.extend(fresh);
+        {
+            let guard = store.lock().unwrap();
+            merge_stored_history(
+                &guard,
+                &state.thread.id,
+                &mut state.history,
+                &mut state.history_older,
+            );
         }
         state.scroll_offset = 0;
         state.notice = Some(notice);
@@ -52718,6 +52685,56 @@ fn reload_history_window(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
     state.history_older = older;
 }
 
+/// The newest stored message id in the loaded window. The optimistic pending
+/// row (`id` 0) and the provisional rows the echo leaves (`-turn`) exist only
+/// in memory, so they never advance the cursor: a negative id would make
+/// `list_messages_after` replay the whole thread into the transcript.
+/// Merge the stored rows into the loaded window at a turn boundary.
+///
+/// A row with a non-positive id is the optimistic pending prompt (`0`) or the
+/// provisional row the submit echo leaves (`-turn`); the store now holds the
+/// durable copy that replaces it, and any row the TUI wrote locally after that
+/// prompt (a `/goal` or `/multi` note) must not become the `list_messages_after`
+/// cursor or the stored prompt would be fetched behind it and lost. Rows before
+/// the first non-positive id are the stored window to keep, everything from it
+/// onward is replaced by a fresh read, and a failed read leaves the history
+/// untouched. A window with no stored row before the provisional row loads the
+/// newest page instead.
+fn merge_stored_history(
+    store: &BatonStore,
+    thread_id: &str,
+    history: &mut Vec<MessageRow>,
+    history_older: &mut Option<i64>,
+) {
+    let boundary = history
+        .iter()
+        .position(|message| message.id <= 0)
+        .unwrap_or(history.len());
+    let cursor = history[..boundary]
+        .iter()
+        .map(|message| message.id)
+        .max()
+        .unwrap_or(0);
+    if cursor == 0 {
+        let rows = store
+            .list_recent_messages(thread_id, HISTORY_PAGE)
+            .unwrap_or_default();
+        if !rows.is_empty() {
+            *history_older = (rows.len() == HISTORY_PAGE)
+                .then(|| rows.first().map(|message| message.id))
+                .flatten();
+            *history = rows;
+        }
+        return;
+    }
+    let Ok(fresh) = store.list_messages_after(thread_id, cursor, HISTORY_PAGE * 5) else {
+        return;
+    };
+    let mut merged = history[..boundary].to_vec();
+    merged.extend(fresh);
+    *history = merged;
+}
+
 /// The transcript is at its oldest loaded line.
 fn transcript_at_top(state: &TuiState) -> bool {
     let total = state.transcript_total.get();
@@ -68254,6 +68271,158 @@ mod tests {
         assert_eq!(user_rows[0].turn, 3);
         assert_eq!(user_rows[0].id, -3);
         assert_eq!(user_rows[0].model.as_deref(), Some("gpt-6.2-sol"));
+    }
+
+    #[test]
+    fn a_finished_turn_does_not_duplicate_the_pending_user_row() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let thread_id = state.thread.id.clone();
+        push_pending_user_message(&mut state, "hello");
+        store
+            .lock()
+            .unwrap()
+            .add_message(&thread_id, 1, "user", Some("claude"), None, "hello")
+            .unwrap();
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::UserEcho {
+                thread_id: thread_id.clone(),
+                turn: 1,
+                text: "hello".into(),
+                provider: crate::types::ProviderKey::from(ProviderId::Claude),
+                model: None,
+                drain_id: None,
+            },
+            &engine_command_sender,
+        );
+        store
+            .lock()
+            .unwrap()
+            .add_message(&thread_id, 1, "assistant", Some("claude"), None, "hi")
+            .unwrap();
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id: thread_id.clone(),
+                ok: true,
+                error: None,
+                phase: TurnPhase::Completed,
+            },
+            &engine_command_sender,
+        );
+        let user_rows: Vec<&MessageRow> = state
+            .history
+            .iter()
+            .filter(|row| row.role == "user")
+            .collect();
+        assert_eq!(
+            user_rows.len(),
+            1,
+            "the stored user row replaces the pending row: {:?}",
+            state.history
+        );
+
+        push_pending_user_message(&mut state, "next");
+        store
+            .lock()
+            .unwrap()
+            .add_message(&thread_id, 2, "user", Some("claude"), None, "next")
+            .unwrap();
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::UserEcho {
+                thread_id: thread_id.clone(),
+                turn: 2,
+                text: "next".into(),
+                provider: crate::types::ProviderKey::from(ProviderId::Claude),
+                model: None,
+                drain_id: None,
+            },
+            &engine_command_sender,
+        );
+        store
+            .lock()
+            .unwrap()
+            .add_message(&thread_id, 2, "assistant", Some("claude"), None, "bye")
+            .unwrap();
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id,
+                ok: true,
+                error: None,
+                phase: TurnPhase::Completed,
+            },
+            &engine_command_sender,
+        );
+        let lines: Vec<(i64, &str)> = state
+            .history
+            .iter()
+            .map(|row| (row.id, row.text.as_str()))
+            .collect();
+        assert_eq!(
+            lines,
+            vec![(1, "hello"), (2, "hi"), (3, "next"), (4, "bye")],
+            "a later turn keeps the loaded window and adds only its own rows: {:?}",
+            state.history
+        );
+    }
+
+    #[test]
+    fn a_local_row_after_the_pending_prompt_keeps_the_stored_prompt() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        let add = |turn: i64, role: &str, text: &str| -> i64 {
+            store
+                .lock()
+                .unwrap()
+                .add_message(&thread_id, turn, role, Some("codex"), None, text)
+                .unwrap()
+        };
+        let first_user = add(1, "user", "first");
+        let first_reply = add(1, "assistant", "hi");
+        let second_user = add(2, "user", "second");
+        let local = add(0, "user", "/multi note");
+        let second_reply = add(2, "assistant", "done");
+        let row = |id: i64, text: &str| MessageRow {
+            id,
+            thread_id: thread_id.clone(),
+            turn: 2,
+            role: "user".into(),
+            provider: Some("codex".into()),
+            model: None,
+            text: text.into(),
+            created_at: String::new(),
+        };
+        state.history = vec![
+            row(first_user, "first"),
+            row(first_reply, "hi"),
+            row(-2, "second"),
+            row(local, "/multi note"),
+        ];
+        let mut older = None;
+        merge_stored_history(
+            &store.lock().unwrap(),
+            &thread_id,
+            &mut state.history,
+            &mut older,
+        );
+        let ids: Vec<i64> = state.history.iter().map(|row| row.id).collect();
+        assert_eq!(
+            ids,
+            vec![first_user, first_reply, second_user, local, second_reply],
+            "a local row after the provisional prompt must not hide the stored prompt: {:?}",
+            state.history
+        );
     }
 
     #[test]

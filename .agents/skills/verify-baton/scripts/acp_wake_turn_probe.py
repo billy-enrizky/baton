@@ -4,7 +4,10 @@
 A fake `grok` speaks ACP: it answers the first prompt, then after the turn
 settles it sends a message chunk the user never asked for. The TUI must show
 that self-started reply, store it under a second turn with no user message,
-settle the turn on the quiet timer, and still take the next prompt.
+settle the turn on the quiet timer, and still take the next prompt. A third
+prompt is stopped with Ctrl+C: the chunk that trails the Stop must open no
+wake turn while the stop grace holds, and a chunk sent after the grace must
+open one.
 """
 
 from __future__ import annotations
@@ -31,7 +34,9 @@ import time
 
 session_id = "fake-wake-acp"
 wake_after = float(os.environ.get("FAKE_ACP_WAKE_AFTER", "0.5"))
+after_stop_wait = float(os.environ.get("FAKE_ACP_AFTER_STOP_WAIT", "1.4"))
 prompts = 0
+open_prompt = None
 
 
 def send(value):
@@ -70,10 +75,29 @@ for line in sys.stdin:
             time.sleep(wake_after)
             update({"sessionUpdate": "agent_message_chunk",
                     "content": {"type": "text", "text": "SELF_STARTED_WAKE_REPLY"}})
-        else:
+        elif prompts == 2:
             update({"sessionUpdate": "agent_message_chunk",
                     "content": {"type": "text", "text": "SECOND_PROMPT_REPLY"}})
             send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+        else:
+            open_prompt = request_id
+            update({"sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "THIRD_PROMPT_REPLY"}})
+    elif method == "session/cancel":
+        if open_prompt is None:
+            send({"jsonrpc": "2.0", "id": request_id, "result": {}})
+        else:
+            send({"jsonrpc": "2.0", "id": request_id, "result": {}})
+            update({"sessionUpdate": "state_update", "state": "idle",
+                    "stopReason": "cancelled"})
+            send({"jsonrpc": "2.0", "id": open_prompt,
+                  "result": {"stopReason": "cancelled"}})
+            open_prompt = None
+            update({"sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "TRAILING_AFTER_STOP"}})
+            time.sleep(after_stop_wait)
+            update({"sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "LATE_WAKE_REPLY"}})
 '''
 
 
@@ -150,6 +174,10 @@ def main() -> int:
         "self_started_reply_visible": False,
         "wake_turn_stored_without_a_user_message": False,
         "second_prompt_reply": False,
+        "third_prompt_reply": False,
+        "stop_interrupted": False,
+        "trailing_frame_ignored": False,
+        "late_wake_after_stop_grace": False,
     }
     summary: dict[str, object] = {}
     screens: dict[str, str] = {}
@@ -196,7 +224,9 @@ def main() -> int:
             env["TERM"] = "xterm-256color"
             env["NO_COLOR"] = "1"
             env["BATON_ACP_WAKE_QUIET_MS"] = "700"
+            env["BATON_ACP_WAKE_STOP_GRACE_MS"] = "1200"
             env["FAKE_ACP_WAKE_AFTER"] = "0.5"
+            env["FAKE_ACP_AFTER_STOP_WAIT"] = "1.4"
             os.execvpe(
                 str(binary),
                 [str(binary), "--yolo", "--mode", "single", "-p", "grok", "-m", "grok-test"],
@@ -241,6 +271,70 @@ def main() -> int:
         os.write(master, b"second prompt\r")
         checks["second_prompt_reply"] = wait_screen("SECOND_PROMPT_REPLY", 8.0)
         screens["second_prompt"] = screen_text(transcript, args.width, args.height)
+
+        os.write(master, b"third prompt\r")
+        checks["third_prompt_reply"] = wait_screen("THIRD_PROMPT_REPLY", 8.0)
+        os.write(master, b"\x03")
+
+        def stopped(state: dict[str, object]) -> bool:
+            turns = state.get("turns") or []
+            return any(
+                turn["turn"] == 4 and turn["phase"] == "interrupted" for turn in turns
+            )
+
+        checks["stop_interrupted"] = wait_store(stopped, 6.0) is not None
+        # Inside the 1.2 s stop grace: the chunk that trails the Stop must not
+        # appear on screen or open a wake turn.
+        pump(master, 0.5, transcript)
+        trailing_screen = screen_text(transcript, args.width, args.height)
+        mid_store = read_store(home / "baton.sqlite")
+        mid_messages = mid_store.get("messages") or []
+        trailing_stored = any(
+            "TRAILING_AFTER_STOP" in str(message.get("text", ""))
+            for message in mid_messages
+        )
+        checks["trailing_frame_ignored"] = (
+            "TRAILING_AFTER_STOP" not in trailing_screen and not trailing_stored
+        )
+        screens["after_stop"] = trailing_screen
+
+        checks["late_wake_after_stop_grace"] = wait_screen("LATE_WAKE_REPLY", 10.0)
+        screens["late_wake"] = screen_text(transcript, args.width, args.height)
+
+        def late_wake_stored(state: dict[str, object]) -> bool:
+            turns = state.get("turns") or []
+            messages = state.get("messages") or []
+            if not any(
+                turn["turn"] == 5 and turn["phase"] == "completed" for turn in turns
+            ):
+                return False
+            if not any(
+                message["turn"] == 5
+                and message["role"] == "assistant"
+                and message["text"] == "LATE_WAKE_REPLY"
+                for message in messages
+            ):
+                return False
+            if any(
+                "TRAILING_AFTER_STOP" in str(message.get("text", ""))
+                for message in messages
+            ):
+                return False
+            return not any(
+                message["turn"] == 5 and message["role"] == "user"
+                for message in messages
+            )
+
+        late_stored = wait_store(late_wake_stored, 8.0)
+        checks["late_wake_after_stop_grace"] = (
+            checks["late_wake_after_stop_grace"] and late_stored is not None
+        )
+        if late_stored is not None:
+            summary["store_after_stop"] = late_stored
+            (evidence / "store-after-stop.json").write_text(
+                json.dumps(late_stored, indent=1) + "\n"
+            )
+
         pump(master, 0.2, transcript)
         os.write(master, b"/quit\r")
         pump(master, 0.5, transcript)

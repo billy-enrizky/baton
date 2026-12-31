@@ -11,6 +11,7 @@
 - A managed policy can supply or lock auto memory. A locked value wins over the stored and environment sources, makes the toggle read-only, and reaches Claude turns Baton starts through `CLAUDE_CODE_DISABLE_AUTO_MEMORY`. An unlocked value applies only when no user, project, local, or environment setting decided the value, and unreadable settings keep the toggle read-only instead of receiving that default. A Claude session started outside Baton is not covered.
 - `/memories` is not a slash command. Baton's older governed-memory CLI remains available for compatibility but is not part of this TUI surface.
 - While a turn is running or a submit is pending, `/memory` and `/memory --settings` refuse with `wait for the current turn to finish before editing memory` before argument parsing, so no memory picker opens and a malformed argument cannot bypass the guard; idle `/memory` and `/memory --settings` behave as before.
+- Typing `/memory ` offers `--settings` as a completion choice, Tab fills `/memory --settings`, and Enter opens the picker with the first Memory settings row selected, so the settings jump needs no memorized flag. Proven by `memory_completion_offers_the_settings_flag` and `memory_completion_probe.py` at `memory-completion-1798718398-75363`; installed 0.4.417 fails at `memory-completion-1798718427-76557`.
 
 ## Problem statement
 

@@ -916,18 +916,20 @@ pub fn login_browser_note(provider: ProviderId) -> &'static str {
 /// The harnesses `/mcp sync` writes MCP servers to. `/mcp login` runs only
 /// through these harnesses because the others have no synced server to
 /// authenticate.
-pub const MCP_LOGIN_HARNESSES: &str = "Codex, Claude Code, and OpenCode";
+pub const MCP_LOGIN_HARNESSES: &str = "Codex, Claude Code, Cursor, Grok, and OpenCode";
 
-/// The harness-owned MCP OAuth login for one server. Codex, Claude Code, and
-/// OpenCode each keep the token and refresh it, so Baton never stores a
-/// short-lived bearer header. The other harnesses have no synced server, so
-/// they have no login command to run.
+/// The harness-owned MCP OAuth login for one server. Codex, Claude Code,
+/// Cursor, Grok, and OpenCode each keep the token and refresh it, so Baton
+/// never stores a short-lived bearer header. Antigravity has no synced server
+/// and no MCP login command.
 pub fn mcp_login_command(provider: ProviderId, server: &str) -> Option<Vec<String>> {
     let prefix: &[&str] = match provider {
         ProviderId::Codex => &["codex", "mcp", "login"],
         ProviderId::Claude => &["claude", "mcp", "login"],
+        ProviderId::Cursor => &["cursor-agent", "mcp", "login"],
+        ProviderId::Grok => &["grok", "mcp", "login"],
         ProviderId::OpenCode => &["opencode", "mcp", "auth"],
-        ProviderId::Cursor | ProviderId::Grok | ProviderId::Antigravity => return None,
+        ProviderId::Antigravity => return None,
     };
     let command = prefix
         .iter()
@@ -1800,14 +1802,35 @@ mod tests {
                     .to_vec()
             )
         );
-        assert_eq!(mcp_login_command(ProviderId::Cursor, "remote"), None);
-        assert_eq!(mcp_login_command(ProviderId::Grok, "remote"), None);
+        assert_eq!(
+            mcp_login_command(ProviderId::Cursor, "remote"),
+            Some(
+                ["cursor-agent", "mcp", "login", "remote"]
+                    .map(String::from)
+                    .to_vec()
+            )
+        );
+        assert_eq!(
+            mcp_login_command(ProviderId::Grok, "remote"),
+            Some(
+                ["grok", "mcp", "login", "remote"]
+                    .map(String::from)
+                    .to_vec()
+            )
+        );
         assert_eq!(mcp_login_command(ProviderId::Antigravity, "remote"), None);
-        assert_eq!(MCP_LOGIN_HARNESSES, "Codex, Claude Code, and OpenCode");
+        assert_eq!(
+            MCP_LOGIN_HARNESSES,
+            "Codex, Claude Code, Cursor, Grok, and OpenCode"
+        );
         for provider in ProviderId::all() {
             let synced = matches!(
                 provider,
-                ProviderId::Codex | ProviderId::Claude | ProviderId::OpenCode
+                ProviderId::Codex
+                    | ProviderId::Claude
+                    | ProviderId::Cursor
+                    | ProviderId::Grok
+                    | ProviderId::OpenCode
             );
             assert_eq!(
                 mcp_login_command(*provider, "remote").is_some(),

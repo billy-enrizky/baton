@@ -82,7 +82,7 @@ pub struct McpSyncReport {
 }
 
 /// The harness configs an explicit MCP sync can write into.
-pub const MCP_SYNC_HARNESSES: [&str; 3] = ["claude", "codex", "opencode"];
+pub const MCP_SYNC_HARNESSES: [&str; 5] = ["claude", "codex", "cursor", "grok", "opencode"];
 
 /// One harness config's result from an explicit MCP sync.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1338,7 +1338,7 @@ fn sync_mcp_to_claude_at(
 /// `DocumentMut` inherits `Table::remove`, which matches one literal key, while
 /// `entry` resolves a dotted path. Remove a disabled server from the
 /// `mcp_servers` table by its literal name.
-fn remove_codex_server(document: &mut toml_edit::DocumentMut, name: &str) {
+fn remove_toml_mcp_server(document: &mut toml_edit::DocumentMut, name: &str) {
     let Some(servers) = document.get_mut("mcp_servers") else {
         return;
     };
@@ -1375,33 +1375,11 @@ fn sync_mcp_to_codex_at(
         .unwrap_or_default();
     let server_names: Vec<String> = registry.servers.keys().cloned().collect();
     for name in disabled {
-        remove_codex_server(&mut document, name);
+        remove_toml_mcp_server(&mut document, name);
     }
-    let servers_item = document
-        .entry("mcp_servers")
-        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
-    if servers_item.is_inline_table() {
-        let owned = servers_item.clone();
-        if let Ok(table) = owned.into_table() {
-            *servers_item = toml_edit::Item::Table(table);
-        }
-    }
-    let Some(servers) = servers_item.as_table_mut() else {
-        anyhow::bail!("mcp_servers in {} is not a table", path.display());
-    };
+    let servers = toml_mcp_servers(&mut document, path)?;
     for (name, server) in &registry.servers {
-        let section = servers
-            .entry(name)
-            .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
-        if section.is_inline_table() {
-            let owned = section.clone();
-            if let Ok(table) = owned.into_table() {
-                *section = toml_edit::Item::Table(table);
-            }
-        }
-        let Some(table) = section.as_table_mut() else {
-            anyhow::bail!("mcp_servers.{name} in {} is not a table", path.display());
-        };
+        let table = toml_mcp_server_section(servers, name, path)?;
         if let Some(url) = &server.url {
             for key in [
                 "command",
@@ -1451,6 +1429,176 @@ fn sync_mcp_to_codex_at(
     }
     write_text_atomic(path, &contents)?;
     Ok(server_names)
+}
+
+/// The `mcp_servers` table Codex and Grok both read from their `config.toml`.
+fn toml_mcp_servers<'a>(
+    document: &'a mut toml_edit::DocumentMut,
+    path: &Path,
+) -> Result<&'a mut toml_edit::Table> {
+    let servers_item = document
+        .entry("mcp_servers")
+        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
+    if servers_item.is_inline_table() {
+        let owned = servers_item.clone();
+        if let Ok(table) = owned.into_table() {
+            *servers_item = toml_edit::Item::Table(table);
+        }
+    }
+    servers_item
+        .as_table_mut()
+        .ok_or_else(|| anyhow::anyhow!("mcp_servers in {} is not a table", path.display()))
+}
+
+/// One `[mcp_servers.<name>]` section, converting an inline table in place.
+fn toml_mcp_server_section<'a>(
+    servers: &'a mut toml_edit::Table,
+    name: &str,
+    path: &Path,
+) -> Result<&'a mut toml_edit::Table> {
+    let section = servers
+        .entry(name)
+        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
+    if section.is_inline_table() {
+        let owned = section.clone();
+        if let Ok(table) = owned.into_table() {
+            *section = toml_edit::Item::Table(table);
+        }
+    }
+    section
+        .as_table_mut()
+        .ok_or_else(|| anyhow::anyhow!("mcp_servers.{name} in {} is not a table", path.display()))
+}
+
+pub fn sync_mcp_to_grok(
+    registry: &BatonMcpRegistry,
+    disabled: &BTreeSet<String>,
+) -> Result<Vec<String>> {
+    sync_mcp_to_grok_at(
+        &crate::paths::grok_global_home().join("config.toml"),
+        registry,
+        disabled,
+    )
+}
+
+/// Grok reads `[mcp_servers.<name>]` from `~/.grok/config.toml`; a remote entry
+/// carries `url` and `headers`, and a stdio entry carries `command`, `args`,
+/// and `env`.
+fn sync_mcp_to_grok_at(
+    path: &Path,
+    registry: &BatonMcpRegistry,
+    disabled: &BTreeSet<String>,
+) -> Result<Vec<String>> {
+    let contents = if path.is_file() {
+        std::fs::read_to_string(path)?
+    } else {
+        String::new()
+    };
+    let mut document = contents
+        .parse::<toml_edit::DocumentMut>()
+        .unwrap_or_default();
+    let server_names: Vec<String> = registry.servers.keys().cloned().collect();
+    for name in disabled {
+        remove_toml_mcp_server(&mut document, name);
+    }
+    let servers = toml_mcp_servers(&mut document, path)?;
+    for (name, server) in &registry.servers {
+        let table = toml_mcp_server_section(servers, name, path)?;
+        if let Some(url) = &server.url {
+            for key in ["command", "args", "env"] {
+                table.remove(key);
+            }
+            table["url"] = toml_edit::value(url.clone());
+            if server.headers.is_empty() {
+                table.remove("headers");
+            } else {
+                let mut headers = toml_edit::Table::new();
+                for (key, value) in &server.headers {
+                    headers[key] = toml_edit::value(value.clone());
+                }
+                table["headers"] = toml_edit::Item::Table(headers);
+            }
+        } else {
+            for key in ["url", "headers"] {
+                table.remove(key);
+            }
+            table["command"] = toml_edit::value(server.command.clone());
+            let args: toml_edit::Array = server.args.iter().map(|arg| arg.as_str()).collect();
+            table["args"] = toml_edit::value(args);
+            if server.env.is_empty() {
+                table.remove("env");
+            } else {
+                let mut env = toml_edit::Table::new();
+                for (key, value) in &server.env {
+                    env[key] = toml_edit::value(value.clone());
+                }
+                table["env"] = toml_edit::Item::Table(env);
+            }
+        }
+    }
+    let contents = document.to_string();
+    if backup_agent_config(path, contents.as_bytes())? == BackupOutcome::Unchanged {
+        return Ok(server_names);
+    }
+    write_text_atomic(path, &contents)?;
+    Ok(server_names)
+}
+
+pub fn sync_mcp_to_cursor(
+    registry: &BatonMcpRegistry,
+    preserve: &BTreeSet<String>,
+) -> Result<Vec<String>> {
+    sync_mcp_to_cursor_at(
+        &crate::paths::cursor_global_home().join("mcp.json"),
+        registry,
+        preserve,
+    )
+}
+
+/// Cursor reads `mcpServers` from `~/.cursor/mcp.json`; a remote entry carries
+/// `url` and `headers`, and a stdio entry carries `command`, `args`, and `env`.
+fn cursor_mcp_server_json(server: &McpServerConfig) -> Value {
+    if let Some(url) = &server.url {
+        let mut value = serde_json::json!({ "url": url });
+        if !server.headers.is_empty() {
+            value["headers"] = serde_json::json!(server.headers);
+        }
+        return value;
+    }
+    serde_json::json!({
+        "command": server.command,
+        "args": server.args,
+        "env": server.env,
+    })
+}
+
+fn sync_mcp_to_cursor_at(
+    path: &Path,
+    registry: &BatonMcpRegistry,
+    preserve: &BTreeSet<String>,
+) -> Result<Vec<String>> {
+    let mut state: Value = if path.is_file() {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|contents| serde_json::from_str(&contents).ok())
+            .unwrap_or_else(|| serde_json::json!({}))
+    } else {
+        serde_json::json!({})
+    };
+    let mut mcp_json = preserved_json_servers(&state, "mcpServers", preserve);
+    for (name, server) in &registry.servers {
+        mcp_json.insert(name.clone(), cursor_mcp_server_json(server));
+    }
+    if let Value::Object(map) = &mut state {
+        map.insert("mcpServers".to_string(), serde_json::to_value(mcp_json)?);
+    }
+    let names = registry.servers.keys().cloned().collect::<Vec<_>>();
+    let contents = format!("{}\n", serde_json::to_string_pretty(&state)?);
+    if backup_agent_config(path, contents.as_bytes())? == BackupOutcome::Unchanged {
+        return Ok(names);
+    }
+    write_json_mode_0600(path, &state)?;
+    Ok(names)
 }
 
 pub fn harness_mcp_server_present(name: &str) -> Vec<(&'static str, bool)> {
@@ -1655,6 +1803,8 @@ fn mcp_harness_config_path(harness: &str) -> Result<PathBuf> {
     match harness {
         "claude" => Ok(claude_global_state_path()),
         "codex" => Ok(crate::paths::codex_global_home().join("config.toml")),
+        "cursor" => Ok(crate::paths::cursor_global_home().join("mcp.json")),
+        "grok" => Ok(crate::paths::grok_global_home().join("config.toml")),
         "opencode" => Ok(opencode_config_path()),
         _ => bail!("unknown MCP sync harness {harness}"),
     }
@@ -1701,6 +1851,8 @@ fn sync_mcp_targets(registry: &BatonMcpRegistry, targets: &[(&str, PathBuf)]) ->
             let result = match *harness {
                 "claude" => sync_mcp_to_claude_at(path, &resolved, &preserve),
                 "codex" => sync_mcp_to_codex_at(path, &resolved, &disabled),
+                "cursor" => sync_mcp_to_cursor_at(path, &resolved, &preserve),
+                "grok" => sync_mcp_to_grok_at(path, &resolved, &disabled),
                 "opencode" => sync_mcp_to_opencode_at(path, &resolved, &preserve),
                 other => Err(anyhow::anyhow!("unknown MCP sync harness {other}")),
             };
@@ -1765,6 +1917,14 @@ pub fn sync_mcp_to_all(registry: &BatonMcpRegistry) -> Result<McpSyncReport> {
     match sync_mcp_to_codex(&resolved, &disabled) {
         Ok(names) => harnesses.push(("codex".to_string(), names)),
         Err(error) => harnesses.push(("codex".to_string(), vec![format!("error: {error}")])),
+    }
+    match sync_mcp_to_cursor(&resolved, &preserve) {
+        Ok(names) => harnesses.push(("cursor".to_string(), names)),
+        Err(error) => harnesses.push(("cursor".to_string(), vec![format!("error: {error}")])),
+    }
+    match sync_mcp_to_grok(&resolved, &disabled) {
+        Ok(names) => harnesses.push(("grok".to_string(), names)),
+        Err(error) => harnesses.push(("grok".to_string(), vec![format!("error: {error}")])),
     }
     match sync_mcp_to_opencode(&resolved, &preserve) {
         Ok(names) => harnesses.push(("opencode".to_string(), names)),
@@ -4018,7 +4178,7 @@ mod tests {
             "[mcp_servers.keep]\ncommand = \"keep\"\n\n[mcp_servers.demo]\ncommand = \"demo\"\n"
                 .parse::<toml_edit::DocumentMut>()
                 .unwrap();
-        remove_codex_server(&mut document, "demo");
+        remove_toml_mcp_server(&mut document, "demo");
         let rendered = document.to_string();
         assert!(rendered.contains("[mcp_servers.keep]"), "{rendered}");
         assert!(!rendered.contains("[mcp_servers.demo]"), "{rendered}");
@@ -4027,7 +4187,7 @@ mod tests {
             "mcp_servers = { keep = { command = \"keep\" }, demo = { command = \"demo\" } }\n"
                 .parse::<toml_edit::DocumentMut>()
                 .unwrap();
-        remove_codex_server(&mut inline, "demo");
+        remove_toml_mcp_server(&mut inline, "demo");
         let rendered = inline.to_string();
         assert!(rendered.contains("keep"), "{rendered}");
         assert!(!rendered.contains("demo"), "{rendered}");
@@ -4094,6 +4254,138 @@ mod tests {
         assert!(
             text.contains("url = \"https://example.com/inline\""),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn mcp_sync_cursor_writes_mcp_servers_and_preserves_other_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+        let original = r#"{"theme":"dark","mcpServers":{"keep":{"command":"old-keep"},"stale":{"command":"stale"},"inline":{"command":"old-inline"}}}"#;
+        std::fs::write(&path, original).unwrap();
+        let mut registry = BatonMcpRegistry::default();
+        let mut local = server("/bin/echo");
+        local.args.push("--flag".to_string());
+        local.env.insert("TOKEN".to_string(), "value".to_string());
+        registry.servers.insert("local".to_string(), local);
+        let mut remote = McpServerConfig::remote("https://example.com/mcp");
+        remote
+            .headers
+            .insert("Authorization".to_string(), "Bearer x".to_string());
+        registry.servers.insert("remote".to_string(), remote);
+        registry.servers.insert(
+            "inline".to_string(),
+            McpServerConfig::remote("https://example.com/inline"),
+        );
+
+        let preserve = BTreeSet::from(["keep".to_string()]);
+        let names = sync_mcp_to_cursor_at(&path, &registry, &preserve).unwrap();
+        assert_eq!(names, ["inline", "local", "remote"]);
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["theme"], "dark");
+        assert_eq!(value["mcpServers"]["keep"]["command"], "old-keep");
+        assert!(value["mcpServers"].get("stale").is_none(), "{value}");
+        assert_eq!(value["mcpServers"]["local"]["command"], "/bin/echo");
+        assert_eq!(value["mcpServers"]["local"]["args"][0], "--flag");
+        assert_eq!(value["mcpServers"]["local"]["env"]["TOKEN"], "value");
+        assert!(value["mcpServers"]["local"].get("type").is_none());
+        assert_eq!(
+            value["mcpServers"]["remote"]["url"],
+            "https://example.com/mcp"
+        );
+        assert_eq!(
+            value["mcpServers"]["remote"]["headers"]["Authorization"],
+            "Bearer x"
+        );
+        assert!(value["mcpServers"]["remote"].get("type").is_none());
+        assert_eq!(
+            value["mcpServers"]["inline"]["url"],
+            "https://example.com/inline"
+        );
+
+        let backup = dir.path().join("mcp.json.bak");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
+        sync_mcp_to_cursor_at(&path, &registry, &preserve).unwrap();
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
+    }
+
+    #[test]
+    fn mcp_sync_grok_writes_mcp_servers_and_preserves_other_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "model = \"keep\"\n\n[mcp_servers.inline]\ncommand = \"old-inline\"\n\n[mcp_servers.drop]\ncommand = \"drop\"\n\n[mcp_servers.remote]\ncommand = \"old\"\nargs = [\"--stale\"]\n",
+        )
+        .unwrap();
+        let mut registry = BatonMcpRegistry::default();
+        let mut local = server("/bin/echo");
+        local.args.push("--flag".to_string());
+        local.env.insert("TOKEN".to_string(), "value".to_string());
+        registry.servers.insert("local".to_string(), local);
+        let mut remote = McpServerConfig::remote("https://example.com/mcp");
+        remote
+            .headers
+            .insert("Authorization".to_string(), "Bearer x".to_string());
+        registry.servers.insert("remote".to_string(), remote);
+        registry.servers.insert(
+            "inline".to_string(),
+            McpServerConfig::remote("https://example.com/inline"),
+        );
+
+        let disabled = BTreeSet::from(["drop".to_string()]);
+        let names = sync_mcp_to_grok_at(&path, &registry, &disabled).unwrap();
+        assert_eq!(names, ["inline", "local", "remote"]);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("model = \"keep\""), "{text}");
+        assert!(text.contains("[mcp_servers.local]"), "{text}");
+        assert!(text.contains("command = \"/bin/echo\""), "{text}");
+        assert!(text.contains("--flag"), "{text}");
+        assert!(text.contains("TOKEN = \"value\""), "{text}");
+        assert_eq!(text.matches("[mcp_servers.remote]").count(), 1, "{text}");
+        assert!(text.contains("url = \"https://example.com/mcp\""), "{text}");
+        assert!(text.contains("headers]"), "{text}");
+        assert!(text.contains("Authorization = \"Bearer x\""), "{text}");
+        assert!(
+            text.contains("url = \"https://example.com/inline\""),
+            "{text}"
+        );
+        assert!(!text.contains("old"), "{text}");
+        assert!(!text.contains("--stale"), "{text}");
+        assert!(!text.contains("drop"), "{text}");
+
+        let parsed = read_grok_mcp_servers(&path);
+        let remote = parsed
+            .iter()
+            .find(|(name, _)| name == "remote")
+            .expect("remote server round-trips");
+        assert_eq!(remote.1.url.as_deref(), Some("https://example.com/mcp"));
+        assert_eq!(
+            remote.1.headers.get("Authorization").map(String::as_str),
+            Some("Bearer x")
+        );
+        let local = parsed
+            .iter()
+            .find(|(name, _)| name == "local")
+            .expect("local server round-trips");
+        assert_eq!(local.1.command, "/bin/echo");
+        assert_eq!(local.1.args, ["--flag"]);
+        assert_eq!(local.1.env["TOKEN"], "value");
+    }
+
+    #[test]
+    fn mcp_sync_harness_paths_cover_every_supported_harness() {
+        for harness in MCP_SYNC_HARNESSES {
+            assert!(mcp_harness_config_path(harness).is_ok(), "{harness}");
+        }
+        assert!(mcp_harness_config_path("nope").is_err());
+        assert_eq!(
+            mcp_harness_config_path("cursor").unwrap(),
+            crate::paths::cursor_global_home().join("mcp.json")
+        );
+        assert_eq!(
+            mcp_harness_config_path("grok").unwrap(),
+            crate::paths::grok_global_home().join("config.toml")
         );
     }
 
@@ -6074,6 +6366,8 @@ headers = { "X-Key" = "grok-header" }
         let dir = tempfile::tempdir().unwrap();
         let claude = dir.path().join(".claude.json");
         let codex = dir.path().join("config.toml");
+        let cursor = dir.path().join("cursor-mcp.json");
+        let grok = dir.path().join("grok-config.toml");
         let opencode = dir.path().join("opencode.json");
         std::fs::write(
             &claude,
@@ -6081,6 +6375,8 @@ headers = { "X-Key" = "grok-header" }
         )
         .unwrap();
         std::fs::write(&codex, "model = \"keep\"\n").unwrap();
+        std::fs::write(&cursor, "{\"theme\":\"dark\"}\n").unwrap();
+        std::fs::write(&grok, "[cli]\ninstaller = \"internal\"\n").unwrap();
         std::fs::write(&opencode, "{\"model\":\"oc-keep\"}\n").unwrap();
         let mut registry = BatonMcpRegistry::default();
         registry
@@ -6095,6 +6391,8 @@ headers = { "X-Key" = "grok-header" }
             vec![
                 ("claude", claude.clone()),
                 ("codex", codex.clone()),
+                ("cursor", cursor.clone()),
+                ("grok", grok.clone()),
                 ("opencode", opencode.clone()),
             ]
         };
@@ -6118,6 +6416,18 @@ headers = { "X-Key" = "grok-header" }
         assert!(std::fs::read_to_string(&codex)
             .unwrap()
             .contains("model = \"keep\""));
+        assert!(std::fs::read_to_string(&cursor)
+            .unwrap()
+            .contains("\"alpha\""));
+        assert!(std::fs::read_to_string(&cursor)
+            .unwrap()
+            .contains("\"theme\": \"dark\""));
+        assert!(std::fs::read_to_string(&grok)
+            .unwrap()
+            .contains("[mcp_servers.alpha]"));
+        assert!(std::fs::read_to_string(&grok)
+            .unwrap()
+            .contains("installer = \"internal\""));
         assert!(std::fs::read_to_string(&opencode)
             .unwrap()
             .contains("\"servers\""));

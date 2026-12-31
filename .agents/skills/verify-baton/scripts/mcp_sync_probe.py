@@ -2,9 +2,10 @@
 """Prove `/mcp sync` writes a config each harness CLI accepts.
 
 The probe seeds a stdio server and a remote HTTP server in an isolated
-`BATON_HOME`, drives `/mcp sync` in the real TUI, then asks the installed
-Codex, Claude Code, and OpenCode CLIs to read their own config. A missing
-harness CLI is reported as skipped, not failed. No model call is made.
+`BATON_HOME`, drives `/mcp sync` in the real TUI, then checks the Codex,
+Claude Code, Cursor, Grok, and OpenCode configs the sync wrote and asks the
+installed CLIs to read their own config. A missing harness CLI is reported as
+skipped, not failed. No model call is made.
 """
 
 import argparse
@@ -48,6 +49,9 @@ def run(binary: str, timeout: float, evidence: Path) -> dict:
     env.update(
         {
             "BATON_HOME": str(home),
+            "HOME": str(home),
+            "CURSOR_HOME": str(home / ".cursor"),
+            "GROK_HOME": str(home / ".grok"),
             "CLAUDE_CONFIG_DIR": str(claude_dir),
             "CODEX_HOME": str(codex_home),
             "XDG_CONFIG_HOME": str(xdg),
@@ -132,9 +136,32 @@ def run(binary: str, timeout: float, evidence: Path) -> dict:
         assert servers["stdio-probe"]["command"] == "/bin/echo", servers
         result["harnesses"]["claude_config"] = "ok"
 
+        cursor_config = home / ".cursor" / "mcp.json"
+        assert cursor_config.is_file(), cursor_config
+        parsed = json.loads(cursor_config.read_text())
+        servers = parsed.get("mcpServers", {})
+        assert servers["stdio-probe"]["command"] == "/bin/echo", servers
+        assert servers["stdio-probe"]["args"] == ["ok"], servers
+        assert servers["remote-probe"]["url"] == "http://127.0.0.1:1/mcp", servers
+        assert (
+            servers["remote-probe"]["headers"]["Authorization"] == "Bearer probe"
+        ), servers
+        assert "type" not in servers["remote-probe"], servers
+        result["harnesses"]["cursor_config"] = "ok"
+
+        grok_config = home / ".grok" / "config.toml"
+        assert grok_config.is_file(), grok_config
+        text = grok_config.read_text()
+        assert 'command = "/bin/echo"' in text, text
+        assert 'url = "http://127.0.0.1:1/mcp"' in text, text
+        assert "headers" in text and "Authorization" in text, text
+        result["harnesses"]["grok_config"] = "ok"
+
         checks = {
             "codex": (["codex", "mcp", "list", "--json"], "stdio-probe", "remote-probe"),
             "claude": (["claude", "mcp", "list"], "stdio-probe", "remote-probe"),
+            "cursor": (["cursor-agent", "mcp", "list"], "stdio-probe", "remote-probe"),
+            "grok": (["grok", "mcp", "list"], "stdio-probe", "remote-probe"),
             "opencode": (["opencode", "mcp", "list"], "stdio-probe", "remote-probe"),
         }
         for name, (command, first, second) in checks.items():

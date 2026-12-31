@@ -327,7 +327,7 @@ export function GoalChip({
                   type="button"
                   className="session-error__retry"
                   data-action="retry-goal-action"
-                  onClick={onRetry}
+                  onClick={() => runAction(onRetry)}
                 >
                   Try again
                 </button>

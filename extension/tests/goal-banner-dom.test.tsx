@@ -2,7 +2,8 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { JSDOM } from "jsdom";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { GoalBanner } from "../src/workspace/GoalBanner";
+import { GoalActionError, GoalBanner } from "../src/workspace/GoalBanner";
+import { GoalChip } from "../src/workspace/GoalChip";
 import { goalBannerModel } from "../src/workspace/goalModel";
 
 const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
@@ -205,6 +206,68 @@ describe("goal banner last check DOM", () => {
       );
     });
     expect(document.querySelector("[data-goal-action-error]")).toBeNull();
+    await act(async () => root.unmount());
+  });
+
+  test("a failed first goal set shows the error row with Try again without a banner", async () => {
+    const root = createRoot(document.getElementById("root")!);
+    let retried = 0;
+    await act(async () => {
+      root.render(
+        <GoalActionError
+          error="Baton Helper is not responding."
+          onRetry={() => {
+            retried += 1;
+          }}
+        />,
+      );
+    });
+    const row = document.querySelector<HTMLElement>("[data-goal-action-error]");
+    expect(row?.getAttribute("role")).toBe("alert");
+    expect(row?.textContent).toContain("Baton Helper is not responding.");
+    expect(row?.textContent).toContain("Try again");
+    await act(async () => {
+      row
+        ?.querySelector<HTMLElement>('[data-action="retry-goal-action"]')
+        ?.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+    });
+    expect(retried).toBe(1);
+    await act(async () => root.unmount());
+  });
+
+  test("retrying from the goal menu returns focus to the trigger when the menu closes", async () => {
+    const root = createRoot(document.getElementById("root")!);
+    let retried = 0;
+    const noop = () => {};
+    const render = (open: boolean) =>
+      act(async () => {
+        root.render(
+          <GoalChip
+            goal={null}
+            actionError={open ? "Baton Helper is not responding." : null}
+            onRetry={() => {
+              retried += 1;
+            }}
+            open={open}
+            onOpenChange={noop}
+            onSet={noop}
+            onPause={noop}
+            onResume={noop}
+            onClear={noop}
+          />,
+        );
+      });
+    await render(true);
+    const retry = document.querySelector<HTMLElement>(
+      '[data-goal-menu] [data-action="retry-goal-action"]',
+    );
+    expect(retry).not.toBeNull();
+    await act(async () => {
+      retry?.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+    });
+    expect(retried).toBe(1);
+    await render(false);
+    expect(document.activeElement?.getAttribute("data-action")).toBe("open-goal-menu");
     await act(async () => root.unmount());
   });
 });

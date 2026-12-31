@@ -27,14 +27,14 @@ export type GoalActionState = {
   seq: number;
   /// In-flight request per thread id.
   pending: Record<string, GoalActionRequest>;
-  /// Only the newest failure is kept, keyed to its thread.
-  failure: GoalActionFailure | null;
+  /// Failure per thread id, kept until that thread acts again or succeeds.
+  failures: Record<string, GoalActionFailure>;
 };
 
 export const INITIAL_GOAL_ACTION: GoalActionState = {
   seq: 0,
   pending: {},
-  failure: null,
+  failures: {},
 };
 
 export type GoalActionBegin = {
@@ -45,7 +45,7 @@ export type GoalActionBegin = {
 
 /// Starts pause, resume, clear, or set for one thread. A repeat click on the
 /// thread that is already working is dropped; another thread starts its own
-/// action without clearing the first thread's spinner.
+/// action without clearing the first thread's spinner or failure.
 export function beginGoalAction(
   state: GoalActionState,
   threadId: string,
@@ -55,6 +55,8 @@ export function beginGoalAction(
     return { started: false, requestId: null, state };
   }
   const requestId = state.seq + 1;
+  const failures = { ...state.failures };
+  delete failures[threadId];
   return {
     started: true,
     requestId,
@@ -64,7 +66,7 @@ export function beginGoalAction(
         ...state.pending,
         [threadId]: { requestId, threadId, action },
       },
-      failure: null,
+      failures,
     },
   };
 }
@@ -87,7 +89,9 @@ export function goalActionDone(
   if (!isGoalActionCurrent(state, threadId, requestId)) return state;
   const pending = { ...state.pending };
   delete pending[threadId];
-  return { ...state, pending };
+  const failures = { ...state.failures };
+  delete failures[threadId];
+  return { ...state, pending, failures };
 }
 
 /// The newest failure for this thread landed, so its spinner clears and the
@@ -106,7 +110,10 @@ export function goalActionFailed(
   return {
     seq: state.seq,
     pending,
-    failure: { threadId, action, objective, message },
+    failures: {
+      ...state.failures,
+      [threadId]: { threadId, action, objective, message },
+    },
   };
 }
 
@@ -128,7 +135,7 @@ export function goalActionRow(
   threadId: string,
 ): GoalActionRowView {
   const pending = state.pending[threadId];
-  const failure = state.failure?.threadId === threadId ? state.failure : null;
+  const failure = state.failures[threadId] ?? null;
   return {
     busy: pending !== undefined,
     action: pending?.action ?? null,

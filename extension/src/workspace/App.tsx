@@ -169,7 +169,7 @@ import {
   firstVisibleAnchor,
   type ScrollAnchor,
 } from "./scrollAnchor";
-import { GoalBanner } from "./GoalBanner";
+import { GoalActionError, GoalBanner } from "./GoalBanner";
 import { GoalChip } from "./GoalChip";
 import {
   goalBannerModel,
@@ -13749,6 +13749,11 @@ export function App() {
               onPause={() => runGoalAction("pause", false)}
               onResume={() => runGoalAction("resume", false)}
               onClear={() => runGoalAction("clear", false)}
+            />
+          ) : goalRow?.error && !goalMenuOpen ? (
+            <GoalActionError
+              error={transportDetailMessage(goalRow.error)}
+              onRetry={retryGoalAction}
             />
           ) : null}
           {retryFirst && !turnRunning ? (

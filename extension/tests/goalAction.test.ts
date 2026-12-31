@@ -141,6 +141,60 @@ describe("goal action model", () => {
     });
   });
 
+  it("keeps another thread's failure when a thread starts its own action", () => {
+    const first = beginGoalAction(INITIAL_GOAL_ACTION, "t1", "set");
+    const failed = goalActionFailed(
+      first.state,
+      "t1",
+      first.requestId!,
+      "set",
+      "Ship the release",
+      "The host is not reachable.",
+    );
+    const other = beginGoalAction(failed, "t2", "pause");
+    expect(other.started).toBe(true);
+    expect(goalActionRow(other.state, "t1")).toEqual({
+      busy: false,
+      action: null,
+      error: "The host is not reachable.",
+      retryAction: "set",
+      retryObjective: "Ship the release",
+    });
+    expect(goalActionRow(other.state, "t2")).toMatchObject({
+      busy: true,
+      action: "pause",
+      error: null,
+    });
+  });
+
+  it("keeps a failure on each thread when both threads fail", () => {
+    const first = beginGoalAction(INITIAL_GOAL_ACTION, "t1", "pause");
+    const second = beginGoalAction(first.state, "t2", "clear");
+    const firstFailed = goalActionFailed(
+      second.state,
+      "t1",
+      first.requestId!,
+      "pause",
+      null,
+      "first failed",
+    );
+    const bothFailed = goalActionFailed(
+      firstFailed,
+      "t2",
+      second.requestId!,
+      "clear",
+      null,
+      "second failed",
+    );
+    expect(goalActionRow(bothFailed, "t1").error).toBe("first failed");
+    expect(goalActionRow(bothFailed, "t1").retryAction).toBe("pause");
+    expect(goalActionRow(bothFailed, "t2").error).toBe("second failed");
+    expect(goalActionRow(bothFailed, "t2").retryAction).toBe("clear");
+    const retried = beginGoalAction(bothFailed, "t1", "pause");
+    expect(goalActionRow(retried.state, "t1").error).toBeNull();
+    expect(goalActionRow(retried.state, "t2").error).toBe("second failed");
+  });
+
   it("ignores replies for a thread that has no request in flight", () => {
     const done = goalActionDone(INITIAL_GOAL_ACTION, "t1", 1);
     expect(done).toBe(INITIAL_GOAL_ACTION);

@@ -2,6 +2,7 @@ import { useState } from "react";
 import {
   ChevronDownIcon,
   ChevronUpIcon,
+  ExclamationTriangleIcon,
   PauseIcon,
   PlayIcon,
   TargetIcon,
@@ -170,5 +171,31 @@ export function GoalBanner({
         </div>
       ) : null}
     </section>
+  );
+}
+
+type GoalActionErrorProps = {
+  error: string;
+  onRetry?: () => void;
+};
+
+/// Plain failure for a thread with no goal banner, so a failed first set stays
+/// visible with Try again after the goal menu closes.
+export function GoalActionError({ error, onRetry }: GoalActionErrorProps) {
+  return (
+    <div className="composer__retry" role="alert" data-goal-action-error>
+      <ExclamationTriangleIcon
+        aria-hidden
+        width={14}
+        height={14}
+        className="composer__retry-icon"
+      />
+      <span className="composer__retry-text">{error}</span>
+      {onRetry ? (
+        <button type="button" data-action="retry-goal-action" onClick={onRetry}>
+          Try again
+        </button>
+      ) : null}
+    </div>
   );
 }

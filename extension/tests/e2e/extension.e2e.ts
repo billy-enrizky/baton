@@ -3869,6 +3869,73 @@ try {
     undefined,
     { timeout: 15000 },
   );
+  // A failed first set has no banner to render under, so closing the menu
+  // must leave the plain error row with Try again above the composer.
+  await setGoalGateMode(workspace, "holdBefore");
+  await goalTrigger.click();
+  await workspace.locator("[data-goal-menu]").waitFor({ timeout: 15000 });
+  await workspace.locator("[data-goal-input]").fill("Goal retried from the error row");
+  await workspace.locator('[data-goal-menu] [data-goal-action="set"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-goal-menu] [data-goal-action="set"]')
+        ?.getAttribute("aria-busy") === "true",
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonGoalGate?: { held: Array<(value: unknown) => void> } }
+    ).__batonGoalGate;
+    const resolve = gate?.held.shift();
+    if (!resolve) throw new Error("missing held first-set goal request");
+    resolve({ ok: false, error: "Error: native host timed out (thread-goal)" });
+  });
+  await workspace.waitForFunction(
+    () => document.querySelector("[data-goal-menu-error]") !== null,
+    undefined,
+    { timeout: 15000 },
+  );
+  await goalTrigger.click();
+  await workspace.locator("[data-goal-menu]").waitFor({ state: "detached", timeout: 15000 });
+  await workspace.waitForFunction(
+    () => document.querySelector("[data-goal-action-error]") !== null,
+    undefined,
+    { timeout: 15000 },
+  );
+  const goalErrorWithoutBanner = await workspace.evaluate(() => ({
+    text:
+      document.querySelector("[data-goal-action-error]")?.textContent?.trim() ?? "",
+    banner: document.querySelector("[data-goal-banner]") !== null,
+  }));
+  if (
+    !goalErrorWithoutBanner.text.includes("Baton Helper is not responding.") ||
+    !goalErrorWithoutBanner.text.includes("Try again") ||
+    goalErrorWithoutBanner.banner
+  ) {
+    throw new Error(
+      `a failed first goal set lost its error without a banner: ${JSON.stringify(goalErrorWithoutBanner)}`,
+    );
+  }
+  await setGoalGateMode(workspace, "pass");
+  await workspace.locator('[data-action="retry-goal-action"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector("[data-goal-banner]")?.getAttribute("data-goal-state") ===
+      "active",
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator('[data-goal-banner] [data-goal-action="clear"]').click();
+  await workspace.locator("[data-goal-banner]").waitFor({ state: "detached", timeout: 15000 });
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector('[data-action="open-goal-menu"]')?.getAttribute("data-goal") ===
+      "none",
+    undefined,
+    { timeout: 15000 },
+  );
   await workspace
     .locator(".sidebar [data-thread-id]", { hasText: "Imported local prompt" })
     .first()

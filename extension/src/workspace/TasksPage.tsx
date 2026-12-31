@@ -7,6 +7,8 @@ import {
   MagnifyingGlassIcon,
 } from "@radix-ui/react-icons";
 import { formatRelativeTime } from "./relativeTime";
+import { transportDetailMessage } from "./hostHealth";
+import { taskStartRow, type TaskStartState } from "./taskStart";
 import { BusyLabel, Spinner } from "./Spinner";
 import {
   filterTaskIssues,
@@ -28,11 +30,12 @@ type TasksPageProps = {
   report: TaskReport | null;
   busy: boolean;
   query: string;
-  starting: string | null;
+  taskStarts: TaskStartState;
   notice: string | null;
   onQuery: (query: string) => void;
   onRefresh: () => void;
   onStart: (target: TaskStart) => void;
+  onRetry: (key: string) => void;
 };
 
 type IssueSource = "github" | "gitlab";
@@ -44,11 +47,12 @@ export function TasksPage({
   report,
   busy,
   query,
-  starting,
+  taskStarts,
   notice,
   onQuery,
   onRefresh,
   onStart,
+  onRetry,
 }: TasksPageProps) {
   const [tab, setTab] = useState<TaskTab>("pull-requests");
   const counts = taskCounts(report);
@@ -108,6 +112,7 @@ export function TasksPage({
                 ? { gitlab: issue.number }
                 : { number: issue.number };
               const key = taskKey(target);
+              const row = taskStartRow(taskStarts, key);
               return (
                 <li
                   key={issue.number}
@@ -143,17 +148,35 @@ export function TasksPage({
                       type="button"
                       data-action="start-task"
                       data-task-key={key}
-                      disabled={starting !== null}
-                      aria-busy={starting === key || undefined}
+                      disabled={row.busy}
+                      aria-busy={row.busy || undefined}
                       onClick={() => onStart(target)}
                     >
-                      {starting === key ? (
+                      {row.busy ? (
                         <BusyLabel>Starting...</BusyLabel>
                       ) : (
                         "Start task"
                       )}
                     </button>
                   </div>
+                  {row.error ? (
+                    <div
+                      className="session-error tasks__error"
+                      role="alert"
+                      data-task-action-error={key}
+                    >
+                      <span>{transportDetailMessage(row.error)}</span>
+                      <button
+                        type="button"
+                        className="session-error__retry"
+                        data-action="retry-task-start"
+                        data-task-key={key}
+                        onClick={() => onRetry(key)}
+                      >
+                        Try again
+                      </button>
+                    </div>
+                  ) : null}
                 </li>
               );
             })}
@@ -441,6 +464,7 @@ export function TasksPage({
                 {linear.map((issue) => {
                   const target: TaskStart = { linear: issue.identifier };
                   const key = taskKey(target);
+                  const row = taskStartRow(taskStarts, key);
                   return (
                     <li key={issue.identifier} data-task-linear={issue.identifier}>
                       <div className="tasks__item-head">
@@ -468,17 +492,35 @@ export function TasksPage({
                           type="button"
                           data-action="start-task"
                           data-task-key={key}
-                          disabled={starting !== null}
-                          aria-busy={starting === key || undefined}
+                          disabled={row.busy}
+                          aria-busy={row.busy || undefined}
                           onClick={() => onStart(target)}
                         >
-                          {starting === key ? (
+                          {row.busy ? (
                             <BusyLabel>Starting...</BusyLabel>
                           ) : (
                             "Start task"
                           )}
                         </button>
                       </div>
+                      {row.error ? (
+                        <div
+                          className="session-error tasks__error"
+                          role="alert"
+                          data-task-action-error={key}
+                        >
+                          <span>{transportDetailMessage(row.error)}</span>
+                          <button
+                            type="button"
+                            className="session-error__retry"
+                            data-action="retry-task-start"
+                            data-task-key={key}
+                            onClick={() => onRetry(key)}
+                          >
+                            Try again
+                          </button>
+                        </div>
+                      ) : null}
                     </li>
                   );
                 })}

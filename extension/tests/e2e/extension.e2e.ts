@@ -1197,6 +1197,25 @@ async function setProfileGate(
   }, next);
 }
 
+async function setTaskGate(
+  page: import("playwright").Page,
+  next: {
+    mode?: "pass" | "holdBefore" | "holdReply";
+    command?: string | null;
+  },
+) {
+  await page.evaluate((patch) => {
+    const gate = (
+      window as unknown as {
+        __batonTaskGate?: { mode: string; command: string | null };
+      }
+    ).__batonTaskGate;
+    if (!gate) throw new Error("task gate missing");
+    if (patch.mode !== undefined) gate.mode = patch.mode;
+    if (patch.command !== undefined) gate.command = patch.command;
+  }, next);
+}
+
 async function selectHarness(page: import("playwright").Page, id: string) {
   await openComposerPicker(page);
   const option = page.locator(`[data-picker-harness="${id}"]`);
@@ -12469,7 +12488,198 @@ try {
     { timeout: 15000 },
   );
   await workspace.locator('[data-action="clear-task-query"]').click();
-  await workspace.locator('[data-task-issue="12"] [data-action="start-task"]').click();
+  // Task start races: holding one task's Start keeps that row's spinner and
+  // leaves another task's Start usable, a failure shows a plain error with Try
+  // again on that task only, and Try again replays the task the user asked for.
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    type TaskGate = {
+      original: typeof original;
+      mode: "pass" | "holdBefore" | "holdReply";
+      command: string | null;
+      held: Array<(value: unknown) => void>;
+      pending: Array<() => void>;
+      seen: string[];
+      settled: string[];
+    };
+    const gate: TaskGate = {
+      original,
+      mode: "pass",
+      command: null,
+      held: [],
+      pending: [],
+      seen: [],
+      settled: [],
+    };
+    (window as unknown as { __batonTaskGate?: TaskGate }).__batonTaskGate = gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const command = (message as { request?: { command?: string } } | null)?.request
+        ?.command;
+      const gated =
+        command !== undefined && (gate.command === null || command === gate.command);
+      if (command !== undefined) gate.seen.push(command);
+      if (gated && gate.mode === "holdBefore") {
+        return await new Promise((resolve) => {
+          gate.held.push(resolve);
+        });
+      }
+      if (gated && gate.mode === "holdReply") {
+        const pending = original(message);
+        return await new Promise((resolve, reject) => {
+          gate.pending.push(() => {
+            void pending.then(resolve, reject);
+          });
+        });
+      }
+      const result = await original(message);
+      if (command !== undefined) gate.settled.push(command);
+      return result;
+    }) as typeof runtime.sendMessage;
+  });
+  await setTaskGate(workspace, { mode: "holdBefore", command: "task-start" });
+  const issue12Start = workspace.locator(
+    '[data-task-issue="12"] [data-action="start-task"]',
+  );
+  const issue7Start = workspace.locator(
+    '[data-task-issue="7"] [data-action="start-task"]',
+  );
+  await issue12Start.click();
+  await workspace
+    .locator('[data-task-issue="12"] [data-action="start-task"][aria-busy="true"]')
+    .waitFor({ timeout: 15000 });
+  if ((await issue12Start.locator("[data-spinner]").count()) !== 1) {
+    throw new Error("a starting task lost its spinner");
+  }
+  const taskControlsWhileStarting = await workspace.evaluate(() => {
+    const row = (id: string) =>
+      document.querySelector(`[data-task-issue="${id}"]`);
+    const button = (id: string) =>
+      row(id)?.querySelector<HTMLButtonElement>('[data-action="start-task"]') ?? null;
+    const seven = button("7");
+    return {
+      twelveBusy: button("12")?.getAttribute("aria-busy") ?? null,
+      twelveDisabled: button("12")?.disabled ?? null,
+      sevenBusy: seven?.getAttribute("aria-busy") ?? null,
+      sevenDisabled: seven?.disabled ?? null,
+    };
+  });
+  if (
+    taskControlsWhileStarting.twelveBusy !== "true" ||
+    taskControlsWhileStarting.twelveDisabled !== true ||
+    taskControlsWhileStarting.sevenBusy !== null ||
+    taskControlsWhileStarting.sevenDisabled !== false
+  ) {
+    throw new Error(
+      `a held task start blocked another task: ${JSON.stringify(taskControlsWhileStarting)}`,
+    );
+  }
+  await issue7Start.click();
+  await workspace
+    .locator('[data-task-issue="7"] [data-action="start-task"][aria-busy="true"]')
+    .waitFor({ timeout: 15000 });
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonTaskGate?: { held: Array<(value: unknown) => void> } }
+    ).__batonTaskGate;
+    const resolve = gate?.held.shift();
+    if (!resolve) throw new Error("missing held task-start request for task 12");
+    resolve({ ok: false, error: "Error: native host timed out (task-start)" });
+  });
+  await workspace
+    .locator('[data-task-action-error="github:12"]')
+    .waitFor({ timeout: 15000 });
+  const taskFailure = await workspace.evaluate(() => {
+    const error = document.querySelector('[data-task-action-error="github:12"]');
+    const twelve = document.querySelector('[data-task-issue="12"]');
+    const seven = document.querySelector('[data-task-issue="7"]');
+    const twelveButton = twelve?.querySelector<HTMLButtonElement>(
+      '[data-action="start-task"]',
+    );
+    const sevenButton = seven?.querySelector<HTMLButtonElement>(
+      '[data-action="start-task"]',
+    );
+    return {
+      text: error?.textContent?.trim() ?? "",
+      busy: twelveButton?.getAttribute("aria-busy") ?? null,
+      disabled: twelveButton?.disabled ?? null,
+      spinner:
+        twelve?.querySelector('[data-action="start-task"] [data-spinner]') !== null,
+      sevenBusy: sevenButton?.getAttribute("aria-busy") ?? null,
+      sevenSpinner: seven?.querySelector('[data-action="start-task"] [data-spinner]') !== null,
+      sevenErrors: seven?.querySelectorAll("[data-task-action-error]").length ?? -1,
+      globalError: document.querySelector(".workspace__error")?.textContent ?? "",
+    };
+  });
+  if (
+    !taskFailure.text.includes("Baton Helper is not responding.") ||
+    !taskFailure.text.includes("Try again") ||
+    taskFailure.text.includes("native host timed out") ||
+    taskFailure.busy !== null ||
+    taskFailure.disabled !== false ||
+    taskFailure.spinner ||
+    taskFailure.sevenBusy !== "true" ||
+    !taskFailure.sevenSpinner ||
+    taskFailure.sevenErrors !== 0 ||
+    taskFailure.globalError.includes("task-start")
+  ) {
+    throw new Error(
+      `a failed task start lost its own-row error or spinner state: ${JSON.stringify(taskFailure)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonTaskGate?: { held: Array<(value: unknown) => void> } }
+    ).__batonTaskGate;
+    const resolve = gate?.held.shift();
+    if (!resolve) throw new Error("missing held task-start request for task 7");
+    resolve({ ok: false, error: "gh issue list failed for #7" });
+  });
+  await workspace
+    .locator('[data-task-action-error="github:7"]')
+    .waitFor({ timeout: 15000 });
+  const taskFailures = await workspace.evaluate(() => {
+    const twelve = document.querySelector('[data-task-action-error="github:12"]');
+    const seven = document.querySelector('[data-task-action-error="github:7"]');
+    const sevenButton = document
+      .querySelector('[data-task-issue="7"]')
+      ?.querySelector<HTMLButtonElement>('[data-action="start-task"]');
+    return {
+      twelve: twelve?.textContent?.trim() ?? "",
+      seven: seven?.textContent?.trim() ?? "",
+      sevenBusy: sevenButton?.getAttribute("aria-busy") ?? null,
+      globalError: document.querySelector(".workspace__error")?.textContent ?? "",
+    };
+  });
+  if (
+    !taskFailures.twelve.includes("Baton Helper is not responding.") ||
+    !taskFailures.seven.includes("gh issue list failed for #7") ||
+    !taskFailures.seven.includes("Try again") ||
+    taskFailures.sevenBusy !== null ||
+    taskFailures.globalError.includes("gh issue list failed")
+  ) {
+    throw new Error(
+      `a second task failure cleared another task's error: ${JSON.stringify(taskFailures)}`,
+    );
+  }
+  if (process.env.BATON_E2E_TASK_ACTION_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.evaluate(() => window.scrollTo(0, 0));
+    await settleTransitions(workspace);
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_TASK_ACTION_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await setTaskGate(workspace, { mode: "pass", command: null });
+  await workspace
+    .locator(
+      '[data-task-action-error="github:12"] [data-action="retry-task-start"]',
+    )
+    .click();
   await workspace.waitForFunction(
     () => document.querySelector("h1")?.textContent?.includes("Fix the tab broker"),
     undefined,

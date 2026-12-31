@@ -233,6 +233,15 @@ import {
   profileActionRow,
   type ProfileActionState,
 } from "./profileAction";
+import {
+  INITIAL_TASK_START,
+  beginTaskStart,
+  isTaskStartCurrent,
+  taskStartDone,
+  taskStartFailed,
+  taskStartRow,
+  type TaskStartState,
+} from "./taskStart";
 import { BusyLabel, LoadingLine, Spinner } from "./Spinner";
 import { helperPollDelay } from "./helperInstall";
 import {
@@ -1341,6 +1350,36 @@ function useProfileActionController() {
   };
 }
 
+/// Owns the Tasks page Start task actions in a ref so each task keeps its own
+/// spinner and failure: a reply for an older start never clears a newer one,
+/// and two tasks can start independently.
+function useTaskStartController() {
+  const stateRef = useRef<TaskStartState>(INITIAL_TASK_START);
+  const [state, setState] = useState<TaskStartState>(INITIAL_TASK_START);
+  function commit(next: TaskStartState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    begin(key: string, target: TaskStart) {
+      const next = beginTaskStart(stateRef.current, key, target);
+      commit(next.state);
+      return next.started ? next.requestId : null;
+    },
+    done(key: string, requestId: number) {
+      commit(taskStartDone(stateRef.current, key, requestId));
+    },
+    fail(key: string, requestId: number, message: string) {
+      commit(taskStartFailed(stateRef.current, key, requestId, message));
+    },
+    isCurrent(key: string, requestId: number) {
+      return isTaskStartCurrent(stateRef.current, key, requestId);
+    },
+  };
+}
+
 /// One row or page level schedule failure with a single Try again button, so a
 /// failed action stays on the control that failed instead of a global banner.
 function ScheduleError({
@@ -1526,7 +1565,6 @@ export function App() {
   const taskCwdRef = useRef("");
   const [tasksBusy, setTasksBusy] = useState(false);
   const [taskQuery, setTaskQuery] = useState("");
-  const [taskStarting, setTaskStarting] = useState<string | null>(null);
   const [taskNotice, setTaskNotice] = useState<string | null>(null);
   const [tasksLoadedCwd, setTasksLoadedCwd] = useState("");
   const [grantCeiling, setGrantCeiling] = useState("default");
@@ -1534,6 +1572,7 @@ export function App() {
   const goalAction = useGoalActionController();
   const scheduleActions = useScheduleActionController();
   const profileActions = useProfileActionController();
+  const taskStarts = useTaskStartController();
   const [goalMenuOpen, setGoalMenuOpen] = useState(false);
   const [branchOpen, setBranchOpen] = useState(false);
   const [branchList, setBranchList] = useState<GitBranchList | null>(null);
@@ -4052,9 +4091,10 @@ export function App() {
   }
 
   async function startTask(target: TaskStart) {
-    if (!selected || !taskCwd || taskStarting) return;
+    if (!selected || !taskCwd) return;
     const key = taskKey(target);
-    setTaskStarting(key);
+    const requestId = taskStarts.begin(key, target);
+    if (requestId === null) return;
     setError(null);
     setTaskNotice(null);
     try {
@@ -4070,6 +4110,8 @@ export function App() {
         effort: effort || undefined,
         ...target,
       });
+      if (!taskStarts.isCurrent(key, requestId)) return;
+      taskStarts.done(key, requestId);
       openThread({
         id: result.thread.id,
         title: result.thread.title,
@@ -4086,10 +4128,18 @@ export function App() {
       setTaskNotice(`Started ${taskStartLabel(target)} on branch ${result.branch}`);
       await refreshThreads();
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setTaskStarting(null);
+      if (taskStarts.isCurrent(key, requestId)) {
+        taskStarts.fail(key, requestId, String(caught));
+      }
     }
+  }
+
+  /// Replays the task start that failed on this task row, using the target the
+  /// user asked for rather than whatever a refreshed listing shows now.
+  function retryTaskStart(key: string) {
+    const target = taskStartRow(taskStarts.state, key).retryTarget;
+    if (target === null) return;
+    void startTask(target);
   }
 
   async function refreshSchedules() {
@@ -12351,11 +12401,12 @@ export function App() {
           report={currentTaskReport}
           busy={tasksBusy}
           query={taskQuery}
-          starting={taskStarting}
+          taskStarts={taskStarts.state}
           notice={taskNotice}
           onQuery={setTaskQuery}
           onRefresh={() => void refreshTasks()}
           onStart={(target) => void startTask(target)}
+          onRetry={retryTaskStart}
         />
       ) : null}
       {!chooseProjectView && workspaceSection === "settings" ? (

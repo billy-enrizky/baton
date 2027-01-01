@@ -36,6 +36,126 @@ fn settings_owner_allowed(uid: u32, effective_uid: u32, allow_root: bool) -> boo
     uid == effective_uid || (allow_root && uid == 0)
 }
 
+/// The Windows counterpart of `settings_owner_allowed`. An elevated
+/// administrator creates files owned by BUILTIN\Administrators, and a
+/// machine-scoped installer leaves a managed file owned by SYSTEM or
+/// TrustedInstaller; every other owner must be the current user.
+#[cfg(any(windows, test))]
+fn windows_settings_owner_allowed(owner_sid: &str, user_sid: &str, allow_root: bool) -> bool {
+    const ADMINISTRATORS: &str = "S-1-5-32-544";
+    const SYSTEM: &str = "S-1-5-18";
+    const TRUSTED_INSTALLER: &str =
+        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+    owner_sid == user_sid
+        || owner_sid == ADMINISTRATORS
+        || (allow_root && (owner_sid == SYSTEM || owner_sid == TRUSTED_INSTALLER))
+}
+
+#[cfg(windows)]
+fn windows_settings_file_owner_allowed(path: &Path, allow_root: bool) -> bool {
+    let Some(owner) = windows_file_owner_sid(path) else {
+        return false;
+    };
+    let Some(user) = windows_current_user_sid() else {
+        return false;
+    };
+    windows_settings_owner_allowed(&owner, &user, allow_root)
+}
+
+#[cfg(windows)]
+fn windows_wide(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(windows)]
+fn windows_file_owner_sid(path: &Path) -> Option<String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
+    let wide = windows_wide(path);
+    let mut owner: PSID = std::ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let result = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if result != 0 || owner.is_null() {
+        return None;
+    }
+    let sid = windows_sid_to_string(owner);
+    unsafe { LocalFree(descriptor) };
+    sid
+}
+
+#[cfg(windows)]
+fn windows_current_user_sid() -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut token = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return None;
+    }
+    let mut needed = 0u32;
+    unsafe {
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+    }
+    let sid = if needed == 0 {
+        None
+    } else {
+        let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buffer = vec![0usize; words];
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                buffer.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            None
+        } else {
+            let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
+            windows_sid_to_string(user.User.Sid)
+        }
+    };
+    unsafe { CloseHandle(token) };
+    sid
+}
+
+#[cfg(windows)]
+fn windows_sid_to_string(sid: windows_sys::Win32::Security::PSID) -> Option<String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    let mut text: windows_sys::core::PWSTR = std::ptr::null_mut();
+    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 || text.is_null() {
+        return None;
+    }
+    let mut length = 0usize;
+    unsafe {
+        while *text.add(length) != 0 {
+            length += 1;
+        }
+    }
+    let value = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, length) });
+    unsafe { LocalFree(text.cast()) };
+    Some(value)
+}
+
 fn read_settings_file(path: &Path, allow_root: bool) -> Result<String, JsonLayer> {
     let Ok(metadata) = std::fs::symlink_metadata(path) else {
         return Err(JsonLayer::Missing);
@@ -54,7 +174,11 @@ fn read_settings_file(path: &Path, allow_root: bool) -> Result<String, JsonLayer
             return Err(JsonLayer::Unsafe);
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if !windows_settings_file_owner_allowed(path, allow_root) {
+        return Err(JsonLayer::Unsafe);
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = allow_root;
     crate::text_input::read(path).map_err(|_| JsonLayer::Invalid)
 }
@@ -107,6 +231,10 @@ fn read_toml_layer(path: &Path) -> Result<toml::Value, TomlLayer> {
         if !settings_owner_allowed(metadata.uid(), effective_uid, false) {
             return Err(TomlLayer::Unsafe);
         }
+    }
+    #[cfg(windows)]
+    if !windows_settings_file_owner_allowed(path, false) {
+        return Err(TomlLayer::Unsafe);
     }
     let Ok(contents) = crate::text_input::read(path) else {
         return Err(TomlLayer::Invalid);
@@ -1308,6 +1436,33 @@ default = "grok-4.6"
         assert!(!settings_owner_allowed(0, 502, false));
         assert!(settings_owner_allowed(0, 502, true));
         assert!(!settings_owner_allowed(501, 502, true));
+    }
+
+    #[test]
+    fn windows_settings_owner_allowed_accepts_the_user_administrators_and_managed_system_sids() {
+        let user = "S-1-5-21-1000-2000-3000-1001";
+        let administrators = "S-1-5-32-544";
+        let system = "S-1-5-18";
+        let trusted_installer = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+        assert!(windows_settings_owner_allowed(user, user, false));
+        assert!(windows_settings_owner_allowed(administrators, user, false));
+        assert!(!windows_settings_owner_allowed(system, user, false));
+        assert!(!windows_settings_owner_allowed(
+            trusted_installer,
+            user,
+            false
+        ));
+        assert!(windows_settings_owner_allowed(system, user, true));
+        assert!(windows_settings_owner_allowed(
+            trusted_installer,
+            user,
+            true
+        ));
+        assert!(!windows_settings_owner_allowed(
+            "S-1-5-21-9-9-9-9",
+            user,
+            true
+        ));
     }
 
     #[test]

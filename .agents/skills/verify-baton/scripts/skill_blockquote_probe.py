@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prove a blockquoted skill mention stays literal through submit and steer."""
+"""Prove a blockquoted or code skill mention stays literal through submit and steer."""
 
 from __future__ import annotations
 
@@ -26,6 +26,9 @@ from tui_probe import (  # noqa: E402
 QUOTE_ONLY = "> quoted turn mentions $demo here"
 MIXED = "> quoted mix mentions $demo here\n\nnow $demo check the build"
 MIXED_PROVIDER = "/demo > quoted mix mentions $demo here\n\nnow check the build"
+FENCE_ONLY = "```sh\necho $demo now\n```"
+FENCED_MIXED = "Review `echo $demo now` then $demo fenced mixed\n\n```sh\necho $demo now\n```"
+FENCED_MIXED_PROVIDER = "/demo Review `echo $demo now` then fenced mixed\n\n```sh\necho $demo now\n```"
 STEER = "> quoted steer mentions $demo here"
 
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
@@ -95,7 +98,13 @@ for line in sys.stdin:
             },
         })
         continue
-    if "check the build" in text:
+    if "fenced mixed" in text:
+        result = "FENCED_MIXED_DONE"
+        holding = False
+    elif "```" in text:
+        result = "FENCE_DONE"
+        holding = False
+    elif "check the build" in text:
         result = "MIXED_DONE"
         holding = False
     elif "quoted turn" in text:
@@ -239,6 +248,40 @@ def main() -> int:
             screen_text(transcript, args.width, args.height) + "\n"
         )
 
+        os.write(master, b"\x1b[200~" + FENCE_ONLY.encode() + b"\x1b[201~")
+        pump(master, 0.3, transcript)
+        os.write(master, b"\r")
+        if not wait_for_screen(
+            master, "FENCE_DONE", args.timeout, transcript, args.width, args.height
+        ):
+            raise RuntimeError("the fenced-code turn did not complete")
+        pump(master, 0.3, transcript)
+        texts = logged_user_texts(log)
+        checks["fenced code prompt stays literal"] = texts[2:] == [FENCE_ONLY]
+        if not checks["fenced code prompt stays literal"]:
+            missing.append(f"fenced-code provider prompts were {texts[2:]!r}")
+        (evidence / "screen-fence-only.txt").write_text(
+            screen_text(transcript, args.width, args.height) + "\n"
+        )
+
+        os.write(master, b"\x1b[200~" + FENCED_MIXED.encode() + b"\x1b[201~")
+        pump(master, 0.3, transcript)
+        os.write(master, b"\r")
+        if not wait_for_screen(
+            master, "FENCED_MIXED_DONE", args.timeout, transcript, args.width, args.height
+        ):
+            raise RuntimeError("the fenced mixed turn did not complete")
+        pump(master, 0.3, transcript)
+        texts = logged_user_texts(log)
+        checks["fenced code stays literal while a prose mention dispatches"] = texts[
+            3:
+        ] == [FENCED_MIXED_PROVIDER]
+        if not checks["fenced code stays literal while a prose mention dispatches"]:
+            missing.append(f"fenced mixed provider prompts were {texts[3:]!r}")
+        (evidence / "screen-fenced-mixed.txt").write_text(
+            screen_text(transcript, args.width, args.height) + "\n"
+        )
+
         os.write(master, b"hold the turn\r")
         if not wait_for_screen(
             master, "Bash  sleep 30", 12.0, transcript, args.width, args.height
@@ -251,9 +294,9 @@ def main() -> int:
             raise RuntimeError("the steered turn did not complete")
         pump(master, 0.3, transcript)
         texts = logged_user_texts(log)
-        checks["steer prompt stays literal"] = texts[2:] == ["hold the turn", STEER]
+        checks["steer prompt stays literal"] = texts[4:] == ["hold the turn", STEER]
         if not checks["steer prompt stays literal"]:
-            missing.append(f"steer provider prompts were {texts[2:]!r}")
+            missing.append(f"steer provider prompts were {texts[4:]!r}")
         (evidence / "screen-steer.txt").write_text(
             screen_text(transcript, args.width, args.height) + "\n"
         )

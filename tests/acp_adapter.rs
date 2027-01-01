@@ -8797,7 +8797,10 @@ async fn acp_opencode_wake_turn_settles_the_previous_roster() {
         "the wake turn keeps its streamed reply: {events:?}"
     );
     assert!(
-        wake_background_ids(&events).is_empty(),
+        events.iter().any(|event| matches!(
+            event,
+            TurnEvent::BackgroundTasks { tasks } if tasks.is_empty()
+        )),
         "the wake turn settles the roster it inherited: {events:?}"
     );
 
@@ -8860,7 +8863,10 @@ async fn acp_opencode_wake_turn_settles_the_previous_roster() {
         "the third wake turn completes: {events:?}"
     );
     assert!(
-        wake_background_ids(&events).is_empty(),
+        events.iter().any(|event| matches!(
+            event,
+            TurnEvent::BackgroundTasks { tasks } if tasks.is_empty()
+        )),
         "the next wake turn settles the task pinned by the previous one: {events:?}"
     );
     let _ = adapter.dispose().await;

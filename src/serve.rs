@@ -9074,7 +9074,10 @@ fn grep_request(
 const FILE_TEXT_PREVIEW_BYTES: usize = 256 * 1024;
 const IMAGE_PREVIEW_BYTES: u64 = 512 * 1024;
 const IMAGE_PREVIEW_PIXELS: u64 = 64 * 1024 * 1024;
+const PDF_PREVIEW_BYTES: u64 = 512 * 1024;
 const IMAGE_SNIFF_BYTES: u64 = 32;
+const PDF_SNIFF_BYTES: u64 = 1024;
+const PDF_MAGIC: &[u8] = b"%PDF-";
 
 fn image_preview_mime(format: image::ImageFormat) -> Option<&'static str> {
     match format {
@@ -9215,11 +9218,63 @@ fn file_read_request(
         Err(error) => return error_response(id, "internal", error.to_string()),
     };
     let sha256 = crate::files::file_sha256(&target);
-    let head = match read_file_prefix(&target, IMAGE_SNIFF_BYTES) {
+    let head = match read_file_prefix(&target, IMAGE_SNIFF_BYTES.max(PDF_SNIFF_BYTES)) {
         Ok(bytes) => bytes,
         Err(error) => return error_response(id, "internal", error.to_string()),
     };
     let detected_image = image::guess_format(&head).ok();
+    if head
+        .windows(PDF_MAGIC.len())
+        .any(|window| window == PDF_MAGIC)
+    {
+        if metadata.len() > PDF_PREVIEW_BYTES {
+            return response(
+                id,
+                json!({
+                    "path": path,
+                    "kind": "pdf",
+                    "mime_type": "application/pdf",
+                    "bytes": metadata.len(),
+                    "sha256": sha256,
+                    "truncated": true,
+                }),
+            );
+        }
+        let bytes = match read_file_prefix(&target, PDF_PREVIEW_BYTES + 1) {
+            Ok(bytes) => bytes,
+            Err(error) => return error_response(id, "internal", error.to_string()),
+        };
+        if bytes.len() as u64 > PDF_PREVIEW_BYTES {
+            return response(
+                id,
+                json!({
+                    "path": path,
+                    "kind": "pdf",
+                    "mime_type": "application/pdf",
+                    "bytes": metadata.len(),
+                    "sha256": sha256,
+                    "truncated": true,
+                }),
+            );
+        }
+        use base64::Engine;
+        let data_url = format!(
+            "data:application/pdf;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&bytes)
+        );
+        return response(
+            id,
+            json!({
+                "path": path,
+                "kind": "pdf",
+                "mime_type": "application/pdf",
+                "bytes": bytes.len(),
+                "data_url": data_url,
+                "sha256": sha256,
+                "truncated": false,
+            }),
+        );
+    }
     if let Some(format) = detected_image {
         if let Some(mime) = image_preview_mime(format) {
             let file = match std::fs::File::open(&target) {
@@ -18007,6 +18062,65 @@ exit 1
             .unwrap()
             .contains("Ada,engineer"));
 
+        let pdf_bytes = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n";
+        std::fs::write(dir.path().join("report.pdf"), pdf_bytes).unwrap();
+        let pdf = file_read_request(
+            &store,
+            &read.summary,
+            json!(6),
+            &json!({"args": {"thread": thread.id, "path": "report.pdf"}}),
+        );
+        assert_eq!(pdf["ok"], true, "{pdf}");
+        assert_eq!(pdf["result"]["kind"], "pdf");
+        assert_eq!(pdf["result"]["mime_type"], "application/pdf");
+        assert_eq!(pdf["result"]["bytes"], pdf_bytes.len());
+        assert_eq!(pdf["result"]["truncated"], false);
+        assert!(pdf["result"]["data_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:application/pdf;base64,"));
+        assert!(pdf["result"].get("text").is_none());
+        assert!(pdf.to_string().len() < crate::native_host::MAX_HOST_TO_CHROME_BYTES);
+
+        let mut large_pdf = b"%PDF-1.4\n".to_vec();
+        large_pdf.resize((PDF_PREVIEW_BYTES + 1) as usize, b' ');
+        std::fs::write(dir.path().join("large.pdf"), &large_pdf).unwrap();
+        let large_pdf_preview = file_read_request(
+            &store,
+            &read.summary,
+            json!(7),
+            &json!({"args": {"thread": thread.id, "path": "large.pdf"}}),
+        );
+        assert_eq!(large_pdf_preview["ok"], true, "{large_pdf_preview}");
+        assert_eq!(large_pdf_preview["result"]["kind"], "pdf");
+        assert_eq!(large_pdf_preview["result"]["truncated"], true);
+        assert!(large_pdf_preview["result"].get("data_url").is_none());
+        assert_eq!(large_pdf_preview["result"]["bytes"], PDF_PREVIEW_BYTES + 1);
+
+        let mut prefixed_pdf = b"% leading comment\n".to_vec();
+        prefixed_pdf.extend_from_slice(pdf_bytes);
+        std::fs::write(dir.path().join("prefixed.pdf"), &prefixed_pdf).unwrap();
+        let prefixed = file_read_request(
+            &store,
+            &read.summary,
+            json!(8),
+            &json!({"args": {"thread": thread.id, "path": "prefixed.pdf"}}),
+        );
+        assert_eq!(prefixed["ok"], true, "{prefixed}");
+        assert_eq!(prefixed["result"]["kind"], "pdf");
+
+        let mut late_pdf = vec![b'x'; (PDF_SNIFF_BYTES + 1) as usize];
+        late_pdf.extend_from_slice(pdf_bytes);
+        std::fs::write(dir.path().join("late.pdf"), &late_pdf).unwrap();
+        let late = file_read_request(
+            &store,
+            &read.summary,
+            json!(9),
+            &json!({"args": {"thread": thread.id, "path": "late.pdf"}}),
+        );
+        assert_eq!(late["ok"], true, "{late}");
+        assert_eq!(late["result"]["kind"], "text");
+
         let mut bmp = b"BM".to_vec();
         bmp.resize(64, 0);
         std::fs::write(dir.path().join("diagram.bmp"), bmp).unwrap();
@@ -18042,6 +18156,8 @@ exit 1
         let base64 = (IMAGE_PREVIEW_BYTES.div_ceil(3) * 4) as usize;
         let worst_case = base64 + 4096 + 512;
         assert!(worst_case < crate::native_host::MAX_HOST_TO_CHROME_BYTES);
+        let pdf_base64 = (PDF_PREVIEW_BYTES.div_ceil(3) * 4) as usize;
+        assert!(pdf_base64 + 4096 + 512 < crate::native_host::MAX_HOST_TO_CHROME_BYTES);
         assert_eq!(image_preview_mime(image::ImageFormat::Png), Some("image/png"));
         assert_eq!(image_preview_mime(image::ImageFormat::Jpeg), Some("image/jpeg"));
         assert_eq!(image_preview_mime(image::ImageFormat::Gif), Some("image/gif"));

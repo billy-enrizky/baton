@@ -29,6 +29,34 @@ const bareRemote = mkdtempSync(join(tmpdir(), "baton-extension-remote-"));
 const demoFile = join(projectDir, "demo.txt");
 const csvFile = join(projectDir, "people.csv");
 const imageFile = join(projectDir, "pixel.png");
+const pdfFile = join(projectDir, "report.pdf");
+const notebookFile = join(projectDir, "analysis.ipynb");
+const largeNotebookFile = join(projectDir, "large.ipynb");
+const pdfSource =
+  "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>\nendobj\n4 0 obj\n<< /Length 0 >>\nstream\n\nendstream\nendobj\nxref\n0 5\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \n0000000203 00000 n \ntrailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n252\n%%EOF\n";
+const notebookSource = JSON.stringify(
+  {
+    nbformat: 4,
+    nbformat_minor: 5,
+    metadata: { language_info: { name: "python" } },
+    cells: [
+      {
+        cell_type: "markdown",
+        metadata: {},
+        source: ["# Notebook title\n", "\n", "Some *text*."],
+      },
+      {
+        cell_type: "code",
+        execution_count: 1,
+        metadata: {},
+        source: ["print('hello cell')"],
+        outputs: [{ output_type: "stream", name: "stdout", text: ["hello cell\n"] }],
+      },
+    ],
+  },
+  null,
+  1,
+);
 const imagePngBase64 =
   "iVBORw0KGgoAAAANSUhEUgAAAHgAAABACAIAAABeLyRFAAAAmUlEQVR42u3QIQ1AIRQAQJKhUCgK0IQYFEHQCPH1T0AKxNtuuwSXvt7C+XcJJ4kWLVq0aNGiRYsWLVq0aNGiRYsWLVq0aNGiRYsWLVq0aNGiRYsWLVq0aNGiRYsWLfp5dJ4nnLpGOKJFixYtWrRo0aJFixYtWrRo0aJFixYtWrRo0aJFixYtWrRo0aJFixYtWrRo0aJFi37uAmPPFG/k5pQYAAAAAElFTkSuQmCC";
 const followGate = join(mkdtempSync(join(tmpdir(), "baton-follow-gate-")), "go");
@@ -10695,6 +10723,23 @@ try {
     'name,role,notes\nAda,"Engineer, lead","says ""hi"""\nGrace,"Rear admiral","a;b;c"\n',
   );
   writeFileSync(imageFile, Buffer.from(imagePngBase64, "base64"));
+  writeFileSync(pdfFile, pdfSource);
+  writeFileSync(notebookFile, notebookSource);
+  writeFileSync(
+    largeNotebookFile,
+    JSON.stringify({
+      cells: [
+        { cell_type: "markdown", metadata: {}, source: ["# Large notebook\n"] },
+        {
+          cell_type: "code",
+          metadata: {},
+          source: [`x = "${"y".repeat(300_000)}"`],
+          outputs: [],
+        },
+      ],
+      metadata: { language_info: { name: "python" } },
+    }),
+  );
   Bun.spawnSync(["git", "init", "-q"], { cwd: projectDir });
   Bun.spawnSync(["git", "add", "-A"], { cwd: projectDir });
   Bun.spawnSync(
@@ -10874,6 +10919,101 @@ try {
   );
   if (imageFocus !== "file-image-expand") {
     throw new Error(`closing the image viewer did not restore focus: ${imageFocus}`);
+  }
+  await fileViewer.locator('[data-action="file-preview-close"]').click();
+  await workspace
+    .locator("[data-file-preview]")
+    .waitFor({ state: "detached", timeout: 5000 });
+
+  // PDF preview: a bounded PDF renders in an iframe with its size in the meta.
+  await workspace.locator('input[name="fileQuery"]').fill("report.pdf");
+  const pdfRow = workspace
+    .locator("[data-file-results]")
+    .getByRole("button", { name: "report.pdf" });
+  await pdfRow.waitFor({ timeout: 15000 });
+  await pdfRow.click();
+  await fileViewer.locator("[data-file-pdf]").waitFor({ timeout: 15000 });
+  await fileViewer
+    .locator('[data-file-pdf][data-file-pdf-loaded="true"]')
+    .waitFor({ timeout: 15000 });
+  const pdfSrc = await fileViewer.locator("[data-file-pdf]").getAttribute("src");
+  if (!pdfSrc?.startsWith("data:application/pdf;base64,")) {
+    throw new Error(`PDF preview did not use a data URL: ${pdfSrc}`);
+  }
+  const pdfBytes = Buffer.from(
+    pdfSrc.slice("data:application/pdf;base64,".length),
+    "base64",
+  ).toString("latin1");
+  if (
+    !pdfBytes.startsWith("%PDF-1.4") ||
+    !pdfBytes.includes("\nxref\n") ||
+    !pdfBytes.includes("/Count 1")
+  ) {
+    throw new Error("PDF preview data URL does not carry a complete one-page PDF");
+  }
+  const pdfMeta = (await fileViewer.locator("[data-file-meta]").textContent())?.trim() ?? "";
+  if (!/^\d+(\.\d+)? (B|KB|MB)$/.test(pdfMeta)) {
+    throw new Error(`PDF preview size is wrong: ${pdfMeta}`);
+  }
+  await fileViewer.locator('[data-action="file-preview-close"]').click();
+  await workspace
+    .locator("[data-file-preview]")
+    .waitFor({ state: "detached", timeout: 5000 });
+
+  // Notebook preview: markdown and code cells render, and the toggle shows the raw JSON.
+  await workspace.locator('input[name="fileQuery"]').fill("analysis.ipynb");
+  const notebookRow = workspace
+    .locator("[data-file-results]")
+    .getByRole("button", { name: "analysis.ipynb" });
+  await notebookRow.waitFor({ timeout: 15000 });
+  await notebookRow.click();
+  await fileViewer.locator("[data-file-notebook]").waitFor({ timeout: 15000 });
+  if ((await fileViewer.locator("[data-notebook-cell]").count()) !== 2) {
+    throw new Error("notebook preview did not render both cells");
+  }
+  await fileViewer.locator('[data-notebook-cell="markdown"] h1').waitFor({ timeout: 5000 });
+  if (
+    (await fileViewer.locator('[data-notebook-cell="markdown"] h1').textContent())?.trim() !==
+    "Notebook title"
+  ) {
+    throw new Error("notebook markdown cell did not render its heading");
+  }
+  if (
+    !(await fileViewer.locator('[data-notebook-output="text"]').textContent())?.includes(
+      "hello cell",
+    )
+  ) {
+    throw new Error("notebook code cell output is missing");
+  }
+  if ((await fileViewer.locator("[data-file-meta]").textContent())?.trim() !== "2 cells") {
+    throw new Error(
+      `notebook meta is wrong: ${await fileViewer.locator("[data-file-meta]").textContent()}`,
+    );
+  }
+  await fileViewer.locator('[data-action="file-notebook-toggle"]').click();
+  await fileViewer.locator("[data-file-lines]").waitFor({ timeout: 5000 });
+  if (!(await fileViewer.locator("[data-file-lines]").textContent())?.includes("cell_type")) {
+    throw new Error("notebook source toggle did not show the raw JSON");
+  }
+  await fileViewer.locator('[data-action="file-preview-close"]').click();
+  await workspace
+    .locator("[data-file-preview]")
+    .waitFor({ state: "detached", timeout: 5000 });
+
+  // A notebook larger than the 256 KiB text prefix still previews its complete leading cells.
+  await workspace.locator('input[name="fileQuery"]').fill("large.ipynb");
+  const largeNotebookRow = workspace
+    .locator("[data-file-results]")
+    .getByRole("button", { name: "large.ipynb" });
+  await largeNotebookRow.waitFor({ timeout: 15000 });
+  await largeNotebookRow.click();
+  await fileViewer.locator("[data-file-notebook]").waitFor({ timeout: 15000 });
+  if ((await fileViewer.locator("[data-notebook-cell]").count()) !== 1) {
+    throw new Error("a truncated notebook did not preview its complete leading cells");
+  }
+  const largeNotice = (await fileViewer.locator("[data-file-notice]").textContent())?.trim() ?? "";
+  if (!largeNotice.includes("first 256 KiB of this notebook")) {
+    throw new Error(`truncated notebook notice is wrong: ${largeNotice}`);
   }
   await fileViewer.locator('[data-action="file-preview-close"]').click();
   await workspace

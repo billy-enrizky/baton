@@ -27,6 +27,7 @@ import {
   type DelimitedPreview,
 } from "./delimitedPreview";
 import { ImageViewer } from "./ImageViewer";
+import { isNotebookPath, parseNotebookPreview } from "./notebookPreview";
 import { renderMarkdown } from "./markdown";
 import { typesetMathInElement } from "./mathTypeset";
 import { sanitizeHtml } from "./sanitize";
@@ -52,6 +53,13 @@ function tableNotice(
   parsed: DelimitedPreview | null,
   formatted: boolean,
 ): string | null {
+  if (preview.kind === "pdf") {
+    if (preview.truncated && !preview.data_url) {
+      const size = preview.bytes !== undefined ? ` This file is ${formatFileSize(preview.bytes)}.` : "";
+      return `Preview limited to 512 KB.${size}`;
+    }
+    return null;
+  }
   if (preview.kind === "image") {
     if (preview.truncated && !preview.data_url) {
       const dimensions =
@@ -96,13 +104,15 @@ export function FileViewer({
   onConfirmDelete,
 }: FileViewerProps) {
   const image = preview.kind === "image";
+  const pdf = preview.kind === "pdf";
   const text = editor.editing ? editor.draft : preview.text ?? "";
-  const markdown = !image && isMarkdownPath(preview.path);
-  const table = !image && isDelimitedPath(preview.path);
+  const markdown = !image && !pdf && isMarkdownPath(preview.path);
+  const table = !image && !pdf && isDelimitedPath(preview.path);
+  const notebook = !image && !pdf && isNotebookPath(preview.path);
   const deleteFlow =
     editor.confirmingDelete || editor.deleting || editor.deleteError;
   const [wrap, setWrap] = useState(false);
-  const [formatted, setFormatted] = useState(table);
+  const [formatted, setFormatted] = useState(table || notebook);
   const [copied, setCopied] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [loadedSrc, setLoadedSrc] = useState<string | null>(null);
@@ -116,6 +126,10 @@ export function FileViewer({
     () => (table ? parseDelimitedFile(preview.path, text) : null),
     [table, preview.path, text],
   );
+  const notebookPreview = useMemo(
+    () => (notebook ? parseNotebookPreview(text) : null),
+    [notebook, text],
+  );
   const imageSrc = image && preview.data_url ? preview.data_url : null;
   const imageFailed = imageSrc !== null && failedSrc === imageSrc;
   const imageLoading = imageSrc !== null && loadedSrc !== imageSrc && !imageFailed;
@@ -125,16 +139,32 @@ export function FileViewer({
       : null;
   const meta = image
     ? dimensions ?? (preview.bytes !== undefined ? formatFileSize(preview.bytes) : "")
-    : table && tablePreview
-      ? `${tablePreview.rowCount} ${tablePreview.rowCount === 1 ? "row" : "rows"}`
-      : `${lineCount} ${lineCount === 1 ? "line" : "lines"}`;
-  const notice = tableNotice(preview, tablePreview, formatted);
+    : pdf
+      ? preview.bytes !== undefined
+        ? formatFileSize(preview.bytes)
+        : "PDF"
+      : notebookPreview
+        ? `${notebookPreview.cells.length} ${notebookPreview.cells.length === 1 ? "cell" : "cells"}`
+        : table && tablePreview
+          ? `${tablePreview.rowCount} ${tablePreview.rowCount === 1 ? "row" : "rows"}`
+          : `${lineCount} ${lineCount === 1 ? "line" : "lines"}`;
+  const notebookFormatted = notebook && notebookPreview !== null && formatted;
+  const notice =
+    notebookPreview && formatted
+      ? notebookPreview.truncated && notebookPreview.partial
+        ? "Showing the first 100 cells from the first 256 KiB of this notebook."
+        : notebookPreview.truncated
+          ? "Showing the first 100 cells."
+          : notebookPreview.partial
+            ? "Showing the cells that fit in the first 256 KiB of this notebook."
+            : null
+      : tableNotice(preview, tablePreview, formatted);
   const html = useMemo(
     () =>
-      image
+      image || pdf
         ? ""
         : sanitizeHtml(buildFileViewHtml(text, languageForPath(preview.path))),
-    [image, text, preview.path],
+    [image, pdf, text, preview.path],
   );
   const markdownHtml = useMemo(
     () => (markdown && formatted ? renderMarkdown(text, sanitizeHtml) : ""),
@@ -184,8 +214,8 @@ export function FileViewer({
     imageReturnFocus.current?.focus({ preventScroll: true });
   }
 
-  const showWrap = !(formatted && (markdown || table));
-  const showCopy = !image && preview.text !== undefined;
+  const showWrap = !(formatted && (markdown || table || notebookFormatted));
+  const showCopy = !image && !pdf && preview.text !== undefined;
 
   return (
     <div className="file-viewer" data-file-preview data-file-path={preview.path}>
@@ -264,6 +294,23 @@ export function FileViewer({
                   <CodeIcon aria-hidden width={14} height={14} />
                 ) : (
                   <TableIcon aria-hidden width={14} height={14} />
+                )}
+              </button>
+            ) : null}
+            {!deleteFlow && notebook && notebookPreview ? (
+              <button
+                type="button"
+                className="file-viewer__button"
+                data-action="file-notebook-toggle"
+                aria-label={formatted ? "View notebook source" : "Preview notebook"}
+                aria-pressed={formatted}
+                title={formatted ? "View notebook source" : "Preview notebook"}
+                onClick={() => setFormatted((current) => !current)}
+              >
+                {formatted ? (
+                  <CodeIcon aria-hidden width={14} height={14} />
+                ) : (
+                  <EyeOpenIcon aria-hidden width={14} height={14} />
                 )}
               </button>
             ) : null}
@@ -455,6 +502,93 @@ export function FileViewer({
             No preview available.
           </p>
         )
+      ) : pdf ? (
+        preview.data_url ? (
+          <iframe
+            className="file-viewer__pdf"
+            data-file-pdf
+            src={preview.data_url}
+            title={preview.path}
+            onLoad={(event) => {
+              event.currentTarget.dataset.filePdfLoaded = "true";
+            }}
+          />
+        ) : (
+          <p className="file-viewer__state" role="status">
+            No preview available.
+          </p>
+        )
+      ) : notebookFormatted ? (
+        <div className="file-viewer__notebook" data-file-notebook>
+          {notebookPreview.cells.length === 0 ? (
+            <p className="file-viewer__state" role="status">
+              This notebook has no cells.
+            </p>
+          ) : (
+            notebookPreview.cells.map((cell, index) => (
+              <section
+                key={index}
+                className="notebook-cell"
+                data-notebook-cell={cell.kind}
+              >
+                <header className="notebook-cell__head">
+                  <span className="notebook-cell__kind">
+                    {cell.kind === "code"
+                      ? notebookPreview.language ?? "code"
+                      : cell.kind}
+                  </span>
+                  {cell.kind === "code" ? (
+                    <span className="notebook-cell__index">
+                      {cell.executionCount === null ? "In [ ]" : `In [${cell.executionCount}]`}
+                    </span>
+                  ) : null}
+                </header>
+                {cell.kind === "markdown" ? (
+                  <div
+                    className="notebook-cell__markdown message-body__markdown"
+                    dangerouslySetInnerHTML={{
+                      __html: renderMarkdown(cell.source, sanitizeHtml),
+                    }}
+                  />
+                ) : (
+                  <div
+                    className="notebook-cell__code file-viewer__lines"
+                    dangerouslySetInnerHTML={{
+                      __html: buildFileViewHtml(cell.source, notebookPreview.language),
+                    }}
+                  />
+                )}
+                {cell.outputs.length > 0 ? (
+                  <div className="notebook-cell__outputs">
+                    {cell.outputs.map((output, outputIndex) =>
+                      output.kind === "image" ? (
+                        <img
+                          key={outputIndex}
+                          className="notebook-cell__image"
+                          data-notebook-output="image"
+                          src={output.dataUrl}
+                          alt={`${preview.path} output ${outputIndex + 1}`}
+                        />
+                      ) : (
+                        <pre
+                          key={outputIndex}
+                          className={
+                            output.kind === "error"
+                              ? "notebook-cell__output notebook-cell__output--error"
+                              : "notebook-cell__output"
+                          }
+                          data-notebook-output={output.kind}
+                        >
+                          {output.text}
+                        </pre>
+                      ),
+                    )}
+                  </div>
+                ) : null}
+              </section>
+            ))
+          )}
+        </div>
       ) : markdown && formatted ? (
         <div
           ref={markdownRef}

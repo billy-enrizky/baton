@@ -319,7 +319,6 @@ jobs:
       - name: Check, format debt, and Clippy debt
         run: |
           set -euo pipefail
-          . "$RUNNER_TEMP/trusted-ci/rustc-parallel-env.sh"
           logs="$RUNNER_TEMP/gates"
           mkdir -p "$logs"
           cargo_status=0

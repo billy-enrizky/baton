@@ -1992,6 +1992,10 @@ pub struct DiscoveredSkill {
     /// override: Claude's Skill tool refuses it, so an earlier mention needs
     /// the raw skill file path in the prompt.
     pub user_invocation_only: bool,
+    /// Claude loads a skill's frontmatter `hooks` for the rest of the process
+    /// when the skill runs. A `context: fork` skill's hooks end with its own
+    /// agent, and a list is ignored, so neither sets this.
+    pub adds_session_hooks: bool,
 }
 
 /// The instructions file inside a skill directory, for the Claude dispatch
@@ -2030,6 +2034,7 @@ struct SkillMetadata {
     description: Option<String>,
     user_invocable: bool,
     user_invocation_only: bool,
+    adds_session_hooks: bool,
 }
 
 fn skill_metadata(path: &Path) -> SkillMetadata {
@@ -2037,6 +2042,7 @@ fn skill_metadata(path: &Path) -> SkillMetadata {
         description: None,
         user_invocable: true,
         user_invocation_only: false,
+        adds_session_hooks: false,
     };
     let file = if path.join("SKILL.md").is_file() {
         path.join("SKILL.md")
@@ -2068,6 +2074,9 @@ fn skill_metadata(path: &Path) -> SkillMetadata {
         crate::frontmatter::boolean_from_lines(&front, "user-invocable") != Some(false);
     metadata.user_invocation_only =
         crate::frontmatter::boolean_from_lines(&front, "disable-model-invocation") == Some(true);
+    metadata.adds_session_hooks = crate::frontmatter::value_from_lines(&front, "context")
+        .is_none_or(|context| context != "fork")
+        && crate::frontmatter::mapping_from_lines(&front, "hooks");
     if let Some(value) = crate::frontmatter::value_from_lines(&front, "description") {
         let value = normalize_skill_description(&value);
         if !value.is_empty() {
@@ -2151,6 +2160,7 @@ fn collect_skill_dirs(path: &Path, source: &str, depth: usize, skills: &mut Vec<
                 description: metadata.description,
                 user_invocable: !claude || metadata.user_invocable,
                 user_invocation_only: claude && metadata.user_invocation_only,
+                adds_session_hooks: claude && metadata.adds_session_hooks,
             });
         }
         return;
@@ -6984,6 +6994,53 @@ headers = { "X-Key" = "grok-header" }
         assert!(find("codex-hidden").user_invocable);
         assert!(!find("codex-hidden").user_invocation_only);
         assert!(!skill_hidden_from_user(find("codex-hidden")));
+    }
+
+    #[test]
+    fn claude_skill_session_hooks_are_read_from_frontmatter() {
+        let settings = tempfile::tempdir().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        for (name, frontmatter) in [
+            ("plain", ""),
+            (
+                "guard",
+                "hooks:\n  PreToolUse:\n    - matcher: Bash\n      hooks: []\n",
+            ),
+            ("forked", "context: fork\nhooks:\n  PreToolUse: []\n"),
+            ("listed-hooks", "hooks:\n  - matcher: Bash\n"),
+            ("empty-hooks", "hooks: {}\n"),
+            (
+                "quoted-context",
+                "context: \"fork\"\nhooks:\n  PreToolUse: []\n",
+            ),
+        ] {
+            let path = claude.path().join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(
+                path.join("SKILL.md"),
+                format!("---\nname: {name}\n{frontmatter}---\nBody.\n"),
+            )
+            .unwrap();
+        }
+        let codex_guard = codex.path().join("codex-guard");
+        std::fs::create_dir_all(&codex_guard).unwrap();
+        std::fs::write(
+            codex_guard.join("SKILL.md"),
+            "---\nname: codex-guard\nhooks:\n  PreToolUse: []\n---\nBody.\n",
+        )
+        .unwrap();
+
+        let skills =
+            scan_skill_roots_with_settings(claude.path(), codex.path(), settings.path(), None);
+        let find = |name: &str| skills.iter().find(|skill| skill.name == name).unwrap();
+        assert!(find("guard").adds_session_hooks);
+        assert!(!find("plain").adds_session_hooks);
+        assert!(!find("forked").adds_session_hooks);
+        assert!(!find("quoted-context").adds_session_hooks);
+        assert!(!find("listed-hooks").adds_session_hooks);
+        assert!(!find("empty-hooks").adds_session_hooks);
+        assert!(!find("codex-guard").adds_session_hooks);
     }
 
     #[test]

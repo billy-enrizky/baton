@@ -251,6 +251,55 @@ fn is_mapping_line(value: &str) -> bool {
         && (rest.is_empty() || rest.starts_with(' '))
 }
 
+/// Whether a frontmatter key holds a non-empty YAML mapping: an inline
+/// `{...}` with at least one entry, or an indented block whose first entry is
+/// a `key:` line. A sequence (block or flow), a scalar, and an empty value are
+/// not mappings. Claude reads a skill's `hooks` as a YAML object and ignores a
+/// list.
+pub fn mapping_from_lines(lines: &[&str], key: &str) -> bool {
+    for (index, line) in lines.iter().enumerate() {
+        let Some(rest) = key_rest(line, key) else {
+            continue;
+        };
+        let first = rest.trim();
+        if let Some(flow) = first.strip_prefix('{') {
+            return flow_has_entry(flow, &lines[index + 1..]);
+        }
+        if !first.is_empty() && !first.starts_with('#') {
+            return false;
+        }
+        for next in &lines[index + 1..] {
+            let value = next.trim();
+            if value.is_empty() || value.starts_with('#') {
+                continue;
+            }
+            if !next.starts_with(' ') && !next.starts_with('\t') {
+                return false;
+            }
+            if value == "-" || value.starts_with("- ") || value.starts_with("-\t") {
+                return false;
+            }
+            return is_mapping_line(value);
+        }
+        return false;
+    }
+    false
+}
+
+/// Whether a YAML flow mapping that opened with `{` holds an entry before its
+/// closing `}`. The flow may span lines and carry comments; the first
+/// character that is neither whitespace nor a comment decides it.
+fn flow_has_entry(rest: &str, following: &[&str]) -> bool {
+    for line in std::iter::once(rest).chain(following.iter().copied()) {
+        let content = line.trim_start();
+        if content.is_empty() || content.starts_with('#') {
+            continue;
+        }
+        return !content.starts_with('}');
+    }
+    false
+}
+
 fn append_continuations(mut text: String, following: &[&str]) -> String {
     let mut continued = Vec::new();
     for line in following {
@@ -361,7 +410,9 @@ fn single_quoted(rest: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{boolean_from_lines, boolean_value, scalar_value, value_from_lines};
+    use super::{
+        boolean_from_lines, boolean_value, mapping_from_lines, scalar_value, value_from_lines,
+    };
 
     #[test]
     fn an_unquoted_comment_needs_whitespace_before_the_hash() {
@@ -642,5 +693,51 @@ mod tests {
         assert_eq!(boolean_from_lines(&lines, "missing"), None);
         assert_eq!(boolean_from_lines(&lines, "plain"), Some(true));
         assert_eq!(boolean_from_lines(&lines, "absent"), None);
+    }
+
+    #[test]
+    fn a_frontmatter_mapping_needs_an_entry_and_is_not_a_sequence() {
+        let block = [
+            "hooks:",
+            "  PreToolUse:",
+            "    - matcher: Bash",
+            "      hooks: []",
+            "name: guard",
+        ];
+        assert!(mapping_from_lines(&block, "hooks"));
+        let nested_first = ["hooks:", "  - matcher: Bash", "    hooks: []"];
+        assert!(!mapping_from_lines(&nested_first, "hooks"));
+        let comment_then_block = ["hooks: # guard", "  # the guard", "  PreToolUse: []"];
+        assert!(mapping_from_lines(&comment_then_block, "hooks"));
+        let comment_then_list = ["hooks: # guard", "  # the guard", "  - matcher: Bash"];
+        assert!(!mapping_from_lines(&comment_then_list, "hooks"));
+        let flow = ["hooks: {PreToolUse: []}"];
+        assert!(mapping_from_lines(&flow, "hooks"));
+        assert!(mapping_from_lines(
+            &["hooks: {", "  PreToolUse: []", "}"],
+            "hooks"
+        ));
+        assert!(!mapping_from_lines(&["hooks: {", "}"], "hooks"));
+        assert!(!mapping_from_lines(&["hooks: { # guard", "}"], "hooks"));
+        assert!(!mapping_from_lines(
+            &["hooks: {", "  # guard", "  }"],
+            "hooks"
+        ));
+        assert!(!mapping_from_lines(&["hooks: {}"], "hooks"));
+        assert!(!mapping_from_lines(&["hooks: { } # empty"], "hooks"));
+        assert!(!mapping_from_lines(&["hooks: []"], "hooks"));
+        assert!(!mapping_from_lines(&["hooks: some text"], "hooks"));
+        assert!(!mapping_from_lines(&["hooks:"], "hooks"));
+        assert!(!mapping_from_lines(&["hooks:", "name: next"], "hooks"));
+        assert!(!mapping_from_lines(&["hooks: >", "  folded text"], "hooks"));
+        assert!(!mapping_from_lines(
+            &["hooks:", "  plain continuation"],
+            "hooks"
+        ));
+        let quoted = ["'hooks':", "  PreToolUse: []"];
+        assert!(mapping_from_lines(&quoted, "hooks"));
+        let nested_only = ["  hooks:", "    PreToolUse: []"];
+        assert!(!mapping_from_lines(&nested_only, "hooks"));
+        assert!(!mapping_from_lines(&["name: guard"], "hooks"));
     }
 }

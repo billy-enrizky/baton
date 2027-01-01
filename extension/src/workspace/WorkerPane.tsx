@@ -21,6 +21,20 @@ import {
   type WorkerKeepOpenResult,
 } from "./catalog";
 import {
+  INITIAL_WORKER_PANE_ACTION,
+  beginWorkerPaneAction,
+  clearWorkerPaneActionFailure,
+  isWorkerPaneActionCurrent,
+  resetWorkerPaneActions,
+  retryWorkerPaneAction,
+  workerPaneActionDone,
+  workerPaneActionFailed,
+  workerPaneActionView,
+  type WorkerPaneAction,
+  type WorkerPaneActionState,
+  type WorkerPanePayload,
+} from "./workerPaneAction";
+import {
   workerActivityIsDuplicate,
   workerActivityLine,
   workerElapsed,
@@ -64,6 +78,88 @@ function useWorkerClock(active: boolean) {
   return nowMs;
 }
 
+/// Owns the worker pane's actions (Keep open, Stop, Send or Queue prompt) in a
+/// ref so each action keeps its own spinner and replayable failure, only the
+/// newest request id settles, and a task or thread switch drops every pending
+/// request and failure while keeping the request id counter monotonic.
+function useWorkerPaneActionController() {
+  const stateRef = useRef<WorkerPaneActionState>(INITIAL_WORKER_PANE_ACTION);
+  const [state, setState] = useState<WorkerPaneActionState>(
+    INITIAL_WORKER_PANE_ACTION,
+  );
+  function commit(next: WorkerPaneActionState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    begin(payload: WorkerPanePayload) {
+      const next = beginWorkerPaneAction(stateRef.current, payload);
+      commit(next.state);
+      return next.started ? next.requestId : null;
+    },
+    isCurrent(action: WorkerPaneAction, requestId: number) {
+      return isWorkerPaneActionCurrent(stateRef.current, action, requestId);
+    },
+    done(action: WorkerPaneAction, requestId: number) {
+      commit(workerPaneActionDone(stateRef.current, action, requestId));
+    },
+    fail(action: WorkerPaneAction, requestId: number, message: string) {
+      commit(
+        workerPaneActionFailed(stateRef.current, action, requestId, message),
+      );
+    },
+    retry(action: WorkerPaneAction) {
+      const next = retryWorkerPaneAction(stateRef.current, action);
+      if (!next) return null;
+      commit(next.state);
+      return { requestId: next.requestId, payload: next.payload };
+    },
+    clear(action: WorkerPaneAction) {
+      commit(clearWorkerPaneActionFailure(stateRef.current, action));
+    },
+    reset() {
+      commit(resetWorkerPaneActions(stateRef.current));
+    },
+  };
+}
+
+type WorkerPaneActionErrorProps = {
+  action: WorkerPaneAction;
+  message: string;
+  placement: "banner" | "composer";
+  onRetry: () => void;
+};
+
+/// Plain inline failure beside the action that failed, so Try again replays
+/// the exact request without reaching the workspace banner.
+function WorkerPaneActionError({
+  action,
+  message,
+  placement,
+  onRetry,
+}: WorkerPaneActionErrorProps) {
+  return (
+    <div
+      className={`session-error worker-pane__action-error worker-pane__action-error--${placement}`}
+      role="alert"
+      data-worker-action-error={action}
+    >
+      <span>{transportDetailMessage(message)}</span>
+      <button
+        type="button"
+        className="session-error__retry"
+        data-action="retry-worker-action"
+        data-worker-action={action}
+        onClick={onRetry}
+      >
+        Try again
+      </button>
+    </div>
+  );
+}
+
 /// One orchestration worker pane: the task row, the worker thread's real
 /// transcript, and a composer that submits, queues, and stops through the same
 /// host commands as the main thread. State is read from the host on open and
@@ -83,13 +179,14 @@ export function WorkerPane({
   const [live, setLive] = useState("");
   const [threadRunning, setThreadRunning] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [prompt, setPrompt] = useState("");
-  const [sending, setSending] = useState(false);
-  const [stopBusy, setStopBusy] = useState(false);
-  const [keepBusy, setKeepBusy] = useState(false);
   const [keptLocally, setKeptLocally] = useState(false);
+  const actions = useWorkerPaneActionController();
+  const sendView = workerPaneActionView(actions.state, "send");
+  const stopView = workerPaneActionView(actions.state, "stop");
+  const keepView = workerPaneActionView(actions.state, "keep");
   const [epoch, setEpoch] = useState(0);
   const cursor = useRef(0);
   const loadedThread = useRef<string | null>(null);
@@ -115,7 +212,11 @@ export function WorkerPane({
     Boolean(activity) &&
     !workerActivityIsDuplicate(activity as string, messages);
   const statusLine = workerStatusLine(task);
-  const control = workerFollowUpControl({ prompt, sending, running });
+  const control = workerFollowUpControl({
+    prompt,
+    sending: sendView.busy,
+    running,
+  });
   const title = workerTaskTitle(task);
   const promptText = workerPromptText(task);
   const stateWord = workerPaneStateWord(state);
@@ -133,9 +234,12 @@ export function WorkerPane({
       setLive("");
       setThreadRunning(false);
       setLoading(true);
-      setError(null);
+      setLoadError(null);
       setNotice(null);
       setPrompt("");
+      setKeptLocally(false);
+      autoClosed.current = false;
+      actions.reset();
     }
     let active = true;
     let timer = 0;
@@ -159,7 +263,7 @@ export function WorkerPane({
         setThreadRunning(threadWorking);
         setLive(page.live?.text ?? "");
         setLoading(false);
-        setError(null);
+        setLoadError(null);
         let keepPolling =
           threadWorking ||
           state === "running" ||
@@ -192,7 +296,7 @@ export function WorkerPane({
         }
       } catch (caught) {
         if (!active) return;
-        setError(String(caught));
+        setLoadError(String(caught));
         setLoading(false);
       }
     };
@@ -209,38 +313,119 @@ export function WorkerPane({
     if (element) element.scrollTop = element.scrollHeight;
   }, [running, messages.length, live]);
 
-  async function sendFollowUp() {
-    if (!threadId || !prompt.trim() || control.disabled) return;
-    const text = prompt;
-    setSending(true);
-    setError(null);
+  function dispatchWorkerAction(payload: WorkerPanePayload, requestId: number) {
+    switch (payload.kind) {
+      case "keep":
+        void runKeepOpen(payload, requestId);
+        return;
+      case "stop":
+        void runStopWorker(payload, requestId);
+        return;
+      case "send":
+        void runSendFollowUp(payload, requestId);
+        return;
+    }
+  }
+
+  /// Replays the exact payload that failed: the same task, prompt text,
+  /// command, and idempotency key, so a request that already landed is not
+  /// sent twice.
+  function retryWorkerAction(action: WorkerPaneAction) {
+    const retried = actions.retry(action);
+    if (!retried) return;
     setNotice(null);
+    dispatchWorkerAction(retried.payload, retried.requestId);
+  }
+
+  async function runKeepOpen(
+    payload: Extract<WorkerPanePayload, { kind: "keep" }>,
+    requestId: number,
+  ) {
     try {
-      if (running) {
+      await request<WorkerKeepOpenResult>("worker-keep-open", {
+        task: payload.taskId,
+      });
+      if (!actions.isCurrent("keep", requestId)) return;
+      actions.done("keep", requestId);
+      setKeptLocally(true);
+      onKeptOpen?.(payload.taskId);
+    } catch (caught) {
+      if (!actions.isCurrent("keep", requestId)) return;
+      actions.fail("keep", requestId, String(caught));
+    }
+  }
+
+  async function runStopWorker(
+    payload: Extract<WorkerPanePayload, { kind: "stop" }>,
+    requestId: number,
+  ) {
+    try {
+      await request<InterruptResult>("interrupt", {
+        thread: payload.threadId,
+        idempotency_key: payload.idempotencyKey,
+      });
+      if (!actions.isCurrent("stop", requestId)) return;
+      actions.done("stop", requestId);
+      setEpoch((value) => value + 1);
+    } catch (caught) {
+      if (!actions.isCurrent("stop", requestId)) return;
+      actions.fail("stop", requestId, String(caught));
+    }
+  }
+
+  async function runSendFollowUp(
+    payload: Extract<WorkerPanePayload, { kind: "send" }>,
+    requestId: number,
+  ) {
+    try {
+      if (payload.running) {
         await request("queue-add", {
-          thread: threadId,
-          text,
-          idempotency_key: crypto.randomUUID(),
+          thread: payload.threadId,
+          text: payload.text,
+          idempotency_key: payload.idempotencyKey,
         });
-        setPrompt("");
+        if (!actions.isCurrent("send", requestId)) return;
+        actions.done("send", requestId);
+        setPrompt((current) => (current === payload.text ? "" : current));
         setNotice("Queued for after the current turn.");
       } else {
         await request("submit", {
-          thread: threadId,
-          text,
+          thread: payload.threadId,
+          text: payload.text,
           skip_handoff: true,
-          idempotency_key: crypto.randomUUID(),
+          idempotency_key: payload.idempotencyKey,
         });
+        if (!actions.isCurrent("send", requestId)) return;
+        actions.done("send", requestId);
         pendingUntil.current = Date.now() + FOLLOW_UP_WAIT_MS;
-        setPrompt("");
+        setPrompt((current) => (current === payload.text ? "" : current));
         setThreadRunning(true);
       }
       setEpoch((value) => value + 1);
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setSending(false);
+      if (!actions.isCurrent("send", requestId)) return;
+      actions.fail("send", requestId, String(caught));
     }
+  }
+
+  function updatePrompt(value: string) {
+    setPrompt(value);
+    if (sendView.error) actions.clear("send");
+  }
+
+  function sendFollowUp() {
+    if (!threadId || !prompt.trim() || control.disabled) return;
+    const payload: WorkerPanePayload = {
+      kind: "send",
+      threadId,
+      text: prompt,
+      running,
+      idempotencyKey: crypto.randomUUID(),
+    };
+    const requestId = actions.begin(payload);
+    if (requestId === null) return;
+    setNotice(null);
+    void runSendFollowUp(payload, requestId);
   }
 
   useEffect(() => {
@@ -249,47 +434,40 @@ export function WorkerPane({
       autoClosed.current ||
       !lifetime.shouldAutoClose ||
       running ||
-      sending ||
+      sendView.busy ||
       prompt.trim().length > 0
     ) {
       return;
     }
     autoClosed.current = true;
     onDismiss(task.id);
-  }, [lifetime.shouldAutoClose, running, sending, prompt, onDismiss, task.id]);
+  }, [
+    lifetime.shouldAutoClose,
+    running,
+    sendView.busy,
+    prompt,
+    onDismiss,
+    task.id,
+  ]);
 
-  async function keepWorkerOpen() {
-    if (keepBusy) return;
-    setKeepBusy(true);
-    setError(null);
-    try {
-      await request<WorkerKeepOpenResult>("worker-keep-open", {
-        task: task.id,
-      });
-      setKeptLocally(true);
-      onKeptOpen?.(task.id);
-    } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setKeepBusy(false);
-    }
+  function keepWorkerOpen() {
+    if (!task.id || keepView.busy) return;
+    const payload: WorkerPanePayload = { kind: "keep", taskId: task.id };
+    const requestId = actions.begin(payload);
+    if (requestId === null) return;
+    void runKeepOpen(payload, requestId);
   }
 
-  async function stopWorker() {
-    if (!threadId || stopBusy) return;
-    setStopBusy(true);
-    setError(null);
-    try {
-      await request<InterruptResult>("interrupt", {
-        thread: threadId,
-        idempotency_key: crypto.randomUUID(),
-      });
-      setEpoch((value) => value + 1);
-    } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setStopBusy(false);
-    }
+  function stopWorker() {
+    if (!threadId || stopView.busy) return;
+    const payload: WorkerPanePayload = {
+      kind: "stop",
+      threadId,
+      idempotencyKey: crypto.randomUUID(),
+    };
+    const requestId = actions.begin(payload);
+    if (requestId === null) return;
+    void runStopWorker(payload, requestId);
   }
 
   if (!threadId) return null;
@@ -351,17 +529,25 @@ export function WorkerPane({
             className="worker-pane__keep-open"
             data-action="worker-keep-open"
             data-worker-keep-open={task.id}
-            disabled={keepBusy}
-            aria-busy={keepBusy || undefined}
+            disabled={keepView.busy}
+            aria-busy={keepView.busy || undefined}
             onClick={() => void keepWorkerOpen()}
           >
-            {keepBusy ? <BusyLabel>Keeping...</BusyLabel> : "Keep open"}
+            {keepView.busy ? <BusyLabel>Keeping...</BusyLabel> : "Keep open"}
           </button>
         ) : null}
         <span className="sr-only" role="status" data-worker-lifetime-status>
           {lifetime.kind === "countdown" ? "Worker finished, closing soon" : ""}
         </span>
       </div>
+      {keepView.error ? (
+        <WorkerPaneActionError
+          action="keep"
+          placement="banner"
+          message={keepView.error}
+          onRetry={() => retryWorkerAction("keep")}
+        />
+      ) : null}
       <div className="worker-pane__task" data-worker-task>
         <span className="worker-pane__task-kind">Task</span>
         <span className="worker-pane__task-title">{title}</span>
@@ -439,7 +625,8 @@ export function WorkerPane({
             rows={2}
             value={prompt}
             placeholder="Ask anything, @ to mention files, / for commands"
-            onChange={(event) => setPrompt(event.target.value)}
+            onChange={(event) => updatePrompt(event.target.value)}
+            onInput={(event) => updatePrompt(event.currentTarget.value)}
             onKeyDown={(event) => {
               if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
                 event.preventDefault();
@@ -462,10 +649,10 @@ export function WorkerPane({
               data-worker-stop
               aria-label={`Stop ${title}`}
               onClick={() => void stopWorker()}
-              disabled={stopBusy}
-              aria-busy={stopBusy || undefined}
+              disabled={stopView.busy}
+              aria-busy={stopView.busy || undefined}
             >
-              {stopBusy ? <BusyLabel>Stopping...</BusyLabel> : "Stop"}
+              {stopView.busy ? <BusyLabel>Stopping...</BusyLabel> : "Stop"}
             </button>
           ) : null}
           <button
@@ -485,15 +672,31 @@ export function WorkerPane({
             <span>{control.label}</span>
           </button>
         </div>
+        {stopView.error ? (
+          <WorkerPaneActionError
+            action="stop"
+            placement="composer"
+            message={stopView.error}
+            onRetry={() => retryWorkerAction("stop")}
+          />
+        ) : null}
+        {sendView.error ? (
+          <WorkerPaneActionError
+            action="send"
+            placement="composer"
+            message={sendView.error}
+            onRetry={() => retryWorkerAction("send")}
+          />
+        ) : null}
       </form>
       {notice ? (
         <p className="workspace__detail" role="status" data-worker-notice>
           {notice}
         </p>
       ) : null}
-      {error ? (
+      {loadError ? (
         <p className="worker-pane__error" role="alert" data-worker-error-line>
-          {transportDetailMessage(error)}
+          {transportDetailMessage(loadError)}
         </p>
       ) : null}
       <footer className="worker-pane__status" data-worker-status>

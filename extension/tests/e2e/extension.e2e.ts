@@ -1010,6 +1010,138 @@ async function removeTurnControlGate(page: import("playwright").Page) {
   });
 }
 
+const WORKER_PANE_GATE_COMMANDS = [
+  "worker-keep-open",
+  "interrupt",
+  "queue-add",
+  "submit",
+];
+
+/// Wraps chrome.runtime.sendMessage so one worker pane action can be held in
+/// flight while the test inspects its busy state and then resolves it with a
+/// transport timeout or the real host reply.
+async function installWorkerPaneGate(page: import("playwright").Page) {
+  await page.evaluate((commands) => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    const gate = {
+      original,
+      hold: {} as Record<string, number>,
+      calls: [] as Array<{ command: string; args: Record<string, unknown> }>,
+      held: [] as Array<{
+        command: string;
+        args: Record<string, unknown>;
+        resolve: (value: unknown) => void;
+      }>,
+    };
+    (window as unknown as { __batonWorkerGate?: typeof gate }).__batonWorkerGate =
+      gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const request = (
+        message as {
+          request?: { command?: string; args?: Record<string, unknown> };
+        } | null
+      )?.request;
+      const command = request?.command;
+      if (command && commands.includes(command)) {
+        const args = request?.args ?? {};
+        gate.calls.push({ command, args });
+        if ((gate.hold[command] ?? 0) > 0) {
+          gate.hold[command] = (gate.hold[command] ?? 1) - 1;
+          return await new Promise((resolve) => {
+            gate.held.push({ command, args, resolve });
+          });
+        }
+      }
+      return original(message);
+    }) as typeof runtime.sendMessage;
+  }, WORKER_PANE_GATE_COMMANDS);
+}
+
+function workerPaneGateCalls(
+  page: import("playwright").Page,
+  command: string,
+): Promise<Array<{ command: string; args: Record<string, unknown> }>> {
+  return page.evaluate((wanted) => {
+    const gate = (
+      window as unknown as {
+        __batonWorkerGate?: {
+          calls: Array<{ command: string; args: Record<string, unknown> }>;
+        };
+      }
+    ).__batonWorkerGate;
+    return (gate?.calls ?? []).filter((call) => call.command === wanted);
+  }, command);
+}
+
+function holdWorkerPaneGate(page: import("playwright").Page, command: string) {
+  return page.evaluate((wanted) => {
+    const gate = (
+      window as unknown as { __batonWorkerGate?: { hold: Record<string, number> } }
+    ).__batonWorkerGate;
+    if (!gate) throw new Error("worker pane gate missing");
+    gate.hold[wanted] = (gate.hold[wanted] ?? 0) + 1;
+  }, command);
+}
+
+function waitWorkerPaneGateHeld(
+  page: import("playwright").Page,
+  count: number,
+) {
+  return page.waitForFunction(
+    (expected) =>
+      ((window as unknown as { __batonWorkerGate?: { held: unknown[] } })
+        .__batonWorkerGate?.held.length ?? 0) >= expected,
+    count,
+    { timeout: 15000 },
+  );
+}
+
+function resolveWorkerPaneGateHeld(
+  page: import("playwright").Page,
+  reply: unknown,
+): Promise<{ command: string; args: Record<string, unknown> }> {
+  return page.evaluate((value) => {
+    const gate = (
+      window as unknown as {
+        __batonWorkerGate?: {
+          held: Array<{
+            command: string;
+            args: Record<string, unknown>;
+            resolve: (reply: unknown) => void;
+          }>;
+        };
+      }
+    ).__batonWorkerGate;
+    const held = gate?.held.shift();
+    if (!held) throw new Error("missing held worker pane request");
+    held.resolve(value);
+    return { command: held.command, args: held.args };
+  }, reply);
+}
+
+async function removeWorkerPaneGate(page: import("playwright").Page) {
+  await page.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonWorkerGate?: {
+          original: (...args: unknown[]) => Promise<unknown>;
+        };
+      }
+    ).__batonWorkerGate;
+    if (!gate) return;
+    (
+      chrome.runtime as unknown as {
+        sendMessage: (...args: unknown[]) => Promise<unknown>;
+      }
+    ).sendMessage = gate.original;
+    delete (window as unknown as { __batonWorkerGate?: unknown })
+      .__batonWorkerGate;
+  });
+}
+
 async function assertStaticStatusMark(
   page: import("playwright").Page,
   selector: string,
@@ -15025,12 +15157,126 @@ try {
     if (previous) await workspace.setViewportSize(previous);
   }
 
-  // Keep open clears the auto-close deadline host-side, persists across reload,
-  // and writes a worker.keep_open audit row; per-pane dismiss and reopen work.
+  // Worker pane actions keep one explicit lifecycle per action: a held request
+  // shows only its own spinner and drops a repeat click, a timeout shows the
+  // plain error with Try again inline in that pane (never the workspace
+  // banner), and Try again replays the exact payload. Keep open also clears the
+  // auto-close deadline host-side, persists across reload, and writes a
+  // worker.keep_open audit row; per-pane dismiss and reopen work.
+  await installWorkerPaneGate(workspace);
+  await holdWorkerPaneGate(workspace, "worker-keep-open");
   await promoPane.locator('[data-action="worker-keep-open"]').click();
+  await waitWorkerPaneGateHeld(workspace, 1);
+  const keepBusy = await workspace.evaluate(() => {
+    const pane = document.querySelector('[data-worker-pane="task-worker-promo"]');
+    const other = document.querySelector('[data-worker-pane="task-worker-tax"]');
+    const button = pane?.querySelector<HTMLButtonElement>(
+      '[data-action="worker-keep-open"]',
+    );
+    const otherButton = other?.querySelector<HTMLButtonElement>(
+      '[data-action="worker-keep-open"]',
+    );
+    return {
+      busy: button?.getAttribute("aria-busy") ?? null,
+      disabled: button?.disabled ?? false,
+      label: button?.textContent?.trim() ?? "",
+      spinner: button?.querySelector("[data-spinner]") !== null,
+      otherEnabled: otherButton != null && !otherButton.disabled,
+      error: pane?.querySelectorAll("[data-worker-action-error]").length ?? -1,
+    };
+  });
+  if (
+    keepBusy.busy !== "true" ||
+    !keepBusy.disabled ||
+    !keepBusy.spinner ||
+    !keepBusy.label.includes("Keeping...") ||
+    !keepBusy.otherEnabled ||
+    keepBusy.error !== 0
+  ) {
+    throw new Error(
+      `a held Keep open lost its spinner or blocked another pane: ${JSON.stringify(keepBusy)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    document
+      .querySelector<HTMLButtonElement>(
+        '[data-worker-pane="task-worker-promo"] [data-action="worker-keep-open"]',
+      )
+      ?.click();
+  });
+  const keepCallsWhileHeld = await workerPaneGateCalls(
+    workspace,
+    "worker-keep-open",
+  );
+  if (keepCallsWhileHeld.length !== 1) {
+    throw new Error(
+      `a repeat Keep open click sent ${keepCallsWhileHeld.length} requests, expected 1`,
+    );
+  }
+  const keepFailed = await resolveWorkerPaneGateHeld(workspace, {
+    ok: false,
+    error: "Error: native host timed out (worker-keep-open)",
+  });
+  if (keepFailed.command !== "worker-keep-open") {
+    throw new Error(`worker keep gate held ${keepFailed.command}`);
+  }
+  await promoPane
+    .locator('[data-worker-action-error="keep"]')
+    .waitFor({ timeout: 15000 });
+  const keepFailure = await workspace.evaluate(() => {
+    const pane = document.querySelector('[data-worker-pane="task-worker-promo"]');
+    const block = pane?.querySelector('[data-worker-action-error="keep"]');
+    const button = pane?.querySelector<HTMLButtonElement>(
+      '[data-action="worker-keep-open"]',
+    );
+    return {
+      text: block?.textContent?.trim() ?? "",
+      alert: block?.getAttribute("role") ?? null,
+      retry: block?.querySelector('[data-action="retry-worker-action"]') !== null,
+      busy: button?.getAttribute("aria-busy") ?? null,
+      disabled: button?.disabled ?? false,
+      spinner: button?.querySelector("[data-spinner]") !== null,
+      errorLine: pane?.querySelectorAll("[data-worker-error-line]").length ?? -1,
+      globalError:
+        document.querySelector("[data-global-error]")?.textContent?.trim() ?? "",
+    };
+  });
+  if (
+    !keepFailure.text.includes("Baton Helper is not responding.") ||
+    !keepFailure.text.includes("Try again") ||
+    keepFailure.alert !== "alert" ||
+    !keepFailure.retry ||
+    keepFailure.busy !== null ||
+    keepFailure.disabled ||
+    keepFailure.spinner ||
+    keepFailure.errorLine !== 0 ||
+    keepFailure.globalError !== ""
+  ) {
+    throw new Error(
+      `a failed Keep open lost its retry: ${JSON.stringify(keepFailure)}`,
+    );
+  }
+  await promoPane
+    .locator(
+      '[data-worker-action-error="keep"] [data-action="retry-worker-action"]',
+    )
+    .click();
   await promoPane
     .locator('[data-action="worker-keep-open"]')
     .waitFor({ state: "detached", timeout: 15000 });
+  const keepCalls = await workerPaneGateCalls(workspace, "worker-keep-open");
+  const [firstKeepCall, secondKeepCall] = keepCalls;
+  if (
+    keepCalls.length !== 2 ||
+    !firstKeepCall ||
+    !secondKeepCall ||
+    JSON.stringify(firstKeepCall.args) !== JSON.stringify(secondKeepCall.args) ||
+    firstKeepCall.args.task !== "task-worker-promo"
+  ) {
+    throw new Error(
+      `Keep open Try again changed its payload: ${JSON.stringify(keepCalls)}`,
+    );
+  }
   await promoPane
     .locator('[data-action="dismiss-worker-pane"]')
     .click();
@@ -15060,8 +15306,114 @@ try {
   }
 
   // The settled worker's composer takes a real follow-up on its own thread.
+  // A held submit keeps the prompt, a timeout shows Try again inline, editing
+  // the draft clears that failure, and Try again replays the exact payload
+  // including the idempotency key.
   await promoPane.locator("[data-worker-prompt]").fill("Also cover the UK VAT rate");
+  await holdWorkerPaneGate(workspace, "submit");
   await promoPane.locator("[data-worker-send]").click();
+  await waitWorkerPaneGateHeld(workspace, 1);
+  const sendBusy = await workspace.evaluate(() => {
+    const pane = document.querySelector('[data-worker-pane="task-worker-promo"]');
+    const other = document.querySelector('[data-worker-pane="task-worker-tax"]');
+    const button = pane?.querySelector<HTMLButtonElement>("[data-worker-send]");
+    const otherStop = other?.querySelector<HTMLButtonElement>(
+      "[data-worker-stop]",
+    );
+    return {
+      busy: button?.getAttribute("aria-busy") ?? null,
+      disabled: button?.disabled ?? false,
+      label: button?.textContent?.trim() ?? "",
+      spinner: button?.querySelector("[data-spinner]") !== null,
+      prompt: pane?.querySelector<HTMLTextAreaElement>("[data-worker-prompt]")
+        ?.value ?? "",
+      otherStopEnabled: otherStop != null && !otherStop.disabled,
+      error: pane?.querySelectorAll("[data-worker-action-error]").length ?? -1,
+    };
+  });
+  if (
+    sendBusy.busy !== "true" ||
+    !sendBusy.disabled ||
+    !sendBusy.spinner ||
+    !sendBusy.label.includes("Starting...") ||
+    sendBusy.prompt !== "Also cover the UK VAT rate" ||
+    !sendBusy.otherStopEnabled ||
+    sendBusy.error !== 0
+  ) {
+    throw new Error(
+      `a held worker follow-up lost its spinner or blocked another action: ${JSON.stringify(sendBusy)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    document
+      .querySelector<HTMLButtonElement>(
+        '[data-worker-pane="task-worker-promo"] [data-worker-send]',
+      )
+      ?.click();
+  });
+  const sendCallsWhileHeld = await workerPaneGateCalls(workspace, "submit");
+  if (sendCallsWhileHeld.length !== 1) {
+    throw new Error(
+      `a repeat worker send click sent ${sendCallsWhileHeld.length} requests, expected 1`,
+    );
+  }
+  const sendFailed = await resolveWorkerPaneGateHeld(workspace, {
+    ok: false,
+    error: "Error: native host timed out (submit)",
+  });
+  if (sendFailed.command !== "submit") {
+    throw new Error(`worker follow-up gate held ${sendFailed.command}`);
+  }
+  await promoPane
+    .locator('[data-worker-action-error="send"]')
+    .waitFor({ timeout: 15000 });
+  const sendFailure = await workspace.evaluate(() => {
+    const pane = document.querySelector('[data-worker-pane="task-worker-promo"]');
+    const block = pane?.querySelector('[data-worker-action-error="send"]');
+    const button = pane?.querySelector<HTMLButtonElement>("[data-worker-send]");
+    return {
+      text: block?.textContent?.trim() ?? "",
+      alert: block?.getAttribute("role") ?? null,
+      retry: block?.querySelector('[data-action="retry-worker-action"]') !== null,
+      busy: button?.getAttribute("aria-busy") ?? null,
+      disabled: button?.disabled ?? false,
+      spinner: button?.querySelector("[data-spinner]") !== null,
+      prompt: pane?.querySelector<HTMLTextAreaElement>("[data-worker-prompt]")
+        ?.value ?? "",
+      errorLine: pane?.querySelectorAll("[data-worker-error-line]").length ?? -1,
+      globalError:
+        document.querySelector("[data-global-error]")?.textContent?.trim() ?? "",
+    };
+  });
+  if (
+    !sendFailure.text.includes("Baton Helper is not responding.") ||
+    !sendFailure.text.includes("Try again") ||
+    sendFailure.alert !== "alert" ||
+    !sendFailure.retry ||
+    sendFailure.busy !== null ||
+    sendFailure.disabled ||
+    sendFailure.spinner ||
+    sendFailure.prompt !== "Also cover the UK VAT rate" ||
+    sendFailure.errorLine !== 0 ||
+    sendFailure.globalError !== ""
+  ) {
+    throw new Error(
+      `a failed worker follow-up lost its prompt or retry: ${JSON.stringify(sendFailure)}`,
+    );
+  }
+  if (process.env.BATON_E2E_WORKER_ACTION_RACE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_WORKER_ACTION_RACE_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await promoPane
+    .locator(
+      '[data-worker-action-error="send"] [data-action="retry-worker-action"]',
+    )
+    .click();
   await promoPane
     .locator("[data-worker-transcript]")
     .getByText("rewrote the file")
@@ -15070,6 +15422,143 @@ try {
   if (promoPromptAfter !== "") {
     throw new Error(`worker prompt was not cleared after send: ${promoPromptAfter}`);
   }
+  const sendCalls = await workerPaneGateCalls(workspace, "submit");
+  const [firstSendCall, secondSendCall] = sendCalls;
+  if (
+    sendCalls.length !== 2 ||
+    !firstSendCall ||
+    !secondSendCall ||
+    JSON.stringify(firstSendCall.args) !== JSON.stringify(secondSendCall.args) ||
+    firstSendCall.args.text !== "Also cover the UK VAT rate" ||
+    typeof firstSendCall.args.idempotency_key !== "string"
+  ) {
+    throw new Error(
+      `worker follow-up Try again changed its payload: ${JSON.stringify(sendCalls)}`,
+    );
+  }
+
+  // A held Stop shows its spinner, drops a repeat click, and a timeout shows
+  // Try again inline; Try again replays the exact interrupt key.
+  await holdWorkerPaneGate(workspace, "interrupt");
+  await taxPane.locator("[data-worker-stop]").click();
+  await waitWorkerPaneGateHeld(workspace, 1);
+  const stopBusy = await workspace.evaluate(() => {
+    const pane = document.querySelector('[data-worker-pane="task-worker-tax"]');
+    const button = pane?.querySelector<HTMLButtonElement>("[data-worker-stop]");
+    return {
+      busy: button?.getAttribute("aria-busy") ?? null,
+      disabled: button?.disabled ?? false,
+      label: button?.textContent?.trim() ?? "",
+      spinner: button?.querySelector("[data-spinner]") !== null,
+      error: pane?.querySelectorAll("[data-worker-action-error]").length ?? -1,
+    };
+  });
+  if (
+    stopBusy.busy !== "true" ||
+    !stopBusy.disabled ||
+    !stopBusy.spinner ||
+    !stopBusy.label.includes("Stopping...") ||
+    stopBusy.error !== 0
+  ) {
+    throw new Error(
+      `a held worker Stop lost its spinner: ${JSON.stringify(stopBusy)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    document
+      .querySelector<HTMLButtonElement>(
+        '[data-worker-pane="task-worker-tax"] [data-worker-stop]',
+      )
+      ?.click();
+  });
+  const stopCallsWhileHeld = await workerPaneGateCalls(workspace, "interrupt");
+  if (stopCallsWhileHeld.length !== 1) {
+    throw new Error(
+      `a repeat worker Stop click sent ${stopCallsWhileHeld.length} requests, expected 1`,
+    );
+  }
+  const stopFailed = await resolveWorkerPaneGateHeld(workspace, {
+    ok: false,
+    error: "Error: native host timed out (interrupt)",
+  });
+  if (stopFailed.command !== "interrupt") {
+    throw new Error(`worker Stop gate held ${stopFailed.command}`);
+  }
+  await taxPane
+    .locator('[data-worker-action-error="stop"]')
+    .waitFor({ timeout: 15000 });
+  const stopFailure = await workspace.evaluate(() => {
+    const pane = document.querySelector('[data-worker-pane="task-worker-tax"]');
+    const block = pane?.querySelector('[data-worker-action-error="stop"]');
+    const button = pane?.querySelector<HTMLButtonElement>("[data-worker-stop]");
+    return {
+      text: block?.textContent?.trim() ?? "",
+      alert: block?.getAttribute("role") ?? null,
+      retry: block?.querySelector('[data-action="retry-worker-action"]') !== null,
+      busy: button?.getAttribute("aria-busy") ?? null,
+      disabled: button?.disabled ?? false,
+      spinner: button?.querySelector("[data-spinner]") !== null,
+      globalError:
+        document.querySelector("[data-global-error]")?.textContent?.trim() ?? "",
+    };
+  });
+  if (
+    !stopFailure.text.includes("Baton Helper is not responding.") ||
+    !stopFailure.text.includes("Try again") ||
+    stopFailure.alert !== "alert" ||
+    !stopFailure.retry ||
+    stopFailure.busy !== null ||
+    stopFailure.disabled ||
+    stopFailure.spinner ||
+    stopFailure.globalError !== ""
+  ) {
+    throw new Error(
+      `a failed worker Stop lost its retry: ${JSON.stringify(stopFailure)}`,
+    );
+  }
+  await taxPane
+    .locator(
+      '[data-worker-action-error="stop"] [data-action="retry-worker-action"]',
+    )
+    .click();
+  await workspace.waitForFunction(
+    () => {
+      const gate = (
+        window as unknown as {
+          __batonWorkerGate?: {
+            calls: Array<{ command: string }>;
+          };
+        }
+      ).__batonWorkerGate;
+      const pane = document.querySelector(
+        '[data-worker-pane="task-worker-tax"]',
+      );
+      const button = pane?.querySelector<HTMLButtonElement>("[data-worker-stop]");
+      return (
+        (gate?.calls.filter((call) => call.command === "interrupt").length ??
+          0) === 2 &&
+        pane?.querySelector('[data-worker-action-error="stop"]') === null &&
+        button?.getAttribute("aria-busy") === null
+      );
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  const workerInterruptCalls = await workerPaneGateCalls(workspace, "interrupt");
+  const [firstStopCall, secondStopCall] = workerInterruptCalls;
+  if (
+    workerInterruptCalls.length !== 2 ||
+    !firstStopCall ||
+    !secondStopCall ||
+    JSON.stringify(firstStopCall.args) !== JSON.stringify(secondStopCall.args) ||
+    firstStopCall.args.thread !== workerTaxThread ||
+    typeof firstStopCall.args.idempotency_key !== "string"
+  ) {
+    throw new Error(
+      `worker Stop Try again changed its payload: ${JSON.stringify(workerInterruptCalls)}`,
+    );
+  }
+  await removeWorkerPaneGate(workspace);
   await workspace.locator('[data-action="close-workers"]').click();
   await workspace
     .locator("[data-workers]")

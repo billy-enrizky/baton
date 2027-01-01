@@ -96,6 +96,27 @@ import {
 import { MessageBody } from "./MessageBody";
 import { FileViewer } from "./FileViewer";
 import { buildFileTree, directoryPaths, filterFilePaths } from "./fileTree";
+import {
+  INITIAL_FILES_PANEL,
+  beginFilesGrep,
+  beginFilesList,
+  beginFilesSearch,
+  clearFilesFailure,
+  clearFilesSearch,
+  filesGrepDone,
+  filesGrepFailed,
+  filesListDone,
+  filesListFailed,
+  filesPanelView,
+  filesScopeKey,
+  filesSearchDone,
+  filesSearchFailed,
+  isFilesRequestCurrent,
+  resetFilesPanel,
+  type FilesChannel,
+  type FilesPanelState,
+  type FilesRequest,
+} from "./filesPanel";
 import { fileIconKind } from "./fileView";
 import {
   INITIAL_FILE_CREATE,
@@ -1770,6 +1791,70 @@ function useMentionSearchController() {
   };
 }
 
+/// Owns the Files panel reads (`list`, `search`, `grep`) in a ref so each
+/// channel keeps its own spinner, failure, and replay query, and a stale or
+/// other-scope reply never paints, clears a newer spinner, or shows an error.
+function useFilesPanelController() {
+  const stateRef = useRef<FilesPanelState>(INITIAL_FILES_PANEL);
+  const [state, setState] = useState<FilesPanelState>(INITIAL_FILES_PANEL);
+  function commit(next: FilesPanelState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    beginList(scopeKey: string, force = false) {
+      const next = beginFilesList(stateRef.current, scopeKey, force);
+      if (!next) return null;
+      commit(next.state);
+      return next.request;
+    },
+    beginSearch(scopeKey: string, query: string) {
+      const next = beginFilesSearch(stateRef.current, scopeKey, query);
+      if (!next) return null;
+      commit(next.state);
+      return next.request;
+    },
+    beginGrep(scopeKey: string, query: string) {
+      const next = beginFilesGrep(stateRef.current, scopeKey, query);
+      if (!next) return null;
+      commit(next.state);
+      return next.request;
+    },
+    isCurrent(request: FilesRequest) {
+      return isFilesRequestCurrent(stateRef.current, request);
+    },
+    listDone(request: FilesRequest, listing: FileListing) {
+      commit(filesListDone(stateRef.current, request, listing));
+    },
+    listFailed(request: FilesRequest, message: string) {
+      commit(filesListFailed(stateRef.current, request, message));
+    },
+    searchDone(request: FilesRequest, result: FileListing) {
+      commit(filesSearchDone(stateRef.current, request, result));
+    },
+    searchFailed(request: FilesRequest, message: string) {
+      commit(filesSearchFailed(stateRef.current, request, message));
+    },
+    grepDone(request: FilesRequest, result: GrepListing) {
+      commit(filesGrepDone(stateRef.current, request, result));
+    },
+    grepFailed(request: FilesRequest, message: string) {
+      commit(filesGrepFailed(stateRef.current, request, message));
+    },
+    clearFailure(channel: FilesChannel) {
+      commit(clearFilesFailure(stateRef.current, channel));
+    },
+    clearSearch() {
+      commit(clearFilesSearch(stateRef.current));
+    },
+    reset() {
+      commit(resetFilesPanel(stateRef.current));
+    },
+  };
+}
+
 /// Owns the queue Clear, Remove, and Save actions in a ref so each queued row
 /// keeps its own spinner and failure: a reply for an older action never clears
 /// a newer one, and two rows can act independently.
@@ -2439,24 +2524,15 @@ export function App() {
   const quickCommandActions = useQuickCommandController();
   const threadArchive = useThreadArchiveController();
   const [fileQuery, setFileQuery] = useState("");
-  const [fileListing, setFileListing] = useState<FileListing | null>(null);
-  const [fileSearch, setFileSearch] = useState<{
-    query: string;
-    files: string[];
-    truncated: boolean;
-  } | null>(null);
-  const [filesLoadedKey, setFilesLoadedKey] = useState("");
   const [collapsedFolders, setCollapsedFolders] = useState<string[]>([]);
-  const [filesError, setFilesError] = useState<string | null>(null);
   const [grepQuery, setGrepQuery] = useState("");
-  const [grepResults, setGrepResults] = useState<GrepListing["matches"]>([]);
+  const filesPanel = useFilesPanelController();
   const [filePreview, setFilePreview] = useState<FilePreview | null>(null);
   const [fileOpening, setFileOpening] = useState<string | null>(null);
-  const [filesAction, setFilesAction] = useState<
-    "list" | "search" | "grep" | null
-  >(null);
-  const filesLoadSeq = useRef(0);
-  const fileActionSeq = useRef(0);
+  const [fileOpenError, setFileOpenError] = useState<{
+    path: string;
+    message: string;
+  } | null>(null);
   const fileOpenSeq = useRef(0);
   const mcpAction = useMcpActionController();
   const fileEdit = useFileEditorController();
@@ -2476,6 +2552,8 @@ export function App() {
   const [composerDragActive, setComposerDragActive] = useState(false);
   const composerDragDepth = useRef(0);
   const promptRef = useRef<HTMLTextAreaElement | null>(null);
+  const pendingPromptCaret = useRef<{ text: string; cursor: number } | null>(null);
+  const [promptCaretTicket, setPromptCaretTicket] = useState(0);
   const [usage, setUsage] = useState<UsageReport | null>(null);
   const usageLoad = usePanelLoadController();
   const [hostUsage, setHostUsage] = useState<HostUsage | null>(null);
@@ -3233,7 +3311,11 @@ export function App() {
   const schedulePage = scheduleActionRow(scheduleActions.state, SCHEDULE_PAGE_KEY);
   const queuePage = queueActionRow(queueActions.state, QUEUE_PAGE_KEY);
   const schedulePageBusy = schedulePage.busy;
-  const filesBusy = filesAction !== null;
+  const filesScope = filesScopeKey(thread?.id, thread?.cwd ?? cwd);
+  const filesView = filesPanelView(filesPanel.state, filesScope, {
+    search: fileQuery,
+    grep: grepQuery,
+  });
   const scheduleStats = scheduleCounts(schedules);
   const visibleSchedules = filterSchedules(schedules, scheduleQuery);
   const scheduleFormError = validateScheduleForm(scheduleForm);
@@ -4094,6 +4176,24 @@ export function App() {
     promptLatest.current = prompt;
   }, [prompt]);
 
+  // The caret placement for an insertion lands synchronously with the commit
+  // that renders its text. A later animation frame could otherwise move the
+  // selection while the user is already editing or selecting.
+  useLayoutEffect(() => {
+    const pending = pendingPromptCaret.current;
+    if (pending === null) return;
+    pendingPromptCaret.current = null;
+    const textarea = promptRef.current;
+    if (textarea === null || prompt !== pending.text) return;
+    textarea.focus();
+    textarea.setSelectionRange(pending.cursor, pending.cursor);
+  }, [prompt, promptCaretTicket]);
+
+  function placePromptCaret(text: string, cursor: number) {
+    pendingPromptCaret.current = { text, cursor };
+    setPromptCaretTicket((ticket) => ticket + 1);
+  }
+
   useEffect(() => {
     if (!workspaceReady || workspaceSection !== "automations") return;
     if (automationTab === "runs" && !allRunsLoaded && !schedulePageBusy) {
@@ -4311,7 +4411,6 @@ export function App() {
     clear(setError);
     clear(setBrowserError);
     clear(setProjectChoiceError);
-    clear(setFilesError);
     clear(setOpenBrowserMessage);
     clear(setBranchError);
     gitActions.clearTransportErrors(isTransportError);
@@ -5224,56 +5323,55 @@ export function App() {
   async function loadFiles(force = false) {
     const threadId = thread?.id;
     const cleanCwd = (thread?.cwd ?? cwd).trim();
-    const targetKey = threadId ? `thread:${threadId}` : cleanCwd ? `cwd:${cleanCwd}` : "";
-    if (!targetKey) return;
-    if (!force && filesLoadedKey === targetKey) return;
-    const seq = ++filesLoadSeq.current;
-    setFilesAction("list");
-    setFilesError(null);
+    const pending = filesPanel.beginList(
+      filesScopeKey(threadId, cleanCwd),
+      force,
+    );
+    if (!pending) return;
     try {
       const args: Record<string, unknown> = { query: "", limit: FILE_LIST_LIMIT };
       if (threadId) args.thread = threadId;
       else args.cwd = cleanCwd;
       const result = await request<FileListing>("files", args);
-      if (filesLoadSeq.current !== seq) return;
-      setFileListing(result);
-      setFilesLoadedKey(targetKey);
+      filesPanel.listDone(pending, result);
     } catch (caught) {
-      if (filesLoadSeq.current !== seq) return;
-      setFileListing({ files: [], truncated: false, capped: false });
-      setFilesLoadedKey(targetKey);
-      setFilesError(String(caught));
-    } finally {
-      if (filesLoadSeq.current === seq) setFilesAction(null);
+      filesPanel.listFailed(pending, String(caught));
     }
   }
 
-  async function searchFiles() {
-    const query = fileQuery.trim();
+  async function runFileSearch(query: string) {
     const scope = fileScopeArgs();
-    if (!query || !scope || filesAction !== null) return;
-    const seq = ++fileActionSeq.current;
-    setFilesAction("search");
-    setFilesError(null);
+    const pending = filesPanel.beginSearch(
+      filesScopeKey(thread?.id, thread?.cwd ?? cwd),
+      query,
+    );
+    if (!scope || !pending) return;
     try {
       const result = await request<FileListing>("files", {
         ...scope,
         query,
         limit: FILE_LIST_LIMIT,
       });
-      if (fileActionSeq.current !== seq) return;
-      setFileSearch({ query, files: result.files, truncated: result.truncated });
+      filesPanel.searchDone(pending, result);
     } catch (caught) {
-      if (fileActionSeq.current !== seq) return;
-      setFilesError(String(caught));
-    } finally {
-      if (fileActionSeq.current === seq) setFilesAction(null);
+      filesPanel.searchFailed(pending, String(caught));
     }
+  }
+
+  async function searchFiles() {
+    await runFileSearch(fileQuery.trim());
+  }
+
+  function retryFilesSearch() {
+    const failure = filesPanel.state.failures.search;
+    if (!failure || failure.scopeKey !== filesScope) return;
+    void runFileSearch(failure.query);
   }
 
   function closeFilePreview() {
     fileOpenSeq.current += 1;
     setFileOpening(null);
+    setFileOpenError(null);
     setFilePreview(null);
     fileEdit.close();
   }
@@ -5283,10 +5381,11 @@ export function App() {
     if (!scope) return;
     const seq = ++fileOpenSeq.current;
     setFileOpening(path);
-    setFilesError(null);
+    setFileOpenError(null);
     try {
       const preview = await request<FilePreview>("file-read", { ...scope, path });
       if (fileOpenSeq.current !== seq) return;
+      setFileOpenError(null);
       setFilePreview(preview);
       fileEdit.open({
         path: preview.path,
@@ -5296,7 +5395,7 @@ export function App() {
       });
     } catch (caught) {
       if (fileOpenSeq.current !== seq) return;
-      setFilesError(errorText(caught));
+      setFileOpenError({ path, message: errorText(caught) });
     } finally {
       if (fileOpenSeq.current === seq) setFileOpening(null);
     }
@@ -5400,9 +5499,10 @@ export function App() {
       if (!fileCreate.isCurrent(pending)) return;
       fileCreate.done(pending);
       setFileQuery("");
-      setFileSearch(null);
+      filesPanel.clearSearch();
       void loadFiles(true);
       fileOpenSeq.current += 1;
+      setFileOpenError(null);
       const preview: FilePreview = {
         path: result.path,
         kind: "text",
@@ -5426,26 +5526,33 @@ export function App() {
     }
   }
 
-  async function searchGrep() {
+  async function runGrepSearch(query: string) {
     const scope = fileScopeArgs();
-    if (!scope || !grepQuery.trim() || filesAction !== null) return;
-    const seq = ++fileActionSeq.current;
-    setFilesAction("grep");
-    setFilesError(null);
+    const pending = filesPanel.beginGrep(
+      filesScopeKey(thread?.id, thread?.cwd ?? cwd),
+      query,
+    );
+    if (!scope || !pending) return;
     try {
       const result = await request<GrepListing>("grep", {
         ...scope,
-        query: grepQuery,
+        query,
         limit: 100,
       });
-      if (fileActionSeq.current !== seq) return;
-      setGrepResults(result.matches);
+      filesPanel.grepDone(pending, result);
     } catch (caught) {
-      if (fileActionSeq.current !== seq) return;
-      setFilesError(String(caught));
-    } finally {
-      if (fileActionSeq.current === seq) setFilesAction(null);
+      filesPanel.grepFailed(pending, String(caught));
     }
+  }
+
+  async function searchGrep() {
+    await runGrepSearch(grepQuery.trim());
+  }
+
+  function retryFilesGrep() {
+    const failure = filesPanel.state.failures.grep;
+    if (!failure || failure.scopeKey !== filesScope) return;
+    void runGrepSearch(failure.query);
   }
 
   async function refreshWorktrees(threadId = viewRef.current.threadId ?? undefined) {
@@ -7838,15 +7945,10 @@ export function App() {
     if (!next) return;
     setPrompt(next);
     setPromptCursor(next.length);
+    placePromptCaret(next, next.length);
     saveDraft(thread?.id ?? "new", next);
     setComposerExpanded(true);
     setTurnNotice(null);
-    window.requestAnimationFrame(() => {
-      const textarea = promptRef.current;
-      if (!textarea) return;
-      textarea.focus();
-      textarea.setSelectionRange(next.length, next.length);
-    });
   }
 
   function agentLabelFor(providerId?: string | null) {
@@ -7875,11 +7977,7 @@ export function App() {
     };
     setReplyTargets((current) => ({ ...current, [replyScope]: target }));
     announceReply(replyStripLabel(target));
-    window.requestAnimationFrame(() => {
-      const textarea = promptRef.current;
-      textarea?.focus();
-      textarea?.setSelectionRange(textarea.value.length, textarea.value.length);
-    });
+    placePromptCaret(prompt, prompt.length);
   }
 
   function cancelReply() {
@@ -8622,23 +8720,17 @@ export function App() {
   const gitCwd = cwd.trim() || thread?.cwd || "";
 
   useEffect(() => {
-    filesLoadSeq.current += 1;
-    fileActionSeq.current += 1;
     fileOpenSeq.current += 1;
-    setFilesAction(null);
-    setFileListing(null);
-    setFilesLoadedKey("");
-    setFileSearch(null);
+    filesPanel.reset();
     setFileQuery("");
     setCollapsedFolders([]);
-    setFilesError(null);
     setFilePreview(null);
     setFileOpening(null);
+    setFileOpenError(null);
     setGrepQuery("");
-    setGrepResults([]);
     fileEdit.close();
     fileCreate.reset();
-  }, [activeCwd]);
+  }, [activeCwd, filesScope]);
 
   const composerAttachmentScope = attachmentStageScope(
     thread?.id ?? null,
@@ -8654,18 +8746,18 @@ export function App() {
   const fileFilterActive = fileQuery.trim().length > 0;
   const fileTree = useMemo(() => {
     const filterText = fileQuery.trim();
-    const base = fileListing?.files ?? [];
+    const base = filesView.listing?.files ?? [];
     const paths =
       filterText === ""
         ? base
-        : fileSearch && fileSearch.query === filterText
-          ? fileSearch.files
+        : filesView.search && filesView.search.query === filterText
+          ? filesView.search.files
           : filterFilePaths(base, filterText);
     return {
       ...buildFileTree(paths, new Set(collapsedFolders), filterText !== ""),
       allDirectories: directoryPaths(paths),
     };
-  }, [collapsedFolders, fileListing, fileQuery, fileSearch]);
+  }, [collapsedFolders, fileQuery, filesView.listing, filesView.search]);
   const allFoldersCollapsed =
     fileTree.allDirectories.length > 0 &&
     fileTree.allDirectories.every((dir) => collapsedFolders.includes(dir));
@@ -8769,20 +8861,15 @@ export function App() {
       (workspaceSection === "files" ||
         (rightPanelOpen && rightPanelTab === "files"));
     if (!viewingFiles) return;
-    const cleanCwd = (thread?.cwd ?? cwd).trim();
-    const targetKey = thread?.id ? `thread:${thread.id}` : cleanCwd ? `cwd:${cleanCwd}` : "";
-    if (!targetKey || filesLoadedKey === targetKey || filesBusy) return;
+    if (!filesView.needsLoad) return;
     void loadFiles();
   }, [
     workspaceReady,
     workspaceSection,
     rightPanelOpen,
     rightPanelTab,
-    thread?.id,
-    thread?.cwd,
-    cwd,
-    filesLoadedKey,
-    filesBusy,
+    filesScope,
+    filesView.needsLoad,
   ]);
 
   useEffect(() => {
@@ -9251,15 +9338,10 @@ export function App() {
     const next = applyMention(prompt, activeMention, value);
     setPrompt(next.prompt);
     setPromptCursor(next.cursor);
+    placePromptCaret(next.prompt, next.cursor);
     mentionSearch.reset();
     setMentionIndex(0);
     saveDraft(thread?.id ?? "new", next.prompt);
-    window.requestAnimationFrame(() => {
-      const textarea = promptRef.current;
-      if (!textarea) return;
-      textarea.focus();
-      textarea.setSelectionRange(next.cursor, next.cursor);
-    });
   }
 
   function insertMention(path: string) {
@@ -9286,14 +9368,9 @@ export function App() {
     const next = applySkillMention(prompt, activeSkillMentionToken, name);
     setPrompt(next.prompt);
     setPromptCursor(next.cursor);
+    placePromptCaret(next.prompt, next.cursor);
     setSkillMentionIndex(0);
     saveDraft(thread?.id ?? "new", next.prompt);
-    window.requestAnimationFrame(() => {
-      const textarea = promptRef.current;
-      if (!textarea) return;
-      textarea.focus();
-      textarea.setSelectionRange(next.cursor, next.cursor);
-    });
   }
 
   function composerHasDraggedFiles(event: DragEvent<HTMLElement>) {
@@ -9873,10 +9950,10 @@ export function App() {
               aria-label="Refresh files"
               title="Refresh files"
               onClick={() => void loadFiles(true)}
-              disabled={filesBusy}
-              aria-busy={filesAction === "list" || undefined}
+              disabled={filesView.listBusy}
+              aria-busy={filesView.listBusy || undefined}
             >
-              {filesAction === "list" ? (
+              {filesView.listBusy ? (
                 <Spinner />
               ) : (
                 <ReloadIcon aria-hidden width={14} height={14} />
@@ -9897,7 +9974,7 @@ export function App() {
               spellCheck={false}
               onChange={(event) => {
                 setFileQuery(event.target.value);
-                setFileSearch(null);
+                filesPanel.clearSearch();
               }}
               onKeyDown={(event) => {
                 if (event.key === "Enter") {
@@ -9912,17 +9989,34 @@ export function App() {
             className="files__search"
             data-action="file-search"
             onClick={() => void searchFiles()}
-            disabled={filesBusy || !fileQuery.trim()}
-            aria-busy={filesAction === "search" || undefined}
+            disabled={filesView.searchBusy || !fileQuery.trim()}
+            aria-busy={filesView.searchBusy || undefined}
             title="Search every project file"
           >
-            {filesAction === "search" ? (
+            {filesView.searchBusy ? (
               <BusyLabel>Searching...</BusyLabel>
             ) : (
               "Search"
             )}
           </button>
         </div>
+        {filesView.searchError ? (
+          <div
+            className="session-error files__error"
+            role="alert"
+            data-files-search-error
+          >
+            <span>{transportDetailMessage(filesView.searchError)}</span>
+            <button
+              type="button"
+              className="session-error__retry"
+              data-action="retry-file-search"
+              onClick={() => retryFilesSearch()}
+            >
+              Try again
+            </button>
+          </div>
+        ) : null}
         {newFile.open ? (
           <form
             className="files__create"
@@ -9968,30 +10062,54 @@ export function App() {
             ) : null}
           </form>
         ) : null}
-        {fileListing || fileTree.rows.length > 0 ? (
+        {filesView.listing || fileTree.rows.length > 0 ? (
           <p className="files__summary" data-files-summary>
             {fileFilterActive
-              ? `${fileTree.files.length} of ${fileListing?.files.length ?? 0} files`
-              : `${fileListing?.files.length ?? 0} files`}
-            {fileListing?.truncated && !fileSearch
-              ? `. Showing the first ${fileListing.files.length}. Search to find more.`
+              ? `${fileTree.files.length} of ${filesView.listing?.files.length ?? 0} files`
+              : `${filesView.listing?.files.length ?? 0} files`}
+            {filesView.listing?.truncated && !filesView.search
+              ? `. Showing the first ${filesView.listing.files.length}. Search to find more.`
               : ""}
           </p>
         ) : null}
-        {filesError ? (
-          <div className="files__state" role="alert">
-            <span>{transportDetailMessage(filesError)}</span>
-            <button type="button" onClick={() => void loadFiles(true)}>
-              Retry
+        {filesView.listError ? (
+          <div
+            className="session-error files__error"
+            role="alert"
+            data-files-list-error
+          >
+            <span>{transportDetailMessage(filesView.listError)}</span>
+            <button
+              type="button"
+              className="session-error__retry"
+              data-action="retry-files-list"
+              onClick={() => void loadFiles(true)}
+            >
+              Try again
             </button>
           </div>
-        ) : filesBusy && !fileListing ? (
+        ) : null}
+        {fileOpenError ? (
+          <div
+            className="session-error files__error"
+            role="alert"
+            data-file-open-error
+          >
+            <span>{transportDetailMessage(fileOpenError.message)}</span>
+            <button
+              type="button"
+              className="session-error__retry"
+              data-action="retry-file-open"
+              data-path={fileOpenError.path}
+              onClick={() => void openFile(fileOpenError.path)}
+            >
+              Try again
+            </button>
+          </div>
+        ) : null}
+        {filesView.loading && fileTree.rows.length === 0 ? (
           <LoadingLine className="files__state">Loading files...</LoadingLine>
-        ) : fileTree.rows.length === 0 ? (
-          <p className="files__state" role="status">
-            {fileFilterActive ? "No matching files." : "No files in this project."}
-          </p>
-        ) : (
+        ) : fileTree.rows.length > 0 ? (
           <ul className="file-tree" role="tree" aria-label="Project files" data-file-results>
             {fileTree.rows.map((row) =>
               row.kind === "dir" ? (
@@ -10043,6 +10161,10 @@ export function App() {
               ),
             )}
           </ul>
+        ) : filesView.listError ? null : (
+          <p className="files__state" role="status">
+            {fileFilterActive ? "No matching files." : "No files in this project."}
+          </p>
         )}
         {filePreview ? (
           <FileViewer
@@ -10073,7 +10195,10 @@ export function App() {
                 placeholder="Search file contents"
                 autoComplete="off"
                 spellCheck={false}
-                onChange={(event) => setGrepQuery(event.target.value)}
+                onChange={(event) => {
+                  setGrepQuery(event.target.value);
+                  filesPanel.clearFailure("grep");
+                }}
                 onKeyDown={(event) => {
                   if (event.key === "Enter") {
                     event.preventDefault();
@@ -10087,19 +10212,36 @@ export function App() {
               className="files__search"
               data-action="grep-search"
               onClick={() => void searchGrep()}
-              disabled={filesBusy || !grepQuery.trim()}
-              aria-busy={filesAction === "grep" || undefined}
+              disabled={filesView.grepBusy || !grepQuery.trim()}
+              aria-busy={filesView.grepBusy || undefined}
             >
-              {filesAction === "grep" ? (
+              {filesView.grepBusy ? (
                 <BusyLabel>Searching...</BusyLabel>
               ) : (
                 "Search"
               )}
             </button>
           </div>
-          {grepResults.length > 0 ? (
+          {filesView.grepError ? (
+            <div
+              className="session-error files__error"
+              role="alert"
+              data-files-grep-error
+            >
+              <span>{transportDetailMessage(filesView.grepError)}</span>
+              <button
+                type="button"
+                className="session-error__retry"
+                data-action="retry-grep-search"
+                onClick={() => retryFilesGrep()}
+              >
+                Try again
+              </button>
+            </div>
+          ) : null}
+          {filesView.grep && filesView.grep.matches.length > 0 ? (
             <ul className="grant-list" data-grep-results>
-              {grepResults.map((match) => (
+              {filesView.grep.matches.map((match) => (
                 <li key={`${match.path}:${match.line}`}>
                   <button
                     type="button"

@@ -11120,6 +11120,475 @@ try {
     throw new Error("the deleted file is still in the file tree");
   }
 
+  // Files reads: the list, filter search, and content search each own a
+  // spinner and an inline Try again. A held list refresh keeps its spinner and
+  // does not block the search channel, a timeout shows the plain error with
+  // Try again (never the workspace banner), and Try again sends one fresh
+  // request with the exact query and scope.
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    type FilesGate = {
+      original: typeof original;
+      hold: number;
+      calls: Array<{ command: string; args: Record<string, unknown> }>;
+      held: Array<{
+        command: string;
+        args: Record<string, unknown>;
+        resolve: (value: unknown) => void;
+      }>;
+    };
+    const gate: FilesGate = { original, hold: 0, calls: [], held: [] };
+    (window as unknown as { __batonFilesGate?: FilesGate }).__batonFilesGate = gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const request = (
+        message as {
+          request?: { command?: string; args?: Record<string, unknown> };
+        } | null
+      )?.request;
+      const command = request?.command;
+      if (command === "files" || command === "grep") {
+        const args = request?.args ?? {};
+        gate.calls.push({ command, args });
+        if (gate.hold > 0) {
+          gate.hold -= 1;
+          return await new Promise((resolve) => {
+            gate.held.push({ command, args, resolve });
+          });
+        }
+      }
+      return original(message);
+    }) as typeof runtime.sendMessage;
+  });
+  const sameRequestScope = (
+    left: Record<string, unknown>,
+    right: Record<string, unknown>,
+  ) => {
+    const leftScope = (left.thread ?? left.cwd ?? "") as string;
+    return (
+      leftScope.length > 0 &&
+      (left.thread ?? null) === (right.thread ?? null) &&
+      (left.cwd ?? null) === (right.cwd ?? null)
+    );
+  };
+  const gateCallCount = () =>
+    workspace.evaluate(
+      () =>
+        (window as unknown as {
+          __batonFilesGate?: { calls: unknown[] };
+        }).__batonFilesGate?.calls.length ?? 0,
+    );
+  const waitForGateCall = (
+    before: number,
+    command: "files" | "grep",
+    query: string,
+  ) =>
+    workspace.waitForFunction(
+      ({ index, wanted, text: wantedQuery }) => {
+        const gate = (
+          window as unknown as {
+            __batonFilesGate?: {
+              calls: Array<{ command: string; args: Record<string, unknown> }>;
+            };
+          }
+        ).__batonFilesGate;
+        const call = gate?.calls[index];
+        return (
+          (gate?.calls.length ?? 0) > index &&
+          call?.command === wanted &&
+          call?.args.query === wantedQuery
+        );
+      },
+      { index: before, wanted: command, text: query },
+      { timeout: 15000 },
+    );
+  const assertSingleGateCall = async (before: number, label: string) => {
+    const count = await gateCallCount();
+    if (count !== before + 1) {
+      throw new Error(
+        `${label} sent ${count - before} requests, expected exactly 1`,
+      );
+    }
+  };
+  const waitForQuiet = (action: string) =>
+    workspace.waitForFunction(
+      (selector) =>
+        document.querySelector(selector)?.getAttribute("aria-busy") !== "true",
+      `[data-action="${action}"]`,
+      { timeout: 15000 },
+    );
+  await workspace.locator('input[name="fileQuery"]').fill("demo");
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonFilesGate?: { hold: number } }
+    ).__batonFilesGate;
+    if (!gate) throw new Error("files gate missing");
+    gate.hold = 1;
+  });
+  await workspace.locator('[data-action="refresh-files"]').click();
+  await workspace.waitForFunction(
+    () =>
+      ((window as unknown as {
+        __batonFilesGate?: { held: unknown[] };
+      }).__batonFilesGate?.held.length ?? 0) === 1,
+    undefined,
+    { timeout: 15000 },
+  );
+  const listBusyState = await workspace.evaluate(() => {
+    const refresh = document.querySelector<HTMLButtonElement>(
+      '[data-action="refresh-files"]',
+    );
+    const search = document.querySelector<HTMLButtonElement>(
+      '[data-action="file-search"]',
+    );
+    return {
+      refreshBusy: refresh?.getAttribute("aria-busy") ?? null,
+      refreshDisabled: refresh?.disabled ?? false,
+      refreshSpinner: refresh?.querySelector("[data-spinner]") !== null,
+      searchDisabled: search?.disabled ?? true,
+    };
+  });
+  if (
+    listBusyState.refreshBusy !== "true" ||
+    !listBusyState.refreshDisabled ||
+    !listBusyState.refreshSpinner ||
+    listBusyState.searchDisabled
+  ) {
+    throw new Error(
+      `a held list refresh did not show its own spinner: ${JSON.stringify(listBusyState)}`,
+    );
+  }
+  // The filter search runs while the listing is busy: its own request goes out
+  // and settles (the Search button stops spinning) while Refresh keeps its
+  // spinner, so the completed search is not the filtered listing on screen.
+  const callsBeforeSearch = await gateCallCount();
+  await workspace.locator('[data-action="file-search"]').click();
+  await waitForGateCall(callsBeforeSearch, "files", "demo");
+  await waitForQuiet("file-search");
+  await assertSingleGateCall(callsBeforeSearch, "the concurrent filter search");
+  const concurrentSearch = await workspace.evaluate(() => {
+    const refresh = document.querySelector<HTMLButtonElement>(
+      '[data-action="refresh-files"]',
+    );
+    return {
+      refreshBusy: refresh?.getAttribute("aria-busy") ?? null,
+      refreshSpinner: refresh?.querySelector("[data-spinner]") !== null,
+      rows: document.querySelectorAll(
+        "[data-file-results] button[data-action='file-open']",
+      ).length,
+    };
+  });
+  if (
+    concurrentSearch.refreshBusy !== "true" ||
+    !concurrentSearch.refreshSpinner ||
+    concurrentSearch.rows === 0
+  ) {
+    throw new Error(
+      `the filter search did not settle beside a busy listing: ${JSON.stringify(concurrentSearch)}`,
+    );
+  }
+  const failedListArgs = await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonFilesGate?: {
+          held: Array<{
+            args: Record<string, unknown>;
+            resolve: (value: unknown) => void;
+          }>;
+        };
+      }
+    ).__batonFilesGate;
+    const held = gate?.held[0];
+    if (!held) throw new Error("missing held list refresh");
+    held.resolve({ ok: false, error: "Error: native host timed out (files)" });
+    return held.args;
+  });
+  await workspace.locator("[data-files-list-error]").waitFor({ timeout: 15000 });
+  const listFailure = await workspace.evaluate(() => {
+    const block = document.querySelector("[data-files-list-error]");
+    return {
+      text: block?.textContent?.trim() ?? "",
+      alert: block?.getAttribute("role") ?? null,
+      retry: block?.querySelector('[data-action="retry-files-list"]') !== null,
+      rows: document.querySelectorAll(
+        "[data-file-results] button[data-action='file-open']",
+      ).length,
+      globalError: document.querySelector("[data-global-error]")?.textContent ?? "",
+    };
+  });
+  if (
+    !listFailure.text.includes("Baton Helper is not responding.") ||
+    listFailure.text.includes("native host timed out") ||
+    listFailure.alert !== "alert" ||
+    !listFailure.retry ||
+    listFailure.rows === 0 ||
+    listFailure.globalError.includes("Baton Helper")
+  ) {
+    throw new Error(
+      `a failed list refresh lost its inline error: ${JSON.stringify(listFailure)}`,
+    );
+  }
+  // Clearing the filter after the failed refresh still shows the listing the
+  // scope already had, so the failure did not erase the retained rows.
+  await workspace.locator('input[name="fileQuery"]').fill("");
+  await workspace
+    .locator("[data-file-results]")
+    .getByRole("button", { name: "demo.txt" })
+    .waitFor({ timeout: 15000 });
+  const retainedListing = await workspace.evaluate(() => ({
+    rows: document.querySelectorAll(
+      "[data-file-results] button[data-action='file-open']",
+    ).length,
+    summary: document.querySelector("[data-files-summary]")?.textContent ?? "",
+    error: document.querySelector("[data-files-list-error]")?.textContent ?? "",
+  }));
+  if (
+    retainedListing.rows < 2 ||
+    !retainedListing.summary.includes("files") ||
+    !retainedListing.error.includes("Baton Helper is not responding.")
+  ) {
+    throw new Error(
+      `a failed refresh lost the retained listing: ${JSON.stringify(retainedListing)}`,
+    );
+  }
+  await workspace.locator('input[name="fileQuery"]').fill("demo");
+  const callsBeforeListRetry = await gateCallCount();
+  await workspace.locator('[data-action="retry-files-list"]').click();
+  await workspace
+    .locator("[data-files-list-error]")
+    .waitFor({ state: "detached", timeout: 15000 });
+  await waitForGateCall(callsBeforeListRetry, "files", "");
+  await waitForQuiet("refresh-files");
+  await assertSingleGateCall(callsBeforeListRetry, "the listing Try again");
+  const listReplay = await workspace.evaluate((index) => {
+    const gate = (
+      window as unknown as {
+        __batonFilesGate?: {
+          calls: Array<{ command: string; args: Record<string, unknown> }>;
+        };
+      }
+    ).__batonFilesGate;
+    return gate?.calls[index] ?? null;
+  }, callsBeforeListRetry);
+  if (
+    listReplay?.command !== "files" ||
+    listReplay.args.query !== "" ||
+    !sameRequestScope(listReplay.args, failedListArgs)
+  ) {
+    throw new Error(
+      `the listing Try again did not replay the exact scope: ${JSON.stringify({ listReplay, failedListArgs })}`,
+    );
+  }
+
+  // A held filter search times out inline and Try again sends one fresh
+  // request with the same query and scope.
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonFilesGate?: { hold: number } }
+    ).__batonFilesGate;
+    if (!gate) throw new Error("files gate missing");
+    gate.hold = 1;
+  });
+  await workspace.locator('[data-action="file-search"]').click();
+  await workspace.waitForFunction(
+    () =>
+      ((window as unknown as {
+        __batonFilesGate?: { held: unknown[] };
+      }).__batonFilesGate?.held.length ?? 0) === 2,
+    undefined,
+    { timeout: 15000 },
+  );
+  const searchBusyState = await workspace.evaluate(() => {
+    const search = document.querySelector<HTMLButtonElement>(
+      '[data-action="file-search"]',
+    );
+    return {
+      busy: search?.getAttribute("aria-busy") ?? null,
+      disabled: search?.disabled ?? false,
+      text: search?.textContent?.trim() ?? "",
+      spinner: search?.querySelector("[data-spinner]") !== null,
+    };
+  });
+  if (
+    searchBusyState.busy !== "true" ||
+    !searchBusyState.disabled ||
+    !searchBusyState.spinner ||
+    !searchBusyState.text.includes("Searching...")
+  ) {
+    throw new Error(
+      `a held filter search did not show its spinner: ${JSON.stringify(searchBusyState)}`,
+    );
+  }
+  const failedSearchArgs = await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonFilesGate?: {
+          held: Array<{
+            args: Record<string, unknown>;
+            resolve: (value: unknown) => void;
+          }>;
+        };
+      }
+    ).__batonFilesGate;
+    const held = gate?.held[1];
+    if (!held) throw new Error("missing held filter search");
+    held.resolve({ ok: false, error: "Error: native host timed out (files)" });
+    return held.args;
+  });
+  await workspace.locator("[data-files-search-error]").waitFor({ timeout: 15000 });
+  const searchFailure = await workspace.evaluate(() => {
+    const block = document.querySelector("[data-files-search-error]");
+    return {
+      text: block?.textContent?.trim() ?? "",
+      alert: block?.getAttribute("role") ?? null,
+      retry: block?.querySelector('[data-action="retry-file-search"]') !== null,
+      globalError: document.querySelector("[data-global-error]")?.textContent ?? "",
+    };
+  });
+  if (
+    !searchFailure.text.includes("Baton Helper is not responding.") ||
+    searchFailure.text.includes("native host timed out") ||
+    searchFailure.alert !== "alert" ||
+    !searchFailure.retry ||
+    searchFailure.globalError.includes("Baton Helper")
+  ) {
+    throw new Error(
+      `a failed filter search lost its inline error: ${JSON.stringify(searchFailure)}`,
+    );
+  }
+  if (process.env.BATON_E2E_FILES_RACE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.locator("[data-files]").scrollIntoViewIfNeeded();
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_FILES_RACE_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  const callsBeforeSearchRetry = await gateCallCount();
+  await workspace.locator('[data-action="retry-file-search"]').click();
+  await workspace
+    .locator("[data-files-search-error]")
+    .waitFor({ state: "detached", timeout: 15000 });
+  await waitForGateCall(callsBeforeSearchRetry, "files", "demo");
+  await waitForQuiet("file-search");
+  await assertSingleGateCall(callsBeforeSearchRetry, "the filter search Try again");
+  const searchReplay = await workspace.evaluate((index) => {
+    const gate = (
+      window as unknown as {
+        __batonFilesGate?: {
+          calls: Array<{ command: string; args: Record<string, unknown> }>;
+        };
+      }
+    ).__batonFilesGate;
+    return gate?.calls[index] ?? null;
+  }, callsBeforeSearchRetry);
+  if (
+    searchReplay?.command !== "files" ||
+    searchReplay.args.query !== "demo" ||
+    !sameRequestScope(searchReplay.args, failedSearchArgs)
+  ) {
+    throw new Error(
+      `Try again did not replay the exact filter search: ${JSON.stringify({ searchReplay, failedSearchArgs })}`,
+    );
+  }
+
+  // Content search keeps its own inline failure and Try again sends one fresh
+  // grep request with the same query and scope.
+  await workspace.evaluate(() => {
+    const details = document.querySelector<HTMLDetailsElement>(
+      "[data-files] details.files__content-search",
+    );
+    if (details && !details.open) details.open = true;
+  });
+  await workspace.locator('input[name="grepQuery"]').fill("probe line 002");
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonFilesGate?: { hold: number } }
+    ).__batonFilesGate;
+    if (!gate) throw new Error("files gate missing");
+    gate.hold = 1;
+  });
+  await workspace.locator('[data-action="grep-search"]').click();
+  await workspace.waitForFunction(
+    () =>
+      ((window as unknown as {
+        __batonFilesGate?: { held: unknown[] };
+      }).__batonFilesGate?.held.length ?? 0) === 3,
+    undefined,
+    { timeout: 15000 },
+  );
+  const failedGrepArgs = await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonFilesGate?: {
+          held: Array<{
+            args: Record<string, unknown>;
+            resolve: (value: unknown) => void;
+          }>;
+        };
+      }
+    ).__batonFilesGate;
+    const held = gate?.held[2];
+    if (!held) throw new Error("missing held content search");
+    held.resolve({ ok: false, error: "Error: native host timed out (grep)" });
+    return held.args;
+  });
+  await workspace.locator("[data-files-grep-error]").waitFor({ timeout: 15000 });
+  const grepFailure = await workspace.evaluate(() => {
+    const block = document.querySelector("[data-files-grep-error]");
+    return {
+      text: block?.textContent?.trim() ?? "",
+      retry: block?.querySelector('[data-action="retry-grep-search"]') !== null,
+      globalError: document.querySelector("[data-global-error]")?.textContent ?? "",
+    };
+  });
+  if (
+    !grepFailure.text.includes("Baton Helper is not responding.") ||
+    grepFailure.text.includes("native host timed out") ||
+    !grepFailure.retry ||
+    grepFailure.globalError.includes("Baton Helper")
+  ) {
+    throw new Error(
+      `a failed content search lost its inline error: ${JSON.stringify(grepFailure)}`,
+    );
+  }
+  const callsBeforeGrepRetry = await gateCallCount();
+  await workspace.locator('[data-action="retry-grep-search"]').click();
+  await workspace
+    .locator("[data-files-grep-error]")
+    .waitFor({ state: "detached", timeout: 15000 });
+  await waitForGateCall(callsBeforeGrepRetry, "grep", "probe line 002");
+  await waitForQuiet("grep-search");
+  await assertSingleGateCall(callsBeforeGrepRetry, "the content search Try again");
+  const grepReplay = await workspace.evaluate((index) => {
+    const gate = (
+      window as unknown as {
+        __batonFilesGate?: {
+          calls: Array<{ command: string; args: Record<string, unknown> }>;
+        };
+      }
+    ).__batonFilesGate;
+    return gate?.calls[index] ?? null;
+  }, callsBeforeGrepRetry);
+  if (
+    grepReplay?.command !== "grep" ||
+    grepReplay.args.query !== "probe line 002" ||
+    !sameRequestScope(grepReplay.args, failedGrepArgs)
+  ) {
+    throw new Error(
+      `Try again did not replay the exact content search: ${JSON.stringify({ grepReplay, failedGrepArgs })}`,
+    );
+  }
+  await workspace
+    .locator("[data-grep-results]")
+    .getByText("demo.txt:2")
+    .waitFor({ timeout: 15000 });
+  await workspace.locator('input[name="fileQuery"]').fill("");
+  await workspace.locator('input[name="grepQuery"]').fill("");
+
   // Composer @ file mention picker queries host files and inserts @path on Enter.
   await workspace.locator('[data-rail="threads"]').click();
   const mentionInput = workspace.locator('textarea[name="prompt"]');
@@ -11171,6 +11640,23 @@ try {
     });
     if (previous) await workspace.setViewportSize(previous);
   }
+  // A frame queued by the mention insert must never move the caret after the
+  // user changes the selection: the caret lands with the commit that renders
+  // the inserted text, not in a later animation frame.
+  await workspace.evaluate(() => {
+    const original = window.requestAnimationFrame.bind(window);
+    const queue: FrameRequestCallback[] = [];
+    (window as unknown as {
+      __batonRafQueue?: {
+        queue: FrameRequestCallback[];
+        original: typeof requestAnimationFrame;
+      };
+    }).__batonRafQueue = { queue, original };
+    window.requestAnimationFrame = ((callback: FrameRequestCallback) => {
+      queue.push(callback);
+      return queue.length;
+    }) as typeof window.requestAnimationFrame;
+  });
   await mentionInput.press("Enter");
   await workspace
     .locator("[data-skill-suggestions]")
@@ -11178,6 +11664,41 @@ try {
   const skillPrompt = await mentionInput.inputValue();
   if (skillPrompt !== "Use $codex-fixture ") {
     throw new Error(`unexpected skill insertion: ${JSON.stringify(skillPrompt)}`);
+  }
+  const caretAfterInsert = await workspace.evaluate(() => {
+    const raf = (
+      window as unknown as {
+        __batonRafQueue?: {
+          queue: FrameRequestCallback[];
+          original: typeof requestAnimationFrame;
+        };
+      }
+    ).__batonRafQueue;
+    const area = document.querySelector<HTMLTextAreaElement>(
+      'textarea[name="prompt"]',
+    );
+    if (!raf || !area) throw new Error("caret check setup missing");
+    const placed = { start: area.selectionStart, end: area.selectionEnd };
+    area.setSelectionRange(0, 0);
+    const queued = raf.queue.splice(0);
+    for (const callback of queued) callback(performance.now());
+    window.requestAnimationFrame = raf.original;
+    return {
+      placed,
+      afterQueued: { start: area.selectionStart, end: area.selectionEnd },
+      value: area.value,
+    };
+  });
+  const insertedSkillCursor = "Use $codex-fixture ".length;
+  if (
+    caretAfterInsert.placed.start !== insertedSkillCursor ||
+    caretAfterInsert.placed.end !== insertedSkillCursor ||
+    caretAfterInsert.afterQueued.start !== 0 ||
+    caretAfterInsert.afterQueued.end !== 0
+  ) {
+    throw new Error(
+      `mention insert caret raced the selection: ${JSON.stringify(caretAfterInsert)}`,
+    );
   }
   await mentionInput.fill("Try $local");
   await workspace.locator("[data-skill-suggestions]").waitFor({ timeout: 15000 });

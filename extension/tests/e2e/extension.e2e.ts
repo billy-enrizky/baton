@@ -11204,6 +11204,14 @@ try {
       { index: before, wanted: command, text: query },
       { timeout: 15000 },
     );
+  const assertSingleGateCall = async (before: number, label: string) => {
+    const count = await gateCallCount();
+    if (count !== before + 1) {
+      throw new Error(
+        `${label} sent ${count - before} requests, expected exactly 1`,
+      );
+    }
+  };
   const waitForQuiet = (action: string) =>
     workspace.waitForFunction(
       (selector) =>
@@ -11259,6 +11267,7 @@ try {
   await workspace.locator('[data-action="file-search"]').click();
   await waitForGateCall(callsBeforeSearch, "files", "demo");
   await waitForQuiet("file-search");
+  await assertSingleGateCall(callsBeforeSearch, "the concurrent filter search");
   const concurrentSearch = await workspace.evaluate(() => {
     const refresh = document.querySelector<HTMLButtonElement>(
       '[data-action="refresh-files"]',
@@ -11280,15 +11289,21 @@ try {
       `the filter search did not settle beside a busy listing: ${JSON.stringify(concurrentSearch)}`,
     );
   }
-  await workspace.evaluate(() => {
+  const failedListArgs = await workspace.evaluate(() => {
     const gate = (
       window as unknown as {
-        __batonFilesGate?: { held: Array<{ resolve: (value: unknown) => void }> };
+        __batonFilesGate?: {
+          held: Array<{
+            args: Record<string, unknown>;
+            resolve: (value: unknown) => void;
+          }>;
+        };
       }
     ).__batonFilesGate;
     const held = gate?.held[0];
     if (!held) throw new Error("missing held list refresh");
     held.resolve({ ok: false, error: "Error: native host timed out (files)" });
+    return held.args;
   });
   await workspace.locator("[data-files-list-error]").waitFor({ timeout: 15000 });
   const listFailure = await workspace.evaluate(() => {
@@ -11346,6 +11361,26 @@ try {
     .waitFor({ state: "detached", timeout: 15000 });
   await waitForGateCall(callsBeforeListRetry, "files", "");
   await waitForQuiet("refresh-files");
+  await assertSingleGateCall(callsBeforeListRetry, "the listing Try again");
+  const listReplay = await workspace.evaluate((index) => {
+    const gate = (
+      window as unknown as {
+        __batonFilesGate?: {
+          calls: Array<{ command: string; args: Record<string, unknown> }>;
+        };
+      }
+    ).__batonFilesGate;
+    return gate?.calls[index] ?? null;
+  }, callsBeforeListRetry);
+  if (
+    listReplay?.command !== "files" ||
+    listReplay.args.query !== "" ||
+    !sameRequestScope(listReplay.args, failedListArgs)
+  ) {
+    throw new Error(
+      `the listing Try again did not replay the exact scope: ${JSON.stringify({ listReplay, failedListArgs })}`,
+    );
+  }
 
   // A held filter search times out inline and Try again sends one fresh
   // request with the same query and scope.
@@ -11439,6 +11474,7 @@ try {
     .waitFor({ state: "detached", timeout: 15000 });
   await waitForGateCall(callsBeforeSearchRetry, "files", "demo");
   await waitForQuiet("file-search");
+  await assertSingleGateCall(callsBeforeSearchRetry, "the filter search Try again");
   const searchReplay = await workspace.evaluate((index) => {
     const gate = (
       window as unknown as {
@@ -11526,6 +11562,7 @@ try {
     .waitFor({ state: "detached", timeout: 15000 });
   await waitForGateCall(callsBeforeGrepRetry, "grep", "probe line 002");
   await waitForQuiet("grep-search");
+  await assertSingleGateCall(callsBeforeGrepRetry, "the content search Try again");
   const grepReplay = await workspace.evaluate((index) => {
     const gate = (
       window as unknown as {

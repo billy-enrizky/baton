@@ -11120,6 +11120,316 @@ try {
     throw new Error("the deleted file is still in the file tree");
   }
 
+  // Files reads: the list, filter search, and content search each own a
+  // spinner and an inline Try again. A held list refresh keeps its spinner and
+  // does not block the search channel, a timeout shows the plain error with
+  // Try again (never the workspace banner), and Try again replays the exact
+  // query and scope.
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    type FilesGate = {
+      original: typeof original;
+      hold: number;
+      calls: Array<{ command: string; args: Record<string, unknown> }>;
+      held: Array<{
+        command: string;
+        args: Record<string, unknown>;
+        resolve: (value: unknown) => void;
+      }>;
+    };
+    const gate: FilesGate = { original, hold: 0, calls: [], held: [] };
+    (window as unknown as { __batonFilesGate?: FilesGate }).__batonFilesGate = gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const request = (
+        message as {
+          request?: { command?: string; args?: Record<string, unknown> };
+        } | null
+      )?.request;
+      const command = request?.command;
+      if (command === "files" || command === "grep") {
+        const args = request?.args ?? {};
+        gate.calls.push({ command, args });
+        if (gate.hold > 0) {
+          gate.hold -= 1;
+          return await new Promise((resolve) => {
+            gate.held.push({ command, args, resolve });
+          });
+        }
+      }
+      return original(message);
+    }) as typeof runtime.sendMessage;
+  });
+  await workspace.locator('input[name="fileQuery"]').fill("demo");
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonFilesGate?: { hold: number } }
+    ).__batonFilesGate;
+    if (!gate) throw new Error("files gate missing");
+    gate.hold = 1;
+  });
+  await workspace.locator('[data-action="refresh-files"]').click();
+  await workspace.waitForFunction(
+    () =>
+      ((window as unknown as {
+        __batonFilesGate?: { held: unknown[] };
+      }).__batonFilesGate?.held.length ?? 0) === 1,
+    undefined,
+    { timeout: 15000 },
+  );
+  const listBusyState = await workspace.evaluate(() => {
+    const refresh = document.querySelector<HTMLButtonElement>(
+      '[data-action="refresh-files"]',
+    );
+    const search = document.querySelector<HTMLButtonElement>(
+      '[data-action="file-search"]',
+    );
+    return {
+      refreshBusy: refresh?.getAttribute("aria-busy") ?? null,
+      refreshDisabled: refresh?.disabled ?? false,
+      refreshSpinner: refresh?.querySelector("[data-spinner]") !== null,
+      searchDisabled: search?.disabled ?? true,
+    };
+  });
+  if (
+    listBusyState.refreshBusy !== "true" ||
+    !listBusyState.refreshDisabled ||
+    !listBusyState.refreshSpinner ||
+    listBusyState.searchDisabled
+  ) {
+    throw new Error(
+      `a held list refresh did not show its own spinner: ${JSON.stringify(listBusyState)}`,
+    );
+  }
+  // The filter search runs while the listing is busy and answers on its own.
+  await workspace.locator('[data-action="file-search"]').click();
+  await workspace
+    .locator("[data-file-results]")
+    .getByRole("button", { name: "demo.txt" })
+    .waitFor({ timeout: 15000 });
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonFilesGate?: { held: Array<{ resolve: (value: unknown) => void }> };
+      }
+    ).__batonFilesGate;
+    const held = gate?.held[0];
+    if (!held) throw new Error("missing held list refresh");
+    held.resolve({ ok: false, error: "Error: native host timed out (files)" });
+  });
+  await workspace.locator("[data-files-list-error]").waitFor({ timeout: 15000 });
+  const listFailure = await workspace.evaluate(() => {
+    const block = document.querySelector("[data-files-list-error]");
+    return {
+      text: block?.textContent?.trim() ?? "",
+      alert: block?.getAttribute("role") ?? null,
+      retry: block?.querySelector('[data-action="retry-files-list"]') !== null,
+      rows: document.querySelectorAll(
+        "[data-file-results] button[data-action='file-open']",
+      ).length,
+      globalError: document.querySelector("[data-global-error]")?.textContent ?? "",
+    };
+  });
+  if (
+    !listFailure.text.includes("Baton Helper is not responding.") ||
+    listFailure.text.includes("native host timed out") ||
+    listFailure.alert !== "alert" ||
+    !listFailure.retry ||
+    listFailure.rows === 0 ||
+    listFailure.globalError.includes("Baton Helper")
+  ) {
+    throw new Error(
+      `a failed list refresh lost its inline error: ${JSON.stringify(listFailure)}`,
+    );
+  }
+  await workspace.locator('[data-action="retry-files-list"]').click();
+  await workspace
+    .locator("[data-files-list-error]")
+    .waitFor({ state: "detached", timeout: 15000 });
+
+  // A held filter search times out inline and Try again replays its query.
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonFilesGate?: { hold: number } }
+    ).__batonFilesGate;
+    if (!gate) throw new Error("files gate missing");
+    gate.hold = 1;
+  });
+  await workspace.locator('[data-action="file-search"]').click();
+  await workspace.waitForFunction(
+    () =>
+      ((window as unknown as {
+        __batonFilesGate?: { held: unknown[] };
+      }).__batonFilesGate?.held.length ?? 0) === 2,
+    undefined,
+    { timeout: 15000 },
+  );
+  const searchBusyState = await workspace.evaluate(() => {
+    const search = document.querySelector<HTMLButtonElement>(
+      '[data-action="file-search"]',
+    );
+    return {
+      busy: search?.getAttribute("aria-busy") ?? null,
+      disabled: search?.disabled ?? false,
+      text: search?.textContent?.trim() ?? "",
+      spinner: search?.querySelector("[data-spinner]") !== null,
+    };
+  });
+  if (
+    searchBusyState.busy !== "true" ||
+    !searchBusyState.disabled ||
+    !searchBusyState.spinner ||
+    !searchBusyState.text.includes("Searching...")
+  ) {
+    throw new Error(
+      `a held filter search did not show its spinner: ${JSON.stringify(searchBusyState)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonFilesGate?: { held: Array<{ resolve: (value: unknown) => void }> };
+      }
+    ).__batonFilesGate;
+    const held = gate?.held[1];
+    if (!held) throw new Error("missing held filter search");
+    held.resolve({ ok: false, error: "Error: native host timed out (files)" });
+  });
+  await workspace.locator("[data-files-search-error]").waitFor({ timeout: 15000 });
+  const searchFailure = await workspace.evaluate(() => {
+    const block = document.querySelector("[data-files-search-error]");
+    return {
+      text: block?.textContent?.trim() ?? "",
+      alert: block?.getAttribute("role") ?? null,
+      retry: block?.querySelector('[data-action="retry-file-search"]') !== null,
+      globalError: document.querySelector("[data-global-error]")?.textContent ?? "",
+    };
+  });
+  if (
+    !searchFailure.text.includes("Baton Helper is not responding.") ||
+    searchFailure.text.includes("native host timed out") ||
+    searchFailure.alert !== "alert" ||
+    !searchFailure.retry ||
+    searchFailure.globalError.includes("Baton Helper")
+  ) {
+    throw new Error(
+      `a failed filter search lost its inline error: ${JSON.stringify(searchFailure)}`,
+    );
+  }
+  if (process.env.BATON_E2E_FILES_RACE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.locator("[data-files]").scrollIntoViewIfNeeded();
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_FILES_RACE_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace.locator('[data-action="retry-file-search"]').click();
+  await workspace
+    .locator("[data-files-search-error]")
+    .waitFor({ state: "detached", timeout: 15000 });
+  const searchReplay = await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonFilesGate?: {
+          calls: Array<{ command: string; args: Record<string, unknown> }>;
+        };
+      }
+    ).__batonFilesGate;
+    const calls = gate?.calls ?? [];
+    const last = calls[calls.length - 1];
+    return { command: last?.command ?? "", query: last?.args?.query ?? "" };
+  });
+  if (searchReplay.command !== "files" || searchReplay.query !== "demo") {
+    throw new Error(
+      `Try again did not replay the exact filter search: ${JSON.stringify(searchReplay)}`,
+    );
+  }
+
+  // Content search keeps its own inline failure and replays its exact query.
+  await workspace.evaluate(() => {
+    const details = document.querySelector<HTMLDetailsElement>(
+      "[data-files] details.files__content-search",
+    );
+    if (details && !details.open) details.open = true;
+  });
+  await workspace.locator('input[name="grepQuery"]').fill("probe line 002");
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonFilesGate?: { hold: number } }
+    ).__batonFilesGate;
+    if (!gate) throw new Error("files gate missing");
+    gate.hold = 1;
+  });
+  await workspace.locator('[data-action="grep-search"]').click();
+  await workspace.waitForFunction(
+    () =>
+      ((window as unknown as {
+        __batonFilesGate?: { held: unknown[] };
+      }).__batonFilesGate?.held.length ?? 0) === 3,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonFilesGate?: { held: Array<{ resolve: (value: unknown) => void }> };
+      }
+    ).__batonFilesGate;
+    const held = gate?.held[2];
+    if (!held) throw new Error("missing held content search");
+    held.resolve({ ok: false, error: "Error: native host timed out (grep)" });
+  });
+  await workspace.locator("[data-files-grep-error]").waitFor({ timeout: 15000 });
+  const grepFailure = await workspace.evaluate(() => {
+    const block = document.querySelector("[data-files-grep-error]");
+    return {
+      text: block?.textContent?.trim() ?? "",
+      retry: block?.querySelector('[data-action="retry-grep-search"]') !== null,
+      globalError: document.querySelector("[data-global-error]")?.textContent ?? "",
+    };
+  });
+  if (
+    !grepFailure.text.includes("Baton Helper is not responding.") ||
+    grepFailure.text.includes("native host timed out") ||
+    !grepFailure.retry ||
+    grepFailure.globalError.includes("Baton Helper")
+  ) {
+    throw new Error(
+      `a failed content search lost its inline error: ${JSON.stringify(grepFailure)}`,
+    );
+  }
+  await workspace.locator('[data-action="retry-grep-search"]').click();
+  await workspace
+    .locator("[data-files-grep-error]")
+    .waitFor({ state: "detached", timeout: 15000 });
+  await workspace
+    .locator("[data-grep-results]")
+    .getByText("demo.txt:2")
+    .waitFor({ timeout: 15000 });
+  const grepReplay = await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonFilesGate?: {
+          calls: Array<{ command: string; args: Record<string, unknown> }>;
+        };
+      }
+    ).__batonFilesGate;
+    const calls = gate?.calls ?? [];
+    const last = calls[calls.length - 1];
+    return { command: last?.command ?? "", query: last?.args?.query ?? "" };
+  });
+  if (grepReplay.command !== "grep" || grepReplay.query !== "probe line 002") {
+    throw new Error(
+      `Try again did not replay the exact content search: ${JSON.stringify(grepReplay)}`,
+    );
+  }
+  await workspace.locator('input[name="fileQuery"]').fill("");
+  await workspace.locator('input[name="grepQuery"]').fill("");
+
   // Composer @ file mention picker queries host files and inserts @path on Enter.
   await workspace.locator('[data-rail="threads"]').click();
   const mentionInput = workspace.locator('textarea[name="prompt"]');

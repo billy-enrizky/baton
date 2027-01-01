@@ -952,6 +952,12 @@ body {
   font-size: 11px;
 }
 
+.files__error {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
 .files__state {
   display: flex;
   align-items: center;

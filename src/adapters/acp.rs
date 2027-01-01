@@ -191,20 +191,19 @@ struct IdleBackgroundPump {
 enum AcpDialect {
     Generic,
     Kimi,
+    OpenCode,
 }
 
 impl AcpDialect {
     fn for_key(key: &crate::types::ProviderKey) -> Self {
-        if has_kimi_token(key.as_str()) {
-            Self::Kimi
-        } else {
-            Self::Generic
-        }
+        Self::for_agent(key, "")
     }
 
     fn for_agent(key: &crate::types::ProviderKey, command: &str) -> Self {
-        if has_kimi_token(key.as_str()) || has_kimi_token(command) {
+        if has_key_token(key, "kimi") || has_command_token(command, "kimi") {
             Self::Kimi
+        } else if has_key_token(key, "opencode") || has_command_token(command, "opencode") {
+            Self::OpenCode
         } else {
             Self::Generic
         }
@@ -216,21 +215,31 @@ impl AcpDialect {
         matches!(self, Self::Kimi)
     }
 
-    /// Kimi drops a detached call's result after its prompt settled, so the
+    /// Kimi drops a detached call's result after its prompt settled, and
+    /// OpenCode settles a backgrounded shell when its wake turn ends, so the
     /// previous turn's wake-pinned roster settles when a wake turn ends.
     fn wake_settles_background_tasks(self) -> bool {
-        matches!(self, Self::Kimi)
+        matches!(self, Self::Kimi | Self::OpenCode)
     }
 }
 
-fn has_kimi_token(value: &str) -> bool {
-    let leaf = Path::new(value)
+fn has_key_token(key: &crate::types::ProviderKey, token: &str) -> bool {
+    has_token(key.as_str(), token)
+}
+
+fn has_command_token(command: &str, token: &str) -> bool {
+    let leaf = Path::new(command)
         .file_name()
         .and_then(|name| name.to_str())
-        .unwrap_or(value);
-    leaf.to_ascii_lowercase()
+        .unwrap_or(command);
+    has_token(leaf, token)
+}
+
+fn has_token(value: &str, token: &str) -> bool {
+    value
+        .to_ascii_lowercase()
         .split(|ch: char| !ch.is_ascii_alphanumeric())
-        .any(|part| part == "kimi")
+        .any(|part| part == token)
 }
 
 pub struct AcpAdapter {
@@ -5947,6 +5956,55 @@ mod tests {
         assert!(AcpDialect::Kimi.wake_settles_background_tasks());
         assert!(!AcpDialect::Generic.usage_ends_turn());
         assert!(!AcpDialect::Generic.wake_settles_background_tasks());
+    }
+
+    #[test]
+    fn configured_opencode_agents_select_the_opencode_dialect() {
+        let opencode = crate::types::ProviderKey::parse("opencode").unwrap();
+        let opencode_cli = crate::types::ProviderKey::parse("opencode-cli").unwrap();
+        let namespaced = crate::types::ProviderKey::parse("opencode/vendor-agent").unwrap();
+        let generic = crate::types::ProviderKey::parse("local-acp").unwrap();
+        assert_eq!(AcpDialect::for_key(&opencode), AcpDialect::OpenCode);
+        assert_eq!(AcpDialect::for_key(&opencode_cli), AcpDialect::OpenCode);
+        assert_eq!(AcpDialect::for_key(&namespaced), AcpDialect::OpenCode);
+        assert_eq!(AcpDialect::for_key(&generic), AcpDialect::Generic);
+        assert_eq!(
+            AcpDialect::for_agent(&generic, "/opt/bin/opencode"),
+            AcpDialect::OpenCode
+        );
+        assert_eq!(
+            AcpDialect::for_agent(&generic, "/opt/bin/opencode-acp"),
+            AcpDialect::OpenCode
+        );
+        assert_eq!(
+            AcpDialect::for_agent(&generic, "/opt/bin/opencodex"),
+            AcpDialect::Generic
+        );
+        assert_eq!(
+            AcpDialect::for_agent(&generic, "/opt/opencode/bin/agent"),
+            AcpDialect::Generic
+        );
+        let spawner: HalvesSpawner =
+            std::sync::Arc::new(|_| Err(anyhow::anyhow!("unused spawner")));
+        assert_eq!(
+            AcpAdapter::configured(opencode, spawner.clone()).dialect,
+            AcpDialect::OpenCode
+        );
+        assert_eq!(
+            AcpAdapter::configured_with_command(
+                generic.clone(),
+                "/opt/bin/opencode",
+                spawner.clone()
+            )
+            .dialect,
+            AcpDialect::OpenCode
+        );
+        assert_eq!(
+            AcpAdapter::configured_with_command(generic, "/opt/bin/acp", spawner).dialect,
+            AcpDialect::Generic
+        );
+        assert!(!AcpDialect::OpenCode.usage_ends_turn());
+        assert!(AcpDialect::OpenCode.wake_settles_background_tasks());
     }
 
     #[test]

@@ -492,6 +492,36 @@ def main() -> int:
             master,
             transcript,
             args,
+            "/preview src/app.py:12\u201320",
+            [
+                ("en dash range preview starts at the first line", "12-44/80 lines"),
+                ("en dash range preview marks line 12", "12 │ value = 12"),
+            ],
+            [],
+            evidence,
+            "preview-en-dash-range",
+            checks,
+        )
+
+        run_preview(
+            master,
+            transcript,
+            args,
+            "/preview src/app.py:12:5\u201318:10",
+            [
+                ("en dash column range preview starts at the first line", "12-44/80 lines"),
+                ("en dash column range preview marks line 12", "12 │ value = 12"),
+            ],
+            [],
+            evidence,
+            "preview-en-dash-column-range",
+            checks,
+        )
+
+        run_preview(
+            master,
+            transcript,
+            args,
             "/preview notes#L12",
             [
                 ("literal listed file preview opens", "notes#L12 | 1-20/20 lines"),

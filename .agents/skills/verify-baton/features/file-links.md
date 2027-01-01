@@ -57,6 +57,6 @@ cargo test --locked --lib file_links::tests
 ## Gotchas
 - The open Enter is ignored inside the one second view-transition guard after the picker opens, with `enter ignored while the view changes; release it and press again`. A probe that confirms a row must wait past that window.
 - The screen also shows the transcript above the picker, so a probe must scope row checks to the picker box or the raw printed text will match.
-- The picker shows ten rows at a time; press Down or `j` to reach the rest. The probe steps five rows at a time so the middle rows are captured before scrolling to row 36 and Esc.
+- The picker shows ten rows at a time; press Down or `j` to reach the rest. The probe steps five rows at a time so the middle rows are captured before scrolling to row 42 and Esc.
 - `/links` scans stored messages as well as live tool rows; a long thread keeps its older pages searchable.
 - A path with a space inside the second folder is not grown: growth only reaches the words before the file name, and every candidate costs one host file check.

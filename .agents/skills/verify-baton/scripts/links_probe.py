@@ -68,7 +68,7 @@ TRANSCRIPT = "\n".join(
         "src/my file.ts:12-20",
         "src/my file.ts:12:5-18:10",
         "[http](src/http.ts#L42\u2013L64)",
-        "see src/routes.ts:12\u201320",
+        "[routes](src/routes.ts:12\u201320)",
         "    ^ (from line 3 of requirements.txt)",
         "fatal: bad config line 4 in file .git/config",
         "    at run (__REPO__/R&D/start.cjs:2:9)",

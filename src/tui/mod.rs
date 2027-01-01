@@ -11181,6 +11181,40 @@ fn absolute_file_mention(query: &str) -> Option<String> {
     Some(expanded)
 }
 
+/// File search ignores a leading `./`, `../`, `/`, or `@`, so `./My File`
+/// names the same path as `My File`. A dot only counts as `./` or `../`, so
+/// `.env` still names a dotfile.
+fn strip_path_query_prefix(query: &str) -> &str {
+    let mut rest = query;
+    loop {
+        if let Some(after) = rest.strip_prefix("./").or_else(|| rest.strip_prefix("../")) {
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix('/').or_else(|| rest.strip_prefix('@')) {
+            rest = after;
+        } else if rest == "." || rest == ".." {
+            rest = "";
+        } else {
+            break;
+        }
+    }
+    rest
+}
+
+/// A space right after a stripped prefix is prose, so keep the prefix in the
+/// literal query to suppress file rows.
+fn file_reference_path_query(query: &str) -> String {
+    if !query.chars().any(char::is_whitespace) {
+        return strip_path_query_prefix(query).to_string();
+    }
+    let folded = crate::search::fold_search_text(query.trim());
+    let unprefixed = strip_path_query_prefix(&folded);
+    if unprefixed.chars().next().is_some_and(char::is_whitespace) {
+        folded
+    } else {
+        unprefixed.to_string()
+    }
+}
+
 fn file_reference_suggestions(state: &TuiState) -> Vec<CommandSuggestion> {
     if state.input.starts_with('/') || shell_mode_input(&state.input) {
         return Vec::new();
@@ -11200,11 +11234,12 @@ fn file_reference_suggestions(state: &TuiState) -> Vec<CommandSuggestion> {
         });
     }
     let spaced = query.chars().any(char::is_whitespace);
+    let path_query = file_reference_path_query(&query);
     if !state.file_ref.entries.is_empty() {
-        if !query.trim().is_empty() {
+        if !path_query.is_empty() {
             for directory in crate::files::directory_candidates(
                 &state.file_ref.entries,
-                &query,
+                &path_query,
                 FILE_REF_DIRECTORY_SUGGESTIONS,
             ) {
                 suggestions.push(CommandSuggestion {
@@ -11219,8 +11254,7 @@ fn file_reference_suggestions(state: &TuiState) -> Vec<CommandSuggestion> {
         // Past a space, fuzzy path search would match most prose, so only a
         // path that literally holds the typed words stays offered.
         let ranked: Vec<usize> = if spaced {
-            let folded = crate::search::fold_search_text(query.trim());
-            if folded.is_empty() {
+            if path_query.is_empty() {
                 Vec::new()
             } else {
                 state
@@ -11228,13 +11262,13 @@ fn file_reference_suggestions(state: &TuiState) -> Vec<CommandSuggestion> {
                     .entries
                     .iter()
                     .enumerate()
-                    .filter(|(_, path)| crate::search::fold_search_text(path).contains(&folded))
+                    .filter(|(_, path)| crate::search::fold_search_text(path).contains(&path_query))
                     .map(|(index, _)| index)
                     .take(remaining)
                     .collect()
             }
         } else {
-            crate::files::ranked_indices(&state.file_ref.entries, &query)
+            crate::files::ranked_indices(&state.file_ref.entries, &path_query)
                 .into_iter()
                 .take(remaining)
                 .collect()
@@ -100007,6 +100041,103 @@ exit 1
         assert_eq!(state.input, "model:opencode/openrouter/moonshotai/kimi-k3 ");
         assert_eq!(state.mention_anchor, None);
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_dot_slash_prefix_in_a_file_mention_matches_the_same_paths() {
+        assert_eq!(file_reference_path_query("./My File"), "my file");
+        assert_eq!(file_reference_path_query("../My File"), "my file");
+        assert_eq!(file_reference_path_query("/My File"), "my file");
+        assert_eq!(file_reference_path_query("@My File"), "my file");
+        assert_eq!(file_reference_path_query("./../src"), "src");
+        assert_eq!(file_reference_path_query(".."), "");
+        assert_eq!(file_reference_path_query("."), "");
+        assert_eq!(file_reference_path_query("./ My File"), "./ my file");
+        assert_eq!(file_reference_path_query("./.github"), ".github");
+        assert_eq!(file_reference_path_query(".github"), ".github");
+        assert_eq!(file_reference_path_query("..."), "...");
+
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.file_ref.root = Some(state.thread.cwd.clone());
+        state.file_ref.entries = vec![
+            ".env".to_string(),
+            "docs/My File.md".to_string(),
+            "src/a_s_t_r_a.rs".to_string(),
+            "src/astra/mod.rs".to_string(),
+            "src/main.rs".to_string(),
+        ];
+
+        for query in ["@./My File", "@../My File", "@My File"] {
+            state.input = query.to_string();
+            state.input_cursor = state.input.chars().count();
+            let suggestions = suggestions_for(&state);
+            assert!(
+                suggestions
+                    .iter()
+                    .any(|suggestion| suggestion.insert == "docs/My File.md"),
+                "{query} must offer the spaced file: {suggestions:?}"
+            );
+        }
+
+        for query in ["@./src", "@../src", "@src"] {
+            state.input = query.to_string();
+            state.input_cursor = state.input.chars().count();
+            let suggestions = suggestions_for(&state);
+            assert!(
+                suggestions
+                    .iter()
+                    .any(|suggestion| suggestion.insert == "src/main.rs"),
+                "{query} must offer the unspaced file: {suggestions:?}"
+            );
+            assert!(
+                suggestions
+                    .iter()
+                    .any(|suggestion| suggestion.insert == "src/"),
+                "{query} must offer the directory: {suggestions:?}"
+            );
+        }
+
+        for query in ["@./.env", "@../.env", "@.env"] {
+            state.input = query.to_string();
+            state.input_cursor = state.input.chars().count();
+            let suggestions = suggestions_for(&state);
+            assert!(
+                suggestions
+                    .iter()
+                    .any(|suggestion| suggestion.insert == ".env"),
+                "{query} must keep a dotfile literal: {suggestions:?}"
+            );
+        }
+
+        state.input = "@./astra".to_string();
+        state.input_cursor = state.input.chars().count();
+        let suggestions = suggestions_for(&state);
+        let literal = suggestions
+            .iter()
+            .position(|suggestion| suggestion.insert == "src/astra/mod.rs")
+            .expect("a literal path match is offered");
+        let subsequence = suggestions
+            .iter()
+            .position(|suggestion| suggestion.insert == "src/a_s_t_r_a.rs")
+            .expect("a subsequence path match is offered");
+        assert!(
+            literal < subsequence,
+            "a literal match outranks a subsequence after stripping the prefix: {suggestions:?}"
+        );
+
+        for query in ["@./ My File", "@./ src"] {
+            state.input = query.to_string();
+            state.input_cursor = state.input.chars().count();
+            assert!(
+                suggestions_for(&state).iter().all(|suggestion| !matches!(
+                    suggestion.description.as_str(),
+                    "project file" | "project directory"
+                )),
+                "{query}: a space right after the prefix is prose"
+            );
+        }
     }
 
     #[test]

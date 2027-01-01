@@ -209,6 +209,60 @@ def main() -> int:
             os.write(master, b"\x7f")
         pump(master, 0.4, transcript)
 
+        os.write(master, b"@./My File")
+        pump(master, 1.0, transcript)
+        prefixed_spaced_file = screen_text(transcript, args.width, args.height)
+        (evidence / "prefixed-spaced-file-mentions.txt").write_text(prefixed_spaced_file + "\n")
+        for value in ["docs/My File.md", "project file"]:
+            if value not in prefixed_spaced_file:
+                missing.append(f"prefixed spaced file mention: {value}")
+        os.write(master, b"\t")
+        pump(master, 0.6, transcript)
+        prefixed_spaced_inserted = screen_text(transcript, args.width, args.height)
+        (evidence / "prefixed-spaced-file-inserted.txt").write_text(
+            prefixed_spaced_inserted + "\n"
+        )
+        if "@docs/My File.md " not in prefixed_spaced_inserted:
+            missing.append("prefixed spaced file mention insertion failed")
+        if "\u2191\u2193 select" in prefixed_spaced_inserted:
+            missing.append("the picker reopened on the accepted prefixed file mention")
+        os.write(master, b"\x1b")
+        pump(master, 0.2, transcript)
+        for _ in range(len("@docs/My File.md ")):
+            os.write(master, b"\x7f")
+        pump(master, 0.4, transcript)
+
+        os.write(master, b"@./src/ma")
+        pump(master, 1.0, transcript)
+        prefixed_file = screen_text(transcript, args.width, args.height)
+        (evidence / "prefixed-file-mentions.txt").write_text(prefixed_file + "\n")
+        for value in ["src/main.rs", "project file"]:
+            if value not in prefixed_file:
+                missing.append(f"prefixed file mention: {value}")
+        os.write(master, b"\t")
+        pump(master, 0.6, transcript)
+        prefixed_inserted = screen_text(transcript, args.width, args.height)
+        (evidence / "prefixed-file-inserted.txt").write_text(prefixed_inserted + "\n")
+        if "@src/main.rs " not in prefixed_inserted:
+            missing.append("prefixed file mention insertion failed")
+        if "\u2191\u2193 select" in prefixed_inserted:
+            missing.append("the picker reopened on the accepted prefixed file")
+        os.write(master, b"\x1b")
+        pump(master, 0.2, transcript)
+        for _ in range(len("@src/main.rs ")):
+            os.write(master, b"\x7f")
+        pump(master, 0.4, transcript)
+
+        os.write(master, b"@./ My File")
+        pump(master, 0.8, transcript)
+        prefixed_prose = screen_text(transcript, args.width, args.height)
+        (evidence / "prefixed-space-prose.txt").write_text(prefixed_prose + "\n")
+        if "project file" in prefixed_prose or "project directory" in prefixed_prose:
+            missing.append("a space after a stripped path prefix opened the file picker")
+        for _ in range(len("@./ My File")):
+            os.write(master, b"\x7f")
+        pump(master, 0.4, transcript)
+
         os.write(master, f"@{outside}".encode())
         pump(master, 0.8, transcript)
         absolute = screen_text(transcript, args.width, args.height)

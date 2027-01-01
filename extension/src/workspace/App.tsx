@@ -170,8 +170,20 @@ import {
   errorText,
   isThreadGoneError,
   neighborThreadAfterDelete,
-  type ThreadDeleteBusy,
 } from "./threadDeleteModel";
+import {
+  INITIAL_THREAD_DELETE,
+  beginThreadDelete,
+  cancelThreadDelete,
+  isThreadDeleteCurrent,
+  openThreadDelete as openThreadDeleteState,
+  threadDeleteDone,
+  threadDeleteFailed,
+  threadDeleteGone,
+  threadDeleteStoppingDone,
+  threadDeleteView,
+  type ThreadDeleteState,
+} from "./threadDeleteAction";
 import {
   INITIAL_FOLLOW,
   followScrollBehavior,
@@ -1665,6 +1677,51 @@ function useTabActionController() {
   };
 }
 
+/// Owns the Thread delete dialog lifecycle in a ref so every await checks the
+/// newest confirm run before it moves the dialog, closes it, or shows an
+/// error: a repeat confirm is dropped, and Cancel, Escape, the backdrop, and
+/// opening another target are ignored while a delete is in flight.
+function useThreadDeleteController() {
+  const stateRef = useRef<ThreadDeleteState>(INITIAL_THREAD_DELETE);
+  const [state, setState] = useState<ThreadDeleteState>(INITIAL_THREAD_DELETE);
+  function commit(next: ThreadDeleteState) {
+    if (next === stateRef.current) return false;
+    stateRef.current = next;
+    setState(next);
+    return true;
+  }
+  return {
+    state,
+    open(target: ThreadSummary) {
+      return commit(openThreadDeleteState(stateRef.current, target));
+    },
+    cancel() {
+      return commit(cancelThreadDelete(stateRef.current));
+    },
+    begin(running: boolean) {
+      const next = beginThreadDelete(stateRef.current, running);
+      if (!next.started) return null;
+      commit(next.state);
+      return next.requestId;
+    },
+    isCurrent(requestId: number) {
+      return isThreadDeleteCurrent(stateRef.current, requestId);
+    },
+    stoppingDone(requestId: number) {
+      commit(threadDeleteStoppingDone(stateRef.current, requestId));
+    },
+    gone(requestId: number) {
+      commit(threadDeleteGone(stateRef.current, requestId));
+    },
+    done(requestId: number) {
+      commit(threadDeleteDone(stateRef.current, requestId));
+    },
+    fail(requestId: number, message: string) {
+      commit(threadDeleteFailed(stateRef.current, requestId, message));
+    },
+  };
+}
+
 /// Owns the Settings account profile switches in a ref so each provider keeps
 /// its own spinner and failure: a reply for an older switch never clears a
 /// newer one, and two providers can switch independently.
@@ -3038,9 +3095,8 @@ export function App() {
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
   const threadsLoad = useListLoadController();
   const threadsView = listLoadView(threadsLoad.state);
-  const [threadDeleteTarget, setThreadDeleteTarget] = useState<ThreadSummary | null>(null);
-  const [threadDeleteBusy, setThreadDeleteBusy] = useState<ThreadDeleteBusy>(null);
-  const [threadDeleteError, setThreadDeleteError] = useState<string | null>(null);
+  const threadDelete = useThreadDeleteController();
+  const threadDeleteDisplay = threadDeleteView(threadDelete.state);
   const [followState, setFollowState] = useState<FollowState>(INITIAL_FOLLOW);
   const [needsYouOffscreen, setNeedsYouOffscreen] = useState(false);
   const [threadQuery, setThreadQuery] = useState("");
@@ -4751,7 +4807,6 @@ export function App() {
     gitActions.clearTransportErrors(isTransportError);
     checkpointDiffActions.clearTransportErrors(isTransportError);
     threadsLoad.clearErrorIf(isTransportError);
-    clear(setThreadDeleteError);
     for (const load of [
       activityLoad,
       changesLoad,
@@ -7050,17 +7105,13 @@ export function App() {
 
   function openThreadDelete(entry: ThreadSummary, opener?: HTMLElement | null) {
     const active = document.activeElement;
-    threadDeleteReturnFocus.current =
-      opener ?? (active instanceof HTMLElement ? active : null);
-    setThreadDeleteError(null);
-    setThreadDeleteBusy(null);
-    setThreadDeleteTarget(entry);
+    const nextOpener = opener ?? (active instanceof HTMLElement ? active : null);
+    if (!threadDelete.open(entry)) return;
+    threadDeleteReturnFocus.current = nextOpener;
   }
 
   function closeThreadDelete(restoreFocus = true) {
-    if (threadDeleteBusy !== null) return;
-    setThreadDeleteTarget(null);
-    setThreadDeleteError(null);
+    if (!threadDelete.cancel()) return;
     if (!restoreFocus) return;
     requestAnimationFrame(() => {
       const opener = threadDeleteReturnFocus.current;
@@ -7145,69 +7196,70 @@ export function App() {
   }
 
   async function confirmThreadDelete() {
-    const target = threadDeleteTarget;
-    if (!target || threadDeleteBusy !== null) return;
-    setThreadDeleteError(null);
+    const target = threadDelete.state.target;
+    if (!target) return;
     const current = threads.find((entry) => entry.id === target.id) ?? target;
     const running =
       current.running_turns > 0 || (thread?.id === target.id && turnRunning);
+    const requestId = threadDelete.begin(running);
+    if (requestId === null) return;
     try {
       if (running) {
-        setThreadDeleteBusy("stopping");
         await request<InterruptResult>("interrupt", {
           thread: target.id,
           idempotency_key: crypto.randomUUID(),
         });
+        if (!threadDelete.isCurrent(requestId)) return;
         const outcome = await awaitThreadIdle(async () => {
           const listed = await request<{ threads: ThreadSummary[] }>("threads", {
             include_archived: true,
           });
           return listed.threads;
         }, target.id);
+        if (!threadDelete.isCurrent(requestId)) return;
         if (outcome === "timeout") {
-          setThreadDeleteBusy(null);
-          setThreadDeleteError(
+          threadDelete.fail(
+            requestId,
             "The turn did not stop in time. Wait a moment and try again.",
           );
           void refreshThreads();
           return;
         }
         if (outcome === "gone") {
-          setThreadDeleteTarget(null);
-          setThreadDeleteBusy(null);
+          threadDelete.gone(requestId);
           forgetDeletedThreads([target.id]);
           void refreshThreads();
           requestAnimationFrame(focusAfterDelete);
           return;
         }
+        threadDelete.stoppingDone(requestId);
+        if (!threadDelete.isCurrent(requestId)) return;
       }
-      setThreadDeleteBusy("deleting");
       const result = await request<{
         thread_id: string;
         deleted: boolean;
         deleted_threads?: string[];
       }>("thread-delete", { thread: target.id });
+      if (!threadDelete.isCurrent(requestId)) return;
       const deletedIds =
         Array.isArray(result.deleted_threads) && result.deleted_threads.length > 0
           ? result.deleted_threads
           : [target.id];
-      setThreadDeleteTarget(null);
-      setThreadDeleteBusy(null);
+      threadDelete.done(requestId);
       forgetDeletedThreads(deletedIds);
       await refreshThreads();
       requestAnimationFrame(focusAfterDelete);
     } catch (caught) {
+      if (!threadDelete.isCurrent(requestId)) return;
       const message = errorText(caught);
       if (isThreadGoneError(message)) {
-        setThreadDeleteTarget(null);
-        setThreadDeleteBusy(null);
+        threadDelete.gone(requestId);
         forgetDeletedThreads([target.id]);
         await refreshThreads();
         requestAnimationFrame(focusAfterDelete);
         return;
       }
-      setThreadDeleteBusy(null);
-      setThreadDeleteError(message);
+      threadDelete.fail(requestId, message);
       void refreshThreads();
     }
   }
@@ -17258,19 +17310,23 @@ export function App() {
           onStart={startThreadIn}
         />
       ) : null}
-      {threadDeleteTarget ? (
+      {threadDelete.state.target ? (
         <ThreadDeleteDialog
           target={{
-            id: threadDeleteTarget.id,
-            title: threadDeleteTarget.title,
-            project: projectLabelFor(threadProjectRoot(threadDeleteTarget)),
+            id: threadDelete.state.target.id,
+            title: threadDelete.state.target.title,
+            project: projectLabelFor(threadProjectRoot(threadDelete.state.target)),
             running:
-              (threads.find((entry) => entry.id === threadDeleteTarget.id)
+              (threads.find((entry) => entry.id === threadDelete.state.target?.id)
                 ?.running_turns ?? 0) > 0 ||
-              (thread?.id === threadDeleteTarget.id && turnRunning),
+              (thread?.id === threadDelete.state.target.id && turnRunning),
           }}
-          busy={threadDeleteBusy}
-          error={threadDeleteError ? transportDetailMessage(threadDeleteError) : null}
+          busy={threadDeleteDisplay.busy}
+          error={
+            threadDeleteDisplay.error
+              ? transportDetailMessage(threadDeleteDisplay.error)
+              : null
+          }
           onCancel={() => closeThreadDelete(true)}
           onConfirm={() => void confirmThreadDelete()}
         />

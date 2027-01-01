@@ -1363,6 +1363,241 @@ function resolveThreadDeleteGateHeld(
   }, reply);
 }
 
+/// The Settings helper update row owns one update-apply run. This gate fakes
+/// an available update (manual mode) and holds or answers `update-apply` so
+/// the packed run can prove the spinner, the dropped repeat click, the plain
+/// error and the retry.
+async function installUpdateRowGate(page: import("playwright").Page) {
+  await page.addInitScript(() => {
+    if (sessionStorage.getItem("batonUpdateGate") !== "on") return;
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    const gate = {
+      hold: 0,
+      calls: [] as string[],
+      held: [] as Array<{ command: string; resolve: (value: unknown) => void }>,
+    };
+    (window as unknown as { __batonUpdateGate?: typeof gate }).__batonUpdateGate =
+      gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const request = (message as { request?: { command?: string } } | null)
+        ?.request;
+      const command = request?.command;
+      if (command === "update-check") {
+        gate.calls.push(command);
+        return {
+          ok: true,
+          response: {
+            ok: true,
+            result: {
+              ok: true,
+              current: "0.4.425",
+              latest: "9.9.9",
+              available: true,
+              mode: "manual",
+              feed: null,
+              eligible: true,
+              message: "Baton Helper 9.9.9 is available.",
+            },
+          },
+        };
+      }
+      if (command === "update-apply") {
+        gate.calls.push(command);
+        if (gate.hold > 0) {
+          gate.hold -= 1;
+          return await new Promise((resolve) => {
+            gate.held.push({ command, resolve });
+          });
+        }
+        return {
+          ok: true,
+          response: {
+            ok: true,
+            result: {
+              updated: true,
+              message: "Baton Helper updated. Restart Baton to use the new version.",
+            },
+          },
+        };
+      }
+      return original(message);
+    }) as typeof runtime.sendMessage;
+  });
+}
+
+function holdUpdateRowGate(page: import("playwright").Page) {
+  return page.evaluate(() => {
+    const gate = (window as unknown as { __batonUpdateGate?: { hold: number } })
+      .__batonUpdateGate;
+    if (!gate) throw new Error("update row gate missing");
+    gate.hold += 1;
+  });
+}
+
+function updateRowGateCalls(page: import("playwright").Page): Promise<string[]> {
+  return page.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonUpdateGate?: { calls: string[] } }
+    ).__batonUpdateGate;
+    return gate?.calls ? [...gate.calls] : [];
+  });
+}
+
+function resolveUpdateRowGateHeld(
+  page: import("playwright").Page,
+  reply: unknown,
+): Promise<string> {
+  return page.evaluate((value) => {
+    const gate = (
+      window as unknown as {
+        __batonUpdateGate?: {
+          held: Array<{ command: string; resolve: (reply: unknown) => void }>;
+        };
+      }
+    ).__batonUpdateGate;
+    const held = gate?.held.shift();
+    if (!held) throw new Error("missing held update request");
+    held.resolve(value);
+    return held.command;
+  }, reply);
+}
+
+async function proveUpdateRowLifecycle(workspace: import("playwright").Page) {
+  await workspace.evaluate(() => sessionStorage.setItem("batonUpdateGate", "on"));
+  await installUpdateRowGate(workspace);
+  await workspace.reload();
+  await workspace.waitForLoadState("domcontentloaded");
+  await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  await workspace.locator('[data-rail="settings"]').click();
+  await workspace.locator('[data-settings-nav="general"]').click();
+  await workspace.locator("[data-settings-update]").waitFor({ timeout: 15000 });
+  await workspace.waitForFunction(
+    () => {
+      const el = document.querySelector("[data-settings-update]");
+      return (
+        el?.getAttribute("data-update-kind") === "available" &&
+        el?.getAttribute("data-update-state") === "idle" &&
+        el?.textContent?.includes("Baton Helper 9.9.9 is available.") === true
+      );
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  await holdUpdateRowGate(workspace);
+  await workspace.locator('[data-action="update-helper"]').click();
+  await workspace.waitForFunction(
+    () => {
+      const gate = (
+        window as unknown as { __batonUpdateGate?: { held: unknown[] } }
+      ).__batonUpdateGate;
+      return (gate?.held.length ?? 0) === 1;
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  const busy = await workspace.evaluate(() => {
+    const el = document.querySelector("[data-settings-update]");
+    const btn = el?.querySelector<HTMLButtonElement>(
+      '[data-action="update-helper"]',
+    );
+    return {
+      state: el?.getAttribute("data-update-state") ?? null,
+      text: btn?.textContent?.trim() ?? "",
+      disabled: btn?.disabled ?? false,
+      busy: btn?.getAttribute("aria-busy") ?? null,
+      spinner: btn?.querySelector("[data-spinner]") !== null,
+    };
+  });
+  if (
+    busy.state !== "applying" ||
+    busy.text !== "Updating..." ||
+    !busy.disabled ||
+    busy.busy !== "true" ||
+    !busy.spinner
+  ) {
+    throw new Error(`the held update row is not locked: ${JSON.stringify(busy)}`);
+  }
+  if (process.env.BATON_E2E_UPDATE_ROW_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.evaluate(() => {
+      document
+        .querySelector("[data-settings-update]")
+        ?.scrollIntoView({ block: "center" });
+    });
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_UPDATE_ROW_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace.evaluate(() => {
+    document
+      .querySelector<HTMLButtonElement>(
+        '[data-settings-update] [data-action="update-helper"]',
+      )
+      ?.click();
+  });
+  const heldCalls = (await updateRowGateCalls(workspace)).filter(
+    (command) => command === "update-apply",
+  );
+  if (heldCalls.length !== 1) {
+    throw new Error(`a held update accepted a second apply: ${heldCalls.length}`);
+  }
+  const command = await resolveUpdateRowGateHeld(workspace, {
+    ok: false,
+    error: "Error: native host timed out (update-apply)",
+  });
+  if (command !== "update-apply") {
+    throw new Error(`update gate held ${command}`);
+  }
+  await workspace.waitForFunction(
+    () => {
+      const el = document.querySelector("[data-settings-update]");
+      const btn = el?.querySelector<HTMLButtonElement>(
+        '[data-action="update-helper"]',
+      );
+      return (
+        el?.getAttribute("data-update-state") === "error" &&
+        el?.textContent?.includes("Baton Helper is not responding.") === true &&
+        btn != null &&
+        btn.disabled === false &&
+        btn.getAttribute("aria-busy") === null
+      );
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator('[data-action="update-helper"]').click();
+  await workspace.waitForFunction(
+    () => {
+      const el = document.querySelector("[data-settings-update]");
+      return (
+        el?.getAttribute("data-update-state") === "applied" &&
+        el?.textContent?.includes("Baton Helper updated.") === true &&
+        el?.querySelector('[data-action="update-helper"]') === null
+      );
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.evaluate(() => sessionStorage.setItem("batonUpdateGate", "off"));
+  await workspace.reload();
+  await workspace.waitForLoadState("domcontentloaded");
+  await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  await workspace.locator('[data-rail="settings"]').click();
+  await workspace.locator('[data-settings-nav="general"]').click();
+  await workspace.locator("[data-settings]").waitFor({ timeout: 15000 });
+  if ((await workspace.locator("[data-settings-update]").count()) !== 0) {
+    throw new Error("the update row stayed after the gate was turned off");
+  }
+  if ((await workspace.evaluate(() => "__batonUpdateGate" in window)) === true) {
+    throw new Error("the update gate was not turned off after reload");
+  }
+}
+
 async function removeThreadDeleteGate(page: import("playwright").Page) {
   await page.evaluate(() => {
     const gate = (
@@ -22369,6 +22604,7 @@ try {
     { timeout: 15000 },
   );
 
+  await proveUpdateRowLifecycle(workspace);
   await assertBusyStatesHaveSpinners(workspace);
   if (errors.length > 0) throw new Error(`console errors: ${errors.join("; ")}`);
   const userAgent = await workspace.evaluate(() => navigator.userAgent);

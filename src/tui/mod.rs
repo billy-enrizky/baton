@@ -3283,6 +3283,9 @@ pub struct TuiState {
     /// Absolute non-image file paths staged for the next prompt.
     pending_files: Vec<std::path::PathBuf>,
     thread_drafts: std::collections::HashMap<String, String>,
+    /// The composer caret, in chars, saved with each thread's draft so a tab
+    /// switch returns to the place it was left.
+    thread_draft_cursors: std::collections::HashMap<String, usize>,
     thread_image_drafts: std::collections::HashMap<String, Vec<std::path::PathBuf>>,
     thread_file_drafts: std::collections::HashMap<String, Vec<std::path::PathBuf>>,
     input_cursor: usize,
@@ -3853,6 +3856,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         pending_images: Vec::new(),
         pending_files: Vec::new(),
         thread_drafts: std::collections::HashMap::new(),
+        thread_draft_cursors: std::collections::HashMap::new(),
         thread_image_drafts: std::collections::HashMap::new(),
         thread_file_drafts: std::collections::HashMap::new(),
         input_cursor: 0,
@@ -10283,6 +10287,7 @@ fn forget_tab_layout(state: &mut TuiState, thread_id: &str) {
 fn forget_open_tab(state: &mut TuiState, thread_id: &str) {
     forget_tab_layout(state, thread_id);
     state.thread_drafts.remove(thread_id);
+    state.thread_draft_cursors.remove(thread_id);
     state.background_runs.remove(thread_id);
 }
 
@@ -54145,9 +54150,13 @@ impl TuiState {
     fn stash_composer(&mut self) {
         if self.input.is_empty() {
             self.thread_drafts.remove(&self.thread.id);
+            self.thread_draft_cursors.remove(&self.thread.id);
         } else {
             self.thread_drafts
                 .insert(self.thread.id.clone(), self.input.clone());
+            let cursor = self.input_cursor.min(self.input.chars().count());
+            self.thread_draft_cursors
+                .insert(self.thread.id.clone(), cursor);
         }
         if self.pending_images.is_empty() {
             self.thread_image_drafts.remove(&self.thread.id);
@@ -54199,7 +54208,12 @@ impl TuiState {
             .thread_drafts
             .remove(&self.thread.id)
             .unwrap_or_default();
+        let cursor = self.thread_draft_cursors.remove(&self.thread.id);
+        let length = text.chars().count();
         self.set_input(text);
+        if let Some(cursor) = cursor {
+            self.input_cursor = cursor.min(length);
+        }
         self.pending_images = self
             .thread_image_drafts
             .remove(&self.thread.id)
@@ -54998,6 +55012,7 @@ mod tests {
             pending_images: Vec::new(),
             pending_files: Vec::new(),
             thread_drafts: std::collections::HashMap::new(),
+            thread_draft_cursors: std::collections::HashMap::new(),
             thread_image_drafts: std::collections::HashMap::new(),
             thread_file_drafts: std::collections::HashMap::new(),
             input_cursor: 0,
@@ -106395,6 +106410,8 @@ exit 1
             })
             .unwrap();
         open_thread_by_id(&mut state, &store, &second.id);
+        state.set_input("second draft".into());
+        state.input_cursor = 3;
         open_thread_by_id(&mut state, &store, &first);
         state.background_runs.insert(
             second.id.clone(),
@@ -106407,6 +106424,8 @@ exit 1
         apply_archive_command(&mut state, &store, &sender, true, Some(&second.id));
         assert_eq!(state.open_tabs.len(), 1);
         assert!(!state.background_runs.contains_key(&second.id));
+        assert!(!state.thread_drafts.contains_key(&second.id));
+        assert!(!state.thread_draft_cursors.contains_key(&second.id));
         assert_eq!(state.open_tabs[0].id(), first);
         assert_eq!(state.thread.id, first);
     }
@@ -106928,6 +106947,75 @@ exit 1
     }
 
     #[test]
+    fn tab_switches_keep_each_drafts_caret() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let first = state.thread.id.clone();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.set_input("draft one".into());
+        state.input_cursor = 5;
+        handle_command(&mut state, &store, &sender, "/new second");
+        let second = state.thread.id.clone();
+        assert_eq!(state.input_cursor, 0, "a fresh tab starts at its empty end");
+        state.set_input("draft two".into());
+        state.input_cursor = 2;
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Char('1'), KeyModifiers::ALT),
+        );
+        assert_eq!(state.thread.id, first);
+        assert_eq!(state.input, "draft one");
+        assert_eq!(state.input_cursor, 5);
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Char('2'), KeyModifiers::ALT),
+        );
+        assert_eq!(state.thread.id, second);
+        assert_eq!(state.input, "draft two");
+        assert_eq!(state.input_cursor, 2);
+        state.set_input(String::new());
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Char('1'), KeyModifiers::ALT),
+        );
+        assert_eq!(state.thread.id, first);
+        assert_eq!(state.input, "draft one");
+        assert_eq!(state.input_cursor, 5);
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Char('2'), KeyModifiers::ALT),
+        );
+        assert_eq!(state.thread.id, second);
+        assert_eq!(state.input, "");
+        assert_eq!(state.input_cursor, 0, "an emptied draft forgets its caret");
+    }
+
+    #[test]
+    fn a_restored_draft_caret_is_clamped_to_the_text() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread = state.thread.id.clone();
+        state.set_input("short".into());
+        state.input_cursor = 99;
+        state.stash_composer();
+        assert_eq!(state.thread_draft_cursors.get(&thread), Some(&5));
+        state.input_cursor = 0;
+        state.restore_composer();
+        assert_eq!(state.input, "short");
+        assert_eq!(state.input_cursor, 5);
+    }
+
+    #[test]
     fn end_at_an_empty_composer_returns_the_transcript_to_the_bottom() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -107145,6 +107233,7 @@ exit 1
         let (mut state, first, second) = two_thread_state(home.path(), &store);
         open_thread_by_id(&mut state, &store, &second);
         state.set_input("draft two".into());
+        state.input_cursor = 4;
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
 
         handle_command(&mut state, &store, &sender, "/tab close");
@@ -107156,6 +107245,7 @@ exit 1
             state.thread_drafts.get(&second).map(String::as_str),
             Some("draft two")
         );
+        assert_eq!(state.thread_draft_cursors.get(&second), Some(&4));
         assert!(
             state
                 .notice

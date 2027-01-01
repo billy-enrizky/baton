@@ -1745,6 +1745,7 @@ function resolveChooserActionGateHeld(
       const gate = (
         window as unknown as {
           __batonChooserGate?: {
+            calls: string[];
             held: Array<{
               command: string;
               resolve: (value: unknown) => void;

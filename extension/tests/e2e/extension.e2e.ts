@@ -2084,6 +2084,17 @@ async function proveChooserActionLifecycle(
     undefined,
     { timeout: 15000 },
   );
+  const heldPreview = await workspace.evaluate(() => {
+    const open = document.querySelector<HTMLButtonElement>(
+      '[data-action="choose-project"]',
+    );
+    return { openDisabled: open?.disabled ?? null };
+  });
+  if (heldPreview.openDisabled !== true) {
+    throw new Error(
+      `the held preview left Open project clickable: ${JSON.stringify(heldPreview)}`,
+    );
+  }
   await resolveChooserActionGateHeld(workspace, "project-choice", {
     ok: true,
     response: {
@@ -2097,7 +2108,16 @@ async function proveChooserActionLifecycle(
       },
     },
   });
-  await Bun.sleep(300);
+  // The valid preview landing re-enables Open project, which proves the reply
+  // was applied before the failed action's error is checked again.
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector<HTMLButtonElement>(
+        '[data-action="choose-project"]',
+      )?.disabled === false,
+    undefined,
+    { timeout: 15000 },
+  );
   const afterLatePreview = await workspace.evaluate(() => {
     const section = document.querySelector(".project-chooser");
     const preview = section?.querySelector("[data-project-preview]");

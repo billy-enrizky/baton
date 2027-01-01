@@ -285,13 +285,24 @@ async function setChooserMock(
   }, update);
 }
 
-async function releaseHeld(page: Page) {
-  await page.evaluate(() => {
+async function releaseHeld(page: Page, command?: string) {
+  await page.evaluate((expected) => {
     const release = (
-      window as unknown as { __batonReleaseHeld?: () => void }
+      window as unknown as { __batonReleaseHeld?: (command?: string) => void }
     ).__batonReleaseHeld;
-    if (release) release();
-  });
+    if (release) release(expected);
+  }, command);
+}
+
+async function waitForHeldChooserCommand(page: Page, command: string) {
+  await page.waitForFunction(
+    (expected) =>
+      (
+        window as unknown as { __batonHeldChooserCommands?: string[] }
+      ).__batonHeldChooserCommands?.includes(expected) === true,
+    command,
+    { timeout: 15000 },
+  );
 }
 
 async function assertChooserLocked(page: Page, step: string) {
@@ -615,14 +626,23 @@ try {
     (
       window as unknown as { __batonChooserMock?: ChooserMock }
     ).__batonChooserMock = mock;
-    let releaseHeld: (() => void) | null = null;
+    const held: Array<{ command: string; release: () => void }> = [];
+    const heldCommands: string[] = [];
     (
-      window as unknown as { __batonReleaseHeld?: () => void }
-    ).__batonReleaseHeld = () => {
-      if (!releaseHeld) return;
-      const resolve = releaseHeld;
-      releaseHeld = null;
-      resolve();
+      window as unknown as {
+        __batonHeldChooserCommands?: string[];
+      }
+    ).__batonHeldChooserCommands = heldCommands;
+    (
+      window as unknown as { __batonReleaseHeld?: (command?: string) => void }
+    ).__batonReleaseHeld = (command?: string) => {
+      const index = held.findIndex(
+        (entry) => command === undefined || entry.command === command,
+      );
+      if (index < 0) return;
+      const [entry] = held.splice(index, 1);
+      heldCommands.splice(index, 1);
+      if (entry) entry.release();
     };
     runtime.sendMessage = (async (...args: unknown[]) => {
       const payload = args[0] as
@@ -635,7 +655,8 @@ try {
         if (holdLeft > 0) {
           mock.hold[command] = holdLeft - 1;
           await new Promise<void>((resolve) => {
-            releaseHeld = resolve;
+            held.push({ command, release: resolve });
+            heldCommands.push(command);
           });
         }
         const late = mock.lateTimeouts[command];
@@ -760,17 +781,22 @@ try {
   await retryLockedChooser(workspace, false);
 
   // A timeout from a request that started before a successful retry must not
-  // re-lock the chooser when it finally lands: the select-folder reply is
-  // held across a folder-preview timeout and its recovery, then lands stale.
-  // It stays on the action as one visible plain error with idle controls.
+  // re-lock the chooser when it finally lands: the folder preview and the
+  // select-folder reply are held, the preview times out only once the picker
+  // request is in flight, and its recovery advances the epoch before the
+  // picker reply lands stale. It stays on the action as one visible plain
+  // error with idle controls.
   await setChooserMock(workspace, {
-    timeouts: { "project-choice": 1 },
-    hold: { "project-pick-folder": 1 },
+    hold: { "project-choice": 1, "project-pick-folder": 1 },
   });
   await workspace
     .locator('input[name="projectPath"]')
     .fill("/tmp/baton-late-timeout");
+  await waitForHeldChooserCommand(workspace, "project-choice");
   await workspace.locator('[data-action="pick-project-folder"]').click();
+  await waitForHeldChooserCommand(workspace, "project-pick-folder");
+  await setChooserMock(workspace, { timeouts: { "project-choice": 1 } });
+  await releaseHeld(workspace, "project-choice");
   await assertChooserLocked(workspace, "stale timeout setup");
   await workspace.locator('[data-action="retry-chooser"]').click();
   await workspace
@@ -780,7 +806,7 @@ try {
     .locator("[data-project-preview][data-state='create']")
     .waitFor({ timeout: 15000 });
   await setChooserMock(workspace, { timeouts: { "project-pick-folder": 1 } });
-  await releaseHeld(workspace);
+  await releaseHeld(workspace, "project-pick-folder");
   await workspace.waitForFunction(
     () =>
       document
@@ -789,7 +815,13 @@ try {
     undefined,
     { timeout: 15000 },
   );
-  await Bun.sleep(1300);
+  await workspace.waitForFunction(
+    () =>
+      document.querySelectorAll(".project-chooser [aria-busy='true']").length ===
+      0,
+    undefined,
+    { timeout: 15000, polling: 100 },
+  );
   if ((await workspace.locator('[data-chooser-locked="true"]').count()) !== 0) {
     throw new Error("a stale timeout re-locked the chooser after recovery");
   }
@@ -830,6 +862,91 @@ try {
   ) {
     throw new Error(
       `a stale timeout did not leave one visible retry: ${JSON.stringify(staleFailure)}`,
+    );
+  }
+  // A picker timeout that lands while the recovery probe is still in flight
+  // is saved on the action, and the successful probe keeps it: the chooser
+  // unlocks showing the plain error with idle controls for the retry.
+  await setChooserMock(workspace, {
+    hold: { "project-choice": 1, "project-pick-folder": 1 },
+  });
+  await workspace
+    .locator('input[name="projectPath"]')
+    .fill("/tmp/baton-picker-during-recovery");
+  await waitForHeldChooserCommand(workspace, "project-choice");
+  await workspace.locator('[data-action="pick-project-folder"]').click();
+  await waitForHeldChooserCommand(workspace, "project-pick-folder");
+  await setChooserMock(workspace, { timeouts: { "project-choice": 1 } });
+  await releaseHeld(workspace, "project-choice");
+  await assertChooserLocked(workspace, "picker timeout during recovery setup");
+  await setChooserMock(workspace, { hold: { status: 1 } });
+  await workspace.locator('[data-action="retry-chooser"]').click();
+  await waitForHeldChooserCommand(workspace, "status");
+  await setChooserMock(workspace, { timeouts: { "project-pick-folder": 1 } });
+  await releaseHeld(workspace, "project-pick-folder");
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector(".project-chooser")
+        ?.getAttribute("data-chooser-action") === "error",
+    undefined,
+    { timeout: 15000 },
+  );
+  await releaseHeld(workspace, "status");
+  await workspace
+    .locator('[data-chooser-locked="false"]')
+    .waitFor({ timeout: 10000 });
+  await workspace.waitForFunction(
+    () => {
+      const open = document.querySelector<HTMLButtonElement>(
+        '[data-action="choose-project"]',
+      );
+      return (
+        open?.disabled === false &&
+        open.textContent?.trim() === "Create project"
+      );
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.waitForFunction(
+    () =>
+      document.querySelectorAll(".project-chooser [aria-busy='true']").length ===
+      0,
+    undefined,
+    { timeout: 15000, polling: 100 },
+  );
+  const recoveryFailure = await workspace.evaluate(() => {
+    const section = document.querySelector(".project-chooser");
+    const preview = section?.querySelector("[data-project-preview]");
+    const pick = section?.querySelector<HTMLButtonElement>(
+      '[data-action="pick-project-folder"]',
+    );
+    return {
+      locked: document
+        .querySelector("[data-chooser-locked]")
+        ?.getAttribute("data-chooser-locked"),
+      state: section?.getAttribute("data-chooser-action") ?? null,
+      kind: section?.getAttribute("data-chooser-action-kind") ?? null,
+      previewState: preview?.getAttribute("data-state") ?? null,
+      previewText: preview?.textContent?.trim() ?? null,
+      pickDisabled: pick?.disabled ?? null,
+      pickBusy: pick?.getAttribute("aria-busy") ?? null,
+      raw: /native host timed out/i.test(document.body.innerText),
+    };
+  });
+  if (
+    recoveryFailure.locked !== "false" ||
+    recoveryFailure.state !== "error" ||
+    recoveryFailure.kind !== "pick" ||
+    recoveryFailure.previewState !== "error" ||
+    recoveryFailure.previewText !== "Baton Helper is not responding." ||
+    recoveryFailure.pickDisabled !== false ||
+    recoveryFailure.pickBusy !== null ||
+    recoveryFailure.raw
+  ) {
+    throw new Error(
+      `a picker timeout during recovery did not stay visible: ${JSON.stringify(recoveryFailure)}`,
     );
   }
   const chooserText = await workspace.evaluate(() => document.body.innerText);

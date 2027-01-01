@@ -217,31 +217,92 @@ pub fn auto_memory_state(cwd: &Path, env: &MemoryEnvironment) -> AutoMemoryState
     resolve_auto_memory_for_cwd(cwd, env, &mut warnings)
 }
 
+struct SettingsRoots {
+    working: PathBuf,
+    memory: PathBuf,
+    local: PathBuf,
+}
+
+fn settings_roots(cwd: &Path, env: &MemoryEnvironment) -> SettingsRoots {
+    let working = working_root(cwd);
+    let memory = crate::worktree::auto_memory_identity_root(cwd).unwrap_or_else(|| working.clone());
+    let local = local_settings_root(&working, &memory, &env.home_dir);
+    SettingsRoots {
+        working,
+        memory,
+        local,
+    }
+}
+
+/// Claude keeps `settings.local.json` at the repository root even when the
+/// session starts below it. The file stays beside `.claude/settings.json` in
+/// the working directory outside a repository, when the repository root is
+/// the home directory, on Windows, or when the repository root, its `.git`
+/// entry, or its `.claude` entry is a symlink, is not owned by the current
+/// user, or `.claude` is not a directory.
+fn local_settings_root(root: &Path, memory_root: &Path, home_dir: &Path) -> PathBuf {
+    if local_settings_at_repository_root(
+        memory_root,
+        home_dir,
+        cfg!(unix),
+        settings_entry_owned_by_user,
+        Path::is_dir,
+    ) {
+        memory_root.to_path_buf()
+    } else {
+        root.to_path_buf()
+    }
+}
+
+fn local_settings_at_repository_root(
+    memory_root: &Path,
+    home_dir: &Path,
+    has_uid_ownership: bool,
+    owned_entry: impl Fn(&Path) -> bool,
+    is_directory: impl Fn(&Path) -> bool,
+) -> bool {
+    if !has_uid_ownership || same_path(memory_root, home_dir) {
+        return false;
+    }
+    let claude = memory_root.join(".claude");
+    owned_entry(memory_root)
+        && owned_entry(&memory_root.join(".git"))
+        && owned_entry(&claude)
+        && is_directory(&claude)
+}
+
+#[cfg(unix)]
+fn settings_entry_owned_by_user(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    !metadata.file_type().is_symlink() && metadata.uid() == unsafe { libc::geteuid() }
+}
+
+#[cfg(not(unix))]
+fn settings_entry_owned_by_user(_path: &Path) -> bool {
+    false
+}
+
 fn resolve_auto_memory_for_cwd(
     cwd: &Path,
     env: &MemoryEnvironment,
     warnings: &mut Vec<String>,
 ) -> AutoMemoryState {
-    let root = working_root(cwd);
-    let memory_root =
-        crate::worktree::auto_memory_identity_root(cwd).unwrap_or_else(|| root.clone());
-    let local_root = if same_path(&memory_root, &env.home_dir) {
-        root.clone()
-    } else {
-        memory_root.clone()
-    };
+    let roots = settings_roots(cwd, env);
     let (user, user_error) = read_settings(
         &env.config_dir.join("settings.json"),
         "user settings",
         warnings,
     );
     let (project, project_error) = read_settings(
-        &root.join(".claude").join("settings.json"),
+        &roots.working.join(".claude").join("settings.json"),
         "project settings",
         warnings,
     );
     let (local, local_error) = read_settings(
-        &local_root.join(".claude").join("settings.local.json"),
+        &roots.local.join(".claude").join("settings.local.json"),
         "local settings",
         warnings,
     );
@@ -251,11 +312,15 @@ fn resolve_auto_memory_for_cwd(
         local,
         has_error: user_error || project_error || local_error,
     };
-    resolve_auto_memory(&memory_root, env, &settings, warnings)
+    resolve_auto_memory(&roots.memory, env, &settings, warnings)
 }
 
 pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
-    let root = working_root(cwd);
+    let SettingsRoots {
+        working: root,
+        local: local_root,
+        ..
+    } = settings_roots(cwd, env);
     let ancestors = ancestor_instruction_dirs(cwd);
     let mut warnings = Vec::new();
     let auto_memory = resolve_auto_memory_for_cwd(cwd, env, &mut warnings);
@@ -467,8 +532,13 @@ pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
     }
     let nested_rows = nested_instruction_rows(&root, &fallbacks, &mut warnings);
     let managed_settings = crate::harness_config::claude_managed_settings_path();
-    let settings_rows =
-        memory_settings_rows(&root, env, managed_settings.as_deref(), &mut warnings);
+    let settings_rows = memory_settings_rows(
+        &root,
+        &local_root,
+        env,
+        managed_settings.as_deref(),
+        &mut warnings,
+    );
     let subagent_rows = subagent_memory_rows(&root, env, auto_memory.enabled, &mut warnings);
     let mut auto_rows = vec![MemoryRow {
         label: "Auto-memory".to_string(),
@@ -707,6 +777,7 @@ fn settings_file_row(
 /// that already exist are listed, so Enter never creates an empty JSON file.
 fn memory_settings_rows(
     root: &Path,
+    local_root: &Path,
     env: &MemoryEnvironment,
     managed_path: Option<&Path>,
     warnings: &mut Vec<String>,
@@ -725,7 +796,7 @@ fn memory_settings_rows(
         ),
         (
             "Local settings",
-            root.join(".claude").join("settings.local.json"),
+            local_root.join(".claude").join("settings.local.json"),
             "Local memory settings at",
         ),
     ] {
@@ -1974,7 +2045,7 @@ mod tests {
         std::fs::write(project.join(".claude/settings.local.json"), "{}").unwrap();
         std::fs::write(&managed, "{}").unwrap();
         let mut warnings = Vec::new();
-        let rows = memory_settings_rows(&project, &env, Some(&managed), &mut warnings);
+        let rows = memory_settings_rows(&project, &project, &env, Some(&managed), &mut warnings);
         let labels = rows
             .iter()
             .map(|row| row.label.as_str())
@@ -2036,7 +2107,7 @@ mod tests {
         )
         .unwrap();
         let mut warnings = Vec::new();
-        let rows = memory_settings_rows(&project, &env, None, &mut warnings);
+        let rows = memory_settings_rows(&project, &project, &env, None, &mut warnings);
         assert!(rows.iter().all(|row| row.label != "User settings"));
         assert!(
             warnings
@@ -2973,6 +3044,155 @@ mod tests {
         let listing = discover(&subdir, &env);
         assert!(!listing.auto_memory.enabled);
         assert_eq!(listing.auto_memory.enabled_source, "local settings");
+    }
+
+    #[test]
+    fn local_settings_canonicalize_only_with_owned_posix_repository_entries() {
+        let repo = Path::new("/work/repo");
+        let home = Path::new("/home/me");
+        let all_owned = |path: &Path| {
+            path == repo
+                || path == repo.join(".git").as_path()
+                || path == repo.join(".claude").as_path()
+        };
+        let claude_dir = |path: &Path| path == repo.join(".claude").as_path();
+        assert!(local_settings_at_repository_root(
+            repo, home, true, all_owned, claude_dir
+        ));
+        assert!(!local_settings_at_repository_root(
+            repo, home, false, all_owned, claude_dir
+        ));
+        assert!(!local_settings_at_repository_root(
+            repo, repo, true, all_owned, claude_dir
+        ));
+        for entry in [repo.to_path_buf(), repo.join(".git"), repo.join(".claude")] {
+            let owned = |path: &Path| path != entry.as_path() && all_owned(path);
+            assert!(
+                !local_settings_at_repository_root(repo, home, true, owned, claude_dir),
+                "{entry:?} must be owned"
+            );
+        }
+        assert!(
+            !local_settings_at_repository_root(repo, home, true, all_owned, |_| false),
+            "the .claude entry must be a directory"
+        );
+    }
+
+    #[test]
+    fn subdirectory_without_a_repository_claude_entry_reads_local_settings_beside_the_working_directory(
+    ) {
+        let repo = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let subdir = repo.path().join("packages").join("api");
+        std::fs::create_dir_all(subdir.join(".claude")).unwrap();
+        std::fs::write(
+            subdir.join(".claude").join("settings.local.json"),
+            r#"{"autoMemoryEnabled":false}"#,
+        )
+        .unwrap();
+        let mut env = environment(repo.path());
+        env.home_dir = repo.path().join("home");
+        let listing = discover(&subdir, &env);
+        assert!(!listing.auto_memory.enabled);
+        assert_eq!(listing.auto_memory.enabled_source, "local settings");
+    }
+
+    #[test]
+    fn a_regular_file_at_the_repository_claude_entry_keeps_local_settings_in_the_working_directory()
+    {
+        let repo = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(repo.path().join(".claude"), "not a directory").unwrap();
+        let subdir = repo.path().join("packages").join("api");
+        std::fs::create_dir_all(subdir.join(".claude")).unwrap();
+        std::fs::write(
+            subdir.join(".claude").join("settings.local.json"),
+            r#"{"autoMemoryEnabled":false}"#,
+        )
+        .unwrap();
+        let mut env = environment(repo.path());
+        env.home_dir = repo.path().join("home");
+        let listing = discover(&subdir, &env);
+        assert!(!listing.auto_memory.enabled);
+        assert_eq!(listing.auto_memory.enabled_source, "local settings");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_repository_entry_keeps_local_settings_in_the_working_directory() {
+        let repo = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let target = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(target.path().join("claude")).unwrap();
+        std::os::unix::fs::symlink(target.path().join("claude"), repo.path().join(".claude"))
+            .unwrap();
+        let subdir = repo.path().join("packages").join("api");
+        std::fs::create_dir_all(subdir.join(".claude")).unwrap();
+        std::fs::write(
+            subdir.join(".claude").join("settings.local.json"),
+            r#"{"autoMemoryEnabled":false}"#,
+        )
+        .unwrap();
+        let mut env = environment(repo.path());
+        env.home_dir = repo.path().join("home");
+        let listing = discover(&subdir, &env);
+        assert!(!listing.auto_memory.enabled);
+        assert_eq!(listing.auto_memory.enabled_source, "local settings");
+    }
+
+    #[test]
+    fn memory_settings_rows_list_the_repository_local_settings_file_for_a_subdirectory() {
+        let repo = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::create_dir_all(repo.path().join(".claude")).unwrap();
+        std::fs::write(
+            repo.path().join(".claude").join("settings.local.json"),
+            "{}",
+        )
+        .unwrap();
+        let subdir = repo.path().join("packages").join("api");
+        std::fs::create_dir_all(subdir.join(".claude")).unwrap();
+        std::fs::write(subdir.join(".claude").join("settings.local.json"), "{}").unwrap();
+        let mut env = environment(repo.path());
+        env.home_dir = repo.path().join("home");
+        let listing = discover(&subdir, &env);
+        let section = listing
+            .sections
+            .iter()
+            .find(|section| section.title == "Memory settings")
+            .expect("memory settings section");
+        let local = section
+            .rows
+            .iter()
+            .find(|row| row.label == "Local settings")
+            .expect("local settings row");
+        let MemoryAction::OpenFile { path } = &local.action else {
+            panic!("local settings row must open a file");
+        };
+        assert_eq!(
+            std::fs::canonicalize(path).unwrap(),
+            std::fs::canonicalize(repo.path().join(".claude/settings.local.json")).unwrap()
+        );
     }
 
     #[test]

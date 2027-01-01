@@ -102,7 +102,7 @@ describe("notebook preview", () => {
       source: `cell ${index}`,
     }));
     const full = notebook(cells);
-    const cut = full.slice(0, full.indexOf('"cell 104"'));
+    const cut = full.slice(0, full.indexOf(`"cell ${NOTEBOOK_CELL_LIMIT + 4}"`));
     const model = parseNotebookPreview(cut)!;
     expect(model.partial).toBe(true);
     expect(model.truncated).toBe(true);

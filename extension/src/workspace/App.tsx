@@ -305,6 +305,35 @@ import {
   type MentionSearchState,
 } from "./mentionSearch";
 import {
+  INITIAL_INTERACTION_ANSWER,
+  INITIAL_INTERACTION_ROSTER,
+  approvalAnswerPayload,
+  beginInteractionAnswer,
+  beginInteractionRoster,
+  clearInteractionAnswerFailure,
+  finishInteractionRoster,
+  interactionAnswerAfterRoster,
+  interactionAnswerArgs,
+  interactionAnswerCommand,
+  interactionAnswerDone,
+  interactionAnswerFailed,
+  interactionAnswerKey,
+  interactionAnswerKeyFor,
+  interactionAnswerView,
+  interactionSectionBusy,
+  isInteractionAnswerCurrent,
+  isInteractionRosterCurrent,
+  pruneInteractionAnswers,
+  questionAnswerPayload,
+  resetInteractionAnswers,
+  resetInteractionRoster,
+  type InteractionAnswerPayload,
+  type InteractionAnswerState,
+  type InteractionRosterOutcome,
+  type InteractionRosterRequest,
+  type InteractionRosterState,
+} from "./interactionAnswer";
+import {
   INITIAL_QUEUE_ACTION,
   QUEUE_PAGE_KEY,
   beginQueueAction,
@@ -2144,6 +2173,99 @@ function useFileCreateController() {
   };
 }
 
+/// Owns the approvals and questions answer state in a ref so each interaction
+/// keeps its own spinner, failure, and replay payload, and the roster refresh
+/// keeps one request in flight per thread with at most one queued follow-up.
+function useInteractionAnswerController() {
+  const stateRef = useRef<InteractionAnswerState>(INITIAL_INTERACTION_ANSWER);
+  const [state, setState] = useState<InteractionAnswerState>(INITIAL_INTERACTION_ANSWER);
+  const rosterRef = useRef<InteractionRosterState>(INITIAL_INTERACTION_ROSTER);
+  const rosterWaiters = useRef<
+    Array<{
+      threadId: string;
+      afterSeq: number;
+      resolve: (outcome: InteractionRosterOutcome) => void;
+    }>
+  >([]);
+  function commit(next: InteractionAnswerState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    begin(payload: InteractionAnswerPayload) {
+      const next = beginInteractionAnswer(stateRef.current, payload);
+      commit(next.state);
+      return next.requestId;
+    },
+    isCurrent(key: string, requestId: number) {
+      return isInteractionAnswerCurrent(stateRef.current, key, requestId);
+    },
+    done(key: string, requestId: number) {
+      commit(interactionAnswerDone(stateRef.current, key, requestId));
+    },
+    fail(key: string, requestId: number, message: string) {
+      commit(interactionAnswerFailed(stateRef.current, key, requestId, message));
+    },
+    clearFailure(key: string) {
+      commit(clearInteractionAnswerFailure(stateRef.current, key));
+    },
+    prune(keys: readonly string[]) {
+      commit(pruneInteractionAnswers(stateRef.current, keys));
+    },
+    reset() {
+      commit(resetInteractionAnswers(stateRef.current));
+    },
+    beginRoster(threadId: string, waitForConfirmation: boolean) {
+      const next = beginInteractionRoster(rosterRef.current, threadId);
+      rosterRef.current = next.state;
+      const noWait: Promise<InteractionRosterOutcome> | null = null;
+      if (next.request) return { request: next.request, wait: noWait };
+      if (!waitForConfirmation) return { request: null, wait: noWait };
+      const afterSeq = rosterRef.current.pending?.requestId ?? rosterRef.current.seq;
+      let resolveWaiter: (outcome: InteractionRosterOutcome) => void = () => {};
+      const wait = new Promise<InteractionRosterOutcome>((resolve) => {
+        resolveWaiter = resolve;
+      });
+      rosterWaiters.current.push({ threadId, afterSeq, resolve: resolveWaiter });
+      return { request: null, wait };
+    },
+    isRosterCurrent(request: InteractionRosterRequest, currentThreadId: string | null) {
+      return isInteractionRosterCurrent(rosterRef.current, request, currentThreadId);
+    },
+    finishRoster(request: InteractionRosterRequest) {
+      const next = finishInteractionRoster(rosterRef.current, request);
+      rosterRef.current = next.state;
+      return next.next;
+    },
+    hasRosterWaiter(threadId: string) {
+      return rosterWaiters.current.some((waiter) => waiter.threadId === threadId);
+    },
+    settleRoster(
+      threadId: string,
+      requestId: number,
+      outcome: InteractionRosterOutcome,
+    ) {
+      const remaining: typeof rosterWaiters.current = [];
+      for (const waiter of rosterWaiters.current) {
+        if (waiter.threadId === threadId && waiter.afterSeq < requestId) {
+          waiter.resolve(outcome);
+        } else {
+          remaining.push(waiter);
+        }
+      }
+      rosterWaiters.current = remaining;
+    },
+    resetRoster() {
+      const waiters = rosterWaiters.current;
+      rosterWaiters.current = [];
+      for (const waiter of waiters) waiter.resolve({ kind: "cancelled" });
+      rosterRef.current = resetInteractionRoster(rosterRef.current);
+    },
+  };
+}
+
 export function App() {
   const version = chrome.runtime.getManifest().version;
   const [hostHealth, dispatchHostHealth] = useReducer(
@@ -2274,7 +2396,7 @@ export function App() {
   const [approvals, setApprovals] = useState<Approval[]>([]);
   const [questions, setQuestions] = useState<QuestionRequest[]>([]);
   const [answers, setAnswers] = useState<Record<string, Record<string, string>>>({});
-  const [interactionBusy, setInteractionBusy] = useState(false);
+  const interactionAnswer = useInteractionAnswerController();
   const seenInteractions = useRef<Set<string>>(new Set());
   const [subagents, setSubagents] = useState<Subagent[]>([]);
   const [runs, setRuns] = useState<OrchestrationRun[]>([]);
@@ -2598,6 +2720,11 @@ export function App() {
     setWorktrees([]);
     setAuditEvents([]);
     gitActions.reset();
+    setApprovals([]);
+    setQuestions([]);
+    setAnswers({});
+    interactionAnswer.reset();
+    interactionAnswer.resetRoster();
   }
   const cursor = useRef(0);
   const interactionSignature = useRef("");
@@ -5646,20 +5773,44 @@ export function App() {
     }
   }
 
-  async function refreshInteractions(threadId: string) {
+  async function refreshInteractions(
+    threadId: string,
+    waitForConfirmation = false,
+  ): Promise<InteractionRosterOutcome> {
+    const started = interactionAnswer.beginRoster(threadId, waitForConfirmation);
+    if (!started.request) {
+      return started.wait ?? { kind: "queued" };
+    }
+    const rosterRequest = started.request;
+    let outcome: InteractionRosterOutcome = { kind: "cancelled" };
     try {
       const [approvalPage, questionPage] = await Promise.all([
         request<{ approvals: Approval[] }>("approvals", { thread: threadId }),
         request<{ questions: QuestionRequest[] }>("questions", { thread: threadId }),
       ]);
+      if (!interactionAnswer.isRosterCurrent(rosterRequest, viewRef.current.threadId)) {
+        return outcome;
+      }
       setApprovals(approvalPage.approvals);
       setQuestions(questionPage.questions);
+      const keys = [
+        ...approvalPage.approvals.map((approval) =>
+          interactionAnswerKeyFor("approval", approval.request_id),
+        ),
+        ...questionPage.questions.map((question) =>
+          interactionAnswerKeyFor("question", question.request_id),
+        ),
+      ];
+      interactionAnswer.prune(keys);
       const signature = `${approvalPage.approvals.length}:${questionPage.questions.length}`;
       if (signature !== interactionSignature.current) {
         interactionSignature.current = signature;
         void refreshThreads();
       }
       const background = await workspaceInBackground(chrome.tabs, chrome.windows);
+      if (!interactionAnswer.isRosterCurrent(rosterRequest, viewRef.current.threadId)) {
+        return outcome;
+      }
       if (notificationsEnabled) {
         notifyNewInteractions(
           chrome.notifications,
@@ -5670,62 +5821,96 @@ export function App() {
           background,
         );
       }
+      outcome = { kind: "fresh", keys };
+      return outcome;
     } catch (caught) {
-      setError(String(caught));
+      const detail = String(caught);
+      outcome = { kind: "failed", detail };
+      if (
+        !waitForConfirmation &&
+        !interactionAnswer.hasRosterWaiter(rosterRequest.threadId) &&
+        interactionAnswer.isRosterCurrent(rosterRequest, viewRef.current.threadId)
+      ) {
+        setError(detail);
+      }
+      return outcome;
+    } finally {
+      const next = interactionAnswer.finishRoster(rosterRequest);
+      interactionAnswer.settleRoster(
+        rosterRequest.threadId,
+        rosterRequest.requestId,
+        outcome,
+      );
+      if (next !== null) void refreshInteractions(next);
     }
   }
 
-  async function respondApproval(requestId: string, choice: string) {
-    setInteractionBusy(true);
+  async function sendInteractionAnswer(payload: InteractionAnswerPayload) {
+    const key = interactionAnswerKey(payload);
+    const requestId = interactionAnswer.begin(payload);
+    if (requestId === null) return;
     setError(null);
     try {
-      await request("respond", {
-        request: requestId,
-        choice,
-        idempotency_key: crypto.randomUUID(),
-      });
-      if (thread) await refreshInteractions(thread.id);
+      await request(interactionAnswerCommand(payload), interactionAnswerArgs(payload));
+      if (!interactionAnswer.isCurrent(key, requestId)) return;
+      if (payload.kind === "question") {
+        setAnswers((current) => {
+          if (current[payload.requestId] === undefined) return current;
+          const next = { ...current };
+          delete next[payload.requestId];
+          return next;
+        });
+      }
+      const activeThread = viewRef.current.threadId;
+      if (!activeThread) {
+        interactionAnswer.done(key, requestId);
+        return;
+      }
+      const roster = await refreshInteractions(activeThread, true);
+      if (!interactionAnswer.isCurrent(key, requestId)) return;
+      const confirmation = interactionAnswerAfterRoster(roster, key);
+      if (confirmation.kind === "done") {
+        interactionAnswer.done(key, requestId);
+      } else if (confirmation.kind === "failed") {
+        interactionAnswer.fail(key, requestId, confirmation.detail);
+      }
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setInteractionBusy(false);
+      interactionAnswer.fail(key, requestId, String(caught));
     }
+  }
+
+  function respondApproval(approval: Approval, choice: string) {
+    void sendInteractionAnswer(
+      approvalAnswerPayload(approval.request_id, choice, crypto.randomUUID()),
+    );
   }
 
   function setQuestionAnswer(requestId: string, promptId: string, value: string) {
+    interactionAnswer.clearFailure(interactionAnswerKeyFor("question", requestId));
     setAnswers((current) => ({
       ...current,
       [requestId]: { ...current[requestId], [promptId]: value },
     }));
   }
 
-  async function submitAnswers(question: QuestionRequest) {
-    const provided = answers[question.request_id] ?? {};
-    const payload: Record<string, string | string[]> = {};
-    for (const prompt of question.questions) {
-      const value = provided[prompt.id];
-      if (value === undefined || value === "") return;
-      payload[prompt.id] = prompt.multi_select ? [value] : value;
-    }
-    setInteractionBusy(true);
-    setError(null);
-    try {
-      await request("answer", {
-        request: question.request_id,
-        answers: payload,
-        idempotency_key: crypto.randomUUID(),
-      });
-      setAnswers((current) => {
-        const next = { ...current };
-        delete next[question.request_id];
-        return next;
-      });
-      if (thread) await refreshInteractions(thread.id);
-    } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setInteractionBusy(false);
-    }
+  function submitAnswers(question: QuestionRequest) {
+    const payload = questionAnswerPayload(
+      question,
+      answers[question.request_id] ?? {},
+      crypto.randomUUID(),
+    );
+    if (!payload) return;
+    void sendInteractionAnswer(payload);
+  }
+
+  function retryInteractionAnswer(
+    kind: InteractionAnswerPayload["kind"],
+    requestId: string,
+  ) {
+    const failure =
+      interactionAnswer.state.failures[interactionAnswerKeyFor(kind, requestId)];
+    if (!failure) return;
+    void sendInteractionAnswer(failure.payload);
   }
 
   async function refreshRetryable(threadId: string) {
@@ -11988,35 +12173,81 @@ export function App() {
               className="interactions interaction-card"
               aria-labelledby="approvals-heading"
               data-approvals
-              aria-busy={interactionBusy || undefined}
+              aria-busy={
+                interactionSectionBusy(interactionAnswer.state, "approval") || undefined
+              }
             >
               <h2
                 id="approvals-heading"
-                className={interactionBusy ? "loading-line" : undefined}
+                className={
+                  interactionSectionBusy(interactionAnswer.state, "approval")
+                    ? "loading-line"
+                    : undefined
+                }
               >
-                {interactionBusy ? <Spinner /> : null}
+                {interactionSectionBusy(interactionAnswer.state, "approval") ? (
+                  <Spinner />
+                ) : null}
                 Approval needed
               </h2>
-              {approvals.map((approval) => (
-                <article key={approval.request_id} data-approval-id={approval.request_id}>
-                  <h3>{approval.kind}</h3>
-                  <p>{approval.summary}</p>
-                  <div className="section-header__actions">
-                    {approval.choices.map((choice) => (
-                      <button
-                        key={choice.id}
-                        type="button"
-                        data-action="approval-choice"
-                        data-choice={choice.id}
-                        disabled={interactionBusy}
-                        onClick={() => void respondApproval(approval.request_id, choice.id)}
+              {approvals.map((approval) => {
+                const key = interactionAnswerKeyFor("approval", approval.request_id);
+                const view = interactionAnswerView(interactionAnswer.state, key);
+                return (
+                  <article
+                    key={approval.request_id}
+                    data-approval-id={approval.request_id}
+                    aria-busy={view.busy || undefined}
+                  >
+                    <h3>{approval.kind}</h3>
+                    <p>{approval.summary}</p>
+                    <div className="section-header__actions">
+                      {approval.choices.map((choice) => {
+                        const answering =
+                          view.pending?.kind === "approval" &&
+                          view.pending.choice === choice.id;
+                        return (
+                          <button
+                            key={choice.id}
+                            type="button"
+                            data-action="approval-choice"
+                            data-choice={choice.id}
+                            disabled={view.busy}
+                            aria-busy={answering || undefined}
+                            onClick={() => respondApproval(approval, choice.id)}
+                          >
+                            {answering ? (
+                              <BusyLabel>Answering...</BusyLabel>
+                            ) : (
+                              choice.label
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    {view.error ? (
+                      <div
+                        className="session-error"
+                        role="alert"
+                        data-interaction-error={key}
                       >
-                        {choice.label}
-                      </button>
-                    ))}
-                  </div>
-                </article>
-              ))}
+                        <span>{transportDetailMessage(view.error)}</span>
+                        <button
+                          type="button"
+                          className="session-error__retry"
+                          data-action="retry-interaction-answer"
+                          onMouseDown={(event) => event.preventDefault()}
+                          onClick={() =>
+                            retryInteractionAnswer("approval", approval.request_id)
+                          }
+                        >
+                          Try again
+                        </button>
+                      </div>
+                    ) : null}
+                  </article>
+                );
+              })}
             </section>
           ) : null}
           {questions.length > 0 ? (
@@ -12024,80 +12255,118 @@ export function App() {
               className="interactions interaction-card"
               aria-labelledby="questions-heading"
               data-questions
-              aria-busy={interactionBusy || undefined}
+              aria-busy={
+                interactionSectionBusy(interactionAnswer.state, "question") || undefined
+              }
             >
               <h2
                 id="questions-heading"
-                className={interactionBusy ? "loading-line" : undefined}
+                className={
+                  interactionSectionBusy(interactionAnswer.state, "question")
+                    ? "loading-line"
+                    : undefined
+                }
               >
-                {interactionBusy ? <Spinner /> : null}
+                {interactionSectionBusy(interactionAnswer.state, "question") ? (
+                  <Spinner />
+                ) : null}
                 Question
               </h2>
-              {questions.map((question) => (
-                <article key={question.request_id} data-question-id={question.request_id}>
-                  {question.questions.map((prompt) => (
-                    <fieldset key={prompt.id}>
-                      <legend>{prompt.header}</legend>
-                      <p>{prompt.question}</p>
-                      <div className="section-header__actions">
-                        {prompt.options.map((option) => (
-                          <button
-                            key={option.id}
-                            type="button"
-                            data-action="question-option"
-                            data-prompt={prompt.id}
-                            data-option={option.id}
-                            aria-pressed={
-                              answers[question.request_id]?.[prompt.id] === option.id
-                            }
-                            onClick={() =>
-                              setQuestionAnswer(question.request_id, prompt.id, option.id)
-                            }
-                          >
-                            {option.label}
-                          </button>
-                        ))}
-                      </div>
-                      {prompt.allow_custom ? (
-                        <label>
-                          Custom answer
-                          <input
-                            type={prompt.secret ? "password" : "text"}
-                            data-action="question-custom"
-                            data-prompt={prompt.id}
-                            value={answers[question.request_id]?.[prompt.id] ?? ""}
-                            onChange={(event) =>
-                              setQuestionAnswer(
-                                question.request_id,
-                                prompt.id,
-                                event.target.value,
-                              )
-                            }
-                          />
-                        </label>
-                      ) : null}
-                    </fieldset>
-                  ))}
-                  <button
-                    type="button"
-                    data-action="answer-question"
-                    disabled={
-                      interactionBusy ||
-                      question.questions.some(
-                        (prompt) => !answers[question.request_id]?.[prompt.id],
-                      )
-                    }
-                    onClick={() => void submitAnswers(question)}
-                    aria-busy={interactionBusy || undefined}
+              {questions.map((question) => {
+                const key = interactionAnswerKeyFor("question", question.request_id);
+                const view = interactionAnswerView(interactionAnswer.state, key);
+                return (
+                  <article
+                    key={question.request_id}
+                    data-question-id={question.request_id}
+                    aria-busy={view.busy || undefined}
                   >
-                    {interactionBusy ? (
-                      <BusyLabel>Submitting...</BusyLabel>
-                    ) : (
-                      "Submit answers"
-                    )}
-                  </button>
-                </article>
-              ))}
+                    {question.questions.map((prompt) => (
+                      <fieldset key={prompt.id}>
+                        <legend>{prompt.header}</legend>
+                        <p>{prompt.question}</p>
+                        <div className="section-header__actions">
+                          {prompt.options.map((option) => (
+                            <button
+                              key={option.id}
+                              type="button"
+                              data-action="question-option"
+                              data-prompt={prompt.id}
+                              data-option={option.id}
+                              disabled={view.busy}
+                              aria-pressed={
+                                answers[question.request_id]?.[prompt.id] === option.id
+                              }
+                              onClick={() =>
+                                setQuestionAnswer(question.request_id, prompt.id, option.id)
+                              }
+                            >
+                              {option.label}
+                            </button>
+                          ))}
+                        </div>
+                        {prompt.allow_custom ? (
+                          <label>
+                            Custom answer
+                            <input
+                              type={prompt.secret ? "password" : "text"}
+                              data-action="question-custom"
+                              data-prompt={prompt.id}
+                              disabled={view.busy}
+                              value={answers[question.request_id]?.[prompt.id] ?? ""}
+                              onChange={(event) =>
+                                setQuestionAnswer(
+                                  question.request_id,
+                                  prompt.id,
+                                  event.target.value,
+                                )
+                              }
+                            />
+                          </label>
+                        ) : null}
+                      </fieldset>
+                    ))}
+                    <button
+                      type="button"
+                      data-action="answer-question"
+                      disabled={
+                        view.busy ||
+                        question.questions.some(
+                          (prompt) => !answers[question.request_id]?.[prompt.id],
+                        )
+                      }
+                      onClick={() => submitAnswers(question)}
+                      aria-busy={view.busy || undefined}
+                    >
+                      {view.busy ? (
+                        <BusyLabel>Submitting...</BusyLabel>
+                      ) : (
+                        "Submit answers"
+                      )}
+                    </button>
+                    {view.error ? (
+                      <div
+                        className="session-error"
+                        role="alert"
+                        data-interaction-error={key}
+                      >
+                        <span>{transportDetailMessage(view.error)}</span>
+                        <button
+                          type="button"
+                          className="session-error__retry"
+                          data-action="retry-interaction-answer"
+                          onMouseDown={(event) => event.preventDefault()}
+                          onClick={() =>
+                            retryInteractionAnswer("question", question.request_id)
+                          }
+                        >
+                          Try again
+                        </button>
+                      </div>
+                    ) : null}
+                  </article>
+                );
+              })}
             </section>
           ) : null}
         </div>

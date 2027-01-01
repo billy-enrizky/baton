@@ -10248,6 +10248,26 @@ button:active:not(:disabled) {
   overflow-wrap: anywhere;
 }
 
+.worker-pane__action-error {
+  margin: 0 12px 6px;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.worker-pane__action-error--composer {
+  margin: 0;
+}
+
+.worker-pane__action-error > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.worker-pane__action-error .session-error__retry {
+  flex: 0 0 auto;
+  font-size: 11.5px;
+}
+
 .worker-pane__composer {
   display: grid;
   gap: 6px;
@@ -10367,6 +10387,7 @@ button:active:not(:disabled) {
 .worker-pane__send:focus-visible,
 .worker-pane__dismiss:focus-visible,
 .worker-pane__keep-open:focus-visible,
+.worker-pane__action-error .session-error__retry:focus-visible,
 .workers__chip:focus-visible,
 .workers__head > button:focus-visible {
   outline: 2px solid color-mix(in srgb, var(--accent) 65%, transparent);

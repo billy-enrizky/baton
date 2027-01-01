@@ -9214,6 +9214,15 @@ try {
     .locator("[data-turn-notice]")
     .getByText("Steer delivered")
     .waitFor({ timeout: 15000 });
+  await workspace.locator('textarea[name="prompt"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-composer-input]")
+        ?.getAttribute("data-expanded") === "true",
+    undefined,
+    { timeout: 5000 },
+  );
   await workspace.locator('[data-action="interrupt"]').click();
   await workspace.waitForFunction(
     () =>
@@ -9421,6 +9430,24 @@ try {
   const usersBeforeRetry = await workspace
     .locator('.transcript [data-role="user"]')
     .count();
+  // Controls above the composer card keep their click while the empty
+  // composer is focused and expanded: the mousedown must not blur the
+  // textarea and collapse the card out from under the pointer.
+  await workspace.locator('textarea[name="prompt"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-composer-input]")
+        ?.getAttribute("data-expanded") === "true",
+    undefined,
+    { timeout: 5000 },
+  );
+  const retryExpandedRows = await workspace
+    .locator('textarea[name="prompt"]')
+    .getAttribute("rows");
+  if (retryExpandedRows !== "8") {
+    throw new Error(`the composer did not expand before Retry turn: ${retryExpandedRows}`);
+  }
   await workspace.locator('[data-action="retry-turn"]').click();
   await workspace.waitForFunction(
     (count) =>

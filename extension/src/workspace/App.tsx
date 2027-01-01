@@ -14859,6 +14859,7 @@ export function App() {
               data-action="needs-you"
               data-needs-you={needsYou.kind}
               title={needsYou.summary}
+              onMouseDown={(event) => event.preventDefault()}
               onClick={() => jumpToNeedsYou(needsYou)}
             >
               <ArrowTopRightIcon aria-hidden width={12} height={12} />
@@ -14873,6 +14874,7 @@ export function App() {
               type="button"
               className="transcript__follow-button"
               data-action="scroll-to-end"
+              onMouseDown={(event) => event.preventDefault()}
               onClick={() => {
                 applyFollow({ type: "jump-to-latest" });
                 const reducedMotion =
@@ -14904,6 +14906,7 @@ export function App() {
               <button
                 type="button"
                 data-action="auth-banner-action"
+                onMouseDown={(event) => event.preventDefault()}
                 onClick={() => resolveAuthNotice(authNotice)}
               >
                 {authNotice.actionLabel}
@@ -14945,6 +14948,7 @@ export function App() {
               <button
                 type="button"
                 data-action="retry-turn"
+                onMouseDown={(event) => event.preventDefault()}
                 onClick={() => void retryTurn(retryFirst.turn)}
                 disabled={retryBusy}
                 aria-busy={retryBusy || undefined}
@@ -14962,6 +14966,7 @@ export function App() {
               <button
                 type="button"
                 data-action="steer"
+                onMouseDown={(event) => event.preventDefault()}
                 onClick={() => void steerRunning()}
                 disabled={!prompt.trim() || steerBusy !== null}
                 aria-busy={steerBusy === "steer" || undefined}
@@ -14975,6 +14980,7 @@ export function App() {
               <button
                 type="button"
                 data-action="interrupt"
+                onMouseDown={(event) => event.preventDefault()}
                 onClick={() => void interruptRunning()}
                 disabled={steerBusy !== null}
                 aria-busy={steerBusy === "interrupt" || undefined}

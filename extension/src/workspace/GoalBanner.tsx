@@ -85,6 +85,7 @@ export function GoalBanner({
             title="Clear goal"
             disabled={busy}
             aria-busy={actionBusy("clear") || undefined}
+            onMouseDown={(event) => event.preventDefault()}
             onClick={onClear}
           >
             {actionBusy("clear") ? (
@@ -102,6 +103,7 @@ export function GoalBanner({
               title="Resume goal"
               disabled={busy}
               aria-busy={actionBusy("resume") || undefined}
+              onMouseDown={(event) => event.preventDefault()}
               onClick={onResume}
             >
               {actionBusy("resume") ? (
@@ -119,6 +121,7 @@ export function GoalBanner({
               title="Pause goal"
               disabled={busy}
               aria-busy={actionBusy("pause") || undefined}
+              onMouseDown={(event) => event.preventDefault()}
               onClick={onPause}
             >
               {actionBusy("pause") ? (
@@ -135,6 +138,7 @@ export function GoalBanner({
             aria-label={expandLabel}
             title={expandLabel}
             aria-expanded={expanded}
+            onMouseDown={(event) => event.preventDefault()}
             onClick={() => setExpanded((value) => !value)}
           >
             {expanded ? (
@@ -157,6 +161,7 @@ export function GoalBanner({
               type="button"
               className="session-error__retry"
               data-action="retry-goal-action"
+              onMouseDown={(event) => event.preventDefault()}
               onClick={onRetry}
             >
               Try again
@@ -192,7 +197,12 @@ export function GoalActionError({ error, onRetry }: GoalActionErrorProps) {
       />
       <span className="composer__retry-text">{error}</span>
       {onRetry ? (
-        <button type="button" data-action="retry-goal-action" onClick={onRetry}>
+        <button
+          type="button"
+          data-action="retry-goal-action"
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={onRetry}
+        >
           Try again
         </button>
       ) : null}

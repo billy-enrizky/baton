@@ -12,6 +12,20 @@ import { transportDetailMessage } from "./hostHealth";
 import { BrandLogo } from "./BrandLogo";
 import { BusyLabel, LoadingLine, Spinner } from "./Spinner";
 import {
+  INITIAL_SETUP_JOB,
+  attachSetupJob,
+  beginSetupJob,
+  cancelSetupJob,
+  continueSetupJob,
+  isSetupJobCurrent,
+  resetSetupJob,
+  settleSetupJob,
+  setupJobContinuesWithSignIn,
+  updateSetupJob,
+  type SetupJobKind,
+  type SetupJobState,
+} from "./setupJob";
+import {
   AWS_REGIONS,
   EMPTY_SETUP_DRAFT,
   SETUP_METHODS,
@@ -116,29 +130,36 @@ export function ProviderSetup({
   const [open, setOpen] = useState(initialOpen);
   const [method, setMethod] = useState<SetupMethodId | null>(null);
   const [draft, setDraft] = useState<SetupDraftState>(EMPTY_SETUP_DRAFT);
-  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [busyAction, setBusyAction] = useState<"save" | "models" | null>(null);
   const [feedback, setFeedback] = useState<Feedback | null>(null);
   const [storage, setStorage] = useState<string | null>(null);
   const [models, setModels] = useState<string[]>([]);
-  const [job, setJob] = useState<OnboardingJob | null>(null);
+  const jobRef = useRef<SetupJobState>(INITIAL_SETUP_JOB);
+  const [setupJob, setSetupJob] = useState<SetupJobState>(INITIAL_SETUP_JOB);
   const [savedForInstall, setSavedForInstall] = useState<string | null>(null);
   const [plan, setPlan] = useState<HarnessInstallPlan | null>(null);
   const [planLoading, setPlanLoading] = useState(false);
-  const [cancelBusy, setCancelBusy] = useState(false);
   const [customRegion, setCustomRegion] = useState(false);
   const [customAwsProfile, setCustomAwsProfile] = useState(false);
   const mounted = useRef(true);
-  const pollToken = useRef(0);
   const planToken = useRef(0);
 
   const ready = readyHarness(harnesses, profiles);
-  const busy = busyAction !== null;
+  const busy = busyAction !== null || setupJob.phase !== "idle";
+
+  /// One commit point for the job lifecycle so an async poll always reads the
+  /// newest state through `jobRef` instead of a stale render closure.
+  function commitJob(next: SetupJobState) {
+    if (next === jobRef.current) return;
+    jobRef.current = next;
+    setSetupJob(next);
+  }
 
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
-      pollToken.current += 1;
+      jobRef.current = resetSetupJob(jobRef.current);
     };
   }, []);
 
@@ -187,14 +208,13 @@ export function ProviderSetup({
   }
 
   function backToMethods() {
-    pollToken.current += 1;
     planToken.current += 1;
     setPlanLoading(false);
     setMethod(null);
     setFeedback(null);
     setStorage(null);
     setModels([]);
-    setJob(null);
+    commitJob(resetSetupJob(jobRef.current));
     setPlan(null);
     setSavedForInstall(null);
   }
@@ -202,12 +222,11 @@ export function ProviderSetup({
   function chooseMethod(next: SetupMethodId) {
     const info = setupMethod(next);
     const provider = info?.providers[0] ?? "claude";
-    pollToken.current += 1;
     setMethod(next);
     setFeedback(null);
     setStorage(null);
     setModels([]);
-    setJob(null);
+    commitJob(resetSetupJob(jobRef.current));
     setPlan(null);
     setSavedForInstall(null);
     setCustomRegion(false);
@@ -223,9 +242,8 @@ export function ProviderSetup({
   }
 
   function selectProvider(next: string) {
-    pollToken.current += 1;
     setFeedback(null);
-    setJob(null);
+    commitJob(resetSetupJob(jobRef.current));
     setModels([]);
     setPlan(null);
     setSavedForInstall(null);
@@ -238,144 +256,194 @@ export function ProviderSetup({
     void refreshPlan(next);
   }
 
-  async function pollJob(
-    command: "auth-login-status" | "harness-install-status",
-    jobId: string,
+  /// One job leg: the start reply names the host job and paints its first
+  /// snapshot, the sign-in leg opens the host's sign-in page, and the poll
+  /// loop stops the moment the job settles or the state moves on.
+  async function runSetupJob(
+    kind: SetupJobKind,
+    requestId: number,
+    command: "auth-login" | "harness-install",
     provider: string,
     finishAfterInstall = false,
   ) {
-    const token = ++pollToken.current;
+    let snapshot: OnboardingJob;
+    try {
+      snapshot = await request<OnboardingJob>(command, { provider });
+    } catch (caught) {
+      if (!mounted.current || !isSetupJobCurrent(jobRef.current, requestId)) return;
+      commitJob(settleSetupJob(jobRef.current, requestId));
+      setFeedback({ tone: "error", message: errorMessage(caught) });
+      return;
+    }
+    if (!mounted.current || !isSetupJobCurrent(jobRef.current, requestId)) return;
+    commitJob(attachSetupJob(jobRef.current, requestId, snapshot));
+    if (kind === "login" && snapshot.oauth_url) {
+      window.open(snapshot.oauth_url, "_blank", "noopener,noreferrer");
+    }
+    const jobId = snapshot.job_id;
+    const statusCommand =
+      kind === "install" ? "harness-install-status" : "auth-login-status";
     const deadline = Date.now() + 10 * 60 * 1000;
     for (;;) {
       await new Promise((resolve) => setTimeout(resolve, 700));
-      if (!mounted.current || token !== pollToken.current) return;
+      if (!mounted.current || !isSetupJobCurrent(jobRef.current, requestId)) return;
       if (Date.now() > deadline) {
-        setBusyAction(null);
+        commitJob(settleSetupJob(jobRef.current, requestId));
         setFeedback({ tone: "error", message: "That took too long. Try again." });
         return;
       }
-      let snapshot: OnboardingJob;
       try {
-        snapshot = await request<OnboardingJob>(command, { job_id: jobId });
+        snapshot = await request<OnboardingJob>(statusCommand, { job_id: jobId });
       } catch (caught) {
-        if (!mounted.current || token !== pollToken.current) return;
-        setBusyAction(null);
+        if (!mounted.current || !isSetupJobCurrent(jobRef.current, requestId)) return;
+        commitJob(settleSetupJob(jobRef.current, requestId));
         setFeedback({ tone: "error", message: errorMessage(caught) });
         return;
       }
-      if (!mounted.current || token !== pollToken.current) return;
-      setJob(snapshot);
+      if (!mounted.current || !isSetupJobCurrent(jobRef.current, requestId)) return;
+      commitJob(updateSetupJob(jobRef.current, requestId, snapshot));
       if (snapshot.state === "running") continue;
-      setBusyAction(null);
-      const installing = snapshot.kind === "install";
-      if (snapshot.state === "succeeded") {
-        if (snapshot.kind === "login") {
-          setFeedback({ tone: "ok", message: "Signed in." });
-          await onConnected(provider);
-          if (mounted.current && onStartChatting) {
-            setOpen(false);
-            setMethod(null);
-          }
-        } else {
-          await refreshPlan(provider);
-          if (!mounted.current) return;
-          setFeedback({
-            tone: "ok",
-            message: method === "subscription" ? "Installed. Sign in next." : "Installed.",
-          });
-          if (finishAfterInstall) {
-            setSavedForInstall(null);
-            await onConnected(provider);
-            if (mounted.current && onStartChatting) {
-              setOpen(false);
-              setMethod(null);
-            }
-          }
-        }
-      } else if (snapshot.state === "cancelled") {
-        setFeedback({
-          tone: "error",
-          message: installing ? "Install cancelled." : "Sign-in cancelled.",
-        });
-      } else if (snapshot.state === "timed_out") {
-        setFeedback({
-          tone: "error",
-          message:
-            snapshot.message ??
-            (installing ? "The install timed out." : "The sign-in timed out."),
-          hint: snapshot.hint ?? undefined,
-        });
-      } else {
-        setFeedback({
-          tone: "error",
-          message:
-            snapshot.message ??
-            (installing ? "The install did not finish." : "The sign-in did not finish."),
-          hint: snapshot.hint ?? undefined,
-        });
+      try {
+        await finishSetupJob(kind, requestId, provider, snapshot, finishAfterInstall);
+      } catch (caught) {
+        // The job already settled; the host refresh after it can still fail,
+        // and its error belongs to this request only.
+        if (!mounted.current || jobRef.current.requestId !== requestId) return;
+        setFeedback({ tone: "error", message: errorMessage(caught) });
       }
       return;
     }
   }
 
+  /// A terminal snapshot: a signed-in subscription connects and closes the
+  /// onboarding sheet, a successful subscription install continues straight
+  /// into sign-in, and every other outcome settles back to idle controls with
+  /// one plain notice.
+  async function finishSetupJob(
+    kind: SetupJobKind,
+    requestId: number,
+    provider: string,
+    snapshot: OnboardingJob,
+    finishAfterInstall: boolean,
+  ) {
+    if (!isSetupJobCurrent(jobRef.current, requestId)) return;
+    if (snapshot.state === "succeeded") {
+      if (kind === "login") {
+        commitJob(settleSetupJob(jobRef.current, requestId));
+        setFeedback({ tone: "ok", message: "Signed in." });
+        await onConnected(provider);
+        if (
+          mounted.current &&
+          jobRef.current.requestId === requestId &&
+          onStartChatting
+        ) {
+          setOpen(false);
+          setMethod(null);
+        }
+        return;
+      }
+      await refreshPlan(provider);
+      if (!mounted.current || !isSetupJobCurrent(jobRef.current, requestId)) return;
+      if (setupJobContinuesWithSignIn(jobRef.current, requestId)) {
+        const next = continueSetupJob(jobRef.current, requestId, "login");
+        commitJob(next);
+        await runSetupJob("login", next.requestId, "auth-login", provider);
+        return;
+      }
+      commitJob(settleSetupJob(jobRef.current, requestId));
+      setFeedback({ tone: "ok", message: "Installed." });
+      if (finishAfterInstall) {
+        setSavedForInstall(null);
+        await onConnected(provider);
+        if (
+          mounted.current &&
+          jobRef.current.requestId === requestId &&
+          onStartChatting
+        ) {
+          setOpen(false);
+          setMethod(null);
+        }
+      }
+      return;
+    }
+    commitJob(settleSetupJob(jobRef.current, requestId));
+    if (snapshot.state === "cancelled") {
+      setFeedback({
+        tone: "error",
+        message: kind === "install" ? "Install cancelled." : "Sign-in cancelled.",
+      });
+    } else if (snapshot.state === "timed_out") {
+      setFeedback({
+        tone: "error",
+        message:
+          snapshot.message ??
+          (kind === "install" ? "The install timed out." : "The sign-in timed out."),
+        hint: snapshot.hint ?? undefined,
+      });
+    } else {
+      setFeedback({
+        tone: "error",
+        message:
+          snapshot.message ??
+          (kind === "install"
+            ? "The install did not finish."
+            : "The sign-in did not finish."),
+        hint: snapshot.hint ?? undefined,
+      });
+    }
+  }
+
   async function startSignIn() {
     if (!draft.provider || busy) return;
-    setBusyAction("login");
+    const begin = beginSetupJob(jobRef.current, "login");
+    if (!begin.started || begin.requestId === null) return;
+    const provider = draft.provider;
+    commitJob(begin.state);
     setFeedback(null);
-    try {
-      const snapshot = await request<OnboardingJob>("auth-login", {
-        provider: draft.provider,
-      });
-      if (!mounted.current) return;
-      setJob(snapshot);
-      if (snapshot.oauth_url) {
-        window.open(snapshot.oauth_url, "_blank", "noopener,noreferrer");
-      }
-      await pollJob("auth-login-status", snapshot.job_id, draft.provider);
-    } catch (caught) {
-      if (!mounted.current) return;
-      setBusyAction(null);
-      setFeedback({ tone: "error", message: errorMessage(caught) });
-    }
+    await runSetupJob("login", begin.requestId, "auth-login", provider);
   }
 
   async function startInstall() {
     if (!draft.provider || busy) return;
-    const finishAfterInstall = savedForInstall === draft.provider;
-    setBusyAction("install");
+    const provider = draft.provider;
+    const finishAfterInstall = savedForInstall === provider;
+    const begin = beginSetupJob(
+      jobRef.current,
+      "install",
+      method === "subscription",
+    );
+    if (!begin.started || begin.requestId === null) return;
+    commitJob(begin.state);
     setFeedback(null);
-    try {
-      const snapshot = await request<OnboardingJob>("harness-install", {
-        provider: draft.provider,
-      });
-      if (!mounted.current) return;
-      setJob(snapshot);
-      await pollJob(
-        "harness-install-status",
-        snapshot.job_id,
-        draft.provider,
-        finishAfterInstall,
-      );
-    } catch (caught) {
-      if (!mounted.current) return;
-      setBusyAction(null);
-      setFeedback({ tone: "error", message: errorMessage(caught) });
-    }
+    await runSetupJob(
+      "install",
+      begin.requestId,
+      "harness-install",
+      provider,
+      finishAfterInstall,
+    );
   }
 
   async function cancelSignIn() {
-    if (!job?.job_id || cancelBusy) return;
-    pollToken.current += 1;
-    setCancelBusy(true);
+    const current = jobRef.current;
+    if (current.phase !== "running" || current.kind !== "login" || !current.jobId) {
+      return;
+    }
+    const jobId = current.jobId;
+    const cancelled = cancelSetupJob(current, current.requestId);
+    if (cancelled === current) return;
+    // Invalidate the running request before awaiting the host cancel, so a
+    // poll that lands while the cancel is in flight stops at its next check.
+    commitJob(cancelled);
     try {
-      await request<OnboardingJob>("auth-login-cancel", { job_id: job.job_id });
+      await request<OnboardingJob>("auth-login-cancel", { job_id: jobId });
     } catch (caught) {
-      setFeedback({ tone: "error", message: errorMessage(caught) });
+      if (mounted.current && jobRef.current.requestId === cancelled.requestId) {
+        setFeedback({ tone: "error", message: errorMessage(caught) });
+      }
     } finally {
-      if (mounted.current) {
-        setBusyAction(null);
-        setCancelBusy(false);
-        setJob(null);
+      if (mounted.current && jobRef.current.requestId === cancelled.requestId) {
+        commitJob(resetSetupJob(jobRef.current));
       }
     }
   }
@@ -472,9 +540,12 @@ export function ProviderSetup({
 
   const methodInfo = setupMethod(method);
   const missingNotice = plan ? prerequisiteNotice(plan) : null;
+  const job = setupJob.snapshot;
+  const jobKind = setupJob.kind;
+  const jobVisible = setupJob.phase !== "idle";
+  const cancelling = setupJob.phase === "cancelling";
   const oauthUrl = job?.oauth_url ?? null;
   const deviceCode = job?.device_code ?? null;
-  const jobRunning = job?.state === "running";
 
   function renderProviderRow(providers: string[]) {
     return (
@@ -525,10 +596,10 @@ export function ProviderSetup({
               className="provider-setup__primary"
               data-action="harness-install-start"
               disabled={busy}
-              aria-busy={busyAction === "install" || undefined}
+              aria-busy={jobKind === "install" || undefined}
               onClick={() => void startInstall()}
             >
-              {busyAction === "install" ? (
+              {jobKind === "install" ? (
                 <BusyLabel>Installing...</BusyLabel>
               ) : (
                 `Install ${providerLabel(draft.provider)}`
@@ -541,10 +612,10 @@ export function ProviderSetup({
               className="provider-setup__primary"
               data-action="auth-login-start"
               disabled={busy}
-              aria-busy={busyAction === "login" || undefined}
+              aria-busy={jobKind === "login" || undefined}
               onClick={() => void startSignIn()}
             >
-              {busyAction === "login" ? (
+              {jobKind === "login" ? (
                 <BusyLabel>Signing in...</BusyLabel>
               ) : (
                 "Sign in"
@@ -572,10 +643,10 @@ export function ProviderSetup({
               className="provider-setup__secondary"
               data-action="harness-install-start"
               disabled={busy}
-              aria-busy={busyAction === "install" || undefined}
+              aria-busy={jobKind === "install" || undefined}
               onClick={() => void startInstall()}
             >
-              {busyAction === "install" ? (
+              {jobKind === "install" ? (
                 <BusyLabel>Installing...</BusyLabel>
               ) : (
                 `Install ${providerLabel(draft.provider)}`
@@ -588,9 +659,9 @@ export function ProviderSetup({
   }
 
   function renderJob() {
-    if (!jobRunning) return null;
+    if (!jobVisible) return null;
     return (
-      <div className="provider-setup__job" data-auth-job={job?.kind}>
+      <div className="provider-setup__job" data-auth-job={jobKind ?? undefined}>
         {deviceCode ? (
           <p className="provider-setup__device">
             <span>Enter this code in the browser</span>
@@ -610,18 +681,19 @@ export function ProviderSetup({
         ) : null}
         <p className="provider-setup__note loading-line" role="status" aria-busy="true">
           <Spinner />
-          {job?.message || (job?.kind === "install" ? "Installing..." : "Waiting for sign-in...")}
+          {job?.message ||
+            (jobKind === "install" ? "Installing..." : "Waiting for sign-in...")}
         </p>
-        {job?.kind === "login" ? (
+        {jobKind === "login" ? (
           <button
             type="button"
             className="provider-setup__secondary"
             data-action="auth-login-cancel"
             onClick={() => void cancelSignIn()}
-            disabled={cancelBusy}
-            aria-busy={cancelBusy || undefined}
+            disabled={cancelling || setupJob.jobId === null}
+            aria-busy={cancelling || undefined}
           >
-            {cancelBusy ? <BusyLabel>Cancelling...</BusyLabel> : "Cancel"}
+            {cancelling ? <BusyLabel>Cancelling...</BusyLabel> : "Cancel"}
           </button>
         ) : null}
       </div>
@@ -1107,10 +1179,10 @@ export function ProviderSetup({
                   className="provider-setup__primary"
                   data-action="harness-install-start"
                   disabled={busy}
-                  aria-busy={busyAction === "install" || undefined}
+                  aria-busy={jobKind === "install" || undefined}
                   onClick={() => void startInstall()}
                 >
-                  {busyAction === "install" ? (
+                  {jobKind === "install" ? (
                     <BusyLabel>Installing...</BusyLabel>
                   ) : (
                     `Install ${providerLabel(draft.provider)}`

@@ -2267,6 +2267,181 @@ async function proveChooserRecentRowLock(
   await removeChooserActionGate(workspace);
 }
 
+type SetupJobGate = {
+  calls: string[];
+  opened: string[];
+  installed: boolean;
+  failPoll: boolean;
+  loginPolls: number;
+};
+
+/// Mock the Connect AI subscription job chain in the packed page so the
+/// install -> sign-in continuation runs against the built extension without
+/// installing a real harness or opening a real sign-in page.
+async function installSetupJobGate(page: import("playwright").Page) {
+  await page.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    const previousOpen = window.open;
+    const installJob = (state: "running" | "succeeded") => ({
+      job_id: "install-e2e",
+      kind: "install",
+      provider: "claude",
+      profile: null,
+      state,
+      oauth_url: null,
+      device_code: null,
+      message: state === "running" ? "Installing Claude Code..." : "Installed Claude Code.",
+      hint: null,
+      exit_code: state === "succeeded" ? 0 : null,
+      lines: [],
+      steps: [],
+      step_index: 0,
+      installed: state === "succeeded" ? true : null,
+      path: null,
+      version: null,
+      started_at: 0,
+      finished_at: state === "succeeded" ? 1 : null,
+    });
+    const loginJob = (state: "running" | "succeeded") => ({
+      job_id: "login-e2e",
+      kind: "login",
+      provider: "claude",
+      profile: "default",
+      state,
+      oauth_url: "https://login.example.test/authorize",
+      device_code: "E2E-CODE",
+      message: null,
+      hint: null,
+      exit_code: state === "succeeded" ? 0 : null,
+      lines: [],
+      steps: [],
+      step_index: 0,
+      installed: null,
+      path: null,
+      version: null,
+      started_at: 0,
+      finished_at: state === "succeeded" ? 1 : null,
+    });
+    const gate: SetupJobGate = {
+      calls: [],
+      opened: [],
+      installed: false,
+      failPoll: false,
+      loginPolls: 0,
+    };
+    runtime.sendMessage = (async (...args: unknown[]) => {
+      const payload = args[0] as
+        | { type?: string; request?: { command?: string; args?: Record<string, unknown> } }
+        | undefined;
+      const command =
+        payload?.type === "baton-request" ? payload.request?.command : undefined;
+      if (!command) return original(...args);
+      if (
+        command === "harness-install-plan" &&
+        payload?.request?.args?.provider === "claude"
+      ) {
+        gate.calls.push(command);
+        return {
+          ok: true,
+          response: {
+            ok: true,
+            result: {
+              provider: "claude",
+              name: "Claude Code",
+              package_name: "@anthropic-ai/claude-code",
+              description: gate.installed
+                ? "Claude Code is installed."
+                : "Claude Code is not installed yet.",
+              os: "linux",
+              arch: "x64",
+              supported: true,
+              unsupported_reason: null,
+              installed: gate.installed,
+              path: gate.installed ? "/usr/local/bin/claude" : null,
+              version: gate.installed ? "1.0.0" : null,
+              binary: "claude",
+              install_dir: "/usr/local/bin",
+              source_url: "https://example.test",
+              prerequisites: [],
+              missing_prerequisites: [],
+              steps: [],
+            },
+          },
+        };
+      }
+      if (command === "harness-install") {
+        gate.calls.push(command);
+        return { ok: true, response: { ok: true, result: installJob("running") } };
+      }
+      if (command === "harness-install-status") {
+        gate.calls.push(command);
+        gate.installed = true;
+        return { ok: true, response: { ok: true, result: installJob("succeeded") } };
+      }
+      if (command === "auth-login") {
+        gate.calls.push(command);
+        return { ok: true, response: { ok: true, result: loginJob("running") } };
+      }
+      if (command === "auth-login-status") {
+        gate.calls.push(command);
+        if (gate.failPoll) {
+          return {
+            ok: false,
+            error: "Error: native host timed out (auth-login-status)",
+          };
+        }
+        gate.loginPolls += 1;
+        return {
+          ok: true,
+          response: {
+            ok: true,
+            result: loginJob(gate.loginPolls >= 2 ? "succeeded" : "running"),
+          },
+        };
+      }
+      return original(...args);
+    }) as typeof runtime.sendMessage;
+    window.open = ((url: string | URL) => {
+      gate.opened.push(String(url));
+      return null;
+    }) as unknown as typeof window.open;
+    (window as unknown as { __batonSetupJobGate?: SetupJobGate }).__batonSetupJobGate =
+      gate;
+    (window as unknown as { __batonSetupJobRestore?: () => void }).__batonSetupJobRestore =
+      () => {
+        runtime.sendMessage = original as typeof runtime.sendMessage;
+        window.open = previousOpen;
+      };
+  });
+}
+
+async function setupJobGateState(page: import("playwright").Page): Promise<SetupJobGate> {
+  return page.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonSetupJobGate?: SetupJobGate }
+    ).__batonSetupJobGate;
+    if (!gate) throw new Error("setup job gate missing");
+    return {
+      calls: [...gate.calls],
+      opened: [...gate.opened],
+      installed: gate.installed,
+      failPoll: gate.failPoll,
+      loginPolls: gate.loginPolls,
+    };
+  });
+}
+
+async function removeSetupJobGate(page: import("playwright").Page) {
+  await page.evaluate(() => {
+    (
+      window as unknown as { __batonSetupJobRestore?: () => void }
+    ).__batonSetupJobRestore?.();
+  });
+}
+
 async function removeThreadDeleteGate(page: import("playwright").Page) {
   await page.evaluate(() => {
     const gate = (
@@ -21199,6 +21374,139 @@ try {
   if (existsSync(join(batonHome, "secrets.env"))) {
     throw new Error("the key fell back to secrets.env even though the keychain worked");
   }
+  // Subscription onboarding is one chain: a missing harness offers only
+  // Install, the install button spins while the host job runs, the install
+  // finishing starts sign-in on its own (device code, spinning Sign in, no
+  // second click), and a poll failure settles the job panel back to idle
+  // controls instead of leaving it spinning.
+  await chooseSetup.locator('[data-action="provider-setup-back"]').click();
+  await installSetupJobGate(workspace);
+  await chooseSetup.locator('[data-setup-method="subscription"]').click();
+  const subscriptionSheet = workspace.locator(
+    "section.settings [data-provider-sheet='subscription']",
+  );
+  await subscriptionSheet.waitFor({ timeout: 10000 });
+  await subscriptionSheet.locator("[data-install-plan='missing']").waitFor({
+    timeout: 15000,
+  });
+  if ((await subscriptionSheet.locator('[data-action="auth-login-start"]').count()) !== 0) {
+    throw new Error("a missing subscription harness offered Sign in before Install");
+  }
+  await subscriptionSheet.locator('[data-action="harness-install-start"]').click();
+  await workspace.waitForFunction(
+    () => {
+      const sheet = document.querySelector(
+        "section.settings [data-provider-sheet='subscription']",
+      );
+      const button = sheet?.querySelector<HTMLButtonElement>(
+        '[data-action="harness-install-start"]',
+      );
+      return (
+        sheet?.querySelector("[data-auth-job='install']") !== null &&
+        button?.disabled === true &&
+        button.getAttribute("aria-busy") === "true" &&
+        button.querySelector("[data-spinner]") !== null &&
+        button.textContent?.includes("Installing...") === true
+      );
+    },
+    undefined,
+    { timeout: 10000 },
+  );
+  await workspace.waitForFunction(
+    () => {
+      const sheet = document.querySelector(
+        "section.settings [data-provider-sheet='subscription']",
+      );
+      const button = sheet?.querySelector<HTMLButtonElement>(
+        '[data-action="auth-login-start"]',
+      );
+      return (
+        sheet?.querySelector("[data-auth-job='login']") !== null &&
+        sheet?.querySelector("[data-device-code]")?.textContent === "E2E-CODE" &&
+        button?.disabled === true &&
+        button.getAttribute("aria-busy") === "true" &&
+        button.querySelector("[data-spinner]") !== null &&
+        button.textContent?.includes("Signing in...") === true
+      );
+    },
+    undefined,
+    { timeout: 20000 },
+  );
+  // A second click on the busy Sign in button while the job runs is dropped:
+  // the gate still records one sign-in request.
+  await subscriptionSheet
+    .locator('[data-action="auth-login-start"]')
+    .dispatchEvent("click");
+  const signInLeg = await setupJobGateState(workspace);
+  if (
+    signInLeg.calls.filter((command) => command === "harness-install").length !== 1 ||
+    signInLeg.calls.filter((command) => command === "auth-login").length !== 1
+  ) {
+    throw new Error(
+      `the install did not continue into one sign-in job: ${JSON.stringify(signInLeg.calls)}`,
+    );
+  }
+  if (!signInLeg.opened.includes("https://login.example.test/authorize")) {
+    throw new Error(`the sign-in page was not opened: ${JSON.stringify(signInLeg.opened)}`);
+  }
+  if (process.env.BATON_E2E_SETUP_SIGN_IN_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({ path: process.env.BATON_E2E_SETUP_SIGN_IN_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace.waitForFunction(
+    () => {
+      const sheet = document.querySelector(
+        "section.settings [data-provider-sheet='subscription']",
+      );
+      return (
+        sheet?.querySelector("[data-provider-feedback='ok']")?.textContent?.includes(
+          "Signed in.",
+        ) === true &&
+        sheet?.querySelector("[data-auth-job]") === null &&
+        sheet?.querySelector("[data-device-code]") === null
+      );
+    },
+    undefined,
+    { timeout: 20000 },
+  );
+  const signedIn = await setupJobGateState(workspace);
+  if (signedIn.calls.filter((command) => command === "auth-login-status").length < 2) {
+    throw new Error("the sign-in job did not poll to completion");
+  }
+  // A poll failure settles the job: the panel and device code disappear and
+  // the Sign in button is idle again with one plain error.
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonSetupJobGate?: { failPoll: boolean } }
+    ).__batonSetupJobGate;
+    if (gate) gate.failPoll = true;
+  });
+  await subscriptionSheet.locator('[data-action="auth-login-start"]').click();
+  await workspace.waitForFunction(
+    () => {
+      const sheet = document.querySelector(
+        "section.settings [data-provider-sheet='subscription']",
+      );
+      const feedback = sheet?.querySelector("[data-provider-feedback='error']");
+      const button = sheet?.querySelector<HTMLButtonElement>(
+        '[data-action="auth-login-start"]',
+      );
+      return (
+        feedback?.textContent?.includes("Baton Helper is not responding.") === true &&
+        sheet?.querySelector("[data-auth-job]") === null &&
+        sheet?.querySelector("[data-device-code]") === null &&
+        button?.disabled === false &&
+        button.getAttribute("aria-busy") === null
+      );
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  await removeSetupJobGate(workspace);
+  await chooseSetup.locator('[data-action="provider-setup-back"]').click();
   await workspace.locator('[data-rail="threads"]').click();
   await openComposerPicker(workspace);
   await workspace.locator('[data-picker-profile="litellm-e2e"]').waitFor({ timeout: 15000 });

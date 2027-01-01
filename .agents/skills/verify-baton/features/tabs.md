@@ -61,7 +61,7 @@ Non-goals:
 
 `TuiState` holds `open_tabs: Vec<OpenThreadTab>`, and each tab holds a `ThreadRow`. Threads that exist in the store are authoritative; a tab's stored row is the fallback for an unsaved draft. `remember_open_thread` updates an existing tab by id or appends a new one, and `forget_open_tab` removes one on archive.
 
-`stash_composer` saves the active thread's composer text, caret, images, and files under its thread id, and `restore_composer` loads them for the new active thread. The caret lives in `thread_draft_cursors` and is clamped to the draft's character length on save and restore; an emptied draft removes the saved caret. `forget_open_tab` removes both entries on archive, while closing a tab keeps them with the thread for a later reopen.
+`stash_composer` saves the active thread's composer text, caret, images, and files under its thread id, and `restore_composer` loads them for the new active thread. The caret lives in `thread_draft_cursors` and is clamped to the draft's character length on save and restore; an emptied draft removes the saved caret. `forget_open_tab` removes both entries on archive, the active archive clears the composer before `/new` so the archived draft is not stashed again, and closing a persisted thread keeps its entries for a later reopen.
 
 Every path that replaces `state.thread` calls `remember_open_thread` with the same row. The turn-finished refresh, an orchestration title derivation, and the draft config setters call `sync_active_tab` or `remember_open_thread` so the active tab never reports a stale title or mode. `switch_open_tab` reads the tab, prefers the stored thread when it exists, and otherwise calls `load_thread_state` with the tab row.
 
@@ -140,6 +140,7 @@ The background turn probe starts a fake Codex turn that streams `alpha `, waits,
 - `opening_threads_adds_tabs_and_alt_number_switches`
 - `opening_the_same_thread_keeps_one_tab`
 - `archiving_a_thread_removes_its_tab`
+- `archiving_the_active_thread_drops_its_draft_and_caret`
 - `alt_number_without_a_tab_reports_it`
 - `alt_number_restores_an_unsaved_draft_tab`
 - `tab_switches_keep_a_draft_per_thread`

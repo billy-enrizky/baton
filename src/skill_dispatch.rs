@@ -1,3 +1,9 @@
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use regex::Regex;
+
 use crate::types::ProviderId;
 
 /// A Claude skill the composer knows about. `path` is the instructions file
@@ -46,6 +52,582 @@ fn blockquote_line(line: &str) -> bool {
     spaces <= 3 && line.as_bytes().get(spaces) == Some(&b'>')
 }
 
+/// A container open across Markdown lines: a blockquote marker, the column
+/// width of a list item's content, or the four-column prefix of a list item
+/// whose first line the renderer recovers as prose.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MarkdownContainer {
+    Blockquote,
+    Indent(usize),
+    RecoveredListCode,
+}
+
+impl MarkdownContainer {
+    fn width(self) -> usize {
+        match self {
+            MarkdownContainer::Blockquote => 0,
+            MarkdownContainer::Indent(width) => width,
+            MarkdownContainer::RecoveredListCode => 4,
+        }
+    }
+}
+
+fn expand_markdown_tabs(line: &str) -> Cow<'_, str> {
+    let source = line.strip_suffix('\r').unwrap_or(line);
+    if !source.contains('\t') {
+        return Cow::Borrowed(source);
+    }
+    let mut expanded = String::with_capacity(source.len());
+    let mut column = 0usize;
+    for character in source.chars() {
+        if character == '\t' {
+            let spaces = 4 - column % 4;
+            for _ in 0..spaces {
+                expanded.push(' ');
+            }
+            column += spaces;
+        } else {
+            expanded.push(character);
+            column += 1;
+        }
+    }
+    Cow::Owned(expanded)
+}
+
+fn markdown_indent(source: &str, position: usize) -> usize {
+    if position >= source.len() {
+        return 0;
+    }
+    source[position..]
+        .bytes()
+        .take_while(|byte| *byte == b' ')
+        .count()
+}
+
+fn blockquote_content_start(source: &str, marker: usize) -> usize {
+    let width = if source.as_bytes().get(marker + 1) == Some(&b' ') {
+        2
+    } else {
+        1
+    };
+    (marker + width).min(source.len())
+}
+
+/// The column where this line's content starts after matching the open
+/// containers, and how many containers matched. A blank line ends an item that
+/// held only its marker: `blank_ends_item_at` is that container's depth.
+fn match_markdown_containers(
+    source: &str,
+    containers: &[MarkdownContainer],
+    blank_ends_item_at: Option<usize>,
+) -> (usize, usize) {
+    let mut position = 0usize;
+    let mut matched = 0usize;
+    for container in containers {
+        let indent = markdown_indent(source, position);
+        let rest = &source[(position + indent).min(source.len())..];
+        if *container == MarkdownContainer::Blockquote {
+            if indent > 3 || !rest.starts_with('>') {
+                break;
+            }
+            position = blockquote_content_start(source, position + indent);
+        } else if rest.is_empty() {
+            if blank_ends_item_at == Some(matched) {
+                break;
+            }
+        } else if indent >= container.width() {
+            position += container.width();
+        } else {
+            break;
+        }
+        matched += 1;
+    }
+    (position, matched)
+}
+
+/// A fence opener's marker and run length. A backtick fence's info string
+/// cannot hold a backtick, so "```a```" is a code span.
+fn fence_opener(content: &str) -> Option<(char, usize)> {
+    let bytes = content.as_bytes();
+    let first = *bytes.first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let count = bytes.iter().take_while(|byte| **byte == first).count();
+    if count < 3 {
+        return None;
+    }
+    if first == b'`' && content[count..].contains('`') {
+        return None;
+    }
+    Some((first as char, count))
+}
+
+/// A fence closer: three or more of the same marker then spaces only.
+fn fence_closer(content: &str) -> Option<(char, usize)> {
+    let bytes = content.as_bytes();
+    let first = *bytes.first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let count = bytes.iter().take_while(|byte| **byte == first).count();
+    if count < 3 || content[count..].bytes().any(|byte| byte != b' ') {
+        return None;
+    }
+    Some((first as char, count))
+}
+
+fn thematic_break(content: &str) -> bool {
+    let mut characters = content.chars();
+    let Some(marker) = characters.next() else {
+        return false;
+    };
+    if !matches!(marker, '-' | '*' | '_') {
+        return false;
+    }
+    let mut count = 1usize;
+    for character in characters {
+        if character == marker {
+            count += 1;
+        } else if character != ' ' {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+struct ListMarker {
+    width: usize,
+    padding: usize,
+    empty: bool,
+    ordered_start: Option<u32>,
+}
+
+fn list_marker(content: &str) -> Option<ListMarker> {
+    let bytes = content.as_bytes();
+    let first = *bytes.first()?;
+    let (marker_len, ordered_start) = if matches!(first, b'-' | b'+' | b'*') {
+        (1usize, None)
+    } else {
+        let digits = bytes
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if digits == 0 || digits > 9 {
+            return None;
+        }
+        let delimiter = *bytes.get(digits)?;
+        if delimiter != b'.' && delimiter != b')' {
+            return None;
+        }
+        (digits + 1, content[..digits].parse::<u32>().ok())
+    };
+    let padding = bytes[marker_len..]
+        .iter()
+        .take_while(|byte| **byte == b' ')
+        .count();
+    let after = marker_len + padding;
+    if padding == 0 && after < content.len() {
+        return None;
+    }
+    let empty = after >= content.len();
+    let width = if empty || padding > 4 {
+        marker_len + 1
+    } else {
+        marker_len + padding
+    };
+    Some(ListMarker {
+        width,
+        padding,
+        empty,
+        ordered_start,
+    })
+}
+
+fn atx_heading(content: &str) -> bool {
+    let hashes = content.bytes().take_while(|byte| *byte == b'#').count();
+    (1..=6).contains(&hashes) && matches!(content.as_bytes().get(hashes), None | Some(b' '))
+}
+
+fn setext_underline(content: &str) -> bool {
+    let trimmed = content.trim_end_matches(' ');
+    !trimmed.is_empty()
+        && (trimmed.bytes().all(|byte| byte == b'=') || trimmed.bytes().all(|byte| byte == b'-'))
+}
+
+/// What ends a paragraph, so a line starting with one is never its lazy
+/// continuation.
+fn paragraph_interruption(content: &str) -> bool {
+    content.starts_with('>')
+        || fence_opener(content).is_some()
+        || list_marker(content).is_some()
+        || atx_heading(content)
+        || thematic_break(content)
+}
+
+/// The byte length of a footnote definition label (`[^label]: `), the shape
+/// the renderer turns into four columns of container.
+fn footnote_definition(content: &str) -> Option<usize> {
+    if !content.starts_with("[^") {
+        return None;
+    }
+    let bytes = content.as_bytes();
+    let mut index = 2usize;
+    let mut atoms = 0usize;
+    while index < bytes.len() && atoms < 999 {
+        let character = content[index..].chars().next()?;
+        if character == '\\' {
+            let next = content[index + 1..].chars().next();
+            index += if matches!(next, Some('[' | ']')) {
+                2
+            } else {
+                1
+            };
+        } else if matches!(character, ' ' | '\t' | '\r' | '\n' | '[' | ']') {
+            break;
+        } else {
+            index += character.len_utf8();
+        }
+        atoms += 1;
+    }
+    if atoms == 0 {
+        return None;
+    }
+    let rest = content[index..].strip_prefix("]:")?;
+    let spaces = rest.bytes().take_while(|byte| *byte == b' ').count();
+    Some(index + 2 + spaces)
+}
+
+fn table_delimiter_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(r"^\|? *:?-+:? *(?:\| *:?-+:? *)*\|? *$").expect("table delimiter regex")
+    })
+}
+
+fn table_column_count(row: &str) -> usize {
+    let trimmed = row.trim_end();
+    let bytes = trimmed.as_bytes();
+    let mut columns = 1usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'\\'
+            && index + 1 < bytes.len()
+            && matches!(bytes[index + 1], b'\\' | b'|')
+        {
+            index += 2;
+            continue;
+        }
+        if bytes[index] == b'|' && index > 0 && index < bytes.len() - 1 {
+            columns += 1;
+        }
+        index += 1;
+    }
+    columns
+}
+
+fn is_table_delimiter(header: &str, line: &str) -> bool {
+    matches!(line.as_bytes().first(), Some(b'|' | b':' | b'-' | b' '))
+        && header.trim_end() != "|"
+        && (line.contains('|') || line.contains(':'))
+        && table_delimiter_regex().is_match(line)
+        && table_column_count(line) == table_column_count(header)
+}
+
+/// List recovery prefixes the first line as prose. A table delimiter or a
+/// setext underline can still turn that first block into a table or heading,
+/// which the renderer leaves literal.
+fn recovered_list_starts_with_paragraph(
+    lines: &[&str],
+    index: usize,
+    header: &str,
+    containers: &[MarkdownContainer],
+) -> bool {
+    for (offset, line) in lines[index + 1..].iter().enumerate() {
+        let source = expand_markdown_tabs(line);
+        let (position, matched) = match_markdown_containers(&source, containers, None);
+        if matched < containers.len() {
+            break;
+        }
+        let indent = markdown_indent(&source, position);
+        let content = &source[(position + indent).min(source.len())..];
+        if content.is_empty() || indent < 4 {
+            break;
+        }
+        if indent >= 8 {
+            continue;
+        }
+        if setext_underline(content) {
+            return false;
+        }
+        if paragraph_interruption(content) || footnote_definition(content).is_some() {
+            break;
+        }
+        if offset == 0 && is_table_delimiter(&format!("x {header}"), content) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Byte ranges of inline code that closes on this line. A backtick run opens a
+/// span that the next run of the matching length closes; an escaped opener
+/// tick does not start one.
+fn inline_code_ranges(line_start: usize, line: &str) -> Vec<(usize, usize)> {
+    let bytes = line.as_bytes();
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'`' {
+            let open = index;
+            while index < bytes.len() && bytes[index] == b'`' {
+                index += 1;
+            }
+            runs.push((open, index - open));
+        } else {
+            index += 1;
+        }
+    }
+    if runs.len() < 2 {
+        return Vec::new();
+    }
+    let mut runs_by_length: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (run_index, &(_, length)) in runs.iter().enumerate() {
+        runs_by_length.entry(length).or_default().push(run_index);
+    }
+    let mut cursor_by_length: HashMap<usize, usize> = HashMap::new();
+    let mut ranges = Vec::new();
+    let mut text_start = 0usize;
+    let mut run_index = 0usize;
+    while run_index < runs.len() {
+        let (open, original) = runs[run_index];
+        let mut backslashes = 0usize;
+        while open > text_start + backslashes && bytes[open - backslashes - 1] == b'\\' {
+            backslashes += 1;
+        }
+        // An escaped backtick is literal outside code spans; only closers keep
+        // backslashes literal.
+        let ticks = original - (backslashes % 2);
+        let candidates = runs_by_length.get(&ticks).map(Vec::as_slice).unwrap_or(&[]);
+        let cursor = cursor_by_length.entry(ticks).or_insert(0);
+        while *cursor < candidates.len() && candidates[*cursor] <= run_index {
+            *cursor += 1;
+        }
+        let Some(close) = candidates.get(*cursor).copied().filter(|_| ticks > 0) else {
+            run_index += 1;
+            continue;
+        };
+        ranges.push((line_start + open, line_start + runs[close].0 + original));
+        run_index = close + 1;
+        text_start = runs[close].0 + runs[close].1;
+    }
+    ranges
+}
+
+/// Lone CR becomes a line break without changing offsets or splitting CRLF
+/// into two line endings.
+fn normalize_lone_carriage_returns(text: &str) -> Cow<'_, str> {
+    if !text.contains('\r') {
+        return Cow::Borrowed(text);
+    }
+    let mut normalized = String::with_capacity(text.len());
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character == '\r' && characters.peek() != Some(&'\n') {
+            normalized.push('\n');
+        } else {
+            normalized.push(character);
+        }
+    }
+    Cow::Owned(normalized)
+}
+
+/// Byte ranges of prompt text that is Markdown code: fenced and indented code
+/// lines, and inline code that closes on its own line. A `$name` in code is a
+/// variable, not a skill mention.
+fn markdown_code_ranges(prompt: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    if !prompt.contains('`')
+        && !prompt.contains("~~~")
+        && !prompt.contains("    ")
+        && !prompt.contains('\t')
+    {
+        return ranges;
+    }
+    let normalized = normalize_lone_carriage_returns(prompt);
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let mut containers: Vec<MarkdownContainer> = Vec::new();
+    let mut fence: Option<(char, usize, bool)> = None;
+    let mut paragraph = false;
+    let mut indented_code = false;
+    // The header candidate of a table at this container depth, if any.
+    let mut table: Option<(usize, Option<String>)> = None;
+    // Depth of an item that has only its marker so far; a blank line next ends it.
+    let mut empty_item_depth = 0usize;
+    let mut line_start = 0usize;
+    for (index, raw) in lines.iter().enumerate() {
+        let start = line_start;
+        line_start += raw.len() + 1;
+        let source = expand_markdown_tabs(raw);
+        let container_count = containers.len();
+        let (mut position, matched) =
+            match_markdown_containers(&source, &containers, empty_item_depth.checked_sub(1));
+        empty_item_depth = 0;
+        let mut indent = markdown_indent(&source, position);
+        let mut content = &source[(position + indent).min(source.len())..];
+        let previous_table = table.take();
+
+        if let Some((marker, count, fence_indented)) = fence {
+            if matched == containers.len() {
+                if content.is_empty() {
+                    continue;
+                }
+                // A fence written inside indented code ends with that code.
+                if !fence_indented || indent >= 4 {
+                    ranges.push((start, start + raw.len()));
+                    if (fence_indented || indent <= 3) && content.starts_with(marker) {
+                        if let Some((closer, closer_count)) = fence_closer(content) {
+                            if closer == marker && closer_count >= count {
+                                fence = None;
+                                paragraph = false;
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            fence = None;
+            paragraph = false;
+        }
+
+        if matched < containers.len() {
+            let recovered_after_match =
+                containers[matched..].contains(&MarkdownContainer::RecoveredListCode);
+            if paragraph
+                && !content.is_empty()
+                && !recovered_after_match
+                && (indent >= 4
+                    || (!paragraph_interruption(content) && footnote_definition(content).is_none()))
+            {
+                ranges.extend(inline_code_ranges(start, raw));
+                continue;
+            }
+            containers.truncate(matched);
+            paragraph = false;
+            indented_code = false;
+        }
+        // micromark decides this once per line, and not at all on a line that
+        // closed a container.
+        let interrupts = paragraph || indented_code;
+        let closed_container = matched < container_count;
+
+        loop {
+            if content.is_empty() {
+                paragraph = false;
+                break;
+            }
+            let first = content.as_bytes()[0];
+            let opener = if first == b'`' || first == b'~' {
+                fence_opener(content)
+            } else {
+                None
+            };
+            if indent >= 4 {
+                if !paragraph && !closed_container {
+                    indented_code = true;
+                }
+                match (opener, paragraph) {
+                    (Some((marker, count)), false) => {
+                        fence = Some((marker, count, true));
+                        ranges.push((start, start + raw.len()));
+                    }
+                    (None, false) => ranges.push((start, start + raw.len())),
+                    (_, true) => ranges.extend(inline_code_ranges(start, raw)),
+                }
+                break;
+            }
+            indented_code = false;
+            if let Some((marker, count)) = opener {
+                fence = Some((marker, count, false));
+                ranges.push((start, start + raw.len()));
+                break;
+            }
+            if content.starts_with('>') {
+                containers.push(MarkdownContainer::Blockquote);
+                position = blockquote_content_start(&source, position + indent);
+                paragraph = false;
+                indent = markdown_indent(&source, position);
+                content = &source[(position + indent).min(source.len())..];
+                continue;
+            }
+            if thematic_break(content) {
+                ranges.push((start, start + raw.len()));
+                paragraph = false;
+                break;
+            }
+            if content.starts_with("[^") {
+                if let Some(length) = footnote_definition(content) {
+                    containers.push(MarkdownContainer::Indent(4));
+                    position = (position + indent + length).min(source.len());
+                    paragraph = false;
+                    indent = markdown_indent(&source, position);
+                    content = &source[(position + indent).min(source.len())..];
+                    continue;
+                }
+            }
+            if let Some(marker) = list_marker(content) {
+                // Only a non-empty item, numbered 1 if ordered, starts a list in
+                // the middle of a block.
+                let blocked = interrupts
+                    && (marker.empty || marker.ordered_start.is_some_and(|number| number != 1));
+                if !blocked {
+                    let empty_item = marker.empty;
+                    let padding = marker.padding;
+                    containers.push(MarkdownContainer::Indent(indent + marker.width));
+                    if empty_item {
+                        empty_item_depth = containers.len();
+                    }
+                    position = (position + indent + marker.width).min(source.len());
+                    paragraph = false;
+                    indent = markdown_indent(&source, position);
+                    content = &source[(position + indent).min(source.len())..];
+                    // The renderer recovers same-line indented list code with
+                    // whitespace left in its value.
+                    if !empty_item
+                        && padding > 5
+                        && recovered_list_starts_with_paragraph(&lines, index, content, &containers)
+                    {
+                        containers.push(MarkdownContainer::RecoveredListCode);
+                        ranges.extend(inline_code_ranges(start, raw));
+                        paragraph = true;
+                        break;
+                    }
+                    continue;
+                }
+            }
+            let heading = atx_heading(content) || (paragraph && setext_underline(content));
+            ranges.extend(inline_code_ranges(start, raw));
+            if heading {
+                paragraph = false;
+            } else if previous_table.as_ref().is_some_and(|(depth, header)| {
+                *depth == containers.len()
+                    && !closed_container
+                    && header
+                        .as_deref()
+                        .is_none_or(|header| is_table_delimiter(header, content))
+            }) {
+                table = Some((containers.len(), None));
+                paragraph = false;
+            } else {
+                table = Some((containers.len(), Some(content.to_string())));
+                paragraph = true;
+            }
+            break;
+        }
+    }
+    ranges
+}
+
 fn mentions_in_text(
     text: &str,
     known: &[DispatchSkill],
@@ -53,7 +635,9 @@ fn mentions_in_text(
 ) -> Vec<(usize, usize, String)> {
     let characters = text.char_indices().collect::<Vec<_>>();
     let blockquoted = blockquote_line_ranges(text);
+    let code = markdown_code_ranges(text);
     let mut blockquote_index = 0usize;
+    let mut code_index = 0usize;
     let mut skip_index = 0usize;
     let mut mentions = Vec::new();
     for (index, &(byte, character)) in characters.iter().enumerate() {
@@ -74,6 +658,15 @@ fn mentions_in_text(
         }
         if blockquoted
             .get(blockquote_index)
+            .is_some_and(|&(start, end)| byte >= start && byte < end)
+        {
+            continue;
+        }
+        while code_index < code.len() && code[code_index].1 <= byte {
+            code_index += 1;
+        }
+        if code
+            .get(code_index)
             .is_some_and(|&(start, end)| byte >= start && byte < end)
         {
             continue;
@@ -476,6 +1069,87 @@ mod tests {
             prompt_for_provider_from_in(ProviderId::Claude, with_real, None, cwd.path()),
             "/demo > use $demo here\n\nplease fix the build"
         );
+    }
+
+    #[test]
+    fn a_skill_mention_inside_code_stays_literal() {
+        let known = named(&["review", "deploy", "ship"]);
+        for code in [
+            "```sh\necho $deploy now\n```",
+            "Why does `echo $deploy now` fail?",
+            "Use ``echo $deploy now`` here",
+            ">     echo $deploy now",
+            "    echo $deploy now",
+            "\techo $deploy now",
+            "~~~\necho $deploy now\n~~~",
+            "````\necho $deploy now\n```\n````",
+            "  ```sh\n  echo $deploy now\n  ```",
+            "- run:\n  ```sh\n  echo $deploy now\n  ```",
+            "```sh\necho $deploy now",
+            "p\n1. a\n\n       $deploy now",
+            "p\n2. a\n\n       $deploy now",
+            "> quote\n\n    $deploy now",
+            "- item\n\n      $deploy now",
+        ] {
+            assert_eq!(
+                rewrite_claude_prompt(code, &known),
+                code,
+                "a code mention stays literal in {code:?}"
+            );
+        }
+        let prompt = "Use $review here\n\nWhy does `echo $deploy now` fail?\n\nthen $ship it";
+        assert_eq!(
+            rewrite_claude_prompt(prompt, &known),
+            "/ship Use $review here\n\nWhy does `echo $deploy now` fail?\n\nthen it"
+        );
+        let fenced = "```sh\necho $deploy now\n```\n$ship a fix";
+        assert_eq!(
+            rewrite_claude_prompt(fenced, &known),
+            "/ship ```sh\necho $deploy now\n```\na fix"
+        );
+        assert_eq!(
+            rewrite_claude_prompt("`ls` then $review it", &known),
+            "/review `ls` then it"
+        );
+        let earlier = "$review this\n\n```sh\necho $review\n```";
+        assert_eq!(
+            rewrite_claude_prompt(earlier, &known),
+            "/review this\n\n```sh\necho $review\n```"
+        );
+    }
+
+    #[test]
+    fn an_indented_paragraph_or_list_continuation_still_dispatches() {
+        let known = named(&["review"]);
+        assert_eq!(
+            rewrite_claude_prompt("use it\n    $review now", &known),
+            "/review use it now"
+        );
+        assert_eq!(
+            rewrite_claude_prompt("- item\n    $review now", &known),
+            "/review - item now"
+        );
+        assert_eq!(
+            rewrite_claude_prompt("- item\n\n    $review now", &known),
+            "/review - item now"
+        );
+        for (prompt, expected) in [
+            ("p\n1. a\n    $review now", "/review p\n1. a now"),
+            ("p\n2. a\n    $review now", "/review p\n2. a now"),
+            ("p\n1. a\n\n    $review now", "/review p\n1. a now"),
+            ("> quote\n    $review now", "/review > quote now"),
+            ("- item\n\n    $review now", "/review - item now"),
+            (
+                "-      code $review\n    paragraph $review",
+                "/review -      code $review\n    paragraph",
+            ),
+        ] {
+            assert_eq!(
+                rewrite_claude_prompt(prompt, &known),
+                expected,
+                "{prompt:?}"
+            );
+        }
     }
 
     #[test]

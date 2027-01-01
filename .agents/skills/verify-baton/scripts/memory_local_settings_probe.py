@@ -21,12 +21,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from tui_probe import Screen, pump, reap, set_size, wait_for  # noqa: E402
+from tui_probe import Screen, pump, reap, set_size, unique_suffix, wait_for  # noqa: E402
 
 
 def screen_lines(transcript: bytearray, width: int, height: int) -> list[str]:
@@ -68,6 +67,7 @@ def scenario_a(
         "CLAUDE_COWORK_MEMORY_PATH_OVERRIDE",
         "CLAUDE_CODE_REMOTE_MEMORY_DIR",
         "CLAUDE_CODE_PROJECT_DIR_NAME",
+        "CLAUDE_CODE_REMOTE",
     ):
         env.pop(key, None)
     env.update(
@@ -139,6 +139,7 @@ def scenario_b(
         "CLAUDE_COWORK_MEMORY_PATH_OVERRIDE",
         "CLAUDE_CODE_REMOTE_MEMORY_DIR",
         "CLAUDE_CODE_PROJECT_DIR_NAME",
+        "CLAUDE_CODE_REMOTE",
     ):
         env.pop(key, None)
     env.update(
@@ -218,7 +219,7 @@ def main() -> int:
             )
     finally:
         shutil.rmtree(root, ignore_errors=True)
-    evidence = Path(args.evidence_dir) / f"memory-local-settings-{int(time.time())}"
+    evidence = Path(args.evidence_dir) / f"memory-local-settings-{unique_suffix()}"
     evidence.mkdir(parents=True, exist_ok=True)
     summary = {"checks": checks, "passed": all(checks.values()), "evidence": str(evidence)}
     (evidence / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")

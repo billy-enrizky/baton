@@ -238,12 +238,16 @@ fn settings_roots(cwd: &Path, env: &MemoryEnvironment) -> SettingsRoots {
 /// session starts below it. The file stays beside `.claude/settings.json` in
 /// the working directory outside a repository, when the repository root is
 /// the home directory, on Windows, or when the repository root, its `.git`
-/// entry, or its `.claude` entry cannot be verified as owned by the current
-/// user.
+/// entry, or its `.claude` entry is a symlink, is not owned by the current
+/// user, or `.claude` is not a directory.
 fn local_settings_root(root: &Path, memory_root: &Path, home_dir: &Path) -> PathBuf {
-    if local_settings_at_repository_root(memory_root, home_dir, cfg!(unix), |path| {
-        settings_entry_owned_by_user(path)
-    }) {
+    if local_settings_at_repository_root(
+        memory_root,
+        home_dir,
+        cfg!(unix),
+        settings_entry_owned_by_user,
+        Path::is_dir,
+    ) {
         memory_root.to_path_buf()
     } else {
         root.to_path_buf()
@@ -254,21 +258,26 @@ fn local_settings_at_repository_root(
     memory_root: &Path,
     home_dir: &Path,
     has_uid_ownership: bool,
-    owned: impl Fn(&Path) -> bool,
+    owned_entry: impl Fn(&Path) -> bool,
+    is_directory: impl Fn(&Path) -> bool,
 ) -> bool {
     if !has_uid_ownership || same_path(memory_root, home_dir) {
         return false;
     }
-    owned(memory_root) && owned(&memory_root.join(".git")) && owned(&memory_root.join(".claude"))
+    let claude = memory_root.join(".claude");
+    owned_entry(memory_root)
+        && owned_entry(&memory_root.join(".git"))
+        && owned_entry(&claude)
+        && is_directory(&claude)
 }
 
 #[cfg(unix)]
 fn settings_entry_owned_by_user(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let Ok(metadata) = std::fs::metadata(path) else {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
         return false;
     };
-    metadata.uid() == unsafe { libc::geteuid() }
+    !metadata.file_type().is_symlink() && metadata.uid() == unsafe { libc::geteuid() }
 }
 
 #[cfg(not(unix))]
@@ -3046,22 +3055,27 @@ mod tests {
                 || path == repo.join(".git").as_path()
                 || path == repo.join(".claude").as_path()
         };
+        let claude_dir = |path: &Path| path == repo.join(".claude").as_path();
         assert!(local_settings_at_repository_root(
-            repo, home, true, all_owned
+            repo, home, true, all_owned, claude_dir
         ));
         assert!(!local_settings_at_repository_root(
-            repo, home, false, all_owned
+            repo, home, false, all_owned, claude_dir
         ));
         assert!(!local_settings_at_repository_root(
-            repo, repo, true, all_owned
+            repo, repo, true, all_owned, claude_dir
         ));
         for entry in [repo.to_path_buf(), repo.join(".git"), repo.join(".claude")] {
             let owned = |path: &Path| path != entry.as_path() && all_owned(path);
             assert!(
-                !local_settings_at_repository_root(repo, home, true, owned),
+                !local_settings_at_repository_root(repo, home, true, owned, claude_dir),
                 "{entry:?} must be owned"
             );
         }
+        assert!(
+            !local_settings_at_repository_root(repo, home, true, all_owned, |_| false),
+            "the .claude entry must be a directory"
+        );
     }
 
     #[test]
@@ -3074,6 +3088,59 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
+        let subdir = repo.path().join("packages").join("api");
+        std::fs::create_dir_all(subdir.join(".claude")).unwrap();
+        std::fs::write(
+            subdir.join(".claude").join("settings.local.json"),
+            r#"{"autoMemoryEnabled":false}"#,
+        )
+        .unwrap();
+        let mut env = environment(repo.path());
+        env.home_dir = repo.path().join("home");
+        let listing = discover(&subdir, &env);
+        assert!(!listing.auto_memory.enabled);
+        assert_eq!(listing.auto_memory.enabled_source, "local settings");
+    }
+
+    #[test]
+    fn a_regular_file_at_the_repository_claude_entry_keeps_local_settings_in_the_working_directory()
+    {
+        let repo = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(repo.path().join(".claude"), "not a directory").unwrap();
+        let subdir = repo.path().join("packages").join("api");
+        std::fs::create_dir_all(subdir.join(".claude")).unwrap();
+        std::fs::write(
+            subdir.join(".claude").join("settings.local.json"),
+            r#"{"autoMemoryEnabled":false}"#,
+        )
+        .unwrap();
+        let mut env = environment(repo.path());
+        env.home_dir = repo.path().join("home");
+        let listing = discover(&subdir, &env);
+        assert!(!listing.auto_memory.enabled);
+        assert_eq!(listing.auto_memory.enabled_source, "local settings");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_repository_entry_keeps_local_settings_in_the_working_directory() {
+        let repo = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let target = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(target.path().join("claude")).unwrap();
+        std::os::unix::fs::symlink(target.path().join("claude"), repo.path().join(".claude"))
+            .unwrap();
         let subdir = repo.path().join("packages").join("api");
         std::fs::create_dir_all(subdir.join(".claude")).unwrap();
         std::fs::write(

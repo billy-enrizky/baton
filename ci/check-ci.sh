@@ -376,19 +376,6 @@ def without_main_branch_cache_condition(steps)
 end
 
 
-# The Build and Check steps may source the trusted helper that enables the
-# workspace-only parallel rustc frontend. The exact source line is the only
-# admitted change; every command, budget, and other step stays comparable.
-RUSTC_PARALLEL_SOURCE = %q{. "$RUNNER_TEMP/trusted-ci/rustc-parallel-env.sh"}.freeze
-
-def without_rustc_parallel_source(steps)
-  Array(steps).map do |step|
-    run = step["run"].to_s
-    next step unless run.include?(RUSTC_PARALLEL_SOURCE)
-    step.merge("run" => run.lines.reject { |line| line.chomp == RUSTC_PARALLEL_SOURCE }.join)
-  end
-end
-
 # A debt ratchet may read the head baseline file while the counting logic
 # stays trusted. The base and head forms of that path normalize to one token, so
 # the path swap is the only change CI013 admits inside a debt command.
@@ -718,10 +705,6 @@ elsif File.file?(base_path)
     base_job = base_job.merge(
       "steps" => without_main_branch_cache_condition(base_job["steps"]),
     )
-    if %w[build check].include?(name)
-      head_job = head_job.merge("steps" => without_rustc_parallel_source(head_job["steps"]))
-      base_job = base_job.merge("steps" => without_rustc_parallel_source(base_job["steps"]))
-    end
     if %w[check debt].include?(name)
       head_job = head_job.merge("steps" => without_debt_baseline_paths(head_job["steps"]))
       base_job = base_job.merge("steps" => without_debt_baseline_paths(base_job["steps"]))

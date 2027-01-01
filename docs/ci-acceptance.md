@@ -1,3 +1,13 @@
+## 2026-12-31 Parallel rustc frontend does not speed Build or Check
+
+PR #2560 sourced `ci/rustc-parallel-env.sh` in the Build and Check steps. Three same-window `workflow_dispatch` pairs compared main `68c22befd` (runs 53059149472, 53060051148, 53061899266) against the branch (runs 53059153004, 53060055001, 53061903235). The Build step's `cargo build --locked --bin baton` finished in 31.72, 31.02, and 34.86 seconds on main (mean 32.53) against 34.20, 28.50, and 34.41 seconds on the branch (mean 32.37), a difference inside runner variance.
+
+The Check step could not use the wrapper: `cargo clippy` replaces `RUSTC_WORKSPACE_WRAPPER` with its own `clippy-driver`, and a logging wrapper exported as `RUSTC_WORKSPACE_WRAPPER` recorded 0 calls under `cargo clippy --locked --lib`. `clippy-driver` rejects `-Zthreads` on the stable toolchain ("the option `Z` is only accepted on the nightly compiler"), and exporting `RUSTC_BOOTSTRAP=1` to allow it marks every dependency dirty in cargo ("the env variable RUSTC_BOOTSTRAP changed"), which would rebuild the whole cache.
+
+PR #2560 was closed without merging. This change removes the allowance it existed for: `ci/check-ci.sh` no longer admits the `rustc-parallel-env.sh` source line in Build and Check, and `ci/rustc-parallel-env.sh`, its three fixtures, and its selftest block are deleted. The Test and Windows jobs keep their own inline wrappers, which predate this allowance.
+
+Cost: six workflow_dispatch runs; no paid runner and nothing new that needs an account, secret, or increased spend.
+
 ## 2026-12-31 Parallel rustc frontend for the Windows cross-check
 
 The windows job's two `cargo check` commands compile the workspace crate with the single-threaded frontend, so the job stayed at 65 to 75 seconds after the Test step change. The `Windows cross-compiler` step now writes the same workspace-only `RUSTC_WORKSPACE_WRAPPER` (`RUSTC_BOOTSTRAP=1`, `-Zthreads="$(nproc)"`) to `$GITHUB_ENV`, so both `Windows cross-check` steps inherit it; the dependency units stay unwrapped and the cargo cache stays valid.

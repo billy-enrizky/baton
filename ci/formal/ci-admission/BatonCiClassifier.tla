@@ -3,16 +3,19 @@ EXTENDS Naturals, FiniteSets, TLC
 
 \* The classifier is a decision table: an event and a changed-path class map to
 \* the workflow outputs that select the gates. Mutations flip one cell and each
-\* must violate its invariant.
+\* must violate its invariant. The windows output models the Windows
+\* cross-check condition `event != 'pull_request' || build_needed == 'true'`,
+\* which follows the build output.
 CONSTANTS ExtensionSkipsExtension,
           ExtensionRunsRust,
+          ExtensionKeepsWindows,
           DocsRunsGate,
           UnknownSkipsRust,
           NonPrSkipsGate
 
 Events == {"pull_request", "push", "merge_group", "workflow_dispatch", "unknown"}
 Classes == {"empty", "docs", "extension", "code", "meta", "unknown"}
-Gates == {"check", "build", "test", "debt", "extension"}
+Gates == {"check", "build", "test", "debt", "extension", "windows"}
 Outputs == Gates \cup {"docs_only"}
 
 VARIABLES event, pathClass, outputs
@@ -47,6 +50,10 @@ ComputedOutputs(e, c) ==
                ELSE IF UnknownSkipsRust /\ isPr /\ c = "unknown" /\ o = "build" THEN FALSE
                ELSE IF NonPrSkipsGate /\ ~isPr /\ o = "test" THEN FALSE
                ELSE base[o]
+          [] o = "windows" ->
+               IF ExtensionRunsRust /\ isPr /\ c = "extension" THEN TRUE
+               ELSE IF ExtensionKeepsWindows /\ isPr /\ c = "extension" THEN TRUE
+               ELSE base[o]
           [] o = "debt" -> base[o]
      ]
 
@@ -71,24 +78,27 @@ TypeOK ==
 ExtensionOnlySkipsRust ==
   event = "pull_request" /\ pathClass = "extension" =>
     /\ ~outputs["check"] /\ ~outputs["build"] /\ ~outputs["test"] /\ ~outputs["debt"]
-    /\ outputs["extension"] /\ ~outputs["docs_only"]
+    /\ ~outputs["windows"] /\ outputs["extension"] /\ ~outputs["docs_only"]
 
 DocsOnlyRunsNothing ==
   event = "pull_request" /\ pathClass = "docs" =>
     /\ ~outputs["check"] /\ ~outputs["build"] /\ ~outputs["test"] /\ ~outputs["debt"]
-    /\ ~outputs["extension"] /\ outputs["docs_only"]
+    /\ ~outputs["windows"] /\ ~outputs["extension"] /\ outputs["docs_only"]
 
 StrongerClassesRunRust ==
   event = "pull_request" /\ pathClass \in {"empty", "code", "meta", "unknown"} =>
     /\ outputs["check"] /\ outputs["build"] /\ outputs["test"] /\ outputs["debt"]
-    /\ outputs["extension"] /\ ~outputs["docs_only"]
+    /\ outputs["windows"] /\ outputs["extension"] /\ ~outputs["docs_only"]
 
 NonPrRunsEveryGate ==
   event # "pull_request" =>
     /\ outputs["check"] /\ outputs["build"] /\ outputs["test"] /\ outputs["debt"]
-    /\ outputs["extension"] /\ ~outputs["docs_only"]
+    /\ outputs["windows"] /\ outputs["extension"] /\ ~outputs["docs_only"]
 
 ExtensionRunsUnlessDocs ==
   outputs["extension"] <=> ~outputs["docs_only"]
+
+WindowsFollowsBuild ==
+  outputs["windows"] <=> outputs["build"]
 
 ===============================================================================

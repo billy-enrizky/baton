@@ -1262,6 +1262,247 @@ async function removeTabActionGate(page: import("playwright").Page) {
   });
 }
 
+/// Wraps chrome.runtime.sendMessage so one thread-delete host request can be
+/// held in flight while the test inspects the delete dialog's locked state
+/// and resolves it with a transport timeout.
+async function installThreadDeleteGate(page: import("playwright").Page) {
+  await page.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    const gate = {
+      original,
+      hold: 0,
+      calls: [] as Array<{ command: string; args: Record<string, unknown> }>,
+      held: [] as Array<{
+        command: string;
+        args: Record<string, unknown>;
+        resolve: (value: unknown) => void;
+      }>,
+    };
+    (window as unknown as { __batonThreadDeleteGate?: typeof gate }).__batonThreadDeleteGate =
+      gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const request = (
+        message as {
+          request?: { command?: string; args?: Record<string, unknown> };
+        } | null
+      )?.request;
+      const command = request?.command;
+      if (command === "thread-delete") {
+        const args = request?.args ?? {};
+        gate.calls.push({ command, args });
+        if (gate.hold > 0) {
+          gate.hold -= 1;
+          return await new Promise((resolve) => {
+            gate.held.push({ command, args, resolve });
+          });
+        }
+      }
+      return original(message);
+    }) as typeof runtime.sendMessage;
+  });
+}
+
+function holdThreadDeleteGate(page: import("playwright").Page) {
+  return page.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonThreadDeleteGate?: { hold: number } }
+    ).__batonThreadDeleteGate;
+    if (!gate) throw new Error("thread delete gate missing");
+    gate.hold += 1;
+  });
+}
+
+function threadDeleteGateCalls(
+  page: import("playwright").Page,
+): Promise<Array<{ command: string; args: Record<string, unknown> }>> {
+  return page.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonThreadDeleteGate?: {
+          calls: Array<{ command: string; args: Record<string, unknown> }>;
+        };
+      }
+    ).__batonThreadDeleteGate;
+    return gate?.calls ?? [];
+  });
+}
+
+function waitThreadDeleteGateHeld(page: import("playwright").Page, count: number) {
+  return page.waitForFunction(
+    (expected) =>
+      ((window as unknown as { __batonThreadDeleteGate?: { held: unknown[] } })
+        .__batonThreadDeleteGate?.held.length ?? 0) >= expected,
+    count,
+    { timeout: 20000 },
+  );
+}
+
+function resolveThreadDeleteGateHeld(
+  page: import("playwright").Page,
+  reply: unknown,
+): Promise<{ command: string; args: Record<string, unknown> }> {
+  return page.evaluate((value) => {
+    const gate = (
+      window as unknown as {
+        __batonThreadDeleteGate?: {
+          held: Array<{
+            command: string;
+            args: Record<string, unknown>;
+            resolve: (reply: unknown) => void;
+          }>;
+        };
+      }
+    ).__batonThreadDeleteGate;
+    const held = gate?.held.shift();
+    if (!held) throw new Error("missing held thread delete request");
+    held.resolve(value);
+    return { command: held.command, args: held.args };
+  }, reply);
+}
+
+async function removeThreadDeleteGate(page: import("playwright").Page) {
+  await page.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonThreadDeleteGate?: {
+          original: (...args: unknown[]) => Promise<unknown>;
+        };
+      }
+    ).__batonThreadDeleteGate;
+    if (!gate) return;
+    (
+      chrome.runtime as unknown as {
+        sendMessage: (...args: unknown[]) => Promise<unknown>;
+      }
+    ).sendMessage = gate.original;
+    delete (window as unknown as { __batonThreadDeleteGate?: unknown })
+      .__batonThreadDeleteGate;
+  });
+}
+
+/// Proves the Thread delete dialog owns one confirm run. While a held
+/// thread-delete request is in flight the dialog stays open, the confirm shows
+/// a spinner with aria-busy, Cancel is disabled, Escape is ignored, and a
+/// second confirm click sends no second request. Resolving the held request
+/// with a transport timeout keeps the same dialog and target with the plain
+/// error and an idle confirm for the retry.
+async function proveThreadDeleteLifecycle(
+  page: import("playwright").Page,
+  dialog: import("playwright").Locator,
+) {
+  await installThreadDeleteGate(page);
+  await holdThreadDeleteGate(page);
+  await dialog.locator('[data-action="confirm-delete-thread"]').click();
+  await waitThreadDeleteGateHeld(page, 1);
+  const held = await page.evaluate(() => {
+    const el = document.querySelector<HTMLDialogElement>("[data-thread-delete-dialog]");
+    const confirm = el?.querySelector<HTMLButtonElement>(
+      '[data-action="confirm-delete-thread"]',
+    );
+    const cancel = el?.querySelector<HTMLButtonElement>(
+      '[data-action="cancel-delete-thread"]',
+    );
+    return {
+      open: el?.open ?? false,
+      confirmText: confirm?.textContent?.trim() ?? "",
+      confirmDisabled: confirm?.disabled ?? false,
+      confirmBusy: confirm?.getAttribute("aria-busy") ?? null,
+      confirmSpinner: confirm?.querySelector("[data-spinner]") !== null,
+      cancelDisabled: cancel?.disabled ?? false,
+    };
+  });
+  if (
+    !held.open ||
+    held.confirmText !== "Deleting..." ||
+    !held.confirmDisabled ||
+    held.confirmBusy !== "true" ||
+    !held.confirmSpinner ||
+    !held.cancelDisabled
+  ) {
+    throw new Error(`the held delete dialog is not locked: ${JSON.stringify(held)}`);
+  }
+  if (process.env.BATON_E2E_THREAD_DELETE_RACE_SCREENSHOT) {
+    const previous = page.viewportSize();
+    await page.setViewportSize({ width: 1448, height: 1018 });
+    await page.screenshot({
+      path: process.env.BATON_E2E_THREAD_DELETE_RACE_SCREENSHOT,
+    });
+    if (previous) await page.setViewportSize(previous);
+  }
+  // Escape and a second confirm click while the delete is in flight must not
+  // close the dialog or start another request.
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => {
+    document
+      .querySelector<HTMLButtonElement>(
+        '[data-thread-delete-dialog] [data-action="confirm-delete-thread"]',
+      )
+      ?.click();
+  });
+  const whileHeld = await page.evaluate(() => ({
+    open: document.querySelector("[data-thread-delete-dialog]") !== null,
+    confirmText:
+      document
+        .querySelector(
+          '[data-thread-delete-dialog] [data-action="confirm-delete-thread"]',
+        )
+        ?.textContent?.trim() ?? "",
+  }));
+  const heldCalls = await threadDeleteGateCalls(page);
+  if (
+    !whileHeld.open ||
+    whileHeld.confirmText !== "Deleting..." ||
+    heldCalls.length !== 1
+  ) {
+    throw new Error(
+      `a held delete accepted a second confirm: ${JSON.stringify({ whileHeld, heldCalls })}`,
+    );
+  }
+  const released = await resolveThreadDeleteGateHeld(page, {
+    ok: false,
+    error: "Error: native host timed out (thread-delete)",
+  });
+  if (released.command !== "thread-delete") {
+    throw new Error(`thread delete gate held ${released.command}`);
+  }
+  await dialog
+    .locator('[data-action="confirm-delete-thread"]:not([disabled])')
+    .waitFor({ timeout: 15000 });
+  const failed = await page.evaluate(() => {
+    const el = document.querySelector<HTMLDialogElement>("[data-thread-delete-dialog]");
+    const confirm = el?.querySelector<HTMLButtonElement>(
+      '[data-action="confirm-delete-thread"]',
+    );
+    const cancel = el?.querySelector<HTMLButtonElement>(
+      '[data-action="cancel-delete-thread"]',
+    );
+    return {
+      open: el?.open ?? false,
+      error: el?.querySelector('[role="alert"]')?.textContent?.trim() ?? "",
+      confirmText: confirm?.textContent?.trim() ?? "",
+      confirmDisabled: confirm?.disabled ?? false,
+      confirmBusy: confirm?.getAttribute("aria-busy") ?? null,
+      cancelDisabled: cancel?.disabled ?? false,
+      banner: document.querySelector(".workspace__error")?.textContent?.trim() ?? "",
+    };
+  });
+  if (
+    !failed.open ||
+    failed.error !== "Baton Helper is not responding." ||
+    failed.confirmText !== "Delete thread" ||
+    failed.confirmDisabled ||
+    failed.confirmBusy !== null ||
+    failed.cancelDisabled ||
+    failed.banner !== ""
+  ) {
+    throw new Error(`a failed delete lost its retry: ${JSON.stringify(failed)}`);
+  }
+  await removeThreadDeleteGate(page);
+}
+
 // request shows only its own row spinner and drops a repeat click, another
 /// row and a page action settle independently, a timeout shows the plain
 /// error with Try again inline in that row (never the workspace banner), and
@@ -10968,6 +11209,7 @@ try {
     .locator('[data-thread-menu] [data-action="delete-thread"]')
     .click();
   await deleteDialog.waitFor({ timeout: 10000 });
+  await proveThreadDeleteLifecycle(workspace, deleteDialog);
   await deleteDialog.locator('[data-action="confirm-delete-thread"]').click();
   await deleteDialog.waitFor({ state: "detached", timeout: 30000 });
   await deleteRow.waitFor({ state: "detached", timeout: 15000 });

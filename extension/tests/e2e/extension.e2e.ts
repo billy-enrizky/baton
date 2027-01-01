@@ -1373,17 +1373,27 @@ async function installUpdateRowGate(page: import("playwright").Page) {
       sendMessage: (...args: unknown[]) => Promise<unknown>;
     };
     const original = runtime.sendMessage.bind(chrome.runtime);
-    const counters = window as unknown as { __batonUpdateChecks?: number };
+    const counters = window as unknown as {
+      __batonUpdateChecks?: number;
+      __batonUpdateCheckSettled?: number;
+    };
     counters.__batonUpdateChecks = 0;
+    counters.__batonUpdateCheckSettled = 0;
     if (sessionStorage.getItem("batonUpdateGate") !== "on") {
       runtime.sendMessage = (async (message: unknown) => {
         const command = (message as { request?: { command?: string } } | null)
           ?.request?.command;
-        const reply = await original(message);
         if (command === "update-check") {
           counters.__batonUpdateChecks = (counters.__batonUpdateChecks ?? 0) + 1;
         }
-        return reply;
+        try {
+          return await original(message);
+        } finally {
+          if (command === "update-check") {
+            counters.__batonUpdateCheckSettled =
+              (counters.__batonUpdateCheckSettled ?? 0) + 1;
+          }
+        }
       }) as typeof runtime.sendMessage;
       return;
     }
@@ -1602,8 +1612,8 @@ async function proveUpdateRowLifecycle(workspace: import("playwright").Page) {
   await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
   await workspace.waitForFunction(
     () =>
-      ((window as unknown as { __batonUpdateChecks?: number })
-        .__batonUpdateChecks ?? 0) >= 1,
+      ((window as unknown as { __batonUpdateCheckSettled?: number })
+        .__batonUpdateCheckSettled ?? 0) >= 1,
     undefined,
     { timeout: 15000 },
   );

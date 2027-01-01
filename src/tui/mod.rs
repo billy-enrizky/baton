@@ -13864,6 +13864,11 @@ fn apply_archive_command(
         ArchiveOutcome::Archived => {
             forget_open_tab(state, &target.id);
             if target.id == current_id {
+                // The archived thread's draft is dropped, so clear the
+                // composer before `/new` stashes it back under that id.
+                state.set_input(String::new());
+                state.pending_images.clear();
+                state.pending_files.clear();
                 handle_command(state, store, engine_command_sender, "/new");
             }
             state.notice = Some(format!(
@@ -106428,6 +106433,25 @@ exit 1
         assert!(!state.thread_draft_cursors.contains_key(&second.id));
         assert_eq!(state.open_tabs[0].id(), first);
         assert_eq!(state.thread.id, first);
+    }
+
+    #[test]
+    fn archiving_the_active_thread_drops_its_draft_and_caret() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let archived = state.thread.id.clone();
+        state.set_input("archived draft".into());
+        state.input_cursor = 4;
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        apply_archive_command(&mut state, &store, &sender, true, None);
+        assert_ne!(state.thread.id, archived);
+        assert_eq!(state.input, "");
+        assert_eq!(state.input_cursor, 0);
+        assert!(!state.thread_drafts.contains_key(&archived));
+        assert!(!state.thread_draft_cursors.contains_key(&archived));
+        assert_eq!(state.open_tabs.len(), 1);
+        assert_eq!(state.open_tabs[0].id(), state.thread.id);
     }
 
     #[test]

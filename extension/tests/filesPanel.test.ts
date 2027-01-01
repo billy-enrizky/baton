@@ -240,9 +240,16 @@ describe("files panel model", () => {
     const begin = beginFilesSearch(INITIAL_FILES_PANEL, SCOPE_A, "demo");
     if (!begin) return impossible();
     const failed = filesSearchFailed(begin.state, begin.request, "timeout");
+    expect(failed.failures.search).toEqual({
+      channel: "search",
+      scopeKey: SCOPE_A,
+      query: "demo",
+      message: "timeout",
+    });
     expect(filesPanelView(failed, SCOPE_A).searchError).toBe("timeout");
     const retry = beginFilesSearch(failed, SCOPE_A, "demo");
     if (!retry) return impossible();
+    expect(retry.state.failures.search).toBeUndefined();
     expect(filesPanelView(retry.state, SCOPE_A).searchError).toBeNull();
     const done = filesSearchDone(
       retry.state,
@@ -305,6 +312,12 @@ describe("files panel model", () => {
     const again = beginFilesGrep(done, SCOPE_A, "probe line");
     if (!again) return impossible();
     const failed = filesGrepFailed(again.state, again.request, "timeout");
+    expect(failed.failures.grep).toEqual({
+      channel: "grep",
+      scopeKey: SCOPE_A,
+      query: "probe line",
+      message: "timeout",
+    });
     expect(filesPanelView(failed, SCOPE_A).grepError).toBe("timeout");
     expect(filesPanelView(failed, SCOPE_A).grep).toEqual(view.grep);
   });
@@ -326,25 +339,42 @@ describe("files panel model", () => {
     const search = beginFilesSearch(state, SCOPE_A, "demo");
     if (!search) return impossible();
     state = filesSearchFailed(search.state, search.request, "search down");
+    expect(state.failures.list).toEqual({
+      channel: "list",
+      scopeKey: SCOPE_A,
+      query: "",
+      message: "list down",
+    });
     const cleared = clearFilesFailure(state, "list");
+    expect(cleared.failures.list).toBeUndefined();
     expect(filesPanelView(cleared, SCOPE_A).listError).toBeNull();
     expect(filesPanelView(cleared, SCOPE_A).searchError).toBe("search down");
     expect(clearFilesFailure(cleared, "list")).toBe(cleared);
   });
 
   it("editing the filter clears the previous search rows and failure only", () => {
-    const search = beginFilesSearch(INITIAL_FILES_PANEL, SCOPE_A, "demo");
+    const list = beginFilesList(INITIAL_FILES_PANEL, SCOPE_A);
+    if (!list) return impossible();
+    const listFailed = filesListFailed(list.state, list.request, "list down");
+    const search = beginFilesSearch(listFailed, SCOPE_A, "demo");
     if (!search) return impossible();
-    const done = filesSearchDone(search.state, search.request, listing(["demo.txt"]));
-    const failed = filesSearchFailed(
-      done,
+    const done = filesSearchDone(
+      search.state,
       search.request,
-      "stale failure is impossible after done",
+      listing(["demo.txt"]),
     );
-    expect(failed).toBe(done);
-    const cleared = clearFilesSearch(done);
-    expect(filesPanelView(cleared, SCOPE_A).search).toBeNull();
-    expect(clearFilesSearch(cleared)).toBe(cleared);
+    const clearedRows = clearFilesSearch(done);
+    expect(filesPanelView(clearedRows, SCOPE_A).search).toBeNull();
+    expect(clearFilesSearch(clearedRows)).toBe(clearedRows);
+    const second = beginFilesSearch(done, SCOPE_A, "other");
+    if (!second) return impossible();
+    const failed = filesSearchFailed(second.state, second.request, "timeout");
+    expect(filesPanelView(failed, SCOPE_A).searchError).toBe("timeout");
+    const clearedFailure = clearFilesSearch(failed);
+    expect(filesPanelView(clearedFailure, SCOPE_A).searchError).toBeNull();
+    expect(filesPanelView(clearedFailure, SCOPE_A).search).toBeNull();
+    expect(filesPanelView(clearedFailure, SCOPE_A).listError).toBe("list down");
+    expect(clearFilesSearch(clearedFailure)).toBe(clearedFailure);
   });
 
   it("clears a search failure on edit without touching an in-flight search", () => {
@@ -361,8 +391,31 @@ describe("files panel model", () => {
     const loaded = filesListDone(list.state, list.request, listing(["a.md"]));
     const search = beginFilesSearch(loaded, SCOPE_A, "demo");
     if (!search) return impossible();
-    const reset = resetFilesPanel(search.state);
-    expect(reset.seq).toBe(search.state.seq);
+    const searched = filesSearchDone(
+      search.state,
+      search.request,
+      listing(["demo.txt"]),
+    );
+    const failing = beginFilesSearch(searched, SCOPE_A, "other");
+    if (!failing) return impossible();
+    const failed = filesSearchFailed(failing.state, failing.request, "timeout");
+    const grepBegin = beginFilesGrep(failed, SCOPE_A, "probe line");
+    if (!grepBegin) return impossible();
+    const grepped = filesGrepDone(
+      grepBegin.state,
+      grepBegin.request,
+      grep([{ path: "demo.txt", line: 2, text: "probe line 002" }]),
+    );
+    const refreshing = beginFilesList(grepped, SCOPE_A, true);
+    if (!refreshing) return impossible();
+    const before = refreshing.state;
+    expect(before.pending.list).toBeDefined();
+    expect(before.failures.search).toBeDefined();
+    expect(before.listing).not.toBeNull();
+    expect(before.search).not.toBeNull();
+    expect(before.grep).not.toBeNull();
+    const reset = resetFilesPanel(before);
+    expect(reset.seq).toBe(before.seq);
     expect(reset.pending).toEqual({});
     expect(reset.listing).toBeNull();
     expect(reset.search).toBeNull();
@@ -373,7 +426,7 @@ describe("files panel model", () => {
     expect(resetFilesPanel(reset)).toBe(reset);
     const fresh = beginFilesList(reset, SCOPE_A);
     if (!fresh) return impossible();
-    expect(fresh.request.requestId).toBe(search.state.seq + 1);
+    expect(fresh.request.requestId).toBe(before.seq + 1);
   });
 
   it("a reply from before a reset never matches a fresh request", () => {
@@ -385,6 +438,26 @@ describe("files panel model", () => {
     expect(isFilesRequestCurrent(fresh.state, list.request)).toBe(false);
     const stale = filesListDone(fresh.state, list.request, listing(["stale.md"]));
     expect(stale).toBe(fresh.state);
+  });
+
+  it("hides a search or grep failure whose query was replaced by an edit", () => {
+    const search = beginFilesSearch(INITIAL_FILES_PANEL, SCOPE_A, "demo");
+    if (!search) return impossible();
+    const failed = filesSearchFailed(search.state, search.request, "timeout");
+    expect(filesPanelView(failed, SCOPE_A, { search: "demo" }).searchError).toBe(
+      "timeout",
+    );
+    expect(filesPanelView(failed, SCOPE_A, { search: "dem" }).searchError).toBeNull();
+    const grepBegin = beginFilesGrep(failed, SCOPE_A, "probe line");
+    if (!grepBegin) return impossible();
+    const grepFailed = filesGrepFailed(grepBegin.state, grepBegin.request, "timeout");
+    expect(
+      filesPanelView(grepFailed, SCOPE_A, { grep: "probe line" }).grepError,
+    ).toBe("timeout");
+    expect(
+      filesPanelView(grepFailed, SCOPE_A, { grep: "probe" }).grepError,
+    ).toBeNull();
+    expect(filesPanelView(grepFailed, SCOPE_A).searchError).toBe("timeout");
   });
 
   it("keeps a busy channel from blocking another channel's view", () => {

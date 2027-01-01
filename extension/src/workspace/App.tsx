@@ -3312,7 +3312,10 @@ export function App() {
   const queuePage = queueActionRow(queueActions.state, QUEUE_PAGE_KEY);
   const schedulePageBusy = schedulePage.busy;
   const filesScope = filesScopeKey(thread?.id, thread?.cwd ?? cwd);
-  const filesView = filesPanelView(filesPanel.state, filesScope);
+  const filesView = filesPanelView(filesPanel.state, filesScope, {
+    search: fileQuery,
+    grep: grepQuery,
+  });
   const scheduleStats = scheduleCounts(schedules);
   const visibleSchedules = filterSchedules(schedules, scheduleQuery);
   const scheduleFormError = validateScheduleForm(scheduleForm);
@@ -5499,6 +5502,7 @@ export function App() {
       filesPanel.clearSearch();
       void loadFiles(true);
       fileOpenSeq.current += 1;
+      setFileOpenError(null);
       const preview: FilePreview = {
         path: result.path,
         kind: "text",
@@ -10103,7 +10107,7 @@ export function App() {
             </button>
           </div>
         ) : null}
-        {filesView.loading ? (
+        {filesView.loading && fileTree.rows.length === 0 ? (
           <LoadingLine className="files__state">Loading files...</LoadingLine>
         ) : fileTree.rows.length > 0 ? (
           <ul className="file-tree" role="tree" aria-label="Project files" data-file-results>

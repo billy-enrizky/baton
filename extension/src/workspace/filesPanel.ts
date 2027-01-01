@@ -361,12 +361,17 @@ export type FilesPanelView = {
 };
 
 /// Projects the file panel state for the scope on screen. Results, failures,
-/// and busy flags that belong to another scope never paint; `loading` shows
-/// the loading line while this scope's first listing is in flight or about to
-/// start, and `needsLoad` lets the panel effect start one listing per scope.
+/// and busy flags that belong to another scope never paint. A search or grep
+/// failure only paints while its query is still the one typed in the input:
+/// an edit clears the old failure, and a request that fails after the edit
+/// lands with the query the user already replaced, so it stays hidden.
+/// `loading` shows the loading line while this scope's first listing is in
+/// flight or about to start, and `needsLoad` lets the panel effect start one
+/// listing per scope.
 export function filesPanelView(
   state: FilesPanelState,
   scopeKey: string,
+  typed: { search?: string; grep?: string } = {},
 ): FilesPanelView {
   if (!scopeKey) {
     return {
@@ -388,7 +393,11 @@ export function filesPanelView(
     state.pending[channel]?.scopeKey === scopeKey;
   const failure = (channel: FilesChannel) => {
     const entry = state.failures[channel];
-    return entry && entry.scopeKey === scopeKey ? entry.message : null;
+    if (!entry || entry.scopeKey !== scopeKey) return null;
+    if (channel === "list") return entry.message;
+    const current = typed[channel];
+    if (current !== undefined && current.trim() !== entry.query) return null;
+    return entry.message;
   };
   const listing =
     state.listing?.scopeKey === scopeKey ? state.listing.listing : null;

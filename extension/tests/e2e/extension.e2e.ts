@@ -6028,6 +6028,531 @@ try {
   if (process.env.BATON_E2E_ATTACH_SCREENSHOT) {
     await workspace.screenshot({ path: process.env.BATON_E2E_ATTACH_SCREENSHOT });
   }
+  // Composer @ mention search: a draft composer searches files in its project
+  // cwd before the first thread exists. Tabs load once per mention session and
+  // filter client-side, a newer query drops older rows immediately, a late
+  // reply never paints, and each failed channel clears its spinner with an
+  // inline Try again that replays the exact query and scope.
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    const tabsApi = chrome.tabs as unknown as {
+      query: (...args: unknown[]) => Promise<unknown>;
+    };
+    const originalTabsQuery = tabsApi.query.bind(chrome.tabs);
+    type HeldFile = {
+      args: Record<string, unknown>;
+      resolve: (value: unknown) => void;
+    };
+    type HeldTabs = { resolve: (tabs: unknown[]) => void };
+    type MentionGate = {
+      original: typeof original;
+      originalTabsQuery: typeof originalTabsQuery;
+      holdFiles: number;
+      holdTabs: number;
+      failTabs: number;
+      heldFiles: HeldFile[];
+      heldTabs: HeldTabs[];
+      fileCalls: Array<{ query: string; args: Record<string, unknown> }>;
+      tabsCalls: number;
+    };
+    const gate: MentionGate = {
+      original,
+      originalTabsQuery,
+      holdFiles: 0,
+      holdTabs: 0,
+      failTabs: 0,
+      heldFiles: [],
+      heldTabs: [],
+      fileCalls: [],
+      tabsCalls: 0,
+    };
+    (window as unknown as { __batonMentionGate?: MentionGate }).__batonMentionGate = gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const request = (
+        message as {
+          request?: { command?: string; args?: Record<string, unknown> };
+        } | null
+      )?.request;
+      if (request?.command === "files") {
+        const args = request.args ?? {};
+        gate.fileCalls.push({
+          query: typeof args.query === "string" ? args.query : "",
+          args,
+        });
+        if (gate.holdFiles > 0) {
+          gate.holdFiles -= 1;
+          return await new Promise((resolve) => {
+            gate.heldFiles.push({ args, resolve });
+          });
+        }
+      }
+      return original(message);
+    }) as typeof runtime.sendMessage;
+    tabsApi.query = ((...args: unknown[]) => {
+      gate.tabsCalls += 1;
+      if (gate.failTabs > 0) {
+        gate.failTabs -= 1;
+        return Promise.reject(new Error("tabs unavailable"));
+      }
+      if (gate.holdTabs > 0) {
+        gate.holdTabs -= 1;
+        return new Promise((resolve) => {
+          gate.heldTabs.push({ resolve });
+        });
+      }
+      return originalTabsQuery(...args);
+    }) as typeof tabsApi.query;
+  });
+  const fixtureTab = {
+    id: 9902,
+    windowId: 1,
+    title: "Baton fixture",
+    url: "http://127.0.0.1:9/fixture",
+    active: true,
+    pinned: false,
+    mutedInfo: { muted: false },
+    discarded: false,
+    incognito: false,
+    groupId: -1,
+    index: 0,
+  };
+  const exampleTab = {
+    id: 9901,
+    windowId: 1,
+    title: "Example docs",
+    url: "https://example.com/docs",
+    active: false,
+    pinned: false,
+    mutedInfo: { muted: false },
+    discarded: false,
+    incognito: false,
+    groupId: -1,
+    index: 1,
+  };
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonMentionGate?: { holdTabs: number; holdFiles: number };
+      }
+    ).__batonMentionGate;
+    if (!gate) throw new Error("mention gate missing");
+    gate.holdTabs = 1;
+    gate.holdFiles = 1;
+  });
+  await promptInput.fill("@exam");
+  await workspace.waitForFunction(
+    () => {
+      const menu = document.querySelector("[data-mention-suggestions]");
+      return (
+        menu?.getAttribute("aria-busy") === "true" &&
+        document.querySelector("[data-mention-tabs-loading] [data-spinner]") !== null &&
+        document.querySelector("[data-mention-files-loading] [data-spinner]") !== null
+      );
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.waitForFunction(
+    () =>
+      ((window as unknown as {
+        __batonMentionGate?: { heldFiles: unknown[] };
+      }).__batonMentionGate?.heldFiles.length ?? 0) === 1,
+    undefined,
+    { timeout: 15000 },
+  );
+  const draftMention = await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonMentionGate?: {
+          heldFiles: unknown[];
+          fileCalls: Array<{ query: string; args: Record<string, unknown> }>;
+          tabsCalls: number;
+        };
+      }
+    ).__batonMentionGate;
+    const first = gate?.fileCalls[0];
+    const args = first?.args ?? {};
+    return {
+      heldFiles: gate?.heldFiles.length ?? -1,
+      tabsCalls: gate?.tabsCalls ?? -1,
+      query: first?.query ?? null,
+      cwd: typeof args.cwd === "string" ? args.cwd : null,
+      hasThread: Object.prototype.hasOwnProperty.call(args, "thread"),
+      limit: typeof args.limit === "number" ? args.limit : null,
+      ariaBusy:
+        document.querySelector("[data-mention-suggestions]")?.getAttribute("aria-busy") ??
+        null,
+    };
+  });
+  if (
+    draftMention.heldFiles !== 1 ||
+    draftMention.tabsCalls !== 1 ||
+    draftMention.query !== "exam" ||
+    draftMention.cwd === null ||
+    realpathSync(draftMention.cwd) !== realpathSync(projectDir) ||
+    draftMention.hasThread ||
+    draftMention.limit !== 8 ||
+    draftMention.ariaBusy !== "true"
+  ) {
+    throw new Error(
+      `a draft mention did not search the project cwd once: ${JSON.stringify(draftMention)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonMentionGate?: { holdFiles: number };
+      }
+    ).__batonMentionGate;
+    if (!gate) throw new Error("mention gate missing");
+    gate.holdFiles = 1;
+  });
+  await promptInput.fill("@demo");
+  const clearedForNewQuery = await workspace.evaluate(() => ({
+    staleRows: document.querySelectorAll("[data-mention-file]").length,
+    filesSpinner: document.querySelector("[data-mention-files-loading] [data-spinner]") !== null,
+    tabsSpinner: document.querySelector("[data-mention-tabs-loading] [data-spinner]") !== null,
+  }));
+  if (
+    clearedForNewQuery.staleRows !== 0 ||
+    !clearedForNewQuery.filesSpinner ||
+    !clearedForNewQuery.tabsSpinner
+  ) {
+    throw new Error(
+      `a new mention query did not clear old rows and show spinners: ${JSON.stringify(clearedForNewQuery)}`,
+    );
+  }
+  await workspace.waitForFunction(
+    () =>
+      ((window as unknown as {
+        __batonMentionGate?: { heldFiles: unknown[] };
+      }).__batonMentionGate?.heldFiles.length ?? 0) === 2,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonMentionGate?: {
+          heldFiles: Array<{ resolve: (value: unknown) => void }>;
+        };
+      }
+    ).__batonMentionGate;
+    const item = gate?.heldFiles[0];
+    if (!item) throw new Error("missing held exam search");
+    item.resolve({
+      ok: true,
+      response: { ok: true, result: { files: ["stale-exam.txt"] } },
+    });
+  });
+  await workspace.waitForTimeout(150);
+  const staleReply = await workspace.evaluate(() => ({
+    staleVisible: document.querySelector('[data-mention-file="stale-exam.txt"]') !== null,
+    filesSpinner: document.querySelector("[data-mention-files-loading] [data-spinner]") !== null,
+  }));
+  if (staleReply.staleVisible || !staleReply.filesSpinner) {
+    throw new Error(
+      `a stale file reply painted a newer mention query: ${JSON.stringify(staleReply)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonMentionGate?: {
+          heldFiles: Array<{ resolve: (value: unknown) => void }>;
+        };
+      }
+    ).__batonMentionGate;
+    const item = gate?.heldFiles[1];
+    if (!item) throw new Error("missing held demo search");
+    item.resolve({ ok: false, error: "Error: native host timed out (files)" });
+  });
+  await workspace.locator("[data-mention-files-error]").waitFor({ timeout: 15000 });
+  const mentionFileFailure = await workspace.evaluate(() => {
+    const block = document.querySelector("[data-mention-files-error]");
+    return {
+      text: block?.textContent?.trim() ?? "",
+      alert: block?.getAttribute("role") ?? null,
+      retry: block?.querySelector('[data-action="retry-mention-files"]') !== null,
+      filesSpinner: document.querySelector("[data-mention-files-loading] [data-spinner]") !== null,
+      tabsSpinner: document.querySelector("[data-mention-tabs-loading] [data-spinner]") !== null,
+      globalError: document.querySelector("[data-global-error]")?.textContent ?? "",
+    };
+  });
+  if (
+    !mentionFileFailure.text.includes("Baton Helper is not responding.") ||
+    !mentionFileFailure.text.includes("Try again") ||
+    mentionFileFailure.text.includes("native host timed out") ||
+    mentionFileFailure.alert !== "alert" ||
+    !mentionFileFailure.retry ||
+    mentionFileFailure.filesSpinner ||
+    !mentionFileFailure.tabsSpinner ||
+    mentionFileFailure.globalError.includes("Baton Helper")
+  ) {
+    throw new Error(
+      `a failed mention file search lost its inline error: ${JSON.stringify(mentionFileFailure)}`,
+    );
+  }
+  if (process.env.BATON_E2E_MENTION_SEARCH_RACE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.evaluate(() => window.scrollTo(0, 0));
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_MENTION_SEARCH_RACE_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonMentionGate?: { holdFiles: number };
+      }
+    ).__batonMentionGate;
+    if (!gate) throw new Error("mention gate missing");
+    gate.holdFiles = 1;
+  });
+  await workspace.locator('[data-action="retry-mention-files"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector("[data-mention-files-error]") === null &&
+      document.querySelector("[data-mention-files-loading] [data-spinner]") !== null &&
+      document.querySelector("[data-mention-suggestions]")?.getAttribute("aria-busy") ===
+        "true",
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.waitForFunction(
+    () =>
+      ((window as unknown as {
+        __batonMentionGate?: { heldFiles: unknown[] };
+      }).__batonMentionGate?.heldFiles.length ?? 0) === 3,
+    undefined,
+    { timeout: 15000 },
+  );
+  const retriedMention = await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonMentionGate?: {
+          fileCalls: Array<{ query: string; args: Record<string, unknown> }>;
+          tabsCalls: number;
+        };
+      }
+    ).__batonMentionGate;
+    const last = gate?.fileCalls[2];
+    const args = last?.args ?? {};
+    return {
+      query: last?.query ?? null,
+      cwd: typeof args.cwd === "string" ? args.cwd : null,
+      hasThread: Object.prototype.hasOwnProperty.call(args, "thread"),
+      tabsCalls: gate?.tabsCalls ?? -1,
+    };
+  });
+  if (
+    retriedMention.query !== "demo" ||
+    retriedMention.cwd === null ||
+    realpathSync(retriedMention.cwd) !== realpathSync(projectDir) ||
+    retriedMention.hasThread ||
+    retriedMention.tabsCalls !== 1
+  ) {
+    throw new Error(
+      `Try again did not replay the failed mention search: ${JSON.stringify(retriedMention)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonMentionGate?: {
+          heldFiles: Array<{ resolve: (value: unknown) => void }>;
+        };
+      }
+    ).__batonMentionGate;
+    const item = gate?.heldFiles[2];
+    if (!item) throw new Error("missing held retried demo search");
+    item.resolve({
+      ok: true,
+      response: { ok: true, result: { files: ["demo.txt"] } },
+    });
+  });
+  await workspace.locator('[data-mention-file="demo.txt"]').waitFor({ timeout: 15000 });
+  await workspace.evaluate(
+    (tabs) => {
+      const gate = (
+        window as unknown as {
+          __batonMentionGate?: {
+            heldTabs: Array<{ resolve: (value: unknown[]) => void }>;
+          };
+        }
+      ).__batonMentionGate;
+      const item = gate?.heldTabs.shift();
+      if (!item) throw new Error("missing held tabs read");
+      item.resolve(tabs);
+    },
+    [fixtureTab, exampleTab],
+  );
+  await workspace
+    .locator("[data-mention-tabs-loading]")
+    .waitFor({ state: "detached", timeout: 15000 });
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector('[data-mention-file="demo.txt"]') !== null &&
+      document.querySelector("[data-mention-suggestions]")?.getAttribute("aria-busy") ===
+        null,
+    undefined,
+    { timeout: 15000 },
+  );
+  await promptInput.fill("@tab:fixture");
+  const tabFiltered = workspace.locator('[data-mention-tab="9902"]');
+  await tabFiltered.waitFor({ timeout: 15000 });
+  const tabFilterState = await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonMentionGate?: { tabsCalls: number };
+      }
+    ).__batonMentionGate;
+    return {
+      tabsCalls: gate?.tabsCalls ?? -1,
+      tabTitle: document.querySelector('[data-mention-tab="9902"]')?.textContent ?? "",
+      fileRows: document.querySelectorAll("[data-mention-file]").length,
+      filesSpinner: document.querySelector("[data-mention-files-loading]") !== null,
+      tabsSpinner: document.querySelector("[data-mention-tabs-loading]") !== null,
+      ariaBusy:
+        document.querySelector("[data-mention-suggestions]")?.getAttribute("aria-busy") ??
+        null,
+    };
+  });
+  if (
+    tabFilterState.tabsCalls !== 1 ||
+    !tabFilterState.tabTitle.includes("Baton fixture") ||
+    tabFilterState.fileRows !== 0 ||
+    tabFilterState.filesSpinner ||
+    tabFilterState.tabsSpinner ||
+    tabFilterState.ariaBusy !== null
+  ) {
+    throw new Error(
+      `tabs did not filter client-side for a mention: ${JSON.stringify(tabFilterState)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonMentionGate?: { failTabs: number };
+      }
+    ).__batonMentionGate;
+    if (!gate) throw new Error("mention gate missing");
+    gate.failTabs = 1;
+  });
+  await promptInput.fill("Other @tab:");
+  await workspace.locator("[data-mention-tabs-error]").waitFor({ timeout: 15000 });
+  const mentionTabsFailure = await workspace.evaluate(() => {
+    const block = document.querySelector("[data-mention-tabs-error]");
+    return {
+      text: block?.textContent?.trim() ?? "",
+      alert: block?.getAttribute("role") ?? null,
+      retry: block?.querySelector('[data-action="retry-mention-tabs"]') !== null,
+      tabsSpinner: document.querySelector("[data-mention-tabs-loading]") !== null,
+      filesError: document.querySelector("[data-mention-files-error]") !== null,
+      globalError: document.querySelector("[data-global-error]")?.textContent ?? "",
+    };
+  });
+  if (
+    !mentionTabsFailure.text.includes("Could not read browser tabs.") ||
+    !mentionTabsFailure.text.includes("Try again") ||
+    mentionTabsFailure.alert !== "alert" ||
+    !mentionTabsFailure.retry ||
+    mentionTabsFailure.tabsSpinner ||
+    mentionTabsFailure.filesError ||
+    mentionTabsFailure.globalError.includes("Baton Helper")
+  ) {
+    throw new Error(
+      `a failed tabs read lost its inline error: ${JSON.stringify(mentionTabsFailure)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonMentionGate?: { holdTabs: number };
+      }
+    ).__batonMentionGate;
+    if (!gate) throw new Error("mention gate missing");
+    gate.holdTabs = 1;
+  });
+  await workspace.locator('[data-action="retry-mention-tabs"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector("[data-mention-tabs-error]") === null &&
+      document.querySelector("[data-mention-tabs-loading] [data-spinner]") !== null &&
+      document.querySelector("[data-mention-suggestions]")?.getAttribute("aria-busy") ===
+        "true",
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.waitForFunction(
+    () =>
+      ((window as unknown as {
+        __batonMentionGate?: { heldTabs: unknown[] };
+      }).__batonMentionGate?.heldTabs.length ?? 0) === 1,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.evaluate(
+    (tabs) => {
+      const gate = (
+        window as unknown as {
+          __batonMentionGate?: {
+            heldTabs: Array<{ resolve: (value: unknown[]) => void }>;
+            tabsCalls: number;
+          };
+        }
+      ).__batonMentionGate;
+      const item = gate?.heldTabs[0];
+      if (!item) throw new Error("missing held retried tabs read");
+      item.resolve(tabs);
+    },
+    [fixtureTab, exampleTab],
+  );
+  await tabFiltered.waitFor({ timeout: 15000 });
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector("[data-mention-tabs-error]") === null &&
+      document.querySelector("[data-mention-tabs-loading]") === null,
+    undefined,
+    { timeout: 15000 },
+  );
+  const retriedTabs = await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonMentionGate?: { tabsCalls: number };
+      }
+    ).__batonMentionGate;
+    return { tabsCalls: gate?.tabsCalls ?? -1 };
+  });
+  if (retriedTabs.tabsCalls !== 3) {
+    throw new Error(`Try again did not re-read browser tabs: ${JSON.stringify(retriedTabs)}`);
+  }
+  await promptInput.fill("");
+  await workspace
+    .locator("[data-mention-suggestions]")
+    .waitFor({ state: "detached", timeout: 15000 });
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonMentionGate?: {
+          original: (...args: unknown[]) => Promise<unknown>;
+          originalTabsQuery: (...args: unknown[]) => Promise<unknown>;
+        };
+      }
+    ).__batonMentionGate;
+    if (gate) {
+      (chrome.runtime as unknown as { sendMessage: unknown }).sendMessage = gate.original;
+      (
+        chrome.tabs as unknown as { query: (...args: unknown[]) => Promise<unknown> }
+      ).query = gate.originalTabsQuery;
+    }
+    delete (window as unknown as { __batonMentionGate?: unknown }).__batonMentionGate;
+  });
   await promptInput.fill("Write the demo file");
   await workspace.locator(".workspace__header h1").click();
   await workspace.waitForFunction(

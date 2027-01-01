@@ -10380,6 +10380,38 @@ button:active:not(:disabled) {
   font-size: 12px;
 }
 
+.suggestions__error {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  color: var(--diff-del);
+}
+
+.suggestions__error > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.suggestions .suggestions__retry {
+  flex: 0 0 auto;
+  width: auto;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  padding: 2px 4px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.suggestions .suggestions__retry:hover,
+.suggestions .suggestions__retry:focus-visible {
+  border: 0;
+  background: transparent;
+  color: var(--canvas-text);
+}
+
 .git-workflow-bar {
   display: flex;
   flex-wrap: wrap;

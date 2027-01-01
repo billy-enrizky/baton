@@ -287,6 +287,24 @@ import {
   type BranchSwitchState,
 } from "./branchSwitch";
 import {
+  INITIAL_MENTION_SEARCH,
+  beginMentionSearch,
+  mentionFilesArgs,
+  mentionFilesDone,
+  mentionFilesFailed,
+  mentionSearchScope,
+  mentionSearchSession,
+  mentionSearchView,
+  mentionTabsDone,
+  mentionTabsFailed,
+  resetMentionSearch,
+  retryMentionFiles,
+  retryMentionTabs,
+  updateMentionQuery,
+  type MentionSearchSession,
+  type MentionSearchState,
+} from "./mentionSearch";
+import {
   INITIAL_QUEUE_ACTION,
   QUEUE_PAGE_KEY,
   beginQueueAction,
@@ -697,8 +715,6 @@ import {
   TAB_MENTION_BLOCK_BYTES,
   TAB_MENTION_TOTAL_BYTES,
   findTabMentions,
-  mentionableTabs,
-  parseMentionQuery,
   splitTabContexts,
   tabContextBlock,
   tabContextRef,
@@ -1674,6 +1690,57 @@ function useAttachmentStageController() {
   };
 }
 
+/// Owns the composer @ mention search in a ref so one session loads browser
+/// tabs once, a query change drops the previous file results immediately, and
+/// a late reply from a closed mention never paints the next one.
+function useMentionSearchController() {
+  const stateRef = useRef<MentionSearchState>(INITIAL_MENTION_SEARCH);
+  const [state, setState] = useState<MentionSearchState>(INITIAL_MENTION_SEARCH);
+  function commit(next: MentionSearchState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    begin(session: MentionSearchSession) {
+      const next = beginMentionSearch(stateRef.current, session);
+      commit(next.state);
+      return next.tabsRequestId;
+    },
+    updateQuery(query: string) {
+      const next = updateMentionQuery(stateRef.current, query);
+      commit(next.state);
+      return next.filesRequestId;
+    },
+    retryTabs() {
+      const next = retryMentionTabs(stateRef.current);
+      commit(next.state);
+      return next.requestId;
+    },
+    retryFiles() {
+      const next = retryMentionFiles(stateRef.current);
+      commit(next.state);
+      return next.requestId;
+    },
+    tabsDone(requestId: number, tabs: TabInfo[]) {
+      commit(mentionTabsDone(stateRef.current, requestId, tabs));
+    },
+    tabsFailed(requestId: number, message: string) {
+      commit(mentionTabsFailed(stateRef.current, requestId, message));
+    },
+    filesDone(requestId: number, paths: string[]) {
+      commit(mentionFilesDone(stateRef.current, requestId, paths));
+    },
+    filesFailed(requestId: number, message: string) {
+      commit(mentionFilesFailed(stateRef.current, requestId, message));
+    },
+    reset() {
+      commit(resetMentionSearch(stateRef.current));
+    },
+  };
+}
+
 /// Owns the queue Clear, Remove, and Save actions in a ref so each queued row
 /// keeps its own spinner and failure: a reply for an older action never clears
 /// a newer one, and two rows can act independently.
@@ -2277,9 +2344,7 @@ export function App() {
   const mcpSync = mcpActionView(mcpAction.state, "sync");
   const mcpRestore = mcpActionView(mcpAction.state, "restore");
   const [promptCursor, setPromptCursor] = useState(0);
-  const [mentionFiles, setMentionFiles] = useState<string[]>([]);
-  const [mentionTabs, setMentionTabs] = useState<TabInfo[]>([]);
-  const [mentionBusy, setMentionBusy] = useState(false);
+  const mentionSearch = useMentionSearchController();
   const [mentionIndex, setMentionIndex] = useState(0);
   const [mentionDismissedAt, setMentionDismissedAt] = useState<number | null>(null);
   const [skillMentionIndex, setSkillMentionIndex] = useState(0);
@@ -8891,14 +8956,21 @@ export function App() {
   const activeMention =
     rawMention && mentionDismissedAt !== rawMention.start ? rawMention : null;
   const mentionOpen = Boolean(activeMention);
-  const mentionQuery = activeMention ? parseMentionQuery(activeMention.query) : null;
+  const mentionSession = activeMention
+    ? mentionSearchSession(
+        activeMention.start,
+        activeMention.query,
+        mentionSearchScope(thread?.id, thread?.cwd ?? cwd),
+      )
+    : null;
+  const mentionView = mentionSearchView(mentionSearch.state, mentionSession);
   const mentionOptions: (
     | { kind: "tab"; tab: TabInfo }
     | { kind: "file"; path: string }
-  )[] = mentionOpen
+  )[] = activeMention
     ? [
-        ...mentionTabs.map((tab) => ({ kind: "tab" as const, tab })),
-        ...mentionFiles.map((path) => ({ kind: "file" as const, path })),
+        ...mentionView.tabs.map((tab) => ({ kind: "tab" as const, tab })),
+        ...mentionView.files.map((path) => ({ kind: "file" as const, path })),
       ]
     : [];
   const mentionActiveIndex =
@@ -8938,73 +9010,63 @@ export function App() {
     if (activeSkillMentionToken) setSkillMentionIndex(0);
   }, [activeSkillMentionToken?.start, activeSkillMentionToken?.query]);
 
-  useEffect(() => {
-    if (!activeMention) {
-      setMentionTabs((current) => (current.length === 0 ? current : []));
-      return;
-    }
-    let active = true;
-    const parsed = parseMentionQuery(activeMention.query);
-    void readTabs()
-      .then((tabs) => {
-        if (!active) return;
-        setMentionTabs(mentionableTabs(tabs, parsed));
-        setMentionIndex(0);
-      })
-      .catch(() => {
-        if (active) setMentionTabs([]);
-      });
-    return () => {
-      active = false;
-    };
-  }, [activeMention?.start, activeMention?.query]);
+  function launchMentionFiles(session: MentionSearchSession, requestId: number) {
+    const args = mentionFilesArgs(session);
+    if (!args) return;
+    void request<FileListing>("files", args).then(
+      (result) => mentionSearch.filesDone(requestId, result.files),
+      (caught) => mentionSearch.filesFailed(requestId, errorText(caught)),
+    );
+  }
+
+  function retryMentionTabs() {
+    const requestId = mentionSearch.retryTabs();
+    if (requestId === null) return;
+    void readTabs().then(
+      (tabs) => mentionSearch.tabsDone(requestId, tabs),
+      () => mentionSearch.tabsFailed(requestId, "Could not read browser tabs."),
+    );
+  }
+
+  function retryMentionFiles() {
+    if (mentionSession === null) return;
+    const requestId = mentionSearch.retryFiles();
+    if (requestId === null) return;
+    launchMentionFiles(mentionSession, requestId);
+  }
 
   useEffect(() => {
-    const threadId = thread?.id;
-    const tabsOnly = activeMention
-      ? parseMentionQuery(activeMention.query).tabsOnly
-      : false;
-    if (!activeMention || !threadId || tabsOnly) {
-      setMentionFiles((current) => (current.length === 0 ? current : []));
-      setMentionBusy(false);
-      if (tabsOnly) setMentionIndex(0);
+    if (mentionSession === null) {
+      mentionSearch.reset();
       return;
     }
-    let active = true;
-    setMentionBusy(true);
-    const query = activeMention.query;
-    const timer = window.setTimeout(() => {
-      void request<FileListing>("files", {
-        thread: threadId,
-        query,
-        limit: 8,
-      })
-        .then((result) => {
-          if (!active) return;
-          setMentionFiles(result.files);
-          setMentionIndex(0);
-        })
-        .catch(() => {
-          if (!active) return;
-          setMentionFiles([]);
-        })
-        .finally(() => {
-          if (active) setMentionBusy(false);
-        });
-    }, 60);
-    return () => {
-      active = false;
-      window.clearTimeout(timer);
-    };
-  }, [thread?.id, activeMention?.start, activeMention?.query]);
+    const requestId = mentionSearch.begin(mentionSession);
+    if (requestId === null) return;
+    void readTabs().then(
+      (tabs) => mentionSearch.tabsDone(requestId, tabs),
+      () => mentionSearch.tabsFailed(requestId, "Could not read browser tabs."),
+    );
+  }, [mentionSession?.key]);
+
+  useEffect(() => {
+    if (mentionSession === null) return;
+    const requestId = mentionSearch.updateQuery(mentionSession.query);
+    if (requestId === null) return;
+    const session = mentionSession;
+    const timer = window.setTimeout(() => launchMentionFiles(session, requestId), 60);
+    return () => window.clearTimeout(timer);
+  }, [mentionSession?.key, mentionSession?.query]);
+
+  useEffect(() => {
+    if (mentionSession !== null) setMentionIndex(0);
+  }, [mentionSession?.key, mentionSession?.query]);
 
   function insertMentionValue(value: string) {
     if (!activeMention) return;
     const next = applyMention(prompt, activeMention, value);
     setPrompt(next.prompt);
     setPromptCursor(next.cursor);
-    setMentionFiles([]);
-    setMentionTabs([]);
+    mentionSearch.reset();
     setMentionIndex(0);
     saveDraft(thread?.id ?? "new", next.prompt);
     window.requestAnimationFrame(() => {
@@ -15231,14 +15293,15 @@ export function App() {
                 className="suggestions suggestions--mentions"
                 role="listbox"
                 aria-label="Tab and file mentions"
+                aria-busy={mentionView.tabsBusy || mentionView.filesBusy || undefined}
                 data-mention-suggestions
               >
-                {mentionTabs.length > 0 ? (
+                {mentionView.tabs.length > 0 ? (
                   <li className="suggestions__group" role="presentation">
                     Tabs
                   </li>
                 ) : null}
-                {mentionTabs.map((tab, index) => (
+                {mentionView.tabs.map((tab, index) => (
                   <li
                     key={`tab-${tab.id}`}
                     role="option"
@@ -15263,13 +15326,13 @@ export function App() {
                     </button>
                   </li>
                 ))}
-                {mentionFiles.length > 0 ? (
+                {mentionView.files.length > 0 ? (
                   <li className="suggestions__group" role="presentation">
                     Files
                   </li>
                 ) : null}
-                {mentionFiles.map((filePath, fileIndex) => {
-                  const index = mentionTabs.length + fileIndex;
+                {mentionView.files.map((filePath, fileIndex) => {
+                  const index = mentionView.tabs.length + fileIndex;
                   return (
                     <li key={filePath} role="option" aria-selected={index === mentionActiveIndex}>
                       <button
@@ -15287,21 +15350,67 @@ export function App() {
                     </li>
                   );
                 })}
-                {mentionBusy && thread?.id ? (
+                {mentionView.tabsBusy ? (
                   <li
                     className="suggestions__empty loading-line"
                     role="status"
                     aria-busy="true"
+                    data-mention-tabs-loading
+                  >
+                    <Spinner />
+                    Searching tabs...
+                  </li>
+                ) : null}
+                {mentionView.filesBusy ? (
+                  <li
+                    className="suggestions__empty loading-line"
+                    role="status"
+                    aria-busy="true"
+                    data-mention-files-loading
                   >
                     <Spinner />
                     Searching files...
                   </li>
                 ) : null}
-                {!mentionBusy && mentionOptions.length === 0 ? (
-                  <li className="suggestions__empty">
-                    {mentionQuery?.tabsOnly || !thread?.id
-                      ? "No matching tabs"
-                      : "No matching tabs or files"}
+                {mentionView.tabsError ? (
+                  <li
+                    className="suggestions__empty suggestions__error"
+                    role="alert"
+                    data-mention-tabs-error
+                  >
+                    <span>{transportDetailMessage(mentionView.tabsError)}</span>
+                    <button
+                      type="button"
+                      className="suggestions__retry"
+                      data-action="retry-mention-tabs"
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={retryMentionTabs}
+                    >
+                      Try again
+                    </button>
+                  </li>
+                ) : null}
+                {mentionView.filesError ? (
+                  <li
+                    className="suggestions__empty suggestions__error"
+                    role="alert"
+                    data-mention-files-error
+                  >
+                    <span>{transportDetailMessage(mentionView.filesError)}</span>
+                    <button
+                      type="button"
+                      className="suggestions__retry"
+                      data-action="retry-mention-files"
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={retryMentionFiles}
+                    >
+                      Try again
+                    </button>
+                  </li>
+                ) : null}
+                {mentionView.emptyText ? (
+                  <li className="suggestions__empty" data-mention-empty>
+                    {mentionView.emptyText}
                   </li>
                 ) : null}
               </ul>

@@ -563,6 +563,78 @@ jobs:
           set -euo pipefail
           (cd "$RUNNER_TEMP/trusted-ci" && sha256sum -c "$RUNNER_TEMP/trusted-ci.sha256" --quiet)
 
+  extension:
+    name: Extension
+    needs: changes
+    if: needs.changes.outputs.docs_only == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout head
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Resolve trusted base ref
+        id: base
+        run: |
+          set -euo pipefail
+          ref='${{ github.event.pull_request.base.sha }}'
+          if [ -z "$ref" ]; then ref='${{ github.event.merge_group.base_sha }}'; fi
+          if [ -z "$ref" ]; then ref='${{ github.event.before }}'; fi
+          if [ -z "$ref" ] || [ "$ref" = "0000000000000000000000000000000000000000" ]; then
+            ref=$(git rev-parse HEAD~1)
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+      - name: Fetch trusted base tools
+        run: |
+          set -euo pipefail
+          ref='${{ steps.base.outputs.ref }}'
+          git fetch --no-tags --quiet --depth=1 origin "$ref"
+          mkdir -p base
+          git archive FETCH_HEAD ci | tar -x -C base
+      - name: Stage trusted tools
+        run: |
+          set -euo pipefail
+          dest="$RUNNER_TEMP/trusted-ci"
+          rm -rf "$dest"
+          if [ '${{ github.event_name }}' = "push" ] || [ '${{ github.event_name }}' = "workflow_dispatch" ]; then
+            cp -R ci "$dest"
+          else
+            cp -R base/ci "$dest"
+          fi
+          chmod -R a-w "$dest"
+          (cd "$dest" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$RUNNER_TEMP/trusted-ci.sha256"
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.5.0
+      - name: Install extension dependencies
+        run: |
+          set -euo pipefail
+          cd extension
+          "$RUNNER_TEMP/trusted-ci/budget.sh" 180 bun install --frozen-lockfile
+      - name: Extension typecheck
+        run: |
+          set -euo pipefail
+          cd extension
+          "$RUNNER_TEMP/trusted-ci/budget.sh" 60 bun run typecheck
+      - name: Extension lint
+        run: |
+          set -euo pipefail
+          cd extension
+          "$RUNNER_TEMP/trusted-ci/budget.sh" 60 bun run lint
+      - name: Extension tests
+        run: |
+          set -euo pipefail
+          export BATON_NO_STORE_OPEN=1
+          cd extension
+          "$RUNNER_TEMP/trusted-ci/budget.sh" 240 bun run test
+      - name: Verify trusted tools are unchanged
+        run: |
+          set -euo pipefail
+          (cd "$RUNNER_TEMP/trusted-ci" && sha256sum -c "$RUNNER_TEMP/trusted-ci.sha256" --quiet)
+
   test:
     name: Test (${{ matrix.shard }})
     needs: changes
@@ -907,7 +979,7 @@ jobs:
   verify:
     name: Verify
     if: always()
-    needs: [changes, selection, check, build, test, windows]
+    needs: [changes, selection, check, build, test, windows, extension]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
@@ -936,6 +1008,8 @@ jobs:
           check_gate build '${{ needs.changes.outputs.build_needed }}' '${{ needs.build.result }}'
           check_gate test '${{ needs.changes.outputs.test_needed }}' '${{ needs.test.result }}'
           check_gate windows '${{ needs.changes.outputs.build_needed }}' '${{ needs.windows.result }}'
+          if [ '${{ needs.changes.outputs.docs_only }}' = "false" ]; then extension_selected=true; else extension_selected=false; fi
+          check_gate extension "$extension_selected" '${{ needs.extension.result }}'
           if [ '${{ needs.changes.outputs.test_needed }}' = "true" ]; then
             [ '${{ needs.changes.outputs.has_tests }}' = "true" ] || fail "test was selected but the classifier reported no tests"
           fi

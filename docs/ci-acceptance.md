@@ -1,3 +1,9 @@
+## 2027-01-01 Library timing map refresh
+
+`ci/test-timings-lib.tsv` predated 16 tests added by PRs #2564 and #2569, so the planner warned that 16 tests had no timing and the four lib shards planned 41.06 seconds each. Refresh it from the serial nextest recording in workflow_dispatch run `53083401600` on main at `71da68411`: 4,040 unique rows, 134.6 seconds of test time against 169 seconds of wall time, and the lib-1 summary reports `4040 tests run: 4040 passed (1 leaky), 0 skipped`. After the refresh the planner has no missing-timing warning and loads 33.65 seconds in each shard with 1,009, 1,010, 1,010, and 1,011 tests (shards 1 to 4). The dispatch's parallel shard phase was 13.4 seconds (`timing build` 33.5 s, `timing run` 13.4 s).
+
+Cost: one workflow_dispatch run on the free GitHub-hosted runner; no paid runner and nothing new that needs an account, secret, or increased spend.
+
 ## 2027-01-01 v0.4.423 release
 
 v0.4.423 is released at `36a7816ae`, tag `v0.4.423`, an annotated tag ("Baton v0.4.423", object `c8c3771d5e2c8f64c42a290fd7b7f4da910eb8d8`) verified by the guard job. Release run `53064316825` passed on its first attempt: created 00:45:30Z and published 01:25:08Z, 39 minutes 38 seconds (run 39m36s). Job times: guard 7 seconds, x86_64-unknown-linux-gnu 4m59s, aarch64-unknown-linux-gnu 3m39s, aarch64-apple-darwin 8m37s, x86_64-apple-darwin 8m19s, x86_64-pc-windows-msvc 38m55s, Publish release 26 seconds. The release is published, not a draft and not a prerelease. It carries all five archives, `update-manifest.json`, and `SHA256SUMS`. Archive SHA-256: `fa32f4b7` (arm mac, 10,056,072 B), `e7538e15` (intel mac, 10,799,807 B), `e83e4035` (arm linux, 10,442,469 B), `56184dde` (intel linux, 11,135,878 B), `48e5221a` (Windows, 12,281,181 B), all matching the release `SHA256SUMS` (`3f4bdb92`, 594 B); `update-manifest.json` is `20cbeb44` (1,265 B).

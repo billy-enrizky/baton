@@ -1909,7 +1909,8 @@ async function proveChooserActionLifecycle(
         preview?.getAttribute("data-state") === "error" &&
         preview.textContent?.includes("That folder cannot be opened.") ===
           true &&
-        open?.disabled === true &&
+        open?.disabled === false &&
+        open?.textContent?.trim() === "Open project" &&
         open.getAttribute("aria-busy") === null &&
         open.querySelector("[data-spinner]") === null &&
         pick?.disabled === false &&
@@ -1922,6 +1923,56 @@ async function proveChooserActionLifecycle(
   if ((await workspace.locator('[data-choose-project="true"]').count()) !== 1) {
     throw new Error("a failed chooser action left the chooser");
   }
+  // The failed Open project kept the same input's preview, so the button is
+  // idle and submits the unchanged input for one retry.
+  await holdChooserActionGate(workspace, "project-create", 1);
+  await workspace.locator('[data-action="choose-project"]').click();
+  await waitChooserActionGateHeld(workspace, "project-create", 1);
+  const retried = await workspace.evaluate(() => {
+    const section = document.querySelector(".project-chooser");
+    const open = section?.querySelector<HTMLButtonElement>(
+      '[data-action="choose-project"]',
+    );
+    const preview = section?.querySelector("[data-project-preview]");
+    return {
+      state: section?.getAttribute("data-chooser-action") ?? null,
+      kind: section?.getAttribute("data-chooser-action-kind") ?? null,
+      text: open?.textContent?.trim() ?? null,
+      busy: open?.getAttribute("aria-busy") ?? null,
+      spinner: open?.querySelector("[data-spinner]") !== null,
+      previewState: preview?.getAttribute("data-state") ?? null,
+    };
+  });
+  if (
+    retried.state !== "running" ||
+    retried.kind !== "open" ||
+    retried.text !== "Opening..." ||
+    retried.busy !== "true" ||
+    !retried.spinner ||
+    retried.previewState !== "existing"
+  ) {
+    throw new Error(
+      `retrying the failed Open project did not start a fresh action: ${JSON.stringify(retried)}`,
+    );
+  }
+  await resolveChooserActionGateHeld(workspace, "project-create", {
+    ok: true,
+    response: {
+      ok: false,
+      error: { message: "That folder is read-only." },
+    },
+  });
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector(".project-chooser")
+        ?.getAttribute("data-chooser-action") === "error" &&
+      document
+        .querySelector("[data-project-preview]")
+        ?.textContent?.includes("That folder is read-only.") === true,
+    undefined,
+    { timeout: 15000 },
+  );
   await input.fill(`${projectDir} `);
   await workspace.waitForFunction(
     () => {
@@ -2082,6 +2133,118 @@ async function proveChooserActionLifecycle(
     undefined,
     { timeout: 15000 },
   );
+}
+
+/// The recent-project rows take part in the same single-action lock: while a
+/// held Open project runs, the row is disabled and clicking it changes nothing
+/// and sends no second transition. Resolving the held reply closes the chooser
+/// on the project the same way the Open project button does.
+async function proveChooserRecentRowLock(
+  workspace: import("playwright").Page,
+  projectDir: string,
+) {
+  await installChooserActionGate(workspace);
+  const row = workspace.locator('[data-action="pick-recent-project"]').first();
+  await row.waitFor({ timeout: 15000 });
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-project-preview]")
+        ?.getAttribute("data-state") === "existing",
+    undefined,
+    { timeout: 15000 },
+  );
+  const before = await workspace.evaluate(() => {
+    const section = document.querySelector(".project-chooser");
+    const field = section?.querySelector<HTMLInputElement>(
+      'input[name="projectPath"]',
+    );
+    const button = section?.querySelector<HTMLButtonElement>(
+      '[data-action="pick-recent-project"]',
+    );
+    return {
+      value: field?.value ?? "",
+      root: button?.getAttribute("data-project-root") ?? "",
+      disabled: button?.disabled ?? null,
+    };
+  });
+  if (before.disabled !== false) {
+    throw new Error(
+      `the recent project row started disabled: ${JSON.stringify(before)}`,
+    );
+  }
+  let canonicalRoot = "";
+  try {
+    canonicalRoot = realpathSync(before.root);
+  } catch {
+    throw new Error(`the recent project row points at a missing folder: ${before.root}`);
+  }
+  if (canonicalRoot !== realpathSync(projectDir)) {
+    throw new Error(
+      `the recent project row points at ${before.root}, not ${projectDir}`,
+    );
+  }
+  await holdChooserActionGate(workspace, "project-create", 1);
+  await workspace.locator('[data-action="choose-project"]').click();
+  await waitChooserActionGateHeld(workspace, "project-create", 1);
+  const held = await workspace.evaluate(() => {
+    const section = document.querySelector(".project-chooser");
+    const field = section?.querySelector<HTMLInputElement>(
+      'input[name="projectPath"]',
+    );
+    const button = section?.querySelector<HTMLButtonElement>(
+      '[data-action="pick-recent-project"]',
+    );
+    return {
+      state: section?.getAttribute("data-chooser-action") ?? null,
+      value: field?.value ?? "",
+      disabled: button?.disabled ?? null,
+    };
+  });
+  if (held.state !== "running" || held.disabled !== true) {
+    throw new Error(
+      `the recent project row stayed clickable while an action ran: ${JSON.stringify(held)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    document
+      .querySelector<HTMLButtonElement>('[data-action="pick-recent-project"]')
+      ?.click();
+  });
+  await Bun.sleep(200);
+  const afterClick = await workspace.evaluate(() => {
+    const section = document.querySelector(".project-chooser");
+    return {
+      value:
+        section?.querySelector<HTMLInputElement>('input[name="projectPath"]')
+          ?.value ?? "",
+    };
+  });
+  const calls = await chooserActionGateCalls(workspace);
+  if (
+    afterClick.value !== held.value ||
+    calls.filter((command) => command === "project-create").length !== 1 ||
+    calls.includes("project-scratch") ||
+    calls.includes("project-pick-folder")
+  ) {
+    throw new Error(
+      `a recent project row click changed the held action: ${JSON.stringify({ afterClick, held, calls })}`,
+    );
+  }
+  await resolveChooserActionGateHeld(workspace, "project-create", {
+    ok: true,
+    response: {
+      ok: true,
+      result: {
+        path: projectDir,
+        name: projectDir.split("/").pop() ?? "",
+        created: false,
+        registered: true,
+      },
+    },
+  });
+  await workspace.locator('[data-choose-project="false"]').waitFor({ timeout: 15000 });
+  await removeChooserActionGate(workspace);
 }
 
 async function removeThreadDeleteGate(page: import("playwright").Page) {
@@ -3818,7 +3981,7 @@ try {
       `Change project filled the chooser with ${chooserValue}, not ${projectDir}`,
     );
   }
-  await workspace.locator('[data-action="choose-project"]').click();
+  await proveChooserRecentRowLock(workspace, projectDir);
   await assertFirstRunLanding(workspace, projectDir.split("/").pop());
   await workspace
     .locator("[data-provider-setup] [data-action='dismiss-provider-setup']")

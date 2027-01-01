@@ -760,23 +760,77 @@ try {
   await retryLockedChooser(workspace, false);
 
   // A timeout from a request that started before a successful retry must not
-  // re-lock the chooser when it finally lands.
+  // re-lock the chooser when it finally lands: the select-folder reply is
+  // held across a folder-preview timeout and its recovery, then lands stale.
+  // It stays on the action as one visible plain error with idle controls.
   await setChooserMock(workspace, {
     timeouts: { "project-choice": 1 },
-    lateTimeouts: { "project-pick-folder": { count: 1, delayMs: 900 } },
+    hold: { "project-pick-folder": 1 },
   });
-  await workspace.locator('[data-action="pick-project-folder"]').click();
   await workspace
     .locator('input[name="projectPath"]')
     .fill("/tmp/baton-late-timeout");
+  await workspace.locator('[data-action="pick-project-folder"]').click();
   await assertChooserLocked(workspace, "stale timeout setup");
-  await retryLockedChooser(workspace, false);
+  await workspace.locator('[data-action="retry-chooser"]').click();
+  await workspace
+    .locator('[data-chooser-locked="false"]')
+    .waitFor({ timeout: 10000 });
+  await workspace
+    .locator("[data-project-preview][data-state='create']")
+    .waitFor({ timeout: 15000 });
+  await setChooserMock(workspace, { timeouts: { "project-pick-folder": 1 } });
+  await releaseHeld(workspace);
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector(".project-chooser")
+        ?.getAttribute("data-chooser-action") === "error",
+    undefined,
+    { timeout: 15000 },
+  );
   await Bun.sleep(1300);
   if ((await workspace.locator('[data-chooser-locked="true"]').count()) !== 0) {
     throw new Error("a stale timeout re-locked the chooser after recovery");
   }
   if ((await workspace.locator("[data-project-preview][data-state='blocked']").count()) !== 0) {
     throw new Error("a stale timeout put the helper error back on the chooser");
+  }
+  const staleFailure = await workspace.evaluate(() => {
+    const section = document.querySelector(".project-chooser");
+    const preview = section?.querySelector("[data-project-preview]");
+    const pick = section?.querySelector<HTMLButtonElement>(
+      '[data-action="pick-project-folder"]',
+    );
+    const open = section?.querySelector<HTMLButtonElement>(
+      '[data-action="choose-project"]',
+    );
+    return {
+      state: section?.getAttribute("data-chooser-action") ?? null,
+      kind: section?.getAttribute("data-chooser-action-kind") ?? null,
+      previewState: preview?.getAttribute("data-state") ?? null,
+      previewText: preview?.textContent?.trim() ?? null,
+      pickDisabled: pick?.disabled ?? null,
+      pickBusy: pick?.getAttribute("aria-busy") ?? null,
+      pickSpinner: pick?.querySelector("[data-spinner]") !== null,
+      openDisabled: open?.disabled ?? null,
+      openLabel: open?.textContent?.trim() ?? null,
+    };
+  });
+  if (
+    staleFailure.state !== "error" ||
+    staleFailure.kind !== "pick" ||
+    staleFailure.previewState !== "error" ||
+    staleFailure.previewText !== "Baton Helper is not responding." ||
+    staleFailure.pickDisabled !== false ||
+    staleFailure.pickBusy !== null ||
+    staleFailure.pickSpinner ||
+    staleFailure.openDisabled !== false ||
+    staleFailure.openLabel !== "Create project"
+  ) {
+    throw new Error(
+      `a stale timeout did not leave one visible retry: ${JSON.stringify(staleFailure)}`,
+    );
   }
   const chooserText = await workspace.evaluate(() => document.body.innerText);
   if (

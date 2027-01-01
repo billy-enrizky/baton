@@ -6,6 +6,7 @@ import {
   beginTabAction,
   clearTabActionFailure,
   isTabActionCurrent,
+  messageUrlKey,
   resetTabActions,
   retryTabAction,
   revokeOriginKey,
@@ -82,6 +83,33 @@ describe("tab action model", () => {
     expect(tabActionKey(newTab())).toBe("new-tab");
     expect(tabActionKey(openUrl())).toBe("open-url");
     expect(tabActionKey({ kind: "read-tabs" })).toBe("read-tabs");
+    expect(
+      tabActionKey({
+        kind: "message-open-url",
+        messageId: 5,
+        url: "https://a.test/docs",
+      }),
+    ).toBe(messageUrlKey(5, "https://a.test/docs"));
+    expect(
+      tabActionKey({
+        kind: "message-open-url",
+        messageId: 5,
+        url: "https://a.test/other",
+      }),
+    ).not.toBe(
+      tabActionKey({
+        kind: "message-open-url",
+        messageId: 5,
+        url: "https://a.test/docs",
+      }),
+    );
+    expect(
+      tabActionKey({
+        kind: "message-open-url",
+        messageId: 6,
+        url: "https://a.test/docs",
+      }),
+    ).not.toBe(messageUrlKey(5, "https://a.test/docs"));
   });
 
   it("marks only the clicked key busy", () => {
@@ -276,10 +304,25 @@ describe("tab action model", () => {
     expect(tabActionView(fresh.state, "new-tab").busy).toBe(true);
   });
 
-  it("reset keeps seq monotonic and is a no-op when already empty", () => {
+  it("reset keeps seq monotonic, drops failures, and is a no-op when already empty", () => {
     const started = beginTabAction(INITIAL_TAB_ACTION, revoke("https://a.test"));
-    const reset = resetTabActions(started.state);
-    expect(reset.seq).toBe(started.requestId!);
+    const failed = tabActionFailed(
+      started.state,
+      revokeOriginKey("https://a.test"),
+      started.requestId!,
+      "Baton Helper is not responding.",
+    );
+    expect(tabActionView(failed, revokeOriginKey("https://a.test")).error).toBe(
+      "Baton Helper is not responding.",
+    );
+    expect(tabActionView(failed, revokeOriginKey("https://a.test")).payload).not.toBeNull();
+    const afterFailure = resetTabActions(failed);
+    expect(afterFailure.seq).toBe(started.requestId!);
+    expect(tabActionView(afterFailure, revokeOriginKey("https://a.test"))).toEqual(IDLE);
+    expect(retryTabAction(afterFailure, revokeOriginKey("https://a.test"))).toBeNull();
+    const pending = beginTabAction(afterFailure, revoke("https://b.test"));
+    const reset = resetTabActions(pending.state);
+    expect(reset.seq).toBe(pending.requestId!);
     expect(resetTabActions(reset)).toBe(reset);
     expect(resetTabActions(INITIAL_TAB_ACTION)).toBe(INITIAL_TAB_ACTION);
   });

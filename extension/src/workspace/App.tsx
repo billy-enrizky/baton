@@ -824,6 +824,7 @@ import {
   type TabActionPayload,
   type TabActionState,
 } from "./tabAction";
+import type { RichOpenUrlResult } from "./RichUiBlock";
 import {
   TAB_MENTION_BLOCK_BYTES,
   TAB_MENTION_TOTAL_BYTES,
@@ -1654,6 +1655,9 @@ function useTabActionController() {
     },
     clearFailure(key: string) {
       commit(clearTabActionFailure(stateRef.current, key));
+    },
+    view(key: string) {
+      return tabActionView(stateRef.current, key);
     },
     reset() {
       commit(resetTabActions(stateRef.current));
@@ -8608,7 +8612,9 @@ export function App() {
         case "undo": {
           await undoTabAction(payload.actionId);
           if (!tabActions.isCurrent(key, requestId)) return true;
-          setLastAction(null);
+          setLastAction((current) =>
+            current?.id === payload.actionId ? null : current,
+          );
           await refreshTabList();
           break;
         }
@@ -8875,11 +8881,6 @@ export function App() {
       if (tabActions.isCurrent(key, requestId)) {
         tabActions.fail(key, requestId, String(caught));
       }
-      if (payload.kind === "message-open-url") {
-        setTurnNotice(
-          `Could not open the tab: ${transportDetailMessage(String(caught))}`,
-        );
-      }
       return false;
     }
   }
@@ -8954,14 +8955,42 @@ export function App() {
     startTabAction({ kind: "open-url", url });
   }
 
-  /// Opens a link from a message through the same broker and lifecycle; a
-  /// failed open keeps the message button's own notice.
-  async function openUrlFromMessage(url: string): Promise<boolean> {
-    const payload: TabActionPayload = { kind: "message-open-url", url };
+  /// Starts a message URL button through the same broker and lifecycle and
+  /// returns the outcome the Rich UI block shows inline: success, or the plain
+  /// failure with Try again that replays the stored payload.
+  async function openUrlFromMessage(
+    messageId: number,
+    url: string,
+  ): Promise<RichOpenUrlResult> {
+    const payload: TabActionPayload = { kind: "message-open-url", messageId, url };
+    const key = tabActionKey(payload);
     const requestId = tabActions.begin(payload);
     if (requestId === null) return false;
     setTurnNotice(null);
-    return runTabActionPayload(payload, requestId);
+    return runMessageUrlAction(key, payload, requestId);
+  }
+
+  async function retryMessageUrl(key: string): Promise<RichOpenUrlResult> {
+    const next = tabActions.retry(key);
+    if (next === null) return false;
+    return runMessageUrlAction(key, next.payload, next.requestId);
+  }
+
+  async function runMessageUrlAction(
+    key: string,
+    payload: TabActionPayload,
+    requestId: number,
+  ): Promise<RichOpenUrlResult> {
+    const ok = await runTabActionPayload(payload, requestId);
+    if (ok) return true;
+    const failure = tabActions.view(key);
+    return {
+      ok: false,
+      message: failure.error
+        ? transportDetailMessage(failure.error)
+        : "Could not open the tab",
+      retry: () => retryMessageUrl(key),
+    };
   }
 
   /// Opens the rename, change URL, or close-origin form for a row, or starts
@@ -15627,7 +15656,7 @@ export function App() {
                 message={item.message}
                 workedFor={workedForTurn(messages, item.message)}
                 onUsePrompt={usePromptFromMessage}
-                onOpenUrl={(url) => void openUrlFromMessage(url)}
+                onOpenUrl={(url) => openUrlFromMessage(item.message.id, url)}
                 onReply={startReply}
               />
             );

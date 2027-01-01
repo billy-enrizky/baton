@@ -41,7 +41,7 @@ export type TabActionPayload =
   | { kind: "close-origin"; origin: string }
   | { kind: "close-selected"; tabs: TabInfo[] }
   | { kind: "revoke"; origin: string }
-  | { kind: "message-open-url"; url: string }
+  | { kind: "message-open-url"; messageId: number; url: string }
   | {
       kind: "switch-activity";
       tabId: number;
@@ -82,6 +82,12 @@ export function activityTabKey(tabId: number): string {
   return `activity:${tabId}`;
 }
 
+/// A message's URL button owns its own key so one link never blocks another
+/// link or message, and a failure stays beside the link that failed.
+export function messageUrlKey(messageId: number, url: string): string {
+  return `message:${messageId}:${url}`;
+}
+
 /// The key a payload owns. Every row action on one tab shares `tab:<id>` so
 /// only one runs at a time on that row; another tab or origin keeps its own
 /// spinner and failure.
@@ -94,6 +100,8 @@ export function tabActionKey(payload: TabActionPayload): string {
       return revokeOriginKey(payload.origin);
     case "switch-activity":
       return activityTabKey(payload.tabId);
+    case "message-open-url":
+      return messageUrlKey(payload.messageId, payload.url);
     default:
       return payload.kind;
   }

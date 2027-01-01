@@ -19,20 +19,21 @@ if [[ -z "$JAVA_BIN" ]] || ! "$JAVA_BIN" -version >/dev/null 2>&1; then
 fi
 
 run_tlc() {
+  module=$1
+  run=$2
+  config=$3
   "$JAVA_BIN" -XX:+UseParallelGC -cp "$JAR" tlc2.TLC \
-    -workers 1 -nowarning -metadir "$ROOT/.tlc/$1" -config "$ROOT/$2" "$ROOT/BatonCiAdmission.tla"
+    -workers 1 -nowarning -metadir "$ROOT/.tlc/$run" -config "$ROOT/$config" "$ROOT/$module.tla"
 }
 
-printf '\n== CI admission ==\n'
-run_tlc real BatonCiAdmission.cfg
-
 check_bug() {
-  config=$1
-  invariant=$2
+  module=$1
+  config=$2
+  invariant=$3
   output="$ROOT/.tlc/${config%.cfg}.out"
   mkdir -p "$ROOT/.tlc"
   printf '\n== %s (must fail) ==\n' "$config"
-  if run_tlc "${config%.cfg}" "$config" >"$output" 2>&1; then
+  if run_tlc "$module" "${config%.cfg}" "$config" >"$output" 2>&1; then
     echo "$config unexpectedly passed" >&2
     exit 1
   fi
@@ -43,11 +44,24 @@ check_bug() {
   printf 'caught %s\n' "$invariant"
 }
 
-check_bug BatonCiAdmissionSkipSelected.cfg NoFalseGreen
-check_bug BatonCiAdmissionMergeSelection.cfg FullSelection
-check_bug BatonCiAdmissionRetryMask.cfg NoRetryMasking
-check_bug BatonCiAdmissionUnknownSelection.cfg ChangesFailOpen
-check_bug BatonCiAdmissionCommandDrift.cfg CommandsMatch
-check_bug BatonCiAdmissionReportWithoutStart.cfg NoFalseGreen
+printf '\n== CI admission ==\n'
+run_tlc BatonCiAdmission real BatonCiAdmission.cfg
+
+check_bug BatonCiAdmission BatonCiAdmissionSkipSelected.cfg NoFalseGreen
+check_bug BatonCiAdmission BatonCiAdmissionMergeSelection.cfg FullSelection
+check_bug BatonCiAdmission BatonCiAdmissionRetryMask.cfg NoRetryMasking
+check_bug BatonCiAdmission BatonCiAdmissionUnknownSelection.cfg ChangesFailOpen
+check_bug BatonCiAdmission BatonCiAdmissionCommandDrift.cfg CommandsMatch
+check_bug BatonCiAdmission BatonCiAdmissionReportWithoutStart.cfg NoFalseGreen
+
+printf '\n== CI classifier ==\n'
+run_tlc BatonCiClassifier real BatonCiClassifier.cfg
+
+check_bug BatonCiClassifier BatonCiClassifierExtensionSkips.cfg ExtensionOnlySkipsRust
+check_bug BatonCiClassifier BatonCiClassifierExtensionRust.cfg ExtensionOnlySkipsRust
+check_bug BatonCiClassifier BatonCiClassifierWindowsOnExtension.cfg ExtensionOnlySkipsRust
+check_bug BatonCiClassifier BatonCiClassifierDocsRun.cfg DocsOnlyRunsNothing
+check_bug BatonCiClassifier BatonCiClassifierUnknownSkips.cfg StrongerClassesRunRust
+check_bug BatonCiClassifier BatonCiClassifierNonPrSkips.cfg NonPrRunsEveryGate
 
 printf '\nall CI admission checks passed\n'

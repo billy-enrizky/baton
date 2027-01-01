@@ -67,6 +67,7 @@ fi
 
 code=false
 meta=false
+extension=false
 unknown=false
 
 while IFS= read -r file; do
@@ -77,6 +78,9 @@ while IFS= read -r file; do
       ;;
     .github/workflows/*|ci/*|docs/ci.md)
       meta=true
+      ;;
+    extension/*)
+      extension=true
       ;;
     docs/*|docs-site/*|site/*|*.md|*.mdx|LICENSE|NOTICE|.agents/*|scripts/*)
       ;;
@@ -92,6 +96,19 @@ elif [[ "$code" == true ]]; then
   reason=code
 elif [[ "$meta" == true ]]; then
   reason=meta
+elif [[ "$extension" == true ]]; then
+  # The extension is its own Bun project. An extension-only diff runs the
+  # Extension job and skips the Rust gates; any code, CI, or unknown path keeps
+  # the full Rust suite.
+  printf '%s\n' \
+    'build_needed=false' \
+    'check_needed=false' \
+    'debt_needed=false' \
+    'docs_only=false' \
+    'full_suite_reason=extension' \
+    'has_tests=false' \
+    'test_needed=false'
+  exit 0
 else
   printf '%s\n' \
     'build_needed=false' \

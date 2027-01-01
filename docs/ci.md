@@ -272,7 +272,7 @@ Triggers: `pull_request` (`opened`, `synchronize`, `reopened`, `ready_for_review
 | `test` | `changes` | 15 | `cargo test --locked` under a 300-second budget, then `ci/test-inventory.sh` |
 | `verify` | `changes`, `selection`, `check`, `build`, `test` | 2 | The required branch-protection check; strict up-to-date, with an owner-only `ci-repair` bypass |
 
-`changes` outputs: `check_needed`, `build_needed`, `test_needed`, `debt_needed`, `full_suite_reason`, `has_tests`, `docs_only`. `full_suite_reason` records the selection class (`code`, `meta`, `unknown`, `empty`, `docs`, or the event name for non-PR events); it is not a claim that the full suite ran.
+`changes` outputs: `check_needed`, `build_needed`, `test_needed`, `debt_needed`, `full_suite_reason`, `has_tests`, `docs_only`. `full_suite_reason` records the selection class (`code`, `meta`, `extension`, `unknown`, `empty`, `docs`, or the event name for non-PR events); it is not a claim that the full suite ran.
 
 `verify` fails when:
 
@@ -290,15 +290,18 @@ Triggers: `pull_request` (`opened`, `synchronize`, `reopened`, `ready_for_review
 |---|---|---|---|---|---|---|---|
 | Any `*.rs`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `build.rs` | true | true | true | true | false | true | `code` |
 | `.github/workflows/**`, `ci/**`, `docs/ci.md` | true | true | true | true | false | true | `meta` |
+| `extension/**` only | false | false | false | false | false | false | `extension` |
 | `docs/**`, `docs-site/**`, `site/**`, `*.md`, `*.mdx`, `LICENSE`, `NOTICE`, `.agents/**`, `scripts/**` only | false | false | false | false | true | false | `docs` |
 | `.gitignore` or any other unknown path | true | true | true | true | false | true | `unknown` |
 | Empty diff | true | true | true | true | false | true | `empty` |
 
 Nothing under `.agents/` or `scripts/` is executed by a gate: the verification skills and their probe scripts are agent tooling, and the only two files CI reads there are checked by `selection`, which runs its full self-test on every diff. `.agents/**` therefore classifies as `docs`. PR #543 changed only that file and still ran `Check` for 52 seconds and `Test` for 67 seconds against an 82-second run; the fixture `ci/fixtures/paths/ledger-only.txt` pins the new selection. `docs-site/**` and `*.mdx` joined the same class on 2026-12-01: the docs site is rendered HTML under `site/docs`, so a docs-site change never compiles Rust. `ci/fixtures/paths/docs-site-pages.txt` pins it, and the previous classifier treated the same fixture as `unknown`. `site/**` joined the same class on 2026-12-27: `site/index.html` and its assets are the static landing page, and PR #2370 changed `site/index.html` alongside docs but paid a 1m52s full Rust run because the classifier returned `unknown`. `ci/fixtures/paths/site-landing.txt` pins the docs classification. A diff that also touches `ci/` or `*.rs` still takes the stronger class.
 
+`extension/**` joined its own class on 2027-01-01: the extension is a separate Bun project with its own `extension/package.json` and `extension/bun.lock`, no Rust source or build script reads `extension/`, and the `Extension` job runs `bun install --frozen-lockfile`, `bun run typecheck`, `bun run lint`, and `bun run test` in it. An extension-only diff therefore reports `check_needed`, `build_needed`, `test_needed`, and `debt_needed` false with `docs_only=false`, so the `Extension` job runs (its condition is `docs_only == 'false'`) while the always-run `changes`, `selection`, and `verify` jobs still run and the Rust jobs, the Windows cross-check, and the test shards are skipped. `ci/fixtures/paths/extension-only.txt` pins it; `extension-plus-docs.txt` stays in the same class, while `extension-plus-code.txt` and `extension-plus-meta.txt` select the full suite with reason `code` or `meta`. Before this class, an extension-only diff reported `unknown` and ran the full Rust suite: PR #2567 changed only five `extension/` files and run 53074887344 took 1m42s across 13 checks. With the new class the same diff reports every Rust gate false, so the Extension job is the only application gate that runs alongside the always-run `changes`, `selection`, and `verify` jobs; the Extension job measured 26s in run 53097676390 (install 1s, typecheck 3s, lint under 1s, tests 8s). The classifier is base-owned, so the change takes effect on pull requests opened or updated after it merges.
+
 `debt_needed` is still emitted for compatibility, but no job gates on it: the ratchets run inside `check` whenever `check_needed` is true, and the selection guard reads their baselines from the trusted copy.
 
-Precedence is first-match over the classes in the order `unknown`, `code`, `meta`, docs-only. A diff that mixes classes takes the strongest match, so `docs` plus `code` selects the full suite with reason `code`.
+Precedence is first-match over the classes in the order `unknown`, `code`, `meta`, `extension`, docs-only. A diff that mixes classes takes the strongest match, so `docs` plus `code` selects the full suite with reason `code`, while `docs` plus `extension` selects the extension class with reason `extension`.
 
 A missing base commit, a failed `git diff`, or an unknown event selects every gate and reports reason `unknown`. Selection fails closed.
 

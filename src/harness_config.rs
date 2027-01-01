@@ -226,20 +226,21 @@ fn claude_settings_layers(global_dir: &Path, project_root: Option<&Path>) -> Vec
 
 /// The platform's managed policy settings file, when it defines one.
 pub fn claude_managed_settings_path() -> Option<PathBuf> {
-    if cfg!(target_os = "macos") {
-        Some(PathBuf::from(
+    claude_managed_settings_path_for(std::env::consts::OS)
+}
+
+fn claude_managed_settings_path_for(target_os: &str) -> Option<PathBuf> {
+    match target_os {
+        "macos" => Some(PathBuf::from(
             "/Library/Application Support/ClaudeCode/managed-settings.json",
-        ))
-    } else if cfg!(target_os = "linux") {
-        Some(PathBuf::from("/etc/claude-code/managed-settings.json"))
-    } else if cfg!(windows) {
-        std::env::var_os("ProgramData").map(|dir| {
-            PathBuf::from(dir)
-                .join("ClaudeCode")
-                .join("managed-settings.json")
-        })
-    } else {
-        None
+        )),
+        "linux" => Some(PathBuf::from("/etc/claude-code/managed-settings.json")),
+        // Claude Code reads the system directory under Program Files and
+        // ignores the legacy ProgramData path.
+        "windows" => Some(PathBuf::from(
+            r"C:\Program Files\ClaudeCode\managed-settings.json",
+        )),
+        _ => None,
     }
 }
 
@@ -1307,6 +1308,31 @@ default = "grok-4.6"
         assert!(!settings_owner_allowed(0, 502, false));
         assert!(settings_owner_allowed(0, 502, true));
         assert!(!settings_owner_allowed(501, 502, true));
+    }
+
+    #[test]
+    fn managed_settings_path_uses_each_platforms_claude_system_directory() {
+        assert_eq!(
+            claude_managed_settings_path_for("macos"),
+            Some(PathBuf::from(
+                "/Library/Application Support/ClaudeCode/managed-settings.json"
+            ))
+        );
+        assert_eq!(
+            claude_managed_settings_path_for("linux"),
+            Some(PathBuf::from("/etc/claude-code/managed-settings.json"))
+        );
+        assert_eq!(
+            claude_managed_settings_path_for("windows"),
+            Some(PathBuf::from(
+                r"C:\Program Files\ClaudeCode\managed-settings.json"
+            ))
+        );
+        assert_eq!(claude_managed_settings_path_for("freebsd"), None);
+        assert_eq!(
+            claude_managed_settings_path(),
+            claude_managed_settings_path_for(std::env::consts::OS)
+        );
     }
 
     #[test]

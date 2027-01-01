@@ -452,7 +452,135 @@ describe("provider setup sheet", () => {
     expect(document.querySelector(".provider-setup__note.loading-line")).toBeNull();
   });
 
-  test("a missing subscription harness installs before sign-in", async () => {
+  test("a missing subscription harness installs and continues straight into sign-in", async () => {
+    let installed = false;
+    let loginStatus = 0;
+    const installPlan = () => ({
+      provider: "claude",
+      name: "Claude Code",
+      package_name: "@anthropic-ai/claude-code",
+      description: installed
+        ? "Claude Code is installed."
+        : "Claude Code is not installed yet.",
+      os: "macos",
+      arch: "arm64",
+      supported: true,
+      unsupported_reason: null,
+      installed,
+      path: installed ? "/usr/local/bin/claude" : null,
+      version: installed ? "1.0.0" : null,
+      binary: "claude",
+      install_dir: "/usr/local/bin",
+      source_url: "https://example.test",
+      prerequisites: [],
+      missing_prerequisites: [],
+      steps: [],
+    });
+    const installJob = (state: "running" | "succeeded") => ({
+      job_id: "install-1",
+      kind: "install",
+      provider: "claude",
+      profile: null,
+      state,
+      oauth_url: null,
+      device_code: null,
+      message: `Installing Claude Code: ${state}`,
+      hint: null,
+      exit_code: state === "succeeded" ? 0 : null,
+      lines: [],
+      steps: [],
+      step_index: 0,
+      installed: state === "succeeded" ? true : null,
+      path: null,
+      version: null,
+      started_at: 0,
+      finished_at: state === "succeeded" ? 1 : null,
+    });
+    const loginJob = (state: "running" | "succeeded") => ({
+      job_id: "login-1",
+      kind: "login",
+      provider: "claude",
+      profile: "default",
+      state,
+      oauth_url: "https://login.example.test/authorize",
+      device_code: "ABCD-1234",
+      message: null,
+      hint: null,
+      exit_code: state === "succeeded" ? 0 : null,
+      lines: [],
+      steps: [],
+      step_index: 0,
+      installed: null,
+      path: null,
+      version: null,
+      started_at: 0,
+      finished_at: state === "succeeded" ? 1 : null,
+    });
+    handler = (command) => {
+      if (command === "auth-options") return { ok: true, result: AUTH_OPTIONS };
+      if (command === "harness-install-plan") return { ok: true, result: installPlan() };
+      if (command === "harness-install") {
+        return { ok: true, result: installJob("running") };
+      }
+      if (command === "harness-install-status") {
+        installed = true;
+        return { ok: true, result: installJob("succeeded") };
+      }
+      if (command === "auth-login") return { ok: true, result: loginJob("running") };
+      if (command === "auth-login-status") {
+        loginStatus += 1;
+        return {
+          ok: true,
+          result: loginJob(loginStatus >= 2 ? "succeeded" : "running"),
+        };
+      }
+      return { ok: true, result: {} };
+    };
+    const opened: string[] = [];
+    dom.window.open = ((url: string) => {
+      opened.push(url);
+      return null;
+    }) as typeof dom.window.open;
+    const connected: string[] = [];
+    await renderSetup({ onConnected: (provider) => void connected.push(provider) });
+    await click(document.querySelector("[data-setup-method='subscription']"));
+    await waitFor(() => document.querySelector("[data-install-plan='missing']"));
+    expect(document.querySelector("[data-action='harness-install-start']")).not.toBeNull();
+    expect(document.querySelector("[data-action='auth-login-start']")).toBeNull();
+    await click(document.querySelector("[data-action='harness-install-start']"));
+    const installing = await waitFor(() =>
+      document.querySelector("[data-auth-job='install']"),
+    );
+    const installButton = document.querySelector<HTMLButtonElement>(
+      "[data-action='harness-install-start']",
+    );
+    expect(installButton?.disabled).toBe(true);
+    expect(installButton?.getAttribute("aria-busy")).toBe("true");
+    expect(installButton?.textContent).toContain("Installing...");
+    expect(installButton?.querySelector("[data-spinner]")).not.toBeNull();
+    expect(installing.getAttribute("data-auth-job")).toBe("install");
+    // The install finishing starts sign-in on its own: no second click.
+    const code = await waitFor(() => document.querySelector("[data-device-code]"));
+    expect(code.textContent).toBe("ABCD-1234");
+    expect(opened).toEqual(["https://login.example.test/authorize"]);
+    expect(document.querySelector("[data-auth-job='login']")).not.toBeNull();
+    const signInButton = document.querySelector<HTMLButtonElement>(
+      "[data-action='auth-login-start']",
+    );
+    expect(signInButton?.disabled).toBe(true);
+    expect(signInButton?.getAttribute("aria-busy")).toBe("true");
+    expect(signInButton?.textContent).toContain("Signing in...");
+    await waitFor(() =>
+      document.querySelector("[data-provider-feedback='ok']")?.textContent?.includes(
+        "Signed in.",
+      ),
+    );
+    expect(connected).toEqual(["claude"]);
+    expect(calls.filter((call) => call.command === "auth-login")).toHaveLength(1);
+    expect(document.querySelector("[data-auth-job]")).toBeNull();
+  });
+
+  test("a failed subscription install does not start sign-in and settles idle", async () => {
     let installed = false;
     handler = (command) => {
       if (command === "auth-options") return { ok: true, result: AUTH_OPTIONS };
@@ -463,16 +591,14 @@ describe("provider setup sheet", () => {
             provider: "claude",
             name: "Claude Code",
             package_name: "@anthropic-ai/claude-code",
-            description: installed
-              ? "Claude Code is installed."
-              : "Claude Code is not installed yet.",
+            description: "Claude Code is not installed yet.",
             os: "macos",
             arch: "arm64",
             supported: true,
             unsupported_reason: null,
             installed,
-            path: installed ? "/usr/local/bin/claude" : null,
-            version: installed ? "1.0.0" : null,
+            path: null,
+            version: null,
             binary: "claude",
             install_dir: "/usr/local/bin",
             source_url: "https://example.test",
@@ -508,7 +634,6 @@ describe("provider setup sheet", () => {
         };
       }
       if (command === "harness-install-status") {
-        installed = true;
         return {
           ok: true,
           result: {
@@ -516,18 +641,18 @@ describe("provider setup sheet", () => {
             kind: "install",
             provider: "claude",
             profile: null,
-            state: "succeeded",
+            state: "failed",
             oauth_url: null,
             device_code: null,
-            message: "Installed Claude Code.",
-            hint: null,
-            exit_code: 0,
+            message: "The install did not finish.",
+            hint: "Check your network and try again.",
+            exit_code: 1,
             lines: [],
             steps: [],
             step_index: 0,
-            installed: true,
-            path: "/usr/local/bin/claude",
-            version: "1.0.0",
+            installed: false,
+            path: null,
+            version: null,
             started_at: 0,
             finished_at: 1,
           },
@@ -538,16 +663,95 @@ describe("provider setup sheet", () => {
     await renderSetup();
     await click(document.querySelector("[data-setup-method='subscription']"));
     await waitFor(() => document.querySelector("[data-install-plan='missing']"));
-    expect(document.querySelector("[data-action='harness-install-start']")).not.toBeNull();
-    expect(document.querySelector("[data-action='auth-login-start']")).toBeNull();
     await click(document.querySelector("[data-action='harness-install-start']"));
-    await waitFor(() =>
-      document.querySelector("[data-provider-feedback='ok']")?.textContent?.includes(
-        "Installed. Sign in next.",
-      ),
+    const failure = await waitFor(() =>
+      document.querySelector("[data-provider-feedback='error']"),
     );
-    expect(document.querySelector("[data-action='auth-login-start']")).not.toBeNull();
-    expect(document.querySelector("[data-action='harness-install-start']")).toBeNull();
+    expect(failure.textContent).toContain("The install did not finish.");
+    expect(failure.textContent).toContain("Check your network and try again.");
+    expect(calls.filter((call) => call.command === "auth-login")).toHaveLength(0);
+    expect(document.querySelector("[data-auth-job]")).toBeNull();
+    const installButton = document.querySelector<HTMLButtonElement>(
+      "[data-action='harness-install-start']",
+    );
+    expect(installButton?.disabled).toBe(false);
+    expect(installButton?.getAttribute("aria-busy")).toBeNull();
+  });
+
+  test("a poll error settles the job panel instead of leaving it spinning", async () => {
+    handler = (command) => {
+      if (command === "auth-options") return { ok: true, result: AUTH_OPTIONS };
+      if (command === "harness-install-plan") {
+        return {
+          ok: true,
+          result: {
+            provider: "claude",
+            name: "Claude Code",
+            package_name: "@anthropic-ai/claude-code",
+            description: "Claude Code is installed.",
+            os: "macos",
+            arch: "arm64",
+            supported: true,
+            unsupported_reason: null,
+            installed: true,
+            path: "/usr/local/bin/claude",
+            version: "1.0.0",
+            binary: "claude",
+            install_dir: "/usr/local/bin",
+            source_url: "https://example.test",
+            prerequisites: [],
+            missing_prerequisites: [],
+            steps: [],
+          },
+        };
+      }
+      if (command === "auth-login") {
+        return {
+          ok: true,
+          result: {
+            job_id: "login-1",
+            kind: "login",
+            provider: "claude",
+            profile: "default",
+            state: "running",
+            oauth_url: null,
+            device_code: "ABCD-1234",
+            message: null,
+            hint: null,
+            exit_code: null,
+            lines: [],
+            steps: [],
+            step_index: 0,
+            installed: null,
+            path: null,
+            version: null,
+            started_at: 0,
+            finished_at: null,
+          },
+        };
+      }
+      if (command === "auth-login-status") {
+        return { ok: false, error: "host error" };
+      }
+      return { ok: true, result: {} };
+    };
+    await renderSetup();
+    await click(document.querySelector("[data-setup-method='subscription']"));
+    await flush();
+    await flush();
+    await click(document.querySelector("[data-action='auth-login-start']"));
+    await waitFor(() => document.querySelector("[data-device-code]"));
+    const failure = await waitFor(() =>
+      document.querySelector("[data-provider-feedback='error']"),
+    );
+    expect(failure.textContent).toContain("host error");
+    expect(document.querySelector("[data-auth-job]")).toBeNull();
+    expect(document.querySelector("[data-device-code]")).toBeNull();
+    const signInButton = document.querySelector<HTMLButtonElement>(
+      "[data-action='auth-login-start']",
+    );
+    expect(signInButton?.disabled).toBe(false);
+    expect(signInButton?.getAttribute("aria-busy")).toBeNull();
   });
 
   test("an API key save installs a missing harness before connecting", async () => {

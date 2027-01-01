@@ -107,6 +107,89 @@ describe("project choice view", () => {
     expect(idle.state).toBe("blocked");
     expect(idle.canSubmit).toBe(false);
   });
+
+  test("a failed action keeps its message and leaves submit enabled for the same input", () => {
+    const choice = {
+      path: "/work/app",
+      name: "app",
+      exists: true,
+      will_create: false,
+      is_git: false,
+    };
+    const view = projectChoiceView(
+      choice,
+      null,
+      false,
+      null,
+      "That folder cannot be opened.",
+    );
+    expect(view.state).toBe("error");
+    expect(view.message).toBe("That folder cannot be opened.");
+    expect(view.canSubmit).toBe(true);
+    expect(view.actionLabel).toBe("Open project");
+
+    const fresh = projectChoiceView(
+      { path: "/work/new", name: "new", exists: false, will_create: true, is_git: false },
+      null,
+      false,
+      null,
+      "Could not create the folder.",
+    );
+    expect(fresh.state).toBe("error");
+    expect(fresh.canSubmit).toBe(true);
+    expect(fresh.actionLabel).toBe("Create project");
+  });
+
+  test("a failed action without a valid preview shows the plain error and keeps submit disabled", () => {
+    const view = projectChoiceView(
+      null,
+      null,
+      false,
+      null,
+      "Could not create the workspace.",
+    );
+    expect(view.state).toBe("error");
+    expect(view.message).toBe("Could not create the workspace.");
+    expect(view.canSubmit).toBe(false);
+    const transport = projectChoiceView(
+      null,
+      null,
+      false,
+      null,
+      "Error: native host timed out (project-scratch)",
+    );
+    expect(transport.message).toBe("Baton Helper is not responding.");
+    expect(transport.canSubmit).toBe(false);
+  });
+
+  test("a preview error and the helper lock both win over a failed action", () => {
+    const choice = {
+      path: "/work/app",
+      name: "app",
+      exists: true,
+      will_create: false,
+      is_git: false,
+    };
+    const preview = projectChoiceView(
+      choice,
+      "Project folder cannot contain ..",
+      false,
+      null,
+      "That folder cannot be opened.",
+    );
+    expect(preview.state).toBe("error");
+    expect(preview.message).toContain("..");
+    expect(preview.canSubmit).toBe(false);
+    const blocked = projectChoiceView(
+      choice,
+      null,
+      false,
+      "native host disconnected",
+      "That folder cannot be opened.",
+    );
+    expect(blocked.state).toBe("blocked");
+    expect(blocked.canSubmit).toBe(false);
+  });
 });
 
 describe("chooser helper gate", () => {

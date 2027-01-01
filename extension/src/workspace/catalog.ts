@@ -253,6 +253,7 @@ export type QuestionPrompt = {
   options: QuestionOption[];
   allow_custom: boolean;
   multi_select: boolean;
+  max_selections?: number | null;
   secret: boolean;
   single_line: boolean;
 };

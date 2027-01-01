@@ -76,9 +76,36 @@ export type QuestionDraft = {
 
 export const EMPTY_QUESTION_DRAFT: QuestionDraft = { selected: [], custom: "" };
 
+/// The cap on listed multi-select options, or null when every option is open.
+function questionSelectionLimit(prompt: QuestionPrompt): number | null {
+  const limit = prompt.max_selections;
+  return prompt.multi_select && typeof limit === "number" && limit >= 0 ? limit : null;
+}
+
+/// How many offered options the draft currently picks. Unknown ids do not
+/// count because they never reach the answer payload.
+export function questionDraftSelectionCount(
+  prompt: QuestionPrompt,
+  draft: QuestionDraft | undefined,
+): number {
+  const picked = new Set(draft?.selected ?? []);
+  return prompt.options.filter((option) => picked.has(option.id)).length;
+}
+
+/// True when the draft picks no more listed options than the prompt allows.
+export function questionDraftWithinSelections(
+  prompt: QuestionPrompt,
+  draft: QuestionDraft | undefined,
+): boolean {
+  const limit = questionSelectionLimit(prompt);
+  return limit === null || questionDraftSelectionCount(prompt, draft) <= limit;
+}
+
 /// Clicking a listed option. A single-select prompt replaces its pick and
 /// clears custom text so the clicked option is the answer; a multi-select
-/// prompt toggles the option and keeps custom text for submit.
+/// prompt toggles the option and keeps custom text for submit. A capped
+/// multi-select prompt refuses to add another pick once the cap is reached,
+/// while still letting a picked option be cleared.
 export function pickQuestionOption(
   prompt: QuestionPrompt,
   draft: QuestionDraft | undefined,
@@ -86,10 +113,17 @@ export function pickQuestionOption(
 ): QuestionDraft {
   const current = draft ?? EMPTY_QUESTION_DRAFT;
   if (!prompt.multi_select) return { selected: [optionId], custom: "" };
-  const selected = current.selected.includes(optionId)
-    ? current.selected.filter((id) => id !== optionId)
-    : [...current.selected, optionId];
-  return { selected, custom: current.custom };
+  if (current.selected.includes(optionId)) {
+    return {
+      selected: current.selected.filter((id) => id !== optionId),
+      custom: current.custom,
+    };
+  }
+  const limit = questionSelectionLimit(prompt);
+  if (limit !== null && questionDraftSelectionCount(prompt, current) >= limit) {
+    return current;
+  }
+  return { selected: [...current.selected, optionId], custom: current.custom };
 }
 
 /// Typing custom text. On a single-select prompt the text replaces the pick so
@@ -128,14 +162,16 @@ export function questionDraftAnswers(
   return answers;
 }
 
-/// True when every prompt of a question has at least one answer value, so the
-/// submit control can enable.
+/// True when every prompt of a question has an answer within its selection
+/// cap, so the submit control can enable.
 export function questionDraftReady(
   question: QuestionRequest,
   drafts: Record<string, QuestionDraft>,
 ): boolean {
   return question.questions.every(
-    (prompt) => questionDraftAnswers(prompt, drafts[prompt.id]).length > 0,
+    (prompt) =>
+      questionDraftWithinSelections(prompt, drafts[prompt.id]) &&
+      questionDraftAnswers(prompt, drafts[prompt.id]).length > 0,
   );
 }
 
@@ -149,6 +185,7 @@ export function questionAnswerPayload(
 ): InteractionAnswerPayload | null {
   const answers: Record<string, string | string[]> = {};
   for (const prompt of question.questions) {
+    if (!questionDraftWithinSelections(prompt, drafts[prompt.id])) return null;
     const values = questionDraftAnswers(prompt, drafts[prompt.id]);
     const first = values[0];
     if (first === undefined) return null;

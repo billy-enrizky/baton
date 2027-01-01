@@ -3,14 +3,16 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
 use crate::adapters::{
     child_halves, child_halves_with_cleanup, emit_tool_started, standard_approval_choices,
     tool_input_json, ActiveTurn, AdapterLifecycle, AdapterTurnGuard, BackgroundTask,
-    BackgroundTaskKind, BatonAdapter, CompactSessionInput, LineWriter, SteerFuture, SteerHandle,
-    SteerOutcome, SteerRequest, TransportHalves, TurnEvent, TurnEventSender, TurnStartInput,
+    BackgroundTaskKind, BatonAdapter, CompactSessionInput, LineReader, LineWriter, SteerFuture,
+    SteerHandle, SteerOutcome, SteerRequest, TransportHalves, TurnEvent, TurnEventSender,
+    TurnStartInput,
 };
 use crate::process::{self, ProcessRecorder};
 use crate::types::{
@@ -137,6 +139,74 @@ pub struct ClaudeAdapter {
     /// overwrite before Claude runs the tool.
     cwds: Arc<AsyncMutex<HashMap<String, PathBuf>>>,
     usage: crate::claude_usage::ClaudeUsageProbe,
+    /// Claude processes kept open after a turn that loaded a skill's session
+    /// hooks, keyed by thread. Claude keeps those hooks until the process
+    /// exits, so a later turn in the same thread writes into the same process.
+    pinned: HashMap<String, PinnedClaudeProcess>,
+    /// Whether the live process loaded a skill's session hooks. The steer
+    /// handle and the stream loop share it with the turn that ends it.
+    session_hooks: Arc<AtomicBool>,
+}
+
+/// A Claude process this adapter keeps between turns because it holds a skill's
+/// session hooks, with the configuration it was launched for.
+struct PinnedClaudeProcess {
+    cwd: PathBuf,
+    model: String,
+    effort: Option<String>,
+    permission_mode: PermissionMode,
+    prompt_suggestions: bool,
+    auth_env: Vec<(String, String)>,
+    session_id: String,
+    reader: Box<dyn LineReader>,
+    writer: Box<dyn LineWriter>,
+}
+
+impl PinnedClaudeProcess {
+    /// A kept process serves only the same conversation with the same launch
+    /// configuration: a different model, effort, mode, folder, or session
+    /// needs a fresh `claude`, as Claude drops its hooks on a new process.
+    fn matches(
+        &self,
+        input: &TurnStartInput,
+        cwd: &Path,
+        session: Option<&NativeSessionRef>,
+    ) -> bool {
+        self.cwd == cwd
+            && self.model == input.model
+            && self.effort == input.effort
+            && self.permission_mode == input.permission_mode
+            && self.prompt_suggestions == input.prompt_suggestions
+            && self.auth_env == input.auth_env
+            && session.is_some_and(|session| session.native_session_id == self.session_id)
+    }
+}
+
+/// The `/name` a Claude user message opens with. `rewrite_claude_prompt` moves
+/// the last skill mention to the front as `/name`, and Claude runs a command
+/// only when it starts the message.
+fn claude_prompt_command(prompt: &str) -> Option<&str> {
+    let rest = prompt.strip_prefix('/')?;
+    let name = rest.split_whitespace().next()?;
+    (!name.is_empty()).then_some(name)
+}
+
+/// Whether a Claude skill in `cwd` adds its frontmatter hooks to the process.
+fn claude_skill_adds_session_hooks(cwd: &Path, name: &str) -> bool {
+    let name = name.strip_prefix('/').unwrap_or(name);
+    crate::sync::scan_skills_in(cwd)
+        .into_iter()
+        .any(|skill| skill.source == "claude" && skill.name == name && skill.adds_session_hooks)
+}
+
+/// One Claude tool call between its `tool_use` and `tool_result` frames.
+struct ClaudeToolCall {
+    tool: String,
+    detail: Option<String>,
+    subagent: Option<String>,
+    /// The skill a top-level `Skill` call asked for, so a successful call can
+    /// keep the process when that skill adds session hooks.
+    skill: Option<String>,
 }
 
 async fn write_value(writer: &SharedWriter, value: &Value) -> Result<()> {
@@ -258,7 +328,26 @@ impl ClaudeAdapter {
             next_tool_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             cwds: Arc::new(AsyncMutex::new(HashMap::new())),
             usage: crate::claude_usage::ClaudeUsageProbe::from_env(),
+            pinned: HashMap::new(),
+            session_hooks: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Takes the thread's kept process when it serves this turn, closing it
+    /// otherwise. A process pinned for another thread stays untouched.
+    async fn take_pinned(
+        &mut self,
+        input: &TurnStartInput,
+        cwd: &Path,
+        session: Option<&NativeSessionRef>,
+    ) -> Option<TransportHalves> {
+        let pinned = self.pinned.remove(&input.thread_id)?;
+        if pinned.matches(input, cwd, session) {
+            return Some((pinned.reader, pinned.writer));
+        }
+        let mut writer = pinned.writer;
+        let _ = writer.shutdown().await;
+        None
     }
 
     fn background_snapshot(&self, thread_id: &str) -> Vec<BackgroundTask> {
@@ -1171,12 +1260,16 @@ impl BatonAdapter for ClaudeAdapter {
         let active_tools = self.active_tools.clone();
         let background_requests = self.background_requests.clone();
         let background_moves = self.background_moves.clone();
+        let session_hooks = self.session_hooks.clone();
+        let cwds = self.cwds.clone();
         Some(Arc::new(move |request: SteerRequest| -> SteerFuture {
             let writer = writer.clone();
             let active = active.clone();
             let active_tools = active_tools.clone();
             let background_requests = background_requests.clone();
             let background_moves = background_moves.clone();
+            let session_hooks = session_hooks.clone();
+            let cwds = cwds.clone();
             Box::pin(async move {
                 let current = match active.try_lock() {
                     Ok(current) => current.clone(),
@@ -1199,6 +1292,14 @@ impl BatonAdapter for ClaudeAdapter {
                 let thread_id = request.thread_id.clone();
                 match write_value(&writer, &message).await {
                     Ok(()) => {
+                        // A steered `/name` runs the skill in this same process,
+                        // so its hooks stay loaded after the turn ends.
+                        if let Some(name) = claude_prompt_command(&request.text) {
+                            let cwd = cwds.lock().await.get(&thread_id).cloned();
+                            if cwd.is_some_and(|cwd| claude_skill_adds_session_hooks(&cwd, name)) {
+                                session_hooks.store(true, Ordering::Relaxed);
+                            }
+                        }
                         schedule_steer_background_moves(
                             thread_id,
                             writer.clone(),
@@ -1218,6 +1319,13 @@ impl BatonAdapter for ClaudeAdapter {
         &mut self,
         input: CompactSessionInput,
     ) -> Result<crate::adapters::CompactOutcome> {
+        // Compaction runs in its own process. A kept process would still hold
+        // the pre-compaction conversation, so close it first.
+        if let Some(pinned) = self.pinned.remove(&input.thread_id) {
+            self.session_hooks.store(false, Ordering::Relaxed);
+            let mut writer = pinned.writer;
+            let _ = writer.shutdown().await;
+        }
         let session = NativeSessionRef {
             native_session_id: input.native_session_id.clone(),
             rollout_path: None,
@@ -1341,9 +1449,21 @@ impl BatonAdapter for ClaudeAdapter {
             .lock()
             .await
             .insert(thread_id.clone(), cwd.clone());
-        let (mut reader, writer) = (self.spawner)(&input, session.as_ref())?;
-        let writer_handle = self.writer.clone();
-        *writer_handle.lock().await = Some(writer);
+        let writer = self.writer.clone();
+        // A kept process already ran a skill whose hooks Claude holds until it
+        // exits, so this turn writes into it instead of resuming in a new one.
+        let (mut reader, mut reused) = match self.take_pinned(&input, &cwd, session.as_ref()).await
+        {
+            Some((reader, state)) => {
+                *writer.lock().await = Some(state);
+                (reader, true)
+            }
+            None => {
+                let (reader, state) = (self.spawner)(&input, session.as_ref())?;
+                *writer.lock().await = Some(state);
+                (reader, false)
+            }
+        };
         *self.active_turn.lock().await = Some(ActiveTurn {
             thread_id: input.thread_id.clone(),
             turn: input.turn,
@@ -1355,16 +1475,38 @@ impl BatonAdapter for ClaudeAdapter {
             .await
             .insert(thread_id.clone(), HashMap::new());
         self.lifecycle.turn_running(&input.thread_id);
-        let writer = writer_handle;
-        if let Err(error) = write_value(&writer, &user_message).await {
+        let mut write_error = write_value(&writer, &user_message).await.err();
+        if write_error.is_some() && reused {
+            // The kept process exited while the thread sat idle. Start a fresh
+            // one from the stored session, the way the first turn would.
+            {
+                let mut guard = writer.lock().await;
+                if let Some(mut state) = guard.take() {
+                    let _ = state.shutdown().await;
+                }
+            }
+            let (fresh_reader, state) = (self.spawner)(&input, session.as_ref())?;
+            *writer.lock().await = Some(state);
+            reader = fresh_reader;
+            reused = false;
+            write_error = write_value(&writer, &user_message).await.err();
+        }
+        if let Some(error) = write_error {
             *self.active_turn.lock().await = None;
             self.active_tools.lock().await.remove(&thread_id);
             let mut guard = self.writer.lock().await;
             if let Some(mut writer) = guard.take() {
                 let _ = writer.shutdown().await;
             }
+            self.session_hooks.store(false, Ordering::Relaxed);
             return Err(error);
         }
+        self.session_hooks.store(
+            reused
+                || claude_prompt_command(&input.prompt)
+                    .is_some_and(|name| claude_skill_adds_session_hooks(&cwd, name)),
+            Ordering::Relaxed,
+        );
         if bypass_disabled {
             let notice =
                 "claude settings disable bypass permissions; this turn runs in default mode";
@@ -1389,10 +1531,10 @@ impl BatonAdapter for ClaudeAdapter {
         let mut result: Result<()> = Ok(());
         // Claude starts a tool with `tool_use.id` and finishes it with a
         // `tool_result.tool_use_id`. Keep the label so both events match.
-        let mut tool_calls: HashMap<String, (String, Option<String>, Option<String>)> =
-            HashMap::new();
+        let mut tool_calls: HashMap<String, ClaudeToolCall> = HashMap::new();
         let mut refusal_fallbacks: HashSet<String> = HashSet::new();
         let mut suggestion_deadline: Option<tokio::time::Instant> = None;
+        let mut saw_result = false;
 
         loop {
             let line = tokio::select! {
@@ -1568,13 +1710,28 @@ impl BatonAdapter for ClaudeAdapter {
                                             .and_then(|input| input.get("run_in_background"))
                                             .and_then(Value::as_bool)
                                             .unwrap_or(false);
-                                        tool_calls.insert(
-                                            id.clone(),
-                                            (tool.clone(), detail.clone(), subagent.clone()),
-                                        );
                                         let top_level = matches!(
                                             message.get("parent_tool_use_id"),
                                             None | Some(Value::Null)
+                                        );
+                                        let skill = (raw_tool == "Skill")
+                                            .then(|| {
+                                                block
+                                                    .get("input")
+                                                    .and_then(|input| input.get("skill"))
+                                                    .and_then(Value::as_str)
+                                                    .filter(|name| !name.is_empty())
+                                                    .map(str::to_string)
+                                            })
+                                            .flatten();
+                                        tool_calls.insert(
+                                            id.clone(),
+                                            ClaudeToolCall {
+                                                tool: tool.clone(),
+                                                detail: detail.clone(),
+                                                subagent: subagent.clone(),
+                                                skill: top_level.then_some(skill).flatten(),
+                                            },
                                         );
                                         let batch = top_level
                                             .then(|| {
@@ -1647,7 +1804,24 @@ impl BatonAdapter for ClaudeAdapter {
                                     .get("is_error")
                                     .and_then(Value::as_bool)
                                     .unwrap_or(false);
-                                if let Some((tool, detail, subagent)) = tool_calls.remove(id) {
+                                if let Some(call) = tool_calls.remove(id) {
+                                    let ClaudeToolCall {
+                                        tool,
+                                        detail,
+                                        subagent,
+                                        skill,
+                                    } = call;
+                                    if !is_error {
+                                        if let (Some(skill), true) =
+                                            (skill.as_deref(), tool == "Skill")
+                                        {
+                                            // A successful Skill call loads the
+                                            // skill's hooks into this process.
+                                            if claude_skill_adds_session_hooks(&cwd, skill) {
+                                                self.session_hooks.store(true, Ordering::Relaxed);
+                                            }
+                                        }
+                                    }
                                     if let Some(tools) =
                                         self.active_tools.lock().await.get_mut(&thread_id)
                                     {
@@ -1741,7 +1915,7 @@ impl BatonAdapter for ClaudeAdapter {
                             let parent = message.get("parent_tool_use_id").and_then(Value::as_str);
                             let name = parent
                                 .and_then(|id| tool_calls.get(id))
-                                .and_then(|(_, _, subagent)| subagent.as_deref());
+                                .and_then(|call| call.subagent.as_deref());
                             let source = subagent_source(parent, name);
                             write_value(
                                 &writer,
@@ -1781,6 +1955,7 @@ impl BatonAdapter for ClaudeAdapter {
                     }
                 }
                 "result" => {
+                    saw_result = true;
                     if let Some(text) = message.get("result").and_then(Value::as_str) {
                         final_text = text.to_string();
                     }
@@ -1854,6 +2029,12 @@ impl BatonAdapter for ClaudeAdapter {
                     break;
                 }
                 "prompt_suggestion" => {
+                    // A kicked process can still have the previous turn's
+                    // suggestion buffered, and that frame must not end this
+                    // turn. Only the suggestion after this turn's result does.
+                    if !saw_result {
+                        continue;
+                    }
                     if input.prompt_suggestions {
                         if let Some(text) = message.get("suggestion").and_then(Value::as_str) {
                             if let Some(text) =
@@ -1876,7 +2057,38 @@ impl BatonAdapter for ClaudeAdapter {
 
         *self.active_turn.lock().await = None;
         *self.interrupt.lock().unwrap() = None;
-        {
+        // A finished turn that loaded a skill's session hooks keeps its Claude
+        // process: Claude holds those hooks until the process exits, so the
+        // next turn in this thread reuses it. A kept process holds no
+        // background work; anything else closes the process here.
+        let keep_process = result.is_ok()
+            && self.session_hooks.load(Ordering::Relaxed)
+            && self
+                .background
+                .get(&thread_id)
+                .is_none_or(|state| state.snapshot().is_empty());
+        let kept_writer = if keep_process {
+            self.writer.lock().await.take()
+        } else {
+            None
+        };
+        if let Some(kept_writer) = kept_writer {
+            self.pinned.insert(
+                thread_id.clone(),
+                PinnedClaudeProcess {
+                    cwd: cwd.clone(),
+                    model: input.model.clone(),
+                    effort: input.effort.clone(),
+                    permission_mode: input.permission_mode,
+                    prompt_suggestions: input.prompt_suggestions,
+                    auth_env: input.auth_env.clone(),
+                    session_id: session_id.clone(),
+                    reader,
+                    writer: kept_writer,
+                },
+            );
+        } else {
+            self.session_hooks.store(false, Ordering::Relaxed);
             let mut guard = self.writer.lock().await;
             if let Some(mut writer) = guard.take() {
                 let _ = writer.shutdown().await;
@@ -1924,6 +2136,11 @@ impl BatonAdapter for ClaudeAdapter {
     async fn dispose(&mut self) -> Result<()> {
         self.lifecycle.disposing();
         *self.active_turn.lock().await = None;
+        self.session_hooks.store(false, Ordering::Relaxed);
+        for (_, pinned) in self.pinned.drain() {
+            let mut writer = pinned.writer;
+            let _ = writer.shutdown().await;
+        }
         let mut guard = self.writer.lock().await;
         if let Some(mut writer) = guard.take() {
             let _ = writer.shutdown().await;
@@ -2890,5 +3107,572 @@ mod tests {
             "the bounded wait releases the turn in {elapsed:?}"
         );
         assert!(prompt_suggestion_texts(&events).is_empty());
+    }
+
+    fn write_skill(cwd: &Path, name: &str, frontmatter: &str) {
+        let dir = cwd.join(".claude").join("skills").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\n{frontmatter}---\nBody.\n"),
+        )
+        .unwrap();
+    }
+
+    fn hooks_skill(name: &str) -> String {
+        format!("{name}-guard")
+    }
+
+    fn session_turn(cwd: &str, turn: i64, prompt: &str) -> TurnStartInput {
+        TurnStartInput {
+            thread_id: "thread-session-hooks".into(),
+            turn,
+            cwd: cwd.to_string(),
+            model: "claude-sonnet-4-5".into(),
+            effort: None,
+            prompt: prompt.into(),
+            permission_mode: PermissionMode::Default,
+            auth_env: vec![],
+            prompt_suggestions: false,
+        }
+    }
+
+    fn session_ref() -> Option<NativeSessionRef> {
+        Some(NativeSessionRef {
+            native_session_id: "session-hooks".into(),
+            rollout_path: None,
+        })
+    }
+
+    fn result_frame(text: &str) -> Value {
+        json!({
+            "type": "result",
+            "result": text,
+            "session_id": "session-hooks",
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        })
+    }
+
+    /// One fake Claude process: reads a user message, answers with `first`,
+    /// then reads the next message and answers with `second` when asked.
+    /// A spawner holding a single pair fails on a second spawn.
+    async fn run_two_turns(
+        project: &Path,
+        first_prompt: &str,
+        second_prompt: &str,
+        second_model: Option<&str>,
+    ) -> (bool, Vec<TurnEvent>, Vec<TurnEvent>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let (halves, server_read, mut server_write) = crate::adapters::duplex_halves(64 * 1024);
+        let slot = Arc::new(std::sync::Mutex::new(Some(halves)));
+        let spawned = Arc::new(AtomicBool::new(false));
+        let spawner: ClaudeSpawner = {
+            let spawned = spawned.clone();
+            Arc::new(move |_, _| {
+                spawned.store(true, Ordering::Relaxed);
+                slot.lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| anyhow::anyhow!("the kept process was not reused"))
+            })
+        };
+        let mut adapter = ClaudeAdapter::new(spawner);
+        let cwd = project.to_string_lossy().to_string();
+        let mut second = session_turn(&cwd, 2, second_prompt);
+        if let Some(model) = second_model {
+            second.model = model.to_string();
+        }
+        let driver = async move {
+            let mut server_read = tokio::io::BufReader::new(server_read);
+            let mut line = String::new();
+            server_read.read_line(&mut line).await.unwrap();
+            let frame = result_frame("first");
+            if server_write
+                .write_all(format!("{frame}\n").as_bytes())
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let _ = server_write.flush().await;
+            line.clear();
+            // A closed process reads EOF here; a kept process gets the next message.
+            if server_read.read_line(&mut line).await.unwrap_or(0) == 0 {
+                return;
+            }
+            let frame = result_frame("second");
+            let _ = server_write
+                .write_all(format!("{frame}\n").as_bytes())
+                .await;
+            let _ = server_write.flush().await;
+        };
+        let turns = async {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            adapter
+                .start_turn(session_turn(&cwd, 1, first_prompt), None, sender)
+                .await
+                .unwrap();
+            let first: Vec<TurnEvent> = receiver.try_iter().collect();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let second_result = adapter.start_turn(second, session_ref(), sender).await;
+            let second_events: Vec<TurnEvent> = receiver.try_iter().collect();
+            (second_result.is_ok(), first, second_events)
+        };
+        let ((ok, first, second), ()) = tokio::join!(turns, driver);
+        (ok, first, second)
+    }
+
+    fn completed_text(events: &[TurnEvent]) -> Option<&str> {
+        events.iter().find_map(|event| match event {
+            TurnEvent::TurnCompleted { final_text, .. } => Some(final_text.as_str()),
+            _ => None,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_skill_with_session_hooks_keeps_its_claude_process_for_the_next_turn() {
+        let project = tempfile::tempdir().unwrap();
+        let guard = hooks_skill("hooks-keep");
+        write_skill(
+            project.path(),
+            &guard,
+            "hooks:\n  PreToolUse:\n    - matcher: Bash\n      hooks: []\n",
+        );
+        let (ok, first, second) =
+            run_two_turns(project.path(), &format!("/{guard}"), "next", None).await;
+        assert!(ok);
+        assert_eq!(completed_text(&first), Some("first"));
+        assert_eq!(completed_text(&second), Some("second"));
+    }
+
+    #[tokio::test]
+    async fn a_plain_skill_does_not_keep_its_process() {
+        let project = tempfile::tempdir().unwrap();
+        write_skill(project.path(), "hooks-plain", "");
+        let (ok, first, second) = run_two_turns(project.path(), "/hooks-plain", "next", None).await;
+        assert!(!ok, "a plain skill must not reuse the process");
+        assert_eq!(completed_text(&first), Some("first"));
+        assert!(completed_text(&second).is_none(), "{second:?}");
+    }
+
+    #[tokio::test]
+    async fn a_forked_skill_does_not_keep_its_process() {
+        let project = tempfile::tempdir().unwrap();
+        write_skill(
+            project.path(),
+            "hooks-forked",
+            "context: fork\nhooks:\n  PreToolUse:\n    - matcher: Bash\n      hooks: []\n",
+        );
+        let (ok, first, _second) =
+            run_two_turns(project.path(), "/hooks-forked", "next", None).await;
+        assert!(!ok, "a forked skill's hooks end with its agent");
+        assert_eq!(completed_text(&first), Some("first"));
+    }
+
+    #[tokio::test]
+    async fn a_changed_model_does_not_reuse_the_kept_process() {
+        let project = tempfile::tempdir().unwrap();
+        let guard = hooks_skill("hooks-model");
+        write_skill(
+            project.path(),
+            &guard,
+            "hooks:\n  PreToolUse:\n    - matcher: Bash\n      hooks: []\n",
+        );
+        let (ok, _first, _second) = run_two_turns(
+            project.path(),
+            &format!("/{guard}"),
+            "next",
+            Some("claude-opus-4-8"),
+        )
+        .await;
+        assert!(!ok, "a model switch starts a fresh process");
+    }
+
+    #[tokio::test]
+    async fn a_skill_tool_call_with_hooks_keeps_its_process() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let project = tempfile::tempdir().unwrap();
+        let guard = hooks_skill("hooks-tool");
+        write_skill(
+            project.path(),
+            &guard,
+            "hooks:\n  PreToolUse:\n    - matcher: Bash\n      hooks: []\n",
+        );
+        let (halves, server_read, mut server_write) = crate::adapters::duplex_halves(64 * 1024);
+        let slot = Arc::new(std::sync::Mutex::new(Some(halves)));
+        let spawner: ClaudeSpawner = Arc::new(move |_, _| {
+            slot.lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("the kept process was not reused"))
+        });
+        let mut adapter = ClaudeAdapter::new(spawner);
+        let cwd = project.path().to_string_lossy().to_string();
+        let driver = async move {
+            let mut server_read = tokio::io::BufReader::new(server_read);
+            let mut line = String::new();
+            server_read.read_line(&mut line).await.unwrap();
+            for frame in [
+                json!({
+                    "type": "assistant",
+                    "session_id": "session-hooks",
+                    "message": {"content": [{
+                        "type": "tool_use",
+                        "id": "skill-1",
+                        "name": "Skill",
+                        "input": {"skill": guard},
+                    }]},
+                }),
+                json!({
+                    "type": "user",
+                    "session_id": "session-hooks",
+                    "message": {"content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "skill-1",
+                        "content": "ok",
+                    }]},
+                }),
+                result_frame("first"),
+            ] {
+                server_write
+                    .write_all(format!("{frame}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            server_write.flush().await.unwrap();
+            server_read.read_line(&mut line).await.unwrap();
+            let frame = result_frame("second");
+            server_write
+                .write_all(format!("{frame}\n").as_bytes())
+                .await
+                .unwrap();
+            server_write.flush().await.unwrap();
+        };
+        let turns = async {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            adapter
+                .start_turn(session_turn(&cwd, 1, "run the guard"), None, sender)
+                .await
+                .unwrap();
+            let first: Vec<TurnEvent> = receiver.try_iter().collect();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let second = adapter.start_turn(session_turn(&cwd, 2, "next"), session_ref(), sender);
+            let second_result = second.await;
+            let second: Vec<TurnEvent> = receiver.try_iter().collect();
+            (second_result.is_ok(), first, second)
+        };
+        let ((ok, first, second), ()) = tokio::join!(turns, driver);
+        assert!(ok, "the Skill tool call kept the process");
+        assert_eq!(completed_text(&first), Some("first"));
+        assert_eq!(completed_text(&second), Some("second"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_skill_tool_call_does_not_keep_its_process() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let project = tempfile::tempdir().unwrap();
+        let guard = hooks_skill("hooks-tool-fail");
+        write_skill(
+            project.path(),
+            &guard,
+            "hooks:\n  PreToolUse:\n    - matcher: Bash\n      hooks: []\n",
+        );
+        let (halves, server_read, mut server_write) = crate::adapters::duplex_halves(64 * 1024);
+        let slot = Arc::new(std::sync::Mutex::new(Some(halves)));
+        let spawner: ClaudeSpawner = Arc::new(move |_, _| {
+            slot.lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("the failed skill call kept the process"))
+        });
+        let mut adapter = ClaudeAdapter::new(spawner);
+        let cwd = project.path().to_string_lossy().to_string();
+        let driver = async move {
+            let mut server_read = tokio::io::BufReader::new(server_read);
+            let mut line = String::new();
+            server_read.read_line(&mut line).await.unwrap();
+            for frame in [
+                json!({
+                    "type": "assistant",
+                    "session_id": "session-hooks",
+                    "message": {"content": [{
+                        "type": "tool_use",
+                        "id": "skill-1",
+                        "name": "Skill",
+                        "input": {"skill": guard},
+                    }]},
+                }),
+                json!({
+                    "type": "user",
+                    "session_id": "session-hooks",
+                    "message": {"content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "skill-1",
+                        "content": "unknown skill",
+                        "is_error": true,
+                    }]},
+                }),
+                result_frame("first"),
+            ] {
+                server_write
+                    .write_all(format!("{frame}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            server_write.flush().await.unwrap();
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let turn = adapter.start_turn(session_turn(&cwd, 1, "run the guard"), None, sender);
+        let (result, ()) = tokio::join!(turn, driver);
+        result.unwrap();
+        let first: Vec<TurnEvent> = receiver.try_iter().collect();
+        assert_eq!(completed_text(&first), Some("first"));
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        let second = adapter.start_turn(session_turn(&cwd, 2, "next"), session_ref(), sender);
+        assert!(
+            second.await.is_err(),
+            "a failed skill call must not reuse the process"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_late_prompt_suggestion_does_not_end_the_next_turn() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let project = tempfile::tempdir().unwrap();
+        let guard = hooks_skill("hooks-suggestion");
+        write_skill(
+            project.path(),
+            &guard,
+            "hooks:\n  PreToolUse:\n    - matcher: Bash\n      hooks: []\n",
+        );
+        let (halves, server_read, mut server_write) = crate::adapters::duplex_halves(64 * 1024);
+        let slot = Arc::new(std::sync::Mutex::new(Some(halves)));
+        let spawner: ClaudeSpawner = Arc::new(move |_, _| {
+            slot.lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("the kept process was not reused"))
+        });
+        let mut adapter = ClaudeAdapter::new(spawner);
+        let cwd = project.path().to_string_lossy().to_string();
+        let driver = async move {
+            let mut server_read = tokio::io::BufReader::new(server_read);
+            let mut line = String::new();
+            server_read.read_line(&mut line).await.unwrap();
+            let frame = result_frame("first");
+            server_write
+                .write_all(format!("{frame}\n").as_bytes())
+                .await
+                .unwrap();
+            server_write.flush().await.unwrap();
+            server_read.read_line(&mut line).await.unwrap();
+            for frame in [
+                json!({"type": "prompt_suggestion", "suggestion": "stale suggestion"}),
+                result_frame("second"),
+            ] {
+                server_write
+                    .write_all(format!("{frame}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            server_write.flush().await.unwrap();
+        };
+        let turns = async {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            adapter
+                .start_turn(session_turn(&cwd, 1, &format!("/{guard}")), None, sender)
+                .await
+                .unwrap();
+            let _first: Vec<TurnEvent> = receiver.try_iter().collect();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            adapter
+                .start_turn(session_turn(&cwd, 2, "next"), session_ref(), sender)
+                .await
+                .unwrap();
+            let second: Vec<TurnEvent> = receiver.try_iter().collect();
+            second
+        };
+        let (second, ()) = tokio::join!(turns, driver);
+        assert_eq!(
+            completed_text(&second),
+            Some("second"),
+            "a suggestion buffered from the previous turn must not end this turn: {second:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_kept_process_for_one_thread_survives_another_threads_turn() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let project = tempfile::tempdir().unwrap();
+        let guard = hooks_skill("hooks-threads");
+        write_skill(
+            project.path(),
+            &guard,
+            "hooks:\n  PreToolUse:\n    - matcher: Bash\n      hooks: []\n",
+        );
+        let (first_halves, first_read, mut first_write) = crate::adapters::duplex_halves(64 * 1024);
+        let (second_halves, second_read, mut second_write) =
+            crate::adapters::duplex_halves(64 * 1024);
+        let slot = Arc::new(std::sync::Mutex::new(vec![first_halves, second_halves]));
+        let spawner: ClaudeSpawner = Arc::new(move |_, _| {
+            let mut slot = slot.lock().unwrap();
+            if slot.is_empty() {
+                return Err(anyhow::anyhow!("a kept thread's process was not reused"));
+            }
+            Ok(slot.remove(0))
+        });
+        let mut adapter = ClaudeAdapter::new(spawner);
+        let cwd = project.path().to_string_lossy().to_string();
+        let thread_turn = |thread: &str, turn: i64, prompt: &str| TurnStartInput {
+            thread_id: thread.into(),
+            turn,
+            cwd: cwd.clone(),
+            model: "claude-sonnet-4-5".into(),
+            effort: None,
+            prompt: prompt.into(),
+            permission_mode: PermissionMode::Default,
+            auth_env: vec![],
+            prompt_suggestions: false,
+        };
+        let first_driver = async move {
+            let mut server_read = tokio::io::BufReader::new(first_read);
+            let mut line = String::new();
+            for text in ["first", "second"] {
+                server_read.read_line(&mut line).await.unwrap();
+                line.clear();
+                let frame = result_frame(text);
+                first_write
+                    .write_all(format!("{frame}\n").as_bytes())
+                    .await
+                    .unwrap();
+                first_write.flush().await.unwrap();
+            }
+        };
+        let second_driver = async move {
+            let mut server_read = tokio::io::BufReader::new(second_read);
+            let mut line = String::new();
+            server_read.read_line(&mut line).await.unwrap();
+            let frame = result_frame("other");
+            second_write
+                .write_all(format!("{frame}\n").as_bytes())
+                .await
+                .unwrap();
+            second_write.flush().await.unwrap();
+        };
+        let turns = async {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            adapter
+                .start_turn(
+                    thread_turn("thread-a", 1, &format!("/{guard}")),
+                    None,
+                    sender,
+                )
+                .await
+                .unwrap();
+            let first: Vec<TurnEvent> = receiver.try_iter().collect();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            adapter
+                .start_turn(thread_turn("thread-b", 1, "hello"), None, sender)
+                .await
+                .unwrap();
+            let other: Vec<TurnEvent> = receiver.try_iter().collect();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            adapter
+                .start_turn(
+                    thread_turn("thread-a", 2, "next"),
+                    Some(NativeSessionRef {
+                        native_session_id: "session-hooks".into(),
+                        rollout_path: None,
+                    }),
+                    sender,
+                )
+                .await
+                .unwrap();
+            let second: Vec<TurnEvent> = receiver.try_iter().collect();
+            (first, other, second)
+        };
+        let ((first, other, second), (), ()) = tokio::join!(turns, first_driver, second_driver);
+        assert_eq!(completed_text(&first), Some("first"));
+        assert_eq!(completed_text(&other), Some("other"));
+        assert_eq!(completed_text(&second), Some("second"));
+    }
+
+    #[tokio::test]
+    async fn a_steered_skill_with_hooks_keeps_the_process() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let project = tempfile::tempdir().unwrap();
+        let guard = hooks_skill("hooks-steer");
+        write_skill(
+            project.path(),
+            &guard,
+            "hooks:\n  PreToolUse:\n    - matcher: Bash\n      hooks: []\n",
+        );
+        let (halves, server_read, mut server_write) = crate::adapters::duplex_halves(64 * 1024);
+        let slot = Arc::new(std::sync::Mutex::new(Some(halves)));
+        let spawner: ClaudeSpawner = Arc::new(move |_, _| {
+            slot.lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("the kept process was not reused"))
+        });
+        let mut adapter = ClaudeAdapter::new(spawner);
+        let steer = adapter.steer_handle().expect("claude steers");
+        let cwd = project.path().to_string_lossy().to_string();
+        let (ready, waiting) = tokio::sync::oneshot::channel::<()>();
+        let driver = async move {
+            let mut server_read = tokio::io::BufReader::new(server_read);
+            let mut line = String::new();
+            server_read.read_line(&mut line).await.unwrap();
+            let _ = ready.send(());
+            line.clear();
+            server_read.read_line(&mut line).await.unwrap();
+            let frame = result_frame("first");
+            server_write
+                .write_all(format!("{frame}\n").as_bytes())
+                .await
+                .unwrap();
+            server_write.flush().await.unwrap();
+            line.clear();
+            server_read.read_line(&mut line).await.unwrap();
+            let frame = result_frame("second");
+            server_write
+                .write_all(format!("{frame}\n").as_bytes())
+                .await
+                .unwrap();
+            server_write.flush().await.unwrap();
+        };
+        let turns = async {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let turn = adapter.start_turn(session_turn(&cwd, 1, "hello"), None, sender);
+            let steered = async {
+                waiting.await.unwrap();
+                steer(SteerRequest {
+                    thread_id: "thread-session-hooks".into(),
+                    turn: 1,
+                    text: format!("/{guard}"),
+                })
+                .await
+            };
+            let (result, outcome) = tokio::join!(turn, steered);
+            result.unwrap();
+            assert_eq!(outcome, SteerOutcome::Delivered);
+            let first: Vec<TurnEvent> = receiver.try_iter().collect();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            adapter
+                .start_turn(session_turn(&cwd, 2, "next"), session_ref(), sender)
+                .await
+                .unwrap();
+            let second: Vec<TurnEvent> = receiver.try_iter().collect();
+            (first, second)
+        };
+        let ((first, second), ()) = tokio::join!(turns, driver);
+        assert_eq!(completed_text(&first), Some("first"));
+        assert_eq!(completed_text(&second), Some("second"));
     }
 }

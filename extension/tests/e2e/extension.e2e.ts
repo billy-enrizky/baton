@@ -11233,6 +11233,109 @@ try {
       `Try again did not replay the exact question answer: ${JSON.stringify(questionReplay)}`,
     );
   }
+  // Multi-select question answers: clicking a listed option toggles it,
+  // custom text joins the toggled options instead of replacing them, and
+  // submit sends every picked option id plus the trimmed custom text.
+  await workspace.locator('textarea[name="prompt"]').fill("multi question");
+  await workspace.locator('[data-action="send"]').click();
+  const multiQuestion = workspace.locator("[data-question-id]").first();
+  await multiQuestion.waitFor({ timeout: 30000 });
+  const multiOptions = multiQuestion.locator('[data-action="question-option"]');
+  await multiOptions.filter({ hasText: "Alpha" }).click();
+  await multiOptions.filter({ hasText: "Beta" }).click();
+  const multiPicked = await workspace.evaluate(() => {
+    const card = document.querySelector("[data-question-id]");
+    const buttons = Array.from(
+      card?.querySelectorAll<HTMLButtonElement>('[data-action="question-option"]') ?? [],
+    );
+    const custom = card?.querySelector<HTMLInputElement>(
+      '[data-action="question-custom"]',
+    );
+    const submit = card?.querySelector<HTMLButtonElement>(
+      '[data-action="answer-question"]',
+    );
+    return {
+      pressed: buttons.map((button) => button.getAttribute("aria-pressed")),
+      custom: custom?.value ?? null,
+      submitDisabled: submit?.disabled ?? true,
+      submitText: submit?.textContent?.trim() ?? "",
+    };
+  });
+  if (
+    JSON.stringify(multiPicked.pressed) !== JSON.stringify(["true", "true"]) ||
+    multiPicked.custom !== "" ||
+    multiPicked.submitDisabled ||
+    multiPicked.submitText !== "Submit answers"
+  ) {
+    throw new Error(
+      `picking two multi-select options did not keep both picked: ${JSON.stringify(multiPicked)}`,
+    );
+  }
+  await multiOptions.filter({ hasText: "Alpha" }).click();
+  const multiToggled = await workspace.evaluate(() =>
+    Array.from(
+      document.querySelectorAll(
+        "[data-question-id] [data-action='question-option']",
+      ),
+    ).map((button) => button.getAttribute("aria-pressed")),
+  );
+  if (JSON.stringify(multiToggled) !== JSON.stringify(["false", "true"])) {
+    throw new Error(
+      `toggling a picked multi-select option did not clear it: ${JSON.stringify(multiToggled)}`,
+    );
+  }
+  await multiOptions.filter({ hasText: "Alpha" }).click();
+  await multiQuestion.locator('[data-action="question-custom"]').fill("  also this  ");
+  const multiCustom = await workspace.evaluate(() => {
+    const card = document.querySelector("[data-question-id]");
+    return {
+      pressed: Array.from(
+        card?.querySelectorAll("[data-action='question-option']") ?? [],
+      ).map((button) => button.getAttribute("aria-pressed")),
+      custom:
+        card?.querySelector<HTMLInputElement>('[data-action="question-custom"]')
+          ?.value ?? null,
+    };
+  });
+  if (
+    JSON.stringify(multiCustom.pressed) !== JSON.stringify(["true", "true"]) ||
+    multiCustom.custom !== "  also this  "
+  ) {
+    throw new Error(
+      `typing a custom multi-select answer cleared the picks: ${JSON.stringify(multiCustom)}`,
+    );
+  }
+  await multiQuestion.locator('[data-action="answer-question"]').click();
+  await workspace
+    .locator("[data-questions]")
+    .waitFor({ state: "detached", timeout: 15000 });
+  const multiAnswer = await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonAnswerGate?: {
+          calls: Array<{ command: string; args: Record<string, unknown> }>;
+        };
+      }
+    ).__batonAnswerGate;
+    const calls = (gate?.calls ?? []).filter((call) => call.command === "answer");
+    const last = calls[calls.length - 1];
+    return { answers: last?.args.answers ?? null, count: calls.length };
+  });
+  if (
+    JSON.stringify(multiAnswer.answers) !==
+    JSON.stringify({ q1: ["option-0", "option-1", "also this"] })
+  ) {
+    throw new Error(
+      `multi-select answer payload is wrong: ${JSON.stringify(multiAnswer)}`,
+    );
+  }
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector('[data-action="send"]')?.textContent?.trim() ===
+      "Send prompt",
+    undefined,
+    { timeout: 30000 },
+  );
   await workspace.evaluate(() => {
     const gate = (
       window as unknown as {

@@ -190,6 +190,29 @@ for line in sys.stdin:
                 },
             })
             wait_for_response(9001)
+        if "multi question" in prompt_text:
+            send({
+                "jsonrpc": "2.0",
+                "id": 9003,
+                "method": "item/tool/requestUserInput",
+                "params": {
+                    "itemId": "question-multi",
+                    "questions": [
+                        {
+                            "id": "q1",
+                            "header": "Extras",
+                            "question": "Pick extras",
+                            "options": [
+                                {"label": "Alpha", "description": "First"},
+                                {"label": "Beta", "description": "Second"},
+                            ],
+                            "isOther": True,
+                            "multiSelect": True,
+                        }
+                    ],
+                },
+            })
+            wait_for_response(9003)
         if "question" in prompt_text:
             send({
                 "jsonrpc": "2.0",

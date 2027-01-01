@@ -269,6 +269,16 @@ def main() -> int:
             os.write(master, b"\x7f")
         pump(master, 0.4, transcript)
 
+        os.write(master, b"@@ My File")
+        pump(master, 0.8, transcript)
+        repeated_prose = screen_text(transcript, args.width, args.height)
+        (evidence / "repeated-at-space-prose.txt").write_text(repeated_prose + "\n")
+        if "project file" in repeated_prose or "project directory" in repeated_prose:
+            missing.append("a space after a repeated @ prefix opened the file picker")
+        for _ in range(len("@@ My File")):
+            os.write(master, b"\x7f")
+        pump(master, 0.4, transcript)
+
         os.write(master, "@My Café".encode())
         pump(master, 1.0, transcript)
         accented_directory = screen_text(transcript, args.width, args.height)

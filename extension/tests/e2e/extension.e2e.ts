@@ -11481,6 +11481,23 @@ try {
     });
     if (previous) await workspace.setViewportSize(previous);
   }
+  // A frame queued by the mention insert must never move the caret after the
+  // user changes the selection: the caret lands with the commit that renders
+  // the inserted text, not in a later animation frame.
+  await workspace.evaluate(() => {
+    const original = window.requestAnimationFrame.bind(window);
+    const queue: FrameRequestCallback[] = [];
+    (window as unknown as {
+      __batonRafQueue?: {
+        queue: FrameRequestCallback[];
+        original: typeof requestAnimationFrame;
+      };
+    }).__batonRafQueue = { queue, original };
+    window.requestAnimationFrame = ((callback: FrameRequestCallback) => {
+      queue.push(callback);
+      return queue.length;
+    }) as typeof window.requestAnimationFrame;
+  });
   await mentionInput.press("Enter");
   await workspace
     .locator("[data-skill-suggestions]")
@@ -11488,6 +11505,41 @@ try {
   const skillPrompt = await mentionInput.inputValue();
   if (skillPrompt !== "Use $codex-fixture ") {
     throw new Error(`unexpected skill insertion: ${JSON.stringify(skillPrompt)}`);
+  }
+  const caretAfterInsert = await workspace.evaluate(() => {
+    const raf = (
+      window as unknown as {
+        __batonRafQueue?: {
+          queue: FrameRequestCallback[];
+          original: typeof requestAnimationFrame;
+        };
+      }
+    ).__batonRafQueue;
+    const area = document.querySelector<HTMLTextAreaElement>(
+      'textarea[name="prompt"]',
+    );
+    if (!raf || !area) throw new Error("caret check setup missing");
+    const placed = { start: area.selectionStart, end: area.selectionEnd };
+    area.setSelectionRange(0, 0);
+    const queued = raf.queue.splice(0);
+    for (const callback of queued) callback(performance.now());
+    window.requestAnimationFrame = raf.original;
+    return {
+      placed,
+      afterQueued: { start: area.selectionStart, end: area.selectionEnd },
+      value: area.value,
+    };
+  });
+  const insertedSkillCursor = "Use $codex-fixture ".length;
+  if (
+    caretAfterInsert.placed.start !== insertedSkillCursor ||
+    caretAfterInsert.placed.end !== insertedSkillCursor ||
+    caretAfterInsert.afterQueued.start !== 0 ||
+    caretAfterInsert.afterQueued.end !== 0
+  ) {
+    throw new Error(
+      `mention insert caret raced the selection: ${JSON.stringify(caretAfterInsert)}`,
+    );
   }
   await mentionInput.fill("Try $local");
   await workspace.locator("[data-skill-suggestions]").waitFor({ timeout: 15000 });

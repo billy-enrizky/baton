@@ -2552,6 +2552,8 @@ export function App() {
   const [composerDragActive, setComposerDragActive] = useState(false);
   const composerDragDepth = useRef(0);
   const promptRef = useRef<HTMLTextAreaElement | null>(null);
+  const pendingPromptCaret = useRef<{ text: string; cursor: number } | null>(null);
+  const [promptCaretTicket, setPromptCaretTicket] = useState(0);
   const [usage, setUsage] = useState<UsageReport | null>(null);
   const usageLoad = usePanelLoadController();
   const [hostUsage, setHostUsage] = useState<HostUsage | null>(null);
@@ -4170,6 +4172,24 @@ export function App() {
   useEffect(() => {
     promptLatest.current = prompt;
   }, [prompt]);
+
+  // The caret placement for an insertion lands synchronously with the commit
+  // that renders its text. A later animation frame could otherwise move the
+  // selection while the user is already editing or selecting.
+  useLayoutEffect(() => {
+    const pending = pendingPromptCaret.current;
+    if (pending === null) return;
+    pendingPromptCaret.current = null;
+    const textarea = promptRef.current;
+    if (textarea === null || prompt !== pending.text) return;
+    textarea.focus();
+    textarea.setSelectionRange(pending.cursor, pending.cursor);
+  }, [prompt, promptCaretTicket]);
+
+  function placePromptCaret(text: string, cursor: number) {
+    pendingPromptCaret.current = { text, cursor };
+    setPromptCaretTicket((ticket) => ticket + 1);
+  }
 
   useEffect(() => {
     if (!workspaceReady || workspaceSection !== "automations") return;
@@ -7921,15 +7941,10 @@ export function App() {
     if (!next) return;
     setPrompt(next);
     setPromptCursor(next.length);
+    placePromptCaret(next, next.length);
     saveDraft(thread?.id ?? "new", next);
     setComposerExpanded(true);
     setTurnNotice(null);
-    window.requestAnimationFrame(() => {
-      const textarea = promptRef.current;
-      if (!textarea) return;
-      textarea.focus();
-      textarea.setSelectionRange(next.length, next.length);
-    });
   }
 
   function agentLabelFor(providerId?: string | null) {
@@ -7958,11 +7973,7 @@ export function App() {
     };
     setReplyTargets((current) => ({ ...current, [replyScope]: target }));
     announceReply(replyStripLabel(target));
-    window.requestAnimationFrame(() => {
-      const textarea = promptRef.current;
-      textarea?.focus();
-      textarea?.setSelectionRange(textarea.value.length, textarea.value.length);
-    });
+    placePromptCaret(prompt, prompt.length);
   }
 
   function cancelReply() {
@@ -9323,15 +9334,10 @@ export function App() {
     const next = applyMention(prompt, activeMention, value);
     setPrompt(next.prompt);
     setPromptCursor(next.cursor);
+    placePromptCaret(next.prompt, next.cursor);
     mentionSearch.reset();
     setMentionIndex(0);
     saveDraft(thread?.id ?? "new", next.prompt);
-    window.requestAnimationFrame(() => {
-      const textarea = promptRef.current;
-      if (!textarea) return;
-      textarea.focus();
-      textarea.setSelectionRange(next.cursor, next.cursor);
-    });
   }
 
   function insertMention(path: string) {
@@ -9358,14 +9364,9 @@ export function App() {
     const next = applySkillMention(prompt, activeSkillMentionToken, name);
     setPrompt(next.prompt);
     setPromptCursor(next.cursor);
+    placePromptCaret(next.prompt, next.cursor);
     setSkillMentionIndex(0);
     saveDraft(thread?.id ?? "new", next.prompt);
-    window.requestAnimationFrame(() => {
-      const textarea = promptRef.current;
-      if (!textarea) return;
-      textarea.focus();
-      textarea.setSelectionRange(next.cursor, next.cursor);
-    });
   }
 
   function composerHasDraggedFiles(event: DragEvent<HTMLElement>) {

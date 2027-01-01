@@ -12,6 +12,7 @@ Type `@` and part of a path in the composer.
 
 - Directories appear first, with a trailing slash. Accepting one inserts `@dir/` and leaves the cursor inside the mention, so the next characters narrow the files in that directory.
 - Files appear ranked by how well the path matches. Tab or Enter replaces only the mention token.
+- One or more leading `./`, `../`, `/`, or `@` prefixes do not change the match, so `@./src/ma`, `@../src/ma`, and `@@src/ma` find `src/main.rs` and `@./My File` finds a spaced file name. Dotfiles such as `.env` keep their dot, a bare `.` or `..` clears the query, accented directory names such as `My Café Dir/` still match `@My Café`, and a space right after the prefix stays prose.
 - An absolute path, or a path starting with `~/`, that names an existing file is offered as an `absolute file` and inserted unchanged. Use it for a file outside the project.
 - The same picker also matches models by harness and model id words, so `@openrouter kimi` finds a configured `openrouter/moonshotai/kimi-k3` under `opencode`. Accepting a model inserts the bare `model:<provider>/<model>` reference. A space keeps an open mention anchored so the picker does not close between words, while `meet @ 5pm` never opens it.
 - CJK text and full-width punctuation end a word, so `看看@ma` starts a search, while addresses such as `a@b` stay literal.

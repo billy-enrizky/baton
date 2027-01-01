@@ -355,6 +355,35 @@ import {
   type InteractionRosterState,
 } from "./interactionAnswer";
 import {
+  INITIAL_GIT_SETTINGS,
+  beginFormSave,
+  beginGitLoad,
+  beginGitSave,
+  editFormSave,
+  editGitSettings,
+  formSaveDone,
+  formSaveFailed,
+  formSaveView,
+  gitLoadDone,
+  gitLoadFailed,
+  gitLoadUnavailable,
+  gitSaveDone,
+  gitSaveFailed,
+  gitSettingsView,
+  initialFormSave,
+  isFormSaveCurrent,
+  isGitNotRepositoryError,
+  isGitRequestCurrent,
+  resetFormSave,
+  resetGitSettings,
+  retryFormSave,
+  retryGitLoad,
+  retryGitSave,
+  type FormSaveState,
+  type GitSettingsState,
+  type GitSettingsValues,
+} from "./settingsSave";
+import {
   INITIAL_QUEUE_ACTION,
   QUEUE_PAGE_KEY,
   beginQueueAction,
@@ -1794,6 +1823,117 @@ function useMentionSearchController() {
 /// Owns the Files panel reads (`list`, `search`, `grep`) in a ref so each
 /// channel keeps its own spinner, failure, and replay query, and a stale or
 /// other-scope reply never paints, clears a newer spinner, or shows an error.
+/// Owns the git settings load and save in a ref so a reply for an older
+/// request or another cwd never paints the form, clears a newer spinner, or
+/// shows a saved notice, a repeat save is dropped, and Try again replays the
+/// exact payload that failed.
+function useGitSettingsController() {
+  const stateRef = useRef<GitSettingsState>(INITIAL_GIT_SETTINGS);
+  const [state, setState] = useState<GitSettingsState>(INITIAL_GIT_SETTINGS);
+  function commit(next: GitSettingsState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    beginLoad(cwd: string) {
+      const next = beginGitLoad(stateRef.current, cwd);
+      if (!next) return null;
+      commit(next.state);
+      return next.requestId;
+    },
+    retryLoad() {
+      const next = retryGitLoad(stateRef.current);
+      if (!next) return null;
+      commit(next.state);
+      return next.requestId;
+    },
+    beginSave(cwd: string, payload: GitSettingsValues) {
+      const next = beginGitSave(stateRef.current, cwd, payload);
+      if (!next) return null;
+      commit(next.state);
+      return next.requestId;
+    },
+    retrySave() {
+      const next = retryGitSave(stateRef.current);
+      if (!next) return null;
+      commit(next.state);
+      return { requestId: next.requestId, payload: next.payload };
+    },
+    loadDone(requestId: number) {
+      commit(gitLoadDone(stateRef.current, requestId));
+    },
+    loadUnavailable(requestId: number) {
+      commit(gitLoadUnavailable(stateRef.current, requestId));
+    },
+    loadFailed(requestId: number, message: string) {
+      commit(gitLoadFailed(stateRef.current, requestId, message));
+    },
+    saveDone(requestId: number) {
+      commit(gitSaveDone(stateRef.current, requestId));
+    },
+    saveFailed(requestId: number, message: string) {
+      commit(gitSaveFailed(stateRef.current, requestId, message));
+    },
+    edit() {
+      commit(editGitSettings(stateRef.current));
+    },
+    reset() {
+      commit(resetGitSettings(stateRef.current));
+    },
+    isCurrent(requestId: number) {
+      return isGitRequestCurrent(stateRef.current, requestId);
+    },
+  };
+}
+
+/// Owns one keyed form save (Current project or Agent launch defaults) in a
+/// ref so the saved notice, error, and replay payload belong to the key that
+/// saved or failed, and a late reply never settles a newer save.
+function useFormSaveController<T>() {
+  const stateRef = useRef<FormSaveState<T>>(initialFormSave<T>());
+  const [state, setState] = useState<FormSaveState<T>>(stateRef.current);
+  function commit(next: FormSaveState<T>) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    begin(key: string, payload: T) {
+      const next = beginFormSave(stateRef.current, key, payload);
+      if (!next) return null;
+      commit(next.state);
+      return next.requestId;
+    },
+    retry(key: string) {
+      const failure = stateRef.current.failure;
+      const clean = key.trim();
+      if (failure === null || clean === "" || failure.key !== clean) return null;
+      const next = retryFormSave(stateRef.current, key);
+      if (!next) return null;
+      commit(next.state);
+      return { requestId: next.requestId, payload: failure.payload };
+    },
+    done(requestId: number) {
+      commit(formSaveDone(stateRef.current, requestId));
+    },
+    fail(requestId: number, message: string) {
+      commit(formSaveFailed(stateRef.current, requestId, message));
+    },
+    edit(key: string) {
+      commit(editFormSave(stateRef.current, key));
+    },
+    reset() {
+      commit(resetFormSave(stateRef.current));
+    },
+    isCurrent(requestId: number) {
+      return isFormSaveCurrent(stateRef.current, requestId);
+    },
+  };
+}
+
 function useFilesPanelController() {
   const stateRef = useRef<FilesPanelState>(INITIAL_FILES_PANEL);
   const [state, setState] = useState<FilesPanelState>(INITIAL_FILES_PANEL);
@@ -2351,6 +2491,8 @@ function useInteractionAnswerController() {
   };
 }
 
+const LAUNCH_SAVE_KEY = "launch-defaults";
+
 export function App() {
   const version = chrome.runtime.getManifest().version;
   const [hostHealth, dispatchHostHealth] = useReducer(
@@ -2614,18 +2756,13 @@ export function App() {
     model: "",
     effort: "",
   });
-  const [launchSaved, setLaunchSaved] = useState(false);
-  const [launchSaving, setLaunchSaving] = useState(false);
   const [gitForm, setGitForm] = useState({
     name: "",
     email: "",
     default_branch: "",
   });
-  const gitDirty = useRef(false);
-  const [gitState, setGitState] = useState<
-    "idle" | "loading" | "ready" | "saving" | "unavailable"
-  >("idle");
-  const [gitSaved, setGitSaved] = useState(false);
+  const gitSettings = useGitSettingsController();
+  const launchSave = useFormSaveController<LaunchDefaults>();
   const [profileCatalog, setProfileCatalog] = useState<ProfileCatalog | null>(
     null,
   );
@@ -2641,8 +2778,7 @@ export function App() {
     model: "",
     effort: "",
   });
-  const [projectSaved, setProjectSaved] = useState(false);
-  const [projectSaving, setProjectSaving] = useState(false);
+  const projectSave = useFormSaveController<ProjectSettings>();
   const [expandedRun, setExpandedRun] = useState<string | null>(null);
   const [selectedSubagent, setSelectedSubagent] = useState<Subagent | null>(null);
   const subagentRequestSeq = useRef(0);
@@ -6845,70 +6981,134 @@ export function App() {
     document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')?.focus();
   }
 
-  async function saveGitSettings() {
-    if (!gitCwd || gitState !== "ready") return;
-    setGitSaved(false);
-    setGitState("saving");
+  async function runGitLoad(requestId: number) {
+    const cwd = gitCwd.trim();
+    try {
+      const settings = await request<GitSettings>("git-settings", { cwd });
+      if (!gitSettings.isCurrent(requestId)) return;
+      gitSettings.loadDone(requestId);
+      setGitForm({
+        name: settings.name,
+        email: settings.email,
+        default_branch: settings.default_branch,
+      });
+    } catch (caught) {
+      if (!gitSettings.isCurrent(requestId)) return;
+      const message = String(caught);
+      if (isGitNotRepositoryError(message)) gitSettings.loadUnavailable(requestId);
+      else gitSettings.loadFailed(requestId, message);
+    }
+  }
+
+  async function runGitSave(requestId: number, payload: GitSettingsValues) {
     try {
       const saved = await request<GitSettings>("git-settings-set", {
-        cwd: gitCwd,
-        name: gitForm.name,
-        email: gitForm.email,
-        default_branch: gitForm.default_branch,
+        cwd: gitCwd.trim(),
+        name: payload.name,
+        email: payload.email,
+        default_branch: payload.default_branch,
       });
+      if (!gitSettings.isCurrent(requestId)) return;
+      gitSettings.saveDone(requestId);
       setGitForm({
         name: saved.name,
         email: saved.email,
         default_branch: saved.default_branch,
       });
-      gitDirty.current = false;
-      setGitState("ready");
-      setGitSaved(true);
     } catch (caught) {
-      setGitState("ready");
-      setError(String(caught));
+      if (!gitSettings.isCurrent(requestId)) return;
+      gitSettings.saveFailed(requestId, String(caught));
+    }
+  }
+
+  function saveGitSettings() {
+    const payload = {
+      name: gitForm.name,
+      email: gitForm.email,
+      default_branch: gitForm.default_branch,
+    };
+    const requestId = gitSettings.beginSave(gitCwd, payload);
+    if (requestId !== null) void runGitSave(requestId, payload);
+  }
+
+  function retryGitSettings() {
+    if (gitView.retry === "load") {
+      const requestId = gitSettings.retryLoad();
+      if (requestId !== null) void runGitLoad(requestId);
+      return;
+    }
+    if (gitView.retry === "save") {
+      const retry = gitSettings.retrySave();
+      if (retry !== null) void runGitSave(retry.requestId, retry.payload);
     }
   }
 
   async function saveLaunchDefaults() {
-    if (launchSaving) return;
-    setLaunchSaving(true);
-    const next = {
+    const payload = {
       harness: launchForm.harness,
       model: launchForm.model.trim(),
       effort: launchForm.effort.trim(),
     };
-    setLaunchDefaults(next);
+    const requestId = launchSave.begin(LAUNCH_SAVE_KEY, payload);
+    if (requestId === null) return;
+    setLaunchDefaults(payload);
     try {
-      await chrome.storage.local.set({ launchDefaults: next });
-      setLaunchSaved(true);
-    } finally {
-      setLaunchSaving(false);
+      await chrome.storage.local.set({ launchDefaults: payload });
+      launchSave.done(requestId);
+    } catch (caught) {
+      launchSave.fail(requestId, errorText(caught));
     }
   }
 
+  function retryLaunchSave() {
+    const retry = launchSave.retry(LAUNCH_SAVE_KEY);
+    if (retry === null) return;
+    void (async () => {
+      setLaunchDefaults(retry.payload);
+      try {
+        await chrome.storage.local.set({ launchDefaults: retry.payload });
+        launchSave.done(retry.requestId);
+      } catch (caught) {
+        launchSave.fail(retry.requestId, errorText(caught));
+      }
+    })();
+  }
+
   async function saveProjectSettings() {
-    if (projectSaving) return;
     if (!projectKey) {
       setError("Open a project thread or enter a working directory first");
       return;
     }
-    const next = {
-      ...projectSettings,
-      [projectKey]: {
-        name: projectForm.name.trim(),
-        model: projectForm.model.trim(),
-        effort: projectForm.effort.trim(),
-      },
+    const payload = {
+      name: projectForm.name.trim(),
+      model: projectForm.model.trim(),
+      effort: projectForm.effort.trim(),
     };
-    setProjectSaving(true);
+    const requestId = projectSave.begin(projectKey, payload);
+    if (requestId === null) return;
+    const next = { ...projectSettings, [projectKey]: payload };
     setProjectSettings(next);
     try {
       await chrome.storage.local.set({ projectSettings: next });
-      setProjectSaved(true);
-    } finally {
-      setProjectSaving(false);
+      projectSave.done(requestId);
+    } catch (caught) {
+      projectSave.fail(requestId, errorText(caught));
     }
+  }
+
+  function retryProjectSave() {
+    const retry = projectSave.retry(projectKey);
+    if (retry === null) return;
+    void (async () => {
+      const next = { ...projectSettings, [projectKey]: retry.payload };
+      setProjectSettings(next);
+      try {
+        await chrome.storage.local.set({ projectSettings: next });
+        projectSave.done(retry.requestId);
+      } catch (caught) {
+        projectSave.fail(retry.requestId, errorText(caught));
+      }
+    })();
   }
 
   function resolveAuthNotice(_notice: HarnessAuthNotice) {
@@ -8718,6 +8918,9 @@ export function App() {
 
   const projectKey = activeProjectRoot || activeCwd;
   const gitCwd = cwd.trim() || thread?.cwd || "";
+  const gitView = gitSettingsView(gitSettings.state, gitCwd);
+  const projectView = formSaveView(projectSave.state, projectKey);
+  const launchView = formSaveView(launchSave.state, LAUNCH_SAVE_KEY);
 
   useEffect(() => {
     fileOpenSeq.current += 1;
@@ -8771,32 +8974,11 @@ export function App() {
   useEffect(() => {
     if (!workspaceReady) return;
     if (!gitCwd) {
-      setGitState("idle");
+      gitSettings.reset();
       return;
     }
-    let active = true;
-    gitDirty.current = false;
-    setGitState("loading");
-    setGitSaved(false);
-    void request<GitSettings>("git-settings", { cwd: gitCwd })
-      .then((settings) => {
-        if (!active) return;
-        if (!gitDirty.current) {
-          setGitForm({
-            name: settings.name,
-            email: settings.email,
-            default_branch: settings.default_branch,
-          });
-        }
-        setGitState("ready");
-      })
-      .catch(() => {
-        if (!active) return;
-        setGitState("unavailable");
-      });
-    return () => {
-      active = false;
-    };
+    const requestId = gitSettings.beginLoad(gitCwd);
+    if (requestId !== null) void runGitLoad(requestId);
   }, [workspaceReady, gitCwd]);
 
   useEffect(() => {
@@ -8808,15 +8990,17 @@ export function App() {
   }, [projectKey, projectSettings, thread]);
 
   useEffect(() => {
+    projectSave.reset();
+  }, [projectKey]);
+
+  useEffect(() => {
     setProjectForm(
       projectSettings[projectKey] ?? { name: "", model: "", effort: "" },
     );
-    setProjectSaved(false);
   }, [projectKey, projectSettings]);
 
   useEffect(() => {
     setLaunchForm(launchDefaults);
-    setLaunchSaved(false);
   }, [launchDefaults]);
 
   useEffect(() => {
@@ -13889,7 +14073,7 @@ export function App() {
               name="defaultHarness"
               value={launchForm.harness}
               onChange={(event) => {
-                setLaunchSaved(false);
+                launchSave.edit(LAUNCH_SAVE_KEY);
                 setLaunchForm((current) => ({
                   ...current,
                   harness: event.target.value,
@@ -13911,7 +14095,7 @@ export function App() {
               type="text"
               value={launchForm.model}
               onChange={(event) => {
-                setLaunchSaved(false);
+                launchSave.edit(LAUNCH_SAVE_KEY);
                 setLaunchForm((current) => ({
                   ...current,
                   model: event.target.value,
@@ -13927,7 +14111,7 @@ export function App() {
               type="text"
               value={launchForm.effort}
               onChange={(event) => {
-                setLaunchSaved(false);
+                launchSave.edit(LAUNCH_SAVE_KEY);
                 setLaunchForm((current) => ({
                   ...current,
                   effort: event.target.value,
@@ -13940,15 +14124,32 @@ export function App() {
             type="button"
             data-action="save-launch-defaults"
             onClick={() => void saveLaunchDefaults()}
-            disabled={launchSaving}
-            aria-busy={launchSaving || undefined}
+            disabled={launchView.busy}
+            aria-busy={launchView.busy || undefined}
           >
-            {launchSaving ? <BusyLabel>Saving...</BusyLabel> : "Save defaults"}
+            {launchView.busy ? <BusyLabel>Saving...</BusyLabel> : "Save defaults"}
           </button>
-          {launchSaved ? (
+          {launchView.saved ? (
             <span className="workspace__detail" data-launch-saved>
               Launch defaults saved
             </span>
+          ) : null}
+          {launchView.error ? (
+            <div
+              className="session-error session-error--row"
+              role="alert"
+              data-launch-save-error
+            >
+              <span>{transportDetailMessage(launchView.error)}</span>
+              <button
+                type="button"
+                className="session-error__retry"
+                data-action="retry-launch-save"
+                onClick={() => retryLaunchSave()}
+              >
+                Try again
+              </button>
+            </div>
           ) : null}
         </div>
         <h3 id="settings-accounts">Accounts</h3>
@@ -14058,7 +14259,7 @@ export function App() {
               type="text"
               value={projectForm.name}
               onChange={(event) => {
-                setProjectSaved(false);
+                projectSave.edit(projectKey);
                 setProjectForm((current) => ({
                   ...current,
                   name: event.target.value,
@@ -14074,7 +14275,7 @@ export function App() {
               type="text"
               value={projectForm.model}
               onChange={(event) => {
-                setProjectSaved(false);
+                projectSave.edit(projectKey);
                 setProjectForm((current) => ({
                   ...current,
                   model: event.target.value,
@@ -14090,7 +14291,7 @@ export function App() {
               type="text"
               value={projectForm.effort}
               onChange={(event) => {
-                setProjectSaved(false);
+                projectSave.edit(projectKey);
                 setProjectForm((current) => ({
                   ...current,
                   effort: event.target.value,
@@ -14103,15 +14304,32 @@ export function App() {
             type="button"
             data-action="save-project-settings"
             onClick={() => void saveProjectSettings()}
-            disabled={projectSaving}
-            aria-busy={projectSaving || undefined}
+            disabled={projectView.busy}
+            aria-busy={projectView.busy || undefined}
           >
-            {projectSaving ? <BusyLabel>Saving...</BusyLabel> : "Save project"}
+            {projectView.busy ? <BusyLabel>Saving...</BusyLabel> : "Save project"}
           </button>
-          {projectSaved ? (
+          {projectView.saved ? (
             <span className="workspace__detail" data-project-saved>
               Project settings saved
             </span>
+          ) : null}
+          {projectView.error ? (
+            <div
+              className="session-error session-error--row"
+              role="alert"
+              data-project-save-error
+            >
+              <span>{transportDetailMessage(projectView.error)}</span>
+              <button
+                type="button"
+                className="session-error__retry"
+                data-action="retry-project-save"
+                onClick={() => retryProjectSave()}
+              >
+                Try again
+              </button>
+            </div>
           ) : null}
         </div>
         <h3>Git settings</h3>
@@ -14122,22 +14340,37 @@ export function App() {
           Effective values. Save writes this repository's local config; empty
           removes the local override.
         </p>
-        {gitState === "loading" ? (
+        {gitView.phase === "loading" ? (
           <LoadingLine>Loading git settings...</LoadingLine>
-        ) : gitState === "unavailable" ? (
+        ) : gitView.phase === "unavailable" ? (
           <p className="workspace__detail">Not a git repository.</p>
+        ) : gitView.phase === "failed" ? (
+          <div
+            className="session-error files__error"
+            role="alert"
+            data-git-error
+          >
+            <span>{transportDetailMessage(gitView.error ?? "")}</span>
+            <button
+              type="button"
+              className="session-error__retry"
+              data-action="retry-git-settings"
+              onClick={() => retryGitSettings()}
+            >
+              Try again
+            </button>
+          </div>
         ) : (
-          <div className="picker-row" data-git-settings data-git-state={gitState}>
+          <div className="picker-row" data-git-settings data-git-state={gitView.phase}>
             <label>
               Name
               <input
                 name="gitName"
                 type="text"
                 value={gitForm.name}
-                disabled={gitState !== "ready"}
+                disabled={!gitView.editable}
                 onChange={(event) => {
-                  gitDirty.current = true;
-                  setGitSaved(false);
+                  gitSettings.edit();
                   setGitForm((current) => ({
                     ...current,
                     name: event.target.value,
@@ -14151,10 +14384,9 @@ export function App() {
                 name="gitEmail"
                 type="email"
                 value={gitForm.email}
-                disabled={gitState !== "ready"}
+                disabled={!gitView.editable}
                 onChange={(event) => {
-                  gitDirty.current = true;
-                  setGitSaved(false);
+                  gitSettings.edit();
                   setGitForm((current) => ({
                     ...current,
                     email: event.target.value,
@@ -14168,10 +14400,9 @@ export function App() {
                 name="gitDefaultBranch"
                 type="text"
                 value={gitForm.default_branch}
-                disabled={gitState !== "ready"}
+                disabled={!gitView.editable}
                 onChange={(event) => {
-                  gitDirty.current = true;
-                  setGitSaved(false);
+                  gitSettings.edit();
                   setGitForm((current) => ({
                     ...current,
                     default_branch: event.target.value,
@@ -14182,20 +14413,37 @@ export function App() {
             <button
               type="button"
               data-action="save-git-settings"
-              disabled={gitState !== "ready"}
-              aria-busy={gitState === "saving" || undefined}
-              onClick={() => void saveGitSettings()}
+              disabled={!gitView.editable}
+              aria-busy={gitView.saving || undefined}
+              onClick={() => saveGitSettings()}
             >
-              {gitState === "saving" ? (
+              {gitView.saving ? (
                 <BusyLabel>Saving...</BusyLabel>
               ) : (
                 "Save git settings"
               )}
             </button>
-            {gitSaved ? (
+            {gitView.saved ? (
               <span className="workspace__detail" data-git-saved>
                 Git settings saved
               </span>
+            ) : null}
+            {gitView.error ? (
+              <div
+                className="session-error session-error--row"
+                role="alert"
+                data-git-save-error
+              >
+                <span>{transportDetailMessage(gitView.error)}</span>
+                <button
+                  type="button"
+                  className="session-error__retry"
+                  data-action="retry-git-settings"
+                  onClick={() => retryGitSettings()}
+                >
+                  Try again
+                </button>
+              </div>
             ) : null}
           </div>
         )}

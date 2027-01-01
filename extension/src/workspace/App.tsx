@@ -8972,8 +8972,7 @@ export function App() {
   }
 
   useEffect(() => {
-    if (!workspaceReady) return;
-    if (!gitCwd) {
+    if (!workspaceReady || !gitCwd) {
       gitSettings.reset();
       return;
     }
@@ -14071,6 +14070,7 @@ export function App() {
             Harness
             <select
               name="defaultHarness"
+              disabled={launchView.busy}
               value={launchForm.harness}
               onChange={(event) => {
                 launchSave.edit(LAUNCH_SAVE_KEY);
@@ -14092,6 +14092,7 @@ export function App() {
             Model
             <input
               name="defaultModel"
+              disabled={launchView.busy}
               type="text"
               value={launchForm.model}
               onChange={(event) => {
@@ -14108,6 +14109,7 @@ export function App() {
             Effort
             <input
               name="defaultEffort"
+              disabled={launchView.busy}
               type="text"
               value={launchForm.effort}
               onChange={(event) => {
@@ -14256,6 +14258,7 @@ export function App() {
             Project name
             <input
               name="projectName"
+              disabled={projectView.busy}
               type="text"
               value={projectForm.name}
               onChange={(event) => {
@@ -14272,6 +14275,7 @@ export function App() {
             Default model
             <input
               name="projectModel"
+              disabled={projectView.busy}
               type="text"
               value={projectForm.model}
               onChange={(event) => {
@@ -14288,6 +14292,7 @@ export function App() {
             Default effort
             <input
               name="projectEffort"
+              disabled={projectView.busy}
               type="text"
               value={projectForm.effort}
               onChange={(event) => {

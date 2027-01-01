@@ -15435,6 +15435,9 @@ try {
       disabled: button?.disabled ?? false,
       spinner: button?.querySelector("[data-spinner]") !== null,
       label: button?.textContent?.trim() ?? "",
+      inputDisabled:
+        document.querySelector<HTMLInputElement>('input[name="projectName"]')
+          ?.disabled ?? false,
       saved: document.querySelectorAll("[data-project-saved]").length,
       error: document.querySelectorAll("[data-project-save-error]").length,
     };
@@ -15444,6 +15447,7 @@ try {
     !projectSaveBusy.disabled ||
     !projectSaveBusy.spinner ||
     !projectSaveBusy.label.includes("Saving...") ||
+    !projectSaveBusy.inputDisabled ||
     projectSaveBusy.saved !== 0 ||
     projectSaveBusy.error !== 0
   ) {
@@ -15546,6 +15550,9 @@ try {
       disabled: button?.disabled ?? false,
       spinner: button?.querySelector("[data-spinner]") !== null,
       label: button?.textContent?.trim() ?? "",
+      inputDisabled:
+        document.querySelector<HTMLInputElement>('input[name="defaultModel"]')
+          ?.disabled ?? false,
       saved: document.querySelectorAll("[data-launch-saved]").length,
       error: document.querySelectorAll("[data-launch-save-error]").length,
     };
@@ -15555,6 +15562,7 @@ try {
     !launchSaveBusy.disabled ||
     !launchSaveBusy.spinner ||
     !launchSaveBusy.label.includes("Saving...") ||
+    !launchSaveBusy.inputDisabled ||
     launchSaveBusy.saved !== 0 ||
     launchSaveBusy.error !== 0
   ) {

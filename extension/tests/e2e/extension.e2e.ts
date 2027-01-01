@@ -879,6 +879,137 @@ async function settleTransitions(page: import("playwright").Page) {
   );
 }
 
+const TURN_CONTROL_GATE_COMMANDS = [
+  "steer",
+  "interrupt",
+  "retry",
+  "thread-permission",
+];
+
+/// Wraps chrome.runtime.sendMessage so one turn-control request can be held
+/// in flight while the test inspects its busy state and then resolved with a
+/// chosen reply (a transport timeout or the real host reply).
+async function installTurnControlGate(page: import("playwright").Page) {
+  await page.evaluate((commands) => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    const gate = {
+      original,
+      hold: {} as Record<string, number>,
+      calls: [] as Array<{ command: string; args: Record<string, unknown> }>,
+      held: [] as Array<{
+        command: string;
+        args: Record<string, unknown>;
+        resolve: (value: unknown) => void;
+      }>,
+    };
+    (window as unknown as { __batonTurnGate?: typeof gate }).__batonTurnGate =
+      gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const request = (
+        message as {
+          request?: { command?: string; args?: Record<string, unknown> };
+        } | null
+      )?.request;
+      const command = request?.command;
+      if (command && commands.includes(command)) {
+        const args = request?.args ?? {};
+        gate.calls.push({ command, args });
+        if ((gate.hold[command] ?? 0) > 0) {
+          gate.hold[command] = (gate.hold[command] ?? 1) - 1;
+          return await new Promise((resolve) => {
+            gate.held.push({ command, args, resolve });
+          });
+        }
+      }
+      return original(message);
+    }) as typeof runtime.sendMessage;
+  }, TURN_CONTROL_GATE_COMMANDS);
+}
+
+function turnControlGateCalls(
+  page: import("playwright").Page,
+  command: string,
+): Promise<Array<{ command: string; args: Record<string, unknown> }>> {
+  return page.evaluate((wanted) => {
+    const gate = (
+      window as unknown as {
+        __batonTurnGate?: {
+          calls: Array<{ command: string; args: Record<string, unknown> }>;
+        };
+      }
+    ).__batonTurnGate;
+    return (gate?.calls ?? []).filter((call) => call.command === wanted);
+  }, command);
+}
+
+function holdTurnControlGate(page: import("playwright").Page, command: string) {
+  return page.evaluate((wanted) => {
+    const gate = (
+      window as unknown as { __batonTurnGate?: { hold: Record<string, number> } }
+    ).__batonTurnGate;
+    if (!gate) throw new Error("turn control gate missing");
+    gate.hold[wanted] = (gate.hold[wanted] ?? 0) + 1;
+  }, command);
+}
+
+function waitTurnControlGateHeld(
+  page: import("playwright").Page,
+  count: number,
+) {
+  return page.waitForFunction(
+    (expected) =>
+      ((window as unknown as { __batonTurnGate?: { held: unknown[] } })
+        .__batonTurnGate?.held.length ?? 0) >= expected,
+    count,
+    { timeout: 15000 },
+  );
+}
+
+function resolveTurnControlGateHeld(
+  page: import("playwright").Page,
+  reply: unknown,
+): Promise<{ command: string; args: Record<string, unknown> }> {
+  return page.evaluate((value) => {
+    const gate = (
+      window as unknown as {
+        __batonTurnGate?: {
+          held: Array<{
+            command: string;
+            args: Record<string, unknown>;
+            resolve: (reply: unknown) => void;
+          }>;
+        };
+      }
+    ).__batonTurnGate;
+    const held = gate?.held.shift();
+    if (!held) throw new Error("missing held turn control request");
+    held.resolve(value);
+    return { command: held.command, args: held.args };
+  }, reply);
+}
+
+async function removeTurnControlGate(page: import("playwright").Page) {
+  await page.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonTurnGate?: {
+          original: (...args: unknown[]) => Promise<unknown>;
+        };
+      }
+    ).__batonTurnGate;
+    if (!gate) return;
+    (
+      chrome.runtime as unknown as {
+        sendMessage: (...args: unknown[]) => Promise<unknown>;
+      }
+    ).sendMessage = gate.original;
+    delete (window as unknown as { __batonTurnGate?: unknown }).__batonTurnGate;
+  });
+}
+
 async function assertStaticStatusMark(
   page: import("playwright").Page,
   selector: string,
@@ -4427,6 +4558,173 @@ try {
   if (!permissionAudit.some((event) => event.action === "thread.permission")) {
     throw new Error("missing thread.permission audit row");
   }
+  await permissionTrigger.click();
+  await workspace.locator('[data-permission-option="default"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-action="open-permission-menu"]')
+        ?.getAttribute("data-permission") === "default",
+    undefined,
+    { timeout: 15000 },
+  );
+
+  // Permission switch race: a held mode change keeps the chip busy, a timeout
+  // shows the plain error with Try again inline (never the workspace banner),
+  // Try again replays the exact request, and a reply that lands after a
+  // thread switch never paints on the next thread.
+  await installTurnControlGate(workspace);
+  await holdTurnControlGate(workspace, "thread-permission");
+  await permissionTrigger.click();
+  await workspace.locator('[data-permission-option="plan"]').click();
+  await waitTurnControlGateHeld(workspace, 1);
+  const permissionBusy = await workspace.evaluate(() => {
+    const trigger = document.querySelector<HTMLButtonElement>(
+      '[data-action="open-permission-menu"]',
+    );
+    return {
+      busy: trigger?.getAttribute("aria-busy") ?? null,
+      disabled: trigger?.disabled ?? false,
+      spinner: trigger?.querySelector("[data-spinner]") !== null,
+      error: document.querySelectorAll("[data-turn-control-error]").length,
+    };
+  });
+  if (
+    permissionBusy.busy !== "true" ||
+    !permissionBusy.disabled ||
+    !permissionBusy.spinner ||
+    permissionBusy.error !== 0
+  ) {
+    throw new Error(
+      `a held permission switch lost its spinner: ${JSON.stringify(permissionBusy)}`,
+    );
+  }
+  const permissionFailed = await resolveTurnControlGateHeld(workspace, {
+    ok: false,
+    error: "Error: native host timed out (thread-permission)",
+  });
+  if (permissionFailed.command !== "thread-permission") {
+    throw new Error(`permission gate held ${permissionFailed.command}`);
+  }
+  await workspace
+    .locator('[data-turn-control-error="permission"]')
+    .waitFor({ timeout: 15000 });
+  const permissionFailure = await workspace.evaluate(() => {
+    const block = document.querySelector('[data-turn-control-error="permission"]');
+    const trigger = document.querySelector<HTMLButtonElement>(
+      '[data-action="open-permission-menu"]',
+    );
+    return {
+      text: block?.textContent?.trim() ?? "",
+      alert: block?.getAttribute("role") ?? null,
+      retry: block?.querySelector('[data-action="retry-turn-control"]') !== null,
+      busy: trigger?.getAttribute("aria-busy") ?? null,
+      disabled: trigger?.disabled ?? false,
+      spinner: trigger?.querySelector("[data-spinner]") !== null,
+      mode: trigger?.getAttribute("data-permission") ?? null,
+      globalError:
+        document.querySelector("[data-global-error]")?.textContent?.trim() ?? "",
+    };
+  });
+  if (
+    !permissionFailure.text.includes("Baton Helper is not responding.") ||
+    !permissionFailure.text.includes("Try again") ||
+    permissionFailure.alert !== "alert" ||
+    !permissionFailure.retry ||
+    permissionFailure.busy !== null ||
+    permissionFailure.disabled ||
+    permissionFailure.spinner ||
+    permissionFailure.mode !== "default" ||
+    permissionFailure.globalError !== ""
+  ) {
+    throw new Error(
+      `a failed permission switch lost its retry: ${JSON.stringify(permissionFailure)}`,
+    );
+  }
+  await workspace
+    .locator(
+      '[data-turn-control-error="permission"] [data-action="retry-turn-control"]',
+    )
+    .click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-action="open-permission-menu"]')
+        ?.getAttribute("data-permission") === "plan",
+    undefined,
+    { timeout: 15000 },
+  );
+  const permissionCalls = await turnControlGateCalls(
+    workspace,
+    "thread-permission",
+  );
+  const [firstPermissionCall, secondPermissionCall] = permissionCalls;
+  if (
+    permissionCalls.length !== 2 ||
+    !firstPermissionCall ||
+    !secondPermissionCall ||
+    JSON.stringify(firstPermissionCall.args) !==
+      JSON.stringify(secondPermissionCall.args) ||
+    firstPermissionCall.args.mode !== "plan" ||
+    typeof firstPermissionCall.args.thread !== "string"
+  ) {
+    throw new Error(
+      `permission Try again changed its payload: ${JSON.stringify(permissionCalls)}`,
+    );
+  }
+  // Hold one more permission change and switch threads before its reply lands.
+  await holdTurnControlGate(workspace, "thread-permission");
+  await permissionTrigger.click();
+  await workspace.locator('[data-permission-option="default"]').click();
+  await waitTurnControlGateHeld(workspace, 1);
+  await workspace
+    .locator(".sidebar [data-thread-id]", { hasText: "Codex local prompt" })
+    .first()
+    .click();
+  await workspace
+    .locator(".transcript")
+    .getByText("Codex local prompt")
+    .waitFor({ timeout: 15000 });
+  await resolveTurnControlGateHeld(workspace, {
+    ok: false,
+    error: "Error: native host timed out (thread-permission)",
+  });
+  await Bun.sleep(200);
+  const permissionAfterSwitch = await workspace.evaluate(() => {
+    const trigger = document.querySelector<HTMLButtonElement>(
+      '[data-action="open-permission-menu"]',
+    );
+    return {
+      error: document.querySelectorAll("[data-turn-control-error]").length,
+      busy: trigger?.getAttribute("aria-busy") ?? null,
+      disabled: trigger?.disabled ?? false,
+      spinner: trigger?.querySelector("[data-spinner]") !== null,
+      globalError:
+        document.querySelector("[data-global-error]")?.textContent?.trim() ?? "",
+    };
+  });
+  if (
+    permissionAfterSwitch.error !== 0 ||
+    permissionAfterSwitch.busy !== null ||
+    permissionAfterSwitch.disabled ||
+    permissionAfterSwitch.spinner ||
+    permissionAfterSwitch.globalError !== ""
+  ) {
+    throw new Error(
+      `a stale permission reply painted after the thread switch: ${JSON.stringify(permissionAfterSwitch)}`,
+    );
+  }
+  await removeTurnControlGate(workspace);
+  await workspace
+    .locator(".sidebar [data-thread-id]", { hasText: "Imported local prompt" })
+    .first()
+    .click();
+  await workspace
+    .locator(".transcript")
+    .getByText("Imported local prompt")
+    .waitFor({ timeout: 15000 });
+  // The held change to default was dropped with the thread switch, so the
+  // thread is still on plan; put it back on default for the rest of the flow.
   await permissionTrigger.click();
   await workspace.locator('[data-permission-option="default"]').click();
   await workspace.waitForFunction(
@@ -9728,7 +10026,12 @@ try {
     .locator("[data-goal-banner]")
     .waitFor({ state: "detached", timeout: 15000 });
 
-  // Steer and interrupt controls act on the running turn.
+  // Steer and interrupt controls act on the running turn, each in its own
+  // explicit lifecycle: a held request keeps its spinner and drops a repeat
+  // click, a timeout clears only that control and shows the plain error with
+  // Try again inline (never the workspace banner), and Try again replays the
+  // exact request (same idempotency key) before the control settles.
+  await installTurnControlGate(workspace);
   await workspace.waitForFunction(
     () =>
       document.querySelector('[data-action="send"]')?.textContent?.trim() ===
@@ -9758,7 +10061,104 @@ try {
     undefined,
     { timeout: 15000 },
   );
+  await holdTurnControlGate(workspace, "steer");
   await workspace.locator('[data-action="steer"]').click();
+  await waitTurnControlGateHeld(workspace, 1);
+  const steerBusy = await workspace.evaluate(() => {
+    const button = document.querySelector<HTMLButtonElement>(
+      '[data-action="steer"]',
+    );
+    const interrupt = document.querySelector<HTMLButtonElement>(
+      '[data-action="interrupt"]',
+    );
+    button?.click();
+    return {
+      busy: button?.getAttribute("aria-busy") ?? null,
+      disabled: button?.disabled ?? false,
+      label: button?.textContent?.trim() ?? "",
+      spinner: button?.querySelector("[data-spinner]") !== null,
+      interruptDisabled: interrupt?.disabled ?? false,
+      error: document.querySelectorAll("[data-turn-control-error]").length,
+      globalError:
+        document.querySelector("[data-global-error]")?.textContent?.trim() ?? "",
+    };
+  });
+  if (
+    steerBusy.busy !== "true" ||
+    !steerBusy.disabled ||
+    !steerBusy.spinner ||
+    !steerBusy.label.includes("Steering...") ||
+    steerBusy.interruptDisabled ||
+    steerBusy.error !== 0 ||
+    steerBusy.globalError !== ""
+  ) {
+    throw new Error(
+      `a held steer lost its spinner or blocked its sibling: ${JSON.stringify(steerBusy)}`,
+    );
+  }
+  const steerCallsWhileHeld = await turnControlGateCalls(workspace, "steer");
+  if (steerCallsWhileHeld.length !== 1) {
+    throw new Error(
+      `a repeat steer click sent ${steerCallsWhileHeld.length} requests, expected 1`,
+    );
+  }
+  const steerFailed = await resolveTurnControlGateHeld(workspace, {
+    ok: false,
+    error: "Error: native host timed out (steer)",
+  });
+  await workspace
+    .locator('[data-turn-control-error="steer"]')
+    .waitFor({ timeout: 15000 });
+  const steerFailure = await workspace.evaluate(() => {
+    const block = document.querySelector('[data-turn-control-error="steer"]');
+    const button = document.querySelector<HTMLButtonElement>(
+      '[data-action="steer"]',
+    );
+    return {
+      text: block?.textContent?.trim() ?? "",
+      alert: block?.getAttribute("role") ?? null,
+      retry: block?.querySelector('[data-action="retry-turn-control"]') !== null,
+      busy: button?.getAttribute("aria-busy") ?? null,
+      disabled: button?.disabled ?? false,
+      spinner: button?.querySelector("[data-spinner]") !== null,
+      draft:
+        document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')
+          ?.value ?? "",
+      raw: /native host timed out/i.test(document.body.textContent ?? ""),
+      globalError:
+        document.querySelector("[data-global-error]")?.textContent?.trim() ?? "",
+    };
+  });
+  if (
+    !steerFailure.text.includes("Baton Helper is not responding.") ||
+    !steerFailure.text.includes("Try again") ||
+    steerFailure.alert !== "alert" ||
+    !steerFailure.retry ||
+    steerFailure.busy !== null ||
+    steerFailure.disabled ||
+    steerFailure.spinner ||
+    steerFailure.draft !== "change direction" ||
+    steerFailure.raw ||
+    steerFailure.globalError !== ""
+  ) {
+    throw new Error(
+      `a failed steer lost its draft or retry: ${JSON.stringify(steerFailure)}`,
+    );
+  }
+  if (process.env.BATON_E2E_TURN_CONTROL_RACE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_TURN_CONTROL_RACE_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace
+    .locator(
+      '[data-turn-control-error="steer"] [data-action="retry-turn-control"]',
+    )
+    .click();
   await workspace
     .locator('.transcript [data-role="user"]')
     .getByText("change direction")
@@ -9767,6 +10167,25 @@ try {
     .locator("[data-turn-notice]")
     .getByText("Steer delivered")
     .waitFor({ timeout: 15000 });
+  const steerCalls = await turnControlGateCalls(workspace, "steer");
+  const [firstSteerCall, secondSteerCall] = steerCalls;
+  if (
+    steerCalls.length !== 2 ||
+    !firstSteerCall ||
+    !secondSteerCall ||
+    JSON.stringify(firstSteerCall.args) !==
+      JSON.stringify(secondSteerCall.args) ||
+    firstSteerCall.args.text !== "change direction" ||
+    typeof firstSteerCall.args.idempotency_key !== "string"
+  ) {
+    throw new Error(
+      `steer Try again changed its payload: ${JSON.stringify(steerCalls)}`,
+    );
+  }
+  if (steerFailed.command !== "steer") {
+    throw new Error(`steer gate held ${steerFailed.command}`);
+  }
+  await workspace.locator('textarea[name="prompt"]').fill("pending follow-up");
   await workspace.locator('textarea[name="prompt"]').click();
   await workspace.waitForFunction(
     () =>
@@ -9776,7 +10195,86 @@ try {
     undefined,
     { timeout: 5000 },
   );
+  await holdTurnControlGate(workspace, "interrupt");
   await workspace.locator('[data-action="interrupt"]').click();
+  await waitTurnControlGateHeld(workspace, 1);
+  const interruptBusy = await workspace.evaluate(() => {
+    const button = document.querySelector<HTMLButtonElement>(
+      '[data-action="interrupt"]',
+    );
+    button?.click();
+    return {
+      busy: button?.getAttribute("aria-busy") ?? null,
+      disabled: button?.disabled ?? false,
+      label: button?.textContent?.trim() ?? "",
+      spinner: button?.querySelector("[data-spinner]") !== null,
+      steerDisabled:
+        document.querySelector<HTMLButtonElement>('[data-action="steer"]')
+          ?.disabled ?? false,
+      error: document.querySelectorAll("[data-turn-control-error]").length,
+    };
+  });
+  if (
+    interruptBusy.busy !== "true" ||
+    !interruptBusy.disabled ||
+    !interruptBusy.spinner ||
+    !interruptBusy.label.includes("Stopping...") ||
+    interruptBusy.steerDisabled ||
+    interruptBusy.error !== 0
+  ) {
+    throw new Error(
+      `a held interrupt lost its spinner or blocked its sibling: ${JSON.stringify(interruptBusy)}`,
+    );
+  }
+  const interruptCallsWhileHeld = await turnControlGateCalls(
+    workspace,
+    "interrupt",
+  );
+  if (interruptCallsWhileHeld.length !== 1) {
+    throw new Error(
+      `a repeat interrupt click sent ${interruptCallsWhileHeld.length} requests, expected 1`,
+    );
+  }
+  await resolveTurnControlGateHeld(workspace, {
+    ok: false,
+    error: "Error: native host timed out (interrupt)",
+  });
+  await workspace
+    .locator('[data-turn-control-error="interrupt"]')
+    .waitFor({ timeout: 15000 });
+  const interruptFailure = await workspace.evaluate(() => {
+    const block = document.querySelector('[data-turn-control-error="interrupt"]');
+    const button = document.querySelector<HTMLButtonElement>(
+      '[data-action="interrupt"]',
+    );
+    return {
+      text: block?.textContent?.trim() ?? "",
+      retry: block?.querySelector('[data-action="retry-turn-control"]') !== null,
+      busy: button?.getAttribute("aria-busy") ?? null,
+      disabled: button?.disabled ?? false,
+      spinner: button?.querySelector("[data-spinner]") !== null,
+      globalError:
+        document.querySelector("[data-global-error]")?.textContent?.trim() ?? "",
+    };
+  });
+  if (
+    !interruptFailure.text.includes("Baton Helper is not responding.") ||
+    !interruptFailure.text.includes("Try again") ||
+    !interruptFailure.retry ||
+    interruptFailure.busy !== null ||
+    interruptFailure.disabled ||
+    interruptFailure.spinner ||
+    interruptFailure.globalError !== ""
+  ) {
+    throw new Error(
+      `a failed interrupt lost its retry: ${JSON.stringify(interruptFailure)}`,
+    );
+  }
+  await workspace
+    .locator(
+      '[data-turn-control-error="interrupt"] [data-action="retry-turn-control"]',
+    )
+    .click();
   await workspace.waitForFunction(
     () =>
       document.querySelector('[data-action="send"]')?.textContent?.trim() ===
@@ -9784,6 +10282,22 @@ try {
     undefined,
     { timeout: 15000 },
   );
+  const interruptCalls = await turnControlGateCalls(workspace, "interrupt");
+  const [firstInterruptCall, secondInterruptCall] = interruptCalls;
+  if (
+    interruptCalls.length !== 2 ||
+    !firstInterruptCall ||
+    !secondInterruptCall ||
+    JSON.stringify(firstInterruptCall.args) !==
+      JSON.stringify(secondInterruptCall.args) ||
+    typeof firstInterruptCall.args.idempotency_key !== "string"
+  ) {
+    throw new Error(
+      `interrupt Try again changed its payload: ${JSON.stringify(interruptCalls)}`,
+    );
+  }
+  await workspace.locator('textarea[name="prompt"]').fill("");
+  await removeTurnControlGate(workspace);
 
   // Thread actions menu and delete confirmation: the ellipsis opens one
   // destructive item, Cancel keeps the thread and writes nothing, /delete and
@@ -9971,11 +10485,15 @@ try {
   }
 
   // Retry and resume controls: a failed turn offers retry, and an
-  // unimported local session resumes as a new thread.
+  // unimported local session resumes as a new thread. The retry control owns
+  // the same explicit lifecycle as steer and interrupt: a held retry keeps
+  // its spinner, a timeout leaves the retry bar in place with the plain error
+  // and Try again inline, and Try again replays the exact request.
   await startNewThreadThroughModal(workspace);
   await workspace.locator('textarea[name="prompt"]').fill("fail turn");
   await workspace.locator('[data-action="send"]').click();
   await workspace.locator('[data-action="retry-turn"]').waitFor({ timeout: 30000 });
+  await installTurnControlGate(workspace);
   const retryLabel = await workspace.locator('[data-action="retry-turn"]').textContent();
   if (!retryLabel?.includes("Retry turn")) {
     throw new Error(`unexpected retry label: ${retryLabel}`);
@@ -10001,7 +10519,84 @@ try {
   if (retryExpandedRows !== "8") {
     throw new Error(`the composer did not expand before Retry turn: ${retryExpandedRows}`);
   }
+  await holdTurnControlGate(workspace, "retry");
   await workspace.locator('[data-action="retry-turn"]').click();
+  await waitTurnControlGateHeld(workspace, 1);
+  const retryBusy = await workspace.evaluate(() => {
+    const button = document.querySelector<HTMLButtonElement>(
+      '[data-action="retry-turn"]',
+    );
+    button?.click();
+    return {
+      busy: button?.getAttribute("aria-busy") ?? null,
+      disabled: button?.disabled ?? false,
+      spinner: button?.querySelector("[data-spinner]") !== null,
+      label: button?.textContent?.trim() ?? "",
+      error: document.querySelectorAll("[data-turn-control-error]").length,
+    };
+  });
+  if (
+    retryBusy.busy !== "true" ||
+    !retryBusy.disabled ||
+    !retryBusy.spinner ||
+    !retryBusy.label.includes("Retrying...") ||
+    retryBusy.error !== 0
+  ) {
+    throw new Error(
+      `a held retry turn lost its spinner: ${JSON.stringify(retryBusy)}`,
+    );
+  }
+  const retryCallsWhileHeld = await turnControlGateCalls(workspace, "retry");
+  if (retryCallsWhileHeld.length !== 1) {
+    throw new Error(
+      `a repeat retry click sent ${retryCallsWhileHeld.length} requests, expected 1`,
+    );
+  }
+  const retryFailed = await resolveTurnControlGateHeld(workspace, {
+    ok: false,
+    error: "Error: native host timed out (retry)",
+  });
+  if (retryFailed.command !== "retry") {
+    throw new Error(`retry gate held ${retryFailed.command}`);
+  }
+  await workspace
+    .locator('[data-turn-control-error="retry"]')
+    .waitFor({ timeout: 15000 });
+  const retryFailure = await workspace.evaluate(() => {
+    const block = document.querySelector('[data-turn-control-error="retry"]');
+    const bar = document.querySelector<HTMLButtonElement>(
+      '[data-action="retry-turn"]',
+    );
+    return {
+      text: block?.textContent?.trim() ?? "",
+      retry: block?.querySelector('[data-action="retry-turn-control"]') !== null,
+      busy: bar?.getAttribute("aria-busy") ?? null,
+      disabled: bar?.disabled ?? false,
+      spinner: bar?.querySelector("[data-spinner]") !== null,
+      bar: bar !== null,
+      globalError:
+        document.querySelector("[data-global-error]")?.textContent?.trim() ?? "",
+    };
+  });
+  if (
+    !retryFailure.text.includes("Baton Helper is not responding.") ||
+    !retryFailure.text.includes("Try again") ||
+    !retryFailure.retry ||
+    retryFailure.busy !== null ||
+    retryFailure.disabled ||
+    retryFailure.spinner ||
+    !retryFailure.bar ||
+    retryFailure.globalError !== ""
+  ) {
+    throw new Error(
+      `a failed retry turn lost its bar or retry: ${JSON.stringify(retryFailure)}`,
+    );
+  }
+  await workspace
+    .locator(
+      '[data-turn-control-error="retry"] [data-action="retry-turn-control"]',
+    )
+    .click();
   await workspace.waitForFunction(
     (count) =>
       document.querySelectorAll('.transcript [data-role="user"]').length > count,
@@ -10011,6 +10606,22 @@ try {
   await workspace
     .locator('[data-action="retry-turn"]')
     .waitFor({ state: "detached", timeout: 30000 });
+  const retryCalls = await turnControlGateCalls(workspace, "retry");
+  const [firstRetryCall, secondRetryCall] = retryCalls;
+  if (
+    retryCalls.length !== 2 ||
+    !firstRetryCall ||
+    !secondRetryCall ||
+    JSON.stringify(firstRetryCall.args) !==
+      JSON.stringify(secondRetryCall.args) ||
+    typeof firstRetryCall.args.idempotency_key !== "string" ||
+    typeof firstRetryCall.args.turn !== "number"
+  ) {
+    throw new Error(
+      `retry turn Try again changed its payload: ${JSON.stringify(retryCalls)}`,
+    );
+  }
+  await removeTurnControlGate(workspace);
 
   writeFileSync(
     join(claudeConfigDir, "projects", "fixture", "resume-session.jsonl"),

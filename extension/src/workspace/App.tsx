@@ -1745,11 +1745,14 @@ function useUpdateActionController() {
   }
   return {
     state,
-    begin() {
-      const next = beginUpdateApply(stateRef.current);
+    begin(expectedRequestId?: number) {
+      const next = beginUpdateApply(stateRef.current, expectedRequestId);
       if (!next.started) return null;
       commit(next.state);
       return next.requestId;
+    },
+    requestId() {
+      return stateRef.current.requestId;
     },
     isCurrent(requestId: number) {
       return isUpdateCurrent(stateRef.current, requestId);
@@ -6116,8 +6119,9 @@ export function App() {
       if (!result.available || !result.eligible || result.mode !== "auto") return;
       const stored = await chrome.storage.local.get("autoUpdateVersion");
       if (stored.autoUpdateVersion === result.latest) return;
+      const baseline = updateAction.requestId();
       await chrome.storage.local.set({ autoUpdateVersion: result.latest });
-      void applyHelperUpdate();
+      void applyHelperUpdate(baseline);
     } catch {
       // Update checks are optional and never block the workspace.
     }
@@ -6127,8 +6131,8 @@ export function App() {
   /// boot auto-apply: a repeat click is dropped, a reply for an older run
   /// never paints, and a failure keeps the row open with the plain error and
   /// an idle button for one retry.
-  async function applyHelperUpdate() {
-    const requestId = updateAction.begin();
+  async function applyHelperUpdate(expectedRequestId?: number) {
+    const requestId = updateAction.begin(expectedRequestId);
     if (requestId === null) return;
     try {
       const applied = await request<{ updated?: boolean; message?: string }>(

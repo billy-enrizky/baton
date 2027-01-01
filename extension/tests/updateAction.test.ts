@@ -102,4 +102,26 @@ describe("helper update row state machine", () => {
     expect(again.state.phase).toBe("applying");
     expect(again.state.notice).toBeNull();
   });
+
+  test("the boot auto-apply starts only when no manual run moved the request id", () => {
+    const auto = beginUpdateApply(INITIAL_UPDATE_ACTION, 0);
+    expect(auto.started).toBe(true);
+    expect(auto.requestId).toBe(1);
+
+    const run = beginUpdateApply(INITIAL_UPDATE_ACTION);
+    const done = updateApplyDone(run.state, run.requestId!, appliedMessage);
+    const late = beginUpdateApply(done, 0);
+    expect(late.started).toBe(false);
+    expect(late.requestId).toBeNull();
+    expect(late.state).toBe(done);
+
+    const failed = updateApplyFailed(run.state, run.requestId!, "Baton Helper is not responding.");
+    const lateFail = beginUpdateApply(failed, 0);
+    expect(lateFail.started).toBe(false);
+    expect(lateFail.state).toBe(failed);
+
+    const applied = beginUpdateApply(done, done.requestId);
+    expect(applied.started).toBe(true);
+    expect(applied.requestId).toBe(2);
+  });
 });

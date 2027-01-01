@@ -47,9 +47,18 @@ export type UpdateBegin = {
 };
 
 /// Starts one update-apply run from idle, applied, or error. A repeat click
-/// while applying is dropped, and a retry clears the previous error.
-export function beginUpdateApply(state: UpdateActionState): UpdateBegin {
+/// while applying is dropped, and a retry clears the previous error. The boot
+/// auto-apply passes the request id it saw when the check arrived
+/// (`expectedRequestId`) so a manual apply that started or finished in between
+/// suppresses it instead of starting a second run.
+export function beginUpdateApply(
+  state: UpdateActionState,
+  expectedRequestId?: number,
+): UpdateBegin {
   if (state.phase === "applying") {
+    return { started: false, requestId: null, state };
+  }
+  if (expectedRequestId !== undefined && state.requestId !== expectedRequestId) {
     return { started: false, requestId: null, state };
   }
   const requestId = state.requestId + 1;

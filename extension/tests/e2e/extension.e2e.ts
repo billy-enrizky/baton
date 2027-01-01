@@ -1369,11 +1369,24 @@ function resolveThreadDeleteGateHeld(
 /// error and the retry.
 async function installUpdateRowGate(page: import("playwright").Page) {
   await page.addInitScript(() => {
-    if (sessionStorage.getItem("batonUpdateGate") !== "on") return;
     const runtime = chrome.runtime as unknown as {
       sendMessage: (...args: unknown[]) => Promise<unknown>;
     };
     const original = runtime.sendMessage.bind(chrome.runtime);
+    const counters = window as unknown as { __batonUpdateChecks?: number };
+    counters.__batonUpdateChecks = 0;
+    if (sessionStorage.getItem("batonUpdateGate") !== "on") {
+      runtime.sendMessage = (async (message: unknown) => {
+        const command = (message as { request?: { command?: string } } | null)
+          ?.request?.command;
+        const reply = await original(message);
+        if (command === "update-check") {
+          counters.__batonUpdateChecks = (counters.__batonUpdateChecks ?? 0) + 1;
+        }
+        return reply;
+      }) as typeof runtime.sendMessage;
+      return;
+    }
     const gate = {
       hold: 0,
       calls: [] as string[],
@@ -1587,6 +1600,13 @@ async function proveUpdateRowLifecycle(workspace: import("playwright").Page) {
   await workspace.reload();
   await workspace.waitForLoadState("domcontentloaded");
   await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  await workspace.waitForFunction(
+    () =>
+      ((window as unknown as { __batonUpdateChecks?: number })
+        .__batonUpdateChecks ?? 0) >= 1,
+    undefined,
+    { timeout: 15000 },
+  );
   await workspace.locator('[data-rail="settings"]').click();
   await workspace.locator('[data-settings-nav="general"]').click();
   await workspace.locator("[data-settings]").waitFor({ timeout: 15000 });

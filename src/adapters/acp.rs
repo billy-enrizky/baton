@@ -200,10 +200,9 @@ impl AcpDialect {
     }
 
     fn for_agent(key: &crate::types::ProviderKey, command: &str) -> Self {
-        if has_agent_token(key.as_str(), "kimi") || has_agent_token(command, "kimi") {
+        if has_key_token(key, "kimi") || has_command_token(command, "kimi") {
             Self::Kimi
-        } else if has_agent_token(key.as_str(), "opencode") || has_agent_token(command, "opencode")
-        {
+        } else if has_key_token(key, "opencode") || has_command_token(command, "opencode") {
             Self::OpenCode
         } else {
             Self::Generic
@@ -224,12 +223,21 @@ impl AcpDialect {
     }
 }
 
-fn has_agent_token(value: &str, token: &str) -> bool {
-    let leaf = Path::new(value)
+fn has_key_token(key: &crate::types::ProviderKey, token: &str) -> bool {
+    has_token(key.as_str(), token)
+}
+
+fn has_command_token(command: &str, token: &str) -> bool {
+    let leaf = Path::new(command)
         .file_name()
         .and_then(|name| name.to_str())
-        .unwrap_or(value);
-    leaf.to_ascii_lowercase()
+        .unwrap_or(command);
+    has_token(leaf, token)
+}
+
+fn has_token(value: &str, token: &str) -> bool {
+    value
+        .to_ascii_lowercase()
         .split(|ch: char| !ch.is_ascii_alphanumeric())
         .any(|part| part == token)
 }
@@ -5954,9 +5962,11 @@ mod tests {
     fn configured_opencode_agents_select_the_opencode_dialect() {
         let opencode = crate::types::ProviderKey::parse("opencode").unwrap();
         let opencode_cli = crate::types::ProviderKey::parse("opencode-cli").unwrap();
+        let namespaced = crate::types::ProviderKey::parse("opencode/vendor-agent").unwrap();
         let generic = crate::types::ProviderKey::parse("local-acp").unwrap();
         assert_eq!(AcpDialect::for_key(&opencode), AcpDialect::OpenCode);
         assert_eq!(AcpDialect::for_key(&opencode_cli), AcpDialect::OpenCode);
+        assert_eq!(AcpDialect::for_key(&namespaced), AcpDialect::OpenCode);
         assert_eq!(AcpDialect::for_key(&generic), AcpDialect::Generic);
         assert_eq!(
             AcpDialect::for_agent(&generic, "/opt/bin/opencode"),
@@ -5968,6 +5978,10 @@ mod tests {
         );
         assert_eq!(
             AcpDialect::for_agent(&generic, "/opt/bin/opencodex"),
+            AcpDialect::Generic
+        );
+        assert_eq!(
+            AcpDialect::for_agent(&generic, "/opt/opencode/bin/agent"),
             AcpDialect::Generic
         );
         let spawner: HalvesSpawner =

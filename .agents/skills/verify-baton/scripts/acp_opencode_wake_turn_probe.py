@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import pty
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -71,14 +72,15 @@ for line in sys.stdin:
             time.sleep(2.0)
             update({"sessionUpdate": "agent_message_chunk",
                     "content": {"type": "text", "text": "OPENCODE_WAKE_ONE"}})
-            time.sleep(2.5)
+            time.sleep(3.0)
             update({"sessionUpdate": "agent_message_chunk",
                     "content": {"type": "text", "text": "OPENCODE_WAKE_TWO"}})
             update({"sessionUpdate": "terminal_update", "terminalId": "bg-2",
                     "command": "sleep 61"})
             update({"sessionUpdate": "state_update",
                     "background": [{"type": "terminal", "terminalId": "bg-2"}]})
-            time.sleep(2.5)
+            update({"sessionUpdate": "usage_update", "used": 2222, "size": 200000})
+            time.sleep(3.0)
             update({"sessionUpdate": "agent_message_chunk",
                     "content": {"type": "text", "text": "OPENCODE_WAKE_THREE"}})
         else:
@@ -177,6 +179,7 @@ def main() -> int:
         "prior_background_settled": False,
         "wake_two_visible": False,
         "current_background_kept": False,
+        "usage_keeps_wake_turn_open": False,
         "wake_three_visible": False,
         "pinned_background_settled": False,
         "wake_turns_stored_without_user_messages": False,
@@ -268,6 +271,7 @@ def main() -> int:
         checks["prior_background_settled"] = wait_screen_gone("sleep 60", 3.0)
 
         checks["wake_two_visible"] = wait_screen("OPENCODE_WAKE_TWO", 8.0)
+        wake_two_seen_at = time.monotonic()
         stored_three = wait_store(
             lambda state: any(
                 turn["turn"] == 3 and turn["phase"] == "completed"
@@ -275,10 +279,14 @@ def main() -> int:
             ),
             4.0,
         )
+        wake_two_elapsed = time.monotonic() - wake_two_seen_at
         screens["wake_two"] = screen_text(transcript, args.width, args.height)
         checks["current_background_kept"] = (
             stored_three is not None
             and "sleep 61" in screen_text(transcript, args.width, args.height)
+        )
+        checks["usage_keeps_wake_turn_open"] = (
+            stored_three is not None and 1.5 <= wake_two_elapsed < 5.0
         )
 
         checks["wake_three_visible"] = wait_screen("OPENCODE_WAKE_THREE", 8.0)
@@ -354,6 +362,7 @@ def main() -> int:
     for name, text in screens.items():
         (evidence / f"{name}-screen.txt").write_text(text + "\n")
     (evidence / "summary.json").write_text(json.dumps(summary, indent=1) + "\n")
+    shutil.rmtree(root, ignore_errors=True)
     if passed:
         latest = Path(args.evidence_dir) / "acp-opencode-wake-turn-latest.path"
         latest.write_text(str(evidence) + "\n")

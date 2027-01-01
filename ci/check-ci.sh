@@ -112,13 +112,16 @@ def without_windows_gate(steps)
   end
 end
 
-# The extension gates run Bun-native typecheck, lint, build, and tests over the
+# The extension gates run Bun-native typecheck, lint, and tests over the
 # extension tree. The job is selected by the docs_only output the rest of the
 # workflow reads: every non-PR event reports docs_only=false, so the job runs on
-# every non-PR event, and a docs-only pull request skips it. The guard admits
-# this shape before the workflow uses it because the trusted base linter runs on
-# a pull request.
-EXTENSION_SELECTED_IF = "needs.changes.outputs.docs_only == false".freeze
+# every non-PR event, and a docs-only pull request skips it. The condition must
+# compare against the quoted string literal: an unquoted false is a boolean and
+# the runner never evaluates a string output equal to it. The guard admits this
+# shape before the workflow uses it because the trusted base linter runs on a
+# pull request.
+EXTENSION_SELECTED_IF = "needs.changes.outputs.docs_only == \x27false\x27".freeze
+EXTENSION_SELECTED_IF_ALT = "needs.changes.outputs.docs_only == \"false\"".freeze
 EXTENSION_COMMANDS = [
   "bun install --frozen-lockfile",
   "bun run typecheck",
@@ -130,18 +133,77 @@ EXTENSION_GATE_IF =
   "if [ \x27${{ needs.changes.outputs.docs_only }}\x27 = \"false\" ]; then extension_selected=true; else extension_selected=false; fi".freeze
 EXTENSION_GATE_CALL =
   "check_gate extension \"$extension_selected\" \x27${{ needs.extension.result }}\x27".freeze
+EXTENSION_SCRIPT_LINES = ["set -euo pipefail", "cd extension", "export BATON_NO_STORE_OPEN=1"].freeze
+EXTENSION_BUDGET_LINE = /\A(?:"?\$RUNNER_TEMP\/trusted-ci\/budget\.sh"?|"?base\/ci\/budget\.sh"?)\s+\d+\s+(.+)\z/.freeze
 
-def extension_selection_form(job)
-  if_value = job["if"].to_s.delete("\x27\x22").gsub(/\s+/, " ").strip
-  needs = Array(job["needs"]).map(&:to_s)
-  "selected" if if_value == EXTENSION_SELECTED_IF && needs == ["changes"]
+def extension_condition(job)
+  job["if"].to_s.gsub(/\s+/, " ").strip
+end
+
+def extension_selected?(job)
+  condition = extension_condition(job)
+  quoted = condition == EXTENSION_SELECTED_IF || condition == EXTENSION_SELECTED_IF_ALT
+  quoted && Array(job["needs"]).map(&:to_s) == ["changes"]
+end
+
+def extension_budget_command(line)
+  match = line.match(EXTENSION_BUDGET_LINE)
+  match && match[1]
+end
+
+# A required extension command only counts as its own executable budgeted line
+# in a straight-line step script. A comment, a quoted string, a dead branch, or
+# any other line in the same step could let the job stay green while the gate
+# never runs, so every line of a command step must be an allowed script line or
+# an extension gate invocation, and each gate must appear exactly once.
+def validate_extension_job!(job)
+  unless extension_selected?(job)
+    fail!("CI013", "extension job must be selected by changes.outputs.docs_only == \x27false\x27")
+  end
+  commands = []
+  Array(job["steps"]).each do |step|
+    run = step["run"].to_s
+    next if run.empty?
+    lines = run.lines.map(&:strip).reject(&:empty?)
+    next unless lines.any? { |line| line.include?("budget.sh") || line.match?(/\bbun\s+(install|run)\b/) }
+    fail!("CI013", "extension command step has a step-level if") if step.key?("if")
+    lines.each do |line|
+      next if EXTENSION_SCRIPT_LINES.include?(line)
+      command = extension_budget_command(line)
+      if command.nil?
+        if EXTENSION_COMMANDS.include?(line)
+          fail!("CI017", "extension runs #{line} outside ci/budget.sh")
+        end
+        fail!("CI013", "extension command step has an unrecognized line: #{line}")
+      end
+      unless EXTENSION_COMMANDS.include?(command)
+        fail!("CI013", "extension job runs a command that is not an extension gate: #{command}")
+      end
+      commands << command
+    end
+  end
+  EXTENSION_COMMANDS.each do |command|
+    count = commands.count(command)
+    fail!("CI013", "extension job must run #{command} once under budget.sh") unless count == 1
+  end
+end
+
+# The two Verify gate lines are matched as full stripped lines, so a comment or
+# a line that only mentions extension cannot stand in for the gate.
+def verify_extension_gate?(text)
+  lines = text.lines.map(&:strip)
+  lines.count(EXTENSION_GATE_IF) == 1 && lines.count(EXTENSION_GATE_CALL) == 1
 end
 
 def without_extension_gate(steps)
   Array(steps).map do |step|
     run = step["run"].to_s
     next step unless run.include?("extension_selected") || run.include?(EXTENSION_GATE)
-    step.merge("run" => run.lines.reject { |line| line.include?("extension") }.join)
+    kept = run.lines.reject do |line|
+      stripped = line.strip
+      stripped == EXTENSION_GATE_IF || stripped == EXTENSION_GATE_CALL
+    end.join
+    step.merge("run" => kept)
   end
 end
 
@@ -585,6 +647,15 @@ if Array(jobs["selection"]["steps"]).any? { |step| step["run"].to_s.include?("ba
 end
 if jobs["extension"].is_a?(Hash)
   known_commands["extension"] = EXTENSION_COMMANDS
+  validate_extension_job!(jobs["extension"])
+end
+verify_text = Array(verify["steps"]).map { |step| step["run"].to_s }.join("\n")
+if jobs["extension"].is_a?(Hash)
+  unless verify_extension_gate?(verify_text)
+    fail!("CI013", "verify must gate the extension result once the extension job exists")
+  end
+elsif verify_text.include?("extension_selected") || verify_text.include?(EXTENSION_GATE)
+  fail!("CI013", "verify must not gate extension while the job does not exist")
 end
 required_commands = known_commands.dup
 required_commands["check"] = required_commands["check"] + DEBT_COMMANDS unless jobs["debt"].is_a?(Hash)
@@ -627,8 +698,10 @@ elsif File.file?(base_path)
     spec = ALLOWED_ADDED_JOBS[name]
     fail!("CI013", "job added: #{name}") unless spec
     job = jobs[name]
-    if_value = job["if"].to_s.delete("\x27\x22")
-    fail!("CI013", "added job #{name} lost its selection condition") unless if_value.include?(spec["if"])
+    unless name == "extension"
+      if_value = job["if"].to_s.delete("\x27\x22")
+      fail!("CI013", "added job #{name} lost its selection condition") unless if_value.include?(spec["if"])
+    end
     text = Array(job["steps"]).map { |step| step["run"].to_s }.join("\n")
     spec["commands"].each do |command|
       budgeted = Regexp.new("budget\\.sh\"?\\s+\\d+\\s+\\S*" + Regexp.escape(command))
@@ -638,11 +711,6 @@ elsif File.file?(base_path)
     end
   end
   allowed_added = added
-  if jobs["extension"].is_a?(Hash)
-    unless extension_selection_form(jobs["extension"]) == "selected"
-      fail!("CI013", "extension job must be selected by changes.outputs.docs_only")
-    end
-  end
   removed = base_keys - head_jobs
   removed_with_surviving_checks = []
   unless removed.empty?
@@ -780,13 +848,6 @@ elsif File.file?(base_path)
         end
       elsif verify_text.include?(WINDOWS_GATE)
         fail!("CI013", "verify must not gate windows while the job is push-only")
-      end
-      if jobs["extension"].is_a?(Hash)
-        unless verify_text.include?(EXTENSION_GATE_IF) && verify_text.include?(EXTENSION_GATE_CALL)
-          fail!("CI013", "verify must gate the extension result once the extension job exists")
-        end
-      elsif verify_text.include?("extension_selected") || verify_text.include?(EXTENSION_GATE)
-        fail!("CI013", "verify must not gate extension while the job does not exist")
       end
       head_job = head_job.merge("steps" => without_windows_gate(head_job["steps"]))
       base_job = base_job.merge("steps" => without_windows_gate(base_job["steps"]))

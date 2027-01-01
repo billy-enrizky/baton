@@ -239,6 +239,114 @@ if [[ $code -eq 0 ]] || ! grep -q 'CI013 windows job must be push-only or select
   exit 1
 fi
 
+if ! output=$(bash "$root/check-ci.sh" --base "$valid" "$root/fixtures/check-ci/extension-selected-head.yml" 2>&1); then
+  echo "the pull-request-selected extension job was refused" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
+set +e
+output=$(bash "$root/check-ci.sh" --base "$valid" "$root/fixtures/check-ci/extension-selected-no-gate.yml" 2>&1)
+code=$?
+set -e
+if [[ $code -eq 0 ]] || ! grep -q 'CI013 verify must gate the extension result' <<< "$output"; then
+  echo "an extension job without a verify gate was accepted" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
+set +e
+output=$(bash "$root/check-ci.sh" --base "$valid" "$root/fixtures/check-ci/extension-wrong-selection.yml" 2>&1)
+code=$?
+set -e
+if [[ $code -eq 0 ]] || ! grep -q 'CI013 extension job must be selected by changes.outputs.docs_only' <<< "$output"; then
+  echo "an extension job with the wrong selection condition was accepted" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
+set +e
+output=$(bash "$root/check-ci.sh" --base "$valid" "$root/fixtures/check-ci/extension-unbudgeted.yml" 2>&1)
+code=$?
+set -e
+if [[ $code -eq 0 ]] || ! grep -q 'extension runs bun run lint outside ci/budget.sh' <<< "$output"; then
+  echo "an unbudgeted extension command was accepted" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
+set +e
+output=$(bash "$root/check-ci.sh" --base "$valid" "$root/fixtures/check-ci/extension-unquoted-selection.yml" 2>&1)
+code=$?
+set -e
+if [[ $code -eq 0 ]] || ! grep -q 'CI013 extension job must be selected by changes.outputs.docs_only' <<< "$output"; then
+  echo "an extension job selected by an unquoted boolean was accepted" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
+set +e
+output=$(bash "$root/check-ci.sh" --base "$valid" "$root/fixtures/check-ci/extension-commented-gate.yml" 2>&1)
+code=$?
+set -e
+if [[ $code -eq 0 ]] || ! grep -q 'CI013 verify must gate the extension result' <<< "$output"; then
+  echo "an extension gate that was only a comment was accepted" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
+for commented in extension-dead-command extension-echo-command; do
+  set +e
+  output=$(bash "$root/check-ci.sh" --base "$valid" "$root/fixtures/check-ci/$commented.yml" 2>&1)
+  code=$?
+  set -e
+  if [[ $code -eq 0 ]] || ! grep -q 'CI013 extension command step has an unrecognized line' <<< "$output"; then
+    echo "an extension gate that never executes ($commented) was accepted" >&2
+    printf '%s\n' "$output" >&2
+    exit 1
+  fi
+done
+
+set +e
+output=$(bash "$root/check-ci.sh" --base "$valid" "$root/fixtures/check-ci/extension-root-command.yml" 2>&1)
+code=$?
+set -e
+if [[ $code -eq 0 ]] || ! grep -q 'CI013 extension command step must cd into extension before bun run lint' <<< "$output"; then
+  echo "an extension gate that runs from the repository root was accepted" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
+set +e
+output=$(bash "$root/check-ci.sh" --base "$valid" "$root/fixtures/check-ci/extension-budgeted-echo.yml" 2>&1)
+code=$?
+set -e
+if [[ $code -eq 0 ]] || ! grep -q 'CI013 extension job runs a command that is not an extension gate' <<< "$output"; then
+  echo "a budgeted command that only echoes an extension gate was accepted" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
+set +e
+output=$(bash "$root/check-ci.sh" --base "$valid" "$root/fixtures/check-ci/extension-verify-injected-line.yml" 2>&1)
+code=$?
+set -e
+if [[ $code -eq 0 ]] || ! grep -q 'CI013' <<< "$output"; then
+  echo "a verify line mentioning extension outside the gate was accepted" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
+set +e
+output=$(bash "$root/check-ci.sh" --bootstrap "$root/fixtures/check-ci/extension-bootstrap-unselected.yml" 2>&1)
+code=$?
+set -e
+if [[ $code -eq 0 ]] || ! grep -q 'CI013 extension job must be selected by changes.outputs.docs_only' <<< "$output"; then
+  echo "bootstrap mode accepted an unselected extension job" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
 if ! output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/windows-fail-closed-base.yml" "$root/fixtures/check-ci/windows-fail-closed-base.yml" 2>&1); then
   echo "the unchanged windows skip shape was refused" >&2
   printf '%s\n' "$output" >&2

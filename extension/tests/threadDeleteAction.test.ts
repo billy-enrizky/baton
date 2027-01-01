@@ -168,6 +168,11 @@ describe("thread delete dialog state machine", () => {
     expect(retry.state.target?.id).toBe("t1");
     expect(isThreadDeleteCurrent(failed, retry.requestId!)).toBe(false);
     expect(isThreadDeleteCurrent(retry.state, retry.requestId!)).toBe(true);
+    expect(isThreadDeleteCurrent(retry.state, first.requestId!)).toBe(false);
+    expect(threadDeleteStoppingDone(retry.state, first.requestId!)).toBe(retry.state);
+    expect(threadDeleteDone(retry.state, first.requestId!)).toBe(retry.state);
+    expect(threadDeleteGone(retry.state, first.requestId!)).toBe(retry.state);
+    expect(threadDeleteFailed(retry.state, first.requestId!, "late")).toBe(retry.state);
   });
 
   test("the error stays until the user retries or cancels", () => {

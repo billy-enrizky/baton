@@ -30,9 +30,11 @@ import {
   workerPaneActionDone,
   workerPaneActionFailed,
   workerPaneActionView,
+  workerPanePayloadInScope,
   type WorkerPaneAction,
   type WorkerPaneActionState,
   type WorkerPanePayload,
+  type WorkerPaneScope,
 } from "./workerPaneAction";
 import {
   workerActivityIsDuplicate,
@@ -195,6 +197,14 @@ export function WorkerPane({
   const autoClosed = useRef(false);
   const sendRef = useRef<HTMLButtonElement | null>(null);
   const transcriptRef = useRef<HTMLDivElement | null>(null);
+  /// The pane's task and thread as of this render. Written during render so a
+  /// reply that resolves between a thread switch and the reset effect never
+  /// settles or paints the next worker.
+  const scopeRef = useRef<WorkerPaneScope>({
+    taskId: task.id,
+    threadId: threadId ?? "",
+  });
+  scopeRef.current = { taskId: task.id, threadId: threadId ?? "" };
 
   const running = state === "running" || threadRunning;
   const effectiveTask = keptLocally
@@ -313,6 +323,15 @@ export function WorkerPane({
     if (element) element.scrollTop = element.scrollHeight;
   }, [running, messages.length, live]);
 
+  /// True only while the reply's request id is still the newest for its
+  /// action and its task or thread is still the one on screen.
+  function actionIsCurrent(payload: WorkerPanePayload, requestId: number): boolean {
+    return (
+      workerPanePayloadInScope(payload, scopeRef.current) &&
+      actions.isCurrent(payload.kind, requestId)
+    );
+  }
+
   function dispatchWorkerAction(payload: WorkerPanePayload, requestId: number) {
     switch (payload.kind) {
       case "keep":
@@ -345,12 +364,12 @@ export function WorkerPane({
       await request<WorkerKeepOpenResult>("worker-keep-open", {
         task: payload.taskId,
       });
-      if (!actions.isCurrent("keep", requestId)) return;
+      if (!actionIsCurrent(payload, requestId)) return;
       actions.done("keep", requestId);
       setKeptLocally(true);
       onKeptOpen?.(payload.taskId);
     } catch (caught) {
-      if (!actions.isCurrent("keep", requestId)) return;
+      if (!actionIsCurrent(payload, requestId)) return;
       actions.fail("keep", requestId, String(caught));
     }
   }
@@ -364,11 +383,11 @@ export function WorkerPane({
         thread: payload.threadId,
         idempotency_key: payload.idempotencyKey,
       });
-      if (!actions.isCurrent("stop", requestId)) return;
+      if (!actionIsCurrent(payload, requestId)) return;
       actions.done("stop", requestId);
       setEpoch((value) => value + 1);
     } catch (caught) {
-      if (!actions.isCurrent("stop", requestId)) return;
+      if (!actionIsCurrent(payload, requestId)) return;
       actions.fail("stop", requestId, String(caught));
     }
   }
@@ -384,7 +403,7 @@ export function WorkerPane({
           text: payload.text,
           idempotency_key: payload.idempotencyKey,
         });
-        if (!actions.isCurrent("send", requestId)) return;
+        if (!actionIsCurrent(payload, requestId)) return;
         actions.done("send", requestId);
         setPrompt((current) => (current === payload.text ? "" : current));
         setNotice("Queued for after the current turn.");
@@ -395,7 +414,7 @@ export function WorkerPane({
           skip_handoff: true,
           idempotency_key: payload.idempotencyKey,
         });
-        if (!actions.isCurrent("send", requestId)) return;
+        if (!actionIsCurrent(payload, requestId)) return;
         actions.done("send", requestId);
         pendingUntil.current = Date.now() + FOLLOW_UP_WAIT_MS;
         setPrompt((current) => (current === payload.text ? "" : current));
@@ -403,7 +422,7 @@ export function WorkerPane({
       }
       setEpoch((value) => value + 1);
     } catch (caught) {
-      if (!actions.isCurrent("send", requestId)) return;
+      if (!actionIsCurrent(payload, requestId)) return;
       actions.fail("send", requestId, String(caught));
     }
   }

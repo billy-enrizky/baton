@@ -240,6 +240,82 @@ describe("worker pane action DOM", () => {
     await unmount(mounted);
   });
 
+  test("a reply that lands after a task switch never paints the next worker", async () => {
+    let releaseKeep: ((value: unknown) => void) | null = null;
+    let releaseSend: ((value: unknown) => void) | null = null;
+    handlers["worker-keep-open"] = () =>
+      new Promise((resolve) => {
+        releaseKeep = resolve;
+      });
+    handlers.submit = () =>
+      new Promise((resolve) => {
+        releaseSend = resolve;
+      });
+    const kept: string[] = [];
+    const mounted = await mount(
+      <WorkerPane
+        task={task({ status: "completed" })}
+        onKeptOpen={(taskId) => kept.push(taskId)}
+      />,
+    );
+    await act(async () => {
+      click(
+        document.querySelector<HTMLButtonElement>(
+          '[data-action="worker-keep-open"]',
+        )!,
+      );
+    });
+    await act(async () => {
+      typeInto(
+        document.querySelector<HTMLTextAreaElement>("[data-worker-prompt]")!,
+        "stale worker prompt",
+      );
+    });
+    await act(async () => {
+      submitForm();
+    });
+    await act(async () => {
+      mounted.root.render(
+        <WorkerPane
+          task={task({
+            id: "task-other",
+            thread_id: "thread-other",
+            title: "other",
+            status: "completed",
+          })}
+          onKeptOpen={(taskId) => kept.push(taskId)}
+        />,
+      );
+    });
+    await flush();
+    const nextTextarea = document.querySelector<HTMLTextAreaElement>(
+      "[data-worker-prompt]",
+    )!;
+    await act(async () => {
+      typeInto(nextTextarea, "next worker draft");
+    });
+    await act(async () => {
+      releaseKeep?.({
+        ok: true,
+        response: { ok: true, result: { task_id: "task-tax-rules", kept: true } },
+      });
+      releaseSend?.({
+        ok: true,
+        response: { ok: true, result: { thread_id: "thread-tax", queued: false } },
+      });
+      await Promise.resolve();
+    });
+    await flush();
+    expect(kept).toEqual([]);
+    expect(
+      document.querySelector('[data-action="worker-keep-open"]'),
+    ).not.toBeNull();
+    expect(document.querySelector("[data-worker-stop]")).toBeNull();
+    expect(document.querySelector('[data-worker-action-error="send"]')).toBeNull();
+    expect(nextTextarea.value).toBe("next worker draft");
+    await unmount(mounted);
+  });
+
   test("editing the worker draft clears only the Send prompt failure", async () => {
     handlers.submit = () =>
       Promise.reject(new Error("native host timed out (submit)"));

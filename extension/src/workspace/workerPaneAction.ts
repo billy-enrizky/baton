@@ -23,6 +23,24 @@ export function workerPaneActionKey(action: WorkerPaneAction): string {
   return action;
 }
 
+/// The task and thread on screen, compared against the payload a reply
+/// carries. A reply settles only while its task is still the pane's task
+/// (Keep open) or its thread is still the pane's thread (Stop, Send/Queue),
+/// so a reply that lands between a thread switch and the reset effect never
+/// paints the next worker.
+export type WorkerPaneScope = {
+  taskId: string;
+  threadId: string;
+};
+
+export function workerPanePayloadInScope(
+  payload: WorkerPanePayload,
+  scope: WorkerPaneScope,
+): boolean {
+  if (payload.kind === "keep") return scope.taskId === payload.taskId;
+  return scope.threadId === payload.threadId;
+}
+
 export type WorkerPaneActionRequest = {
   requestId: number;
   key: string;

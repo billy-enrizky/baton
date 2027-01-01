@@ -9,6 +9,7 @@ import {
   workerPaneActionDone,
   workerPaneActionFailed,
   workerPaneActionView,
+  workerPanePayloadInScope,
   type WorkerPanePayload,
 } from "../src/workspace/workerPaneAction";
 
@@ -283,6 +284,45 @@ describe("worker pane action model", () => {
     expect(workerPaneActionView(cleared, "send").error).toBeNull();
     expect(workerPaneActionView(cleared, "keep").error).toBe("keep failed");
     expect(clearWorkerPaneActionFailure(cleared, "stop")).toBe(cleared);
+  });
+
+  it("matches a keep payload to its task and stop or send payloads to their thread", () => {
+    expect(
+      workerPanePayloadInScope(keep("task-1"), {
+        taskId: "task-1",
+        threadId: "thread-2",
+      }),
+    ).toBe(true);
+    expect(
+      workerPanePayloadInScope(keep("task-1"), {
+        taskId: "task-2",
+        threadId: "thread-1",
+      }),
+    ).toBe(false);
+    expect(
+      workerPanePayloadInScope(stop("key", "thread-1"), {
+        taskId: "task-9",
+        threadId: "thread-1",
+      }),
+    ).toBe(true);
+    expect(
+      workerPanePayloadInScope(stop("key", "thread-1"), {
+        taskId: "task-1",
+        threadId: "thread-2",
+      }),
+    ).toBe(false);
+    expect(
+      workerPanePayloadInScope(send("queued text", "key", "thread-1", true), {
+        taskId: "task-9",
+        threadId: "thread-1",
+      }),
+    ).toBe(true);
+    expect(
+      workerPanePayloadInScope(send("queued text", "key", "thread-1", true), {
+        taskId: "task-1",
+        threadId: "thread-2",
+      }),
+    ).toBe(false);
   });
 
   it("clears pending and failures on a scope switch but keeps seq monotonic", () => {

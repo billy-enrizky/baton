@@ -15437,6 +15437,145 @@ try {
     );
   }
 
+  // A running worker queues its follow-up through queue-add: a held queue-add
+  // shows the send spinner while Stop stays usable, drops a repeat click, a
+  // timeout shows Try again inline with the prompt kept, and Try again
+  // replays the exact queued payload including the idempotency key.
+  await taxPane.locator("[data-worker-prompt]").fill("Also add the NL rate");
+  await holdWorkerPaneGate(workspace, "queue-add");
+  await taxPane.locator("[data-worker-send]").click();
+  await waitWorkerPaneGateHeld(workspace, 1);
+  const workerQueueBusy = await workspace.evaluate(() => {
+    const pane = document.querySelector('[data-worker-pane="task-worker-tax"]');
+    const button = pane?.querySelector<HTMLButtonElement>("[data-worker-send]");
+    const stop = pane?.querySelector<HTMLButtonElement>("[data-worker-stop]");
+    return {
+      busy: button?.getAttribute("aria-busy") ?? null,
+      disabled: button?.disabled ?? false,
+      label: button?.textContent?.trim() ?? "",
+      spinner: button?.querySelector("[data-spinner]") !== null,
+      state: button?.getAttribute("data-send-state") ?? null,
+      stopEnabled: stop != null && !stop.disabled,
+      prompt:
+        pane?.querySelector<HTMLTextAreaElement>("[data-worker-prompt]")?.value ??
+        "",
+      error: pane?.querySelectorAll("[data-worker-action-error]").length ?? -1,
+    };
+  });
+  if (
+    workerQueueBusy.busy !== "true" ||
+    !workerQueueBusy.disabled ||
+    !workerQueueBusy.spinner ||
+    !workerQueueBusy.label.includes("Starting...") ||
+    workerQueueBusy.state !== "queue" ||
+    !workerQueueBusy.stopEnabled ||
+    workerQueueBusy.prompt !== "Also add the NL rate" ||
+    workerQueueBusy.error !== 0
+  ) {
+    throw new Error(
+      `a held worker queue prompt lost its spinner or blocked Stop: ${JSON.stringify(workerQueueBusy)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    document
+      .querySelector<HTMLButtonElement>(
+        '[data-worker-pane="task-worker-tax"] [data-worker-send]',
+      )
+      ?.click();
+  });
+  const workerQueueCallsWhileHeld = await workerPaneGateCalls(workspace, "queue-add");
+  if (workerQueueCallsWhileHeld.length !== 1) {
+    throw new Error(
+      `a repeat worker queue click sent ${workerQueueCallsWhileHeld.length} requests, expected 1`,
+    );
+  }
+  const workerQueueFailed = await resolveWorkerPaneGateHeld(workspace, {
+    ok: false,
+    error: "Error: native host timed out (queue-add)",
+  });
+  if (workerQueueFailed.command !== "queue-add") {
+    throw new Error(`worker queue gate held ${workerQueueFailed.command}`);
+  }
+  await taxPane
+    .locator('[data-worker-action-error="send"]')
+    .waitFor({ timeout: 15000 });
+  const workerQueueFailure = await workspace.evaluate(() => {
+    const pane = document.querySelector('[data-worker-pane="task-worker-tax"]');
+    const block = pane?.querySelector('[data-worker-action-error="send"]');
+    const button = pane?.querySelector<HTMLButtonElement>("[data-worker-send]");
+    return {
+      text: block?.textContent?.trim() ?? "",
+      alert: block?.getAttribute("role") ?? null,
+      retry: block?.querySelector('[data-action="retry-worker-action"]') !== null,
+      busy: button?.getAttribute("aria-busy") ?? null,
+      disabled: button?.disabled ?? false,
+      spinner: button?.querySelector("[data-spinner]") !== null,
+      prompt:
+        pane?.querySelector<HTMLTextAreaElement>("[data-worker-prompt]")?.value ??
+        "",
+      globalError:
+        document.querySelector("[data-global-error]")?.textContent?.trim() ?? "",
+    };
+  });
+  if (
+    !workerQueueFailure.text.includes("Baton Helper is not responding.") ||
+    !workerQueueFailure.text.includes("Try again") ||
+    workerQueueFailure.alert !== "alert" ||
+    !workerQueueFailure.retry ||
+    workerQueueFailure.busy !== null ||
+    workerQueueFailure.disabled ||
+    workerQueueFailure.spinner ||
+    workerQueueFailure.prompt !== "Also add the NL rate" ||
+    workerQueueFailure.globalError !== ""
+  ) {
+    throw new Error(
+      `a failed worker queue prompt lost its prompt or retry: ${JSON.stringify(workerQueueFailure)}`,
+    );
+  }
+  await holdWorkerPaneGate(workspace, "queue-add");
+  await taxPane
+    .locator(
+      '[data-worker-action-error="send"] [data-action="retry-worker-action"]',
+    )
+    .click();
+  await waitWorkerPaneGateHeld(workspace, 1);
+  const workerQueueRetried = await resolveWorkerPaneGateHeld(workspace, {
+    ok: true,
+    response: { ok: true, result: { queued: true } },
+  });
+  if (workerQueueRetried.command !== "queue-add") {
+    throw new Error(`worker queue retry held ${workerQueueRetried.command}`);
+  }
+  await taxPane.locator("[data-worker-notice]").waitFor({ timeout: 15000 });
+  await workspace.waitForFunction(
+    () =>
+      (document.querySelector<HTMLTextAreaElement>(
+        '[data-worker-pane="task-worker-tax"] [data-worker-prompt]',
+      )?.value ?? null) === "",
+    undefined,
+    { timeout: 15000 },
+  );
+  const workerQueueCalls = await workerPaneGateCalls(workspace, "queue-add");
+  const [firstQueueCall, secondQueueCall] = workerQueueCalls;
+  if (
+    workerQueueCalls.length !== 2 ||
+    !firstQueueCall ||
+    !secondQueueCall ||
+    JSON.stringify(firstQueueCall.args) !== JSON.stringify(secondQueueCall.args) ||
+    firstQueueCall.args.text !== "Also add the NL rate" ||
+    firstQueueCall.args.thread !== workerTaxThread ||
+    typeof firstQueueCall.args.idempotency_key !== "string"
+  ) {
+    throw new Error(
+      `worker queue Try again changed its payload: ${JSON.stringify(workerQueueCalls)}`,
+    );
+  }
+  const workerQueueNotice = (await taxPane.locator("[data-worker-notice]").textContent())
+    ?.trim();
+  if (!workerQueueNotice?.includes("Queued for after the current turn.")) {
+    throw new Error(`worker queue notice missing: ${workerQueueNotice}`);
+  }
+
   // A held Stop shows its spinner, drops a repeat click, and a timeout shows
   // Try again inline; Try again replays the exact interrupt key.
   await holdWorkerPaneGate(workspace, "interrupt");

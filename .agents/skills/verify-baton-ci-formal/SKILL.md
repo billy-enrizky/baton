@@ -70,10 +70,13 @@ Read every failing trace with the pstack `/statechart` skill. It presents the sh
 | `ci/check-ci.sh` | the command identity the workflow guard compares, and the `CommandDriftAllowed` constant | `CommandsMatch` |
 | `.github/workflows/ci.yml` | the `changes`, `selection`, `check`, `build`, `test`, and `verify` gates, their skip causes, and when `verify` may turn green | `NoFalseGreen`, `NoRetryMasking` |
 
-Sync commit: `0d47559d`, confirmed 2026-12-16 by running
-`bash ci/formal/ci-admission/run.sh` with JDK 21 on `PATH`. The real
-configuration passed and all five mutants were caught (`NoRetryMasking`,
-`FullSelection`, `ChangesFailOpen`, `CommandsMatch`, `NoFalseGreen`).
+Sync commit: `68d4c27e5`, confirmed 2027-01-01 by running
+`bash ci/formal/ci-admission/run.sh` with JDK 21 and TLA+ 1.7.4. The admission
+module passed and its six mutants were caught (`NoFalseGreen`, `FullSelection`,
+`NoRetryMasking`, `ChangesFailOpen`, `CommandsMatch`, and
+`BatonCiAdmissionReportWithoutStart`); the classifier module passed and its six
+mutants were caught (`ExtensionOnlySkipsRust` three times,
+`DocsOnlyRunsNothing`, `StrongerClassesRunRust`, `NonPrRunsEveryGate`).
 
 Move the sync commit forward only after you have read the covered files and
 confirmed the model still describes them at the new commit. If a covered file

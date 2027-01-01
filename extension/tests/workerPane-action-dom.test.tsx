@@ -241,16 +241,17 @@ describe("worker pane action DOM", () => {
   });
 
   test("a reply that lands after a task switch never paints the next worker", async () => {
-    let releaseKeep: ((value: unknown) => void) | null = null;
-    let releaseSend: ((value: unknown) => void) | null = null;
-    handlers["worker-keep-open"] = () =>
-      new Promise((resolve) => {
-        releaseKeep = resolve;
+    const deferred = () => {
+      let resolve!: (value: unknown) => void;
+      const promise = new Promise<unknown>((done) => {
+        resolve = done;
       });
-    handlers.submit = () =>
-      new Promise((resolve) => {
-        releaseSend = resolve;
-      });
+      return { promise, resolve };
+    };
+    const keepReply = deferred();
+    const sendReply = deferred();
+    handlers["worker-keep-open"] = () => keepReply.promise;
+    handlers.submit = () => sendReply.promise;
     const kept: string[] = [];
     const mounted = await mount(
       <WorkerPane
@@ -288,6 +289,8 @@ describe("worker pane action DOM", () => {
       );
     });
     await flush();
+    expect(calls("worker-keep-open")).toHaveLength(1);
+    expect(calls("submit")).toHaveLength(1);
     const nextTextarea = document.querySelector<HTMLTextAreaElement>(
       "[data-worker-prompt]",
     )!;
@@ -295,11 +298,11 @@ describe("worker pane action DOM", () => {
       typeInto(nextTextarea, "next worker draft");
     });
     await act(async () => {
-      releaseKeep?.({
+      keepReply.resolve({
         ok: true,
         response: { ok: true, result: { task_id: "task-tax-rules", kept: true } },
       });
-      releaseSend?.({
+      sendReply.resolve({
         ok: true,
         response: { ok: true, result: { thread_id: "thread-tax", queued: false } },
       });

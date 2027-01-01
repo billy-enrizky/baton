@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   ArrowUpIcon,
   CommitIcon,
@@ -197,14 +197,17 @@ export function WorkerPane({
   const autoClosed = useRef(false);
   const sendRef = useRef<HTMLButtonElement | null>(null);
   const transcriptRef = useRef<HTMLDivElement | null>(null);
-  /// The pane's task and thread as of this render. Written during render so a
-  /// reply that resolves between a thread switch and the reset effect never
-  /// settles or paints the next worker.
+  /// The pane's committed task and thread. Updated in a layout effect at
+  /// commit so a reply that resolves between a thread switch and the reset
+  /// effect never settles or paints the next worker, while an abandoned
+  /// render cannot overwrite the committed scope.
   const scopeRef = useRef<WorkerPaneScope>({
     taskId: task.id,
     threadId: threadId ?? "",
   });
-  scopeRef.current = { taskId: task.id, threadId: threadId ?? "" };
+  useLayoutEffect(() => {
+    scopeRef.current = { taskId: task.id, threadId: threadId ?? "" };
+  }, [task.id, threadId]);
 
   const running = state === "running" || threadRunning;
   const effectiveTask = keptLocally

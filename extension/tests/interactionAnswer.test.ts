@@ -1,9 +1,11 @@
 import { describe, expect, it } from "bun:test";
-import type { QuestionRequest } from "../src/workspace/catalog";
+import type { QuestionPrompt, QuestionRequest } from "../src/workspace/catalog";
 import {
+  EMPTY_QUESTION_DRAFT,
   INITIAL_INTERACTION_ANSWER,
   INITIAL_INTERACTION_ROSTER,
   approvalAnswerPayload,
+  editQuestionCustom,
   interactionAnswerAfterRoster,
   beginInteractionAnswer,
   beginInteractionRoster,
@@ -19,10 +21,14 @@ import {
   interactionSectionBusy,
   isInteractionAnswerCurrent,
   isInteractionRosterCurrent,
+  pickQuestionOption,
   pruneInteractionAnswers,
   questionAnswerPayload,
+  questionDraftAnswers,
+  questionDraftReady,
   resetInteractionAnswers,
   resetInteractionRoster,
+  type QuestionDraft,
 } from "../src/workspace/interactionAnswer";
 
 const QUESTION: QuestionRequest = {
@@ -55,9 +61,37 @@ const QUESTION: QuestionRequest = {
   ],
 };
 
+const singleCustom: QuestionPrompt = {
+  id: "s",
+  header: "Single",
+  question: "Pick one",
+  options: [
+    { id: "alpha", label: "Alpha", description: "" },
+    { id: "beta", label: "Beta", description: "" },
+  ],
+  allow_custom: true,
+  multi_select: false,
+  secret: false,
+  single_line: true,
+};
+
+const multiCustom: QuestionPrompt = {
+  ...singleCustom,
+  id: "m",
+  multi_select: true,
+};
+
+function draft(selected: string[], custom = ""): QuestionDraft {
+  return { selected, custom };
+}
+
 const accept = approvalAnswerPayload("approval-1", "accept", "key-a");
 const deny = approvalAnswerPayload("approval-1", "deny", "key-b");
-const answer = questionAnswerPayload(QUESTION, { q1: "alpha", q2: "one" }, "key-c");
+const answer = questionAnswerPayload(
+  QUESTION,
+  { q1: draft(["alpha"]), q2: draft(["one"]) },
+  "key-c",
+);
 if (!answer) throw new Error("fixture answer did not build");
 
 const ACCEPT_KEY = interactionAnswerKey(accept);
@@ -86,14 +120,142 @@ describe("interaction answer payloads", () => {
   });
 
   it("refuses a partial question answer", () => {
-    expect(questionAnswerPayload(QUESTION, { q1: "alpha" }, "key")).toBeNull();
-    expect(questionAnswerPayload(QUESTION, { q1: "alpha", q2: "" }, "key")).toBeNull();
+    expect(
+      questionAnswerPayload(QUESTION, { q1: draft(["alpha"]) }, "key"),
+    ).toBeNull();
+    expect(
+      questionAnswerPayload(QUESTION, { q1: draft(["alpha"]), q2: draft([]) }, "key"),
+    ).toBeNull();
     expect(answer).toEqual({
       kind: "question",
       requestId: "question-1",
       answers: { q1: "alpha", q2: ["one"] },
       idempotencyKey: "key-c",
     });
+  });
+});
+
+describe("question answer drafts", () => {
+  it("picks one option for a single-select prompt and replaces the pick", () => {
+    const first = pickQuestionOption(singleCustom, undefined, "alpha");
+    expect(first).toEqual(draft(["alpha"]));
+    expect(pickQuestionOption(singleCustom, first, "beta")).toEqual(draft(["beta"]));
+    expect(EMPTY_QUESTION_DRAFT).toEqual(draft([]));
+  });
+
+  it("toggles a listed option for a multi-select prompt", () => {
+    const first = pickQuestionOption(multiCustom, undefined, "alpha");
+    expect(first).toEqual(draft(["alpha"]));
+    const both = pickQuestionOption(multiCustom, first, "beta");
+    expect(both).toEqual(draft(["alpha", "beta"]));
+    expect(pickQuestionOption(multiCustom, both, "alpha")).toEqual(draft(["beta"]));
+    expect(pickQuestionOption(multiCustom, draft(["beta"]), "beta")).toEqual(draft([]));
+  });
+
+  it("clears custom text when a single-select option is picked", () => {
+    const typed = editQuestionCustom(singleCustom, draft(["alpha"]), "own path");
+    expect(typed).toEqual(draft([], "own path"));
+    expect(pickQuestionOption(singleCustom, typed, "beta")).toEqual(draft(["beta"]));
+  });
+
+  it("clears a single-select pick when custom text is typed", () => {
+    const picked = draft(["alpha"]);
+    expect(editQuestionCustom(singleCustom, picked, "own path")).toEqual(
+      draft([], "own path"),
+    );
+    expect(editQuestionCustom(singleCustom, picked, "")).toEqual(draft([], ""));
+  });
+
+  it("keeps multi-select picks when custom text is edited", () => {
+    const picked = draft(["alpha", "beta"]);
+    expect(editQuestionCustom(multiCustom, picked, "own path")).toEqual(
+      draft(["alpha", "beta"], "own path"),
+    );
+    expect(pickQuestionOption(multiCustom, draft(["alpha"], "own path"), "beta")).toEqual(
+      draft(["alpha", "beta"], "own path"),
+    );
+  });
+
+  it("sends multi-select picks in option order plus trimmed custom text", () => {
+    expect(questionDraftAnswers(multiCustom, draft(["beta", "alpha"], "  own path  "))).toEqual(
+      ["alpha", "beta", "own path"],
+    );
+    const payload = questionAnswerPayload(
+      { ...QUESTION, questions: [multiCustom] },
+      { m: draft(["beta", "alpha"], "  own path  ") },
+      "key-m",
+    );
+    expect(payload).toEqual({
+      kind: "question",
+      requestId: "question-1",
+      answers: { m: ["alpha", "beta", "own path"] },
+      idempotencyKey: "key-m",
+    });
+  });
+
+  it("sends custom text alone for a multi-select prompt", () => {
+    expect(questionDraftAnswers(multiCustom, draft([], "  own path  "))).toEqual([
+      "own path",
+    ]);
+    const payload = questionAnswerPayload(
+      { ...QUESTION, questions: [multiCustom] },
+      { m: draft([], "  own path  ") },
+      "key-mc",
+    );
+    expect(payload).toEqual({
+      kind: "question",
+      requestId: "question-1",
+      answers: { m: ["own path"] },
+      idempotencyKey: "key-mc",
+    });
+    expect(
+      questionDraftReady({ ...QUESTION, questions: [multiCustom] }, { m: draft([], "own") }),
+    ).toBe(true);
+  });
+
+  it("sends trimmed custom text alone for a single-select prompt", () => {
+    const payload = questionAnswerPayload(
+      { ...QUESTION, questions: [singleCustom] },
+      { s: draft([], "  own path  ") },
+      "key-s",
+    );
+    expect(payload).toEqual({
+      kind: "question",
+      requestId: "question-1",
+      answers: { s: "own path" },
+      idempotencyKey: "key-s",
+    });
+  });
+
+  it("treats whitespace-only custom text as no answer", () => {
+    expect(questionDraftAnswers(singleCustom, draft([], "   "))).toEqual([]);
+    expect(questionDraftAnswers(multiCustom, draft([], "   "))).toEqual([]);
+    expect(
+      questionAnswerPayload(
+        { ...QUESTION, questions: [singleCustom] },
+        { s: draft([], "   ") },
+        "key-blank",
+      ),
+    ).toBeNull();
+  });
+
+  it("needs an answer for every prompt before the question is ready", () => {
+    const question: QuestionRequest = {
+      ...QUESTION,
+      questions: [singleCustom, multiCustom],
+    };
+    expect(questionDraftReady(question, {})).toBe(false);
+    expect(questionDraftReady(question, { s: draft(["alpha"]) })).toBe(false);
+    expect(questionDraftReady(question, { m: draft(["beta"]) })).toBe(false);
+    expect(questionDraftReady(question, { s: draft([], "own"), m: draft([]) })).toBe(
+      false,
+    );
+    expect(
+      questionDraftReady(question, { s: draft(["alpha"]), m: draft(["beta"]) }),
+    ).toBe(true);
+    expect(
+      questionDraftReady(question, { s: draft([], "own"), m: draft(["beta"], "more") }),
+    ).toBe(true);
   });
 });
 

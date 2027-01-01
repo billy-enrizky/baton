@@ -345,6 +345,7 @@ import {
   beginInteractionAnswer,
   beginInteractionRoster,
   clearInteractionAnswerFailure,
+  editQuestionCustom,
   finishInteractionRoster,
   interactionAnswerAfterRoster,
   interactionAnswerArgs,
@@ -357,8 +358,10 @@ import {
   interactionSectionBusy,
   isInteractionAnswerCurrent,
   isInteractionRosterCurrent,
+  pickQuestionOption,
   pruneInteractionAnswers,
   questionAnswerPayload,
+  questionDraftReady,
   resetInteractionAnswers,
   resetInteractionRoster,
   type InteractionAnswerPayload,
@@ -366,6 +369,7 @@ import {
   type InteractionRosterOutcome,
   type InteractionRosterRequest,
   type InteractionRosterState,
+  type QuestionDraft,
 } from "./interactionAnswer";
 import {
   INITIAL_GIT_SETTINGS,
@@ -2721,7 +2725,7 @@ export function App() {
   const [handoffBusy, setHandoffBusy] = useState(false);
   const [approvals, setApprovals] = useState<Approval[]>([]);
   const [questions, setQuestions] = useState<QuestionRequest[]>([]);
-  const [answers, setAnswers] = useState<Record<string, Record<string, string>>>({});
+  const [answers, setAnswers] = useState<Record<string, Record<string, QuestionDraft>>>({});
   const interactionAnswer = useInteractionAnswerController();
   const seenInteractions = useRef<Set<string>>(new Set());
   const [subagents, setSubagents] = useState<Subagent[]>([]);
@@ -6320,11 +6324,18 @@ export function App() {
     );
   }
 
-  function setQuestionAnswer(requestId: string, promptId: string, value: string) {
+  function updateQuestionDraft(
+    requestId: string,
+    promptId: string,
+    update: (draft: QuestionDraft | undefined) => QuestionDraft,
+  ) {
     interactionAnswer.clearFailure(interactionAnswerKeyFor("question", requestId));
     setAnswers((current) => ({
       ...current,
-      [requestId]: { ...current[requestId], [promptId]: value },
+      [requestId]: {
+        ...current[requestId],
+        [promptId]: update(current[requestId]?.[promptId]),
+      },
     }));
   }
 
@@ -12832,11 +12843,13 @@ export function App() {
                               data-prompt={prompt.id}
                               data-option={option.id}
                               disabled={view.busy}
-                              aria-pressed={
-                                answers[question.request_id]?.[prompt.id] === option.id
-                              }
+                              aria-pressed={(
+                                answers[question.request_id]?.[prompt.id]?.selected ?? []
+                              ).includes(option.id)}
                               onClick={() =>
-                                setQuestionAnswer(question.request_id, prompt.id, option.id)
+                                updateQuestionDraft(question.request_id, prompt.id, (draft) =>
+                                  pickQuestionOption(prompt, draft, option.id),
+                                )
                               }
                             >
                               {option.label}
@@ -12851,14 +12864,13 @@ export function App() {
                               data-action="question-custom"
                               data-prompt={prompt.id}
                               disabled={view.busy}
-                              value={answers[question.request_id]?.[prompt.id] ?? ""}
-                              onChange={(event) =>
-                                setQuestionAnswer(
-                                  question.request_id,
-                                  prompt.id,
-                                  event.target.value,
-                                )
-                              }
+                              value={answers[question.request_id]?.[prompt.id]?.custom ?? ""}
+                              onChange={(event) => {
+                                const text = event.target.value;
+                                updateQuestionDraft(question.request_id, prompt.id, (draft) =>
+                                  editQuestionCustom(prompt, draft, text),
+                                );
+                              }}
                             />
                           </label>
                         ) : null}
@@ -12869,9 +12881,7 @@ export function App() {
                       data-action="answer-question"
                       disabled={
                         view.busy ||
-                        question.questions.some(
-                          (prompt) => !answers[question.request_id]?.[prompt.id],
-                        )
+                        !questionDraftReady(question, answers[question.request_id] ?? {})
                       }
                       onClick={() => submitAnswers(question)}
                       aria-busy={view.busy || undefined}

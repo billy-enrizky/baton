@@ -14,7 +14,7 @@
 /// never paints, and a thread change invalidates every in-flight refresh while
 /// keeping the request id counter monotonic.
 
-import type { QuestionRequest } from "./catalog";
+import type { QuestionPrompt, QuestionRequest } from "./catalog";
 
 export type InteractionAnswerPayload =
   | {
@@ -65,19 +65,94 @@ export function approvalAnswerPayload(
   return { kind: "approval", requestId, choice, idempotencyKey };
 }
 
-/// Builds the `answer` payload from the question's prompts and the answers
-/// typed so far. Any unanswered prompt returns null so the card cannot send a
-/// partial answer.
+/// One prompt's draft answer: the listed option ids picked so far and the
+/// custom text typed in the custom field. A single-select prompt keeps at most
+/// one pick and its custom text replaces the pick; a multi-select prompt keeps
+/// every pick and appends the custom text as an extra answer.
+export type QuestionDraft = {
+  selected: string[];
+  custom: string;
+};
+
+export const EMPTY_QUESTION_DRAFT: QuestionDraft = { selected: [], custom: "" };
+
+/// Clicking a listed option. A single-select prompt replaces its pick and
+/// clears custom text so the clicked option is the answer; a multi-select
+/// prompt toggles the option and keeps custom text for submit.
+export function pickQuestionOption(
+  prompt: QuestionPrompt,
+  draft: QuestionDraft | undefined,
+  optionId: string,
+): QuestionDraft {
+  const current = draft ?? EMPTY_QUESTION_DRAFT;
+  if (!prompt.multi_select) return { selected: [optionId], custom: "" };
+  const selected = current.selected.includes(optionId)
+    ? current.selected.filter((id) => id !== optionId)
+    : [...current.selected, optionId];
+  return { selected, custom: current.custom };
+}
+
+/// Typing custom text. On a single-select prompt the text replaces the pick so
+/// the typed answer is what submits; on a multi-select prompt the picks stay
+/// and the text joins them on submit.
+export function editQuestionCustom(
+  prompt: QuestionPrompt,
+  draft: QuestionDraft | undefined,
+  text: string,
+): QuestionDraft {
+  const current = draft ?? EMPTY_QUESTION_DRAFT;
+  if (prompt.multi_select) return { selected: current.selected, custom: text };
+  return { selected: [], custom: text };
+}
+
+/// The answer values one prompt would send: its picked option ids in the
+/// order the options appear (not the order they were clicked), plus the
+/// trimmed custom text when it is non-empty. A single-select prompt sends at
+/// most one value.
+export function questionDraftAnswers(
+  prompt: QuestionPrompt,
+  draft: QuestionDraft | undefined,
+): string[] {
+  const current = draft ?? EMPTY_QUESTION_DRAFT;
+  const custom = current.custom.trim();
+  if (!prompt.multi_select) {
+    if (custom !== "") return [custom];
+    const picked = current.selected[0];
+    return picked === undefined ? [] : [picked];
+  }
+  const picked = new Set(current.selected);
+  const answers = prompt.options
+    .filter((option) => picked.has(option.id))
+    .map((option) => option.id);
+  if (custom !== "") answers.push(custom);
+  return answers;
+}
+
+/// True when every prompt of a question has at least one answer value, so the
+/// submit control can enable.
+export function questionDraftReady(
+  question: QuestionRequest,
+  drafts: Record<string, QuestionDraft>,
+): boolean {
+  return question.questions.every(
+    (prompt) => questionDraftAnswers(prompt, drafts[prompt.id]).length > 0,
+  );
+}
+
+/// Builds the `answer` payload from the question's prompts and the answer
+/// drafts so far. Any prompt without an answer returns null so the card
+/// cannot send a partial answer.
 export function questionAnswerPayload(
   question: QuestionRequest,
-  provided: Record<string, string>,
+  drafts: Record<string, QuestionDraft>,
   idempotencyKey: string,
 ): InteractionAnswerPayload | null {
   const answers: Record<string, string | string[]> = {};
   for (const prompt of question.questions) {
-    const value = provided[prompt.id];
-    if (value === undefined || value === "") return null;
-    answers[prompt.id] = prompt.multi_select ? [value] : value;
+    const values = questionDraftAnswers(prompt, drafts[prompt.id]);
+    const first = values[0];
+    if (first === undefined) return null;
+    answers[prompt.id] = prompt.multi_select ? values : first;
   }
   return { kind: "question", requestId: question.request_id, answers, idempotencyKey };
 }

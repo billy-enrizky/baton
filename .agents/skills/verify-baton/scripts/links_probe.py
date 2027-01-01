@@ -8,9 +8,10 @@ curly-quoted paths (also inside curly prose), a route-folder path with a
 parenthesized or colon line, an R traceback `path.R#line` reference, Erlang
 stack-trace frames, Git stat/numstat/mode/brace-rename lines, Markdown
 destinations, line-prefix diagnostics, a Node stack frame with punctuation in
-the folder, a timestamp filename, spaced filenames with line ranges, bare
-extensionless filenames and path locations, and a cksum decoy. The probe opens
-`/links`, scrolls past the first window, filters it, opens one link in a stub
+the folder, a timestamp filename, spaced filenames with ASCII and en dash line
+ranges, Markdown and colon en dash ranges, bare extensionless filenames and
+path locations, and a cksum decoy. The probe opens `/links`, scrolls past the
+first window, filters it, scrolls the filtered rows, opens one link in a stub
 editor, and asserts the picker rows and the editor argument.
 
 No model tokens are spent and the real store is never touched.
@@ -66,6 +67,8 @@ TRANSCRIPT = "\n".join(
         "[page](app/(shop)/[id]/page.tsx:14)",
         "src/my file.ts:12-20",
         "src/my file.ts:12:5-18:10",
+        "[http](src/http.ts#L42\u2013L64)",
+        "see src/routes.ts:12\u201320",
         "    ^ (from line 3 of requirements.txt)",
         "fatal: bad config line 4 in file .git/config",
         "    at run (__REPO__/R&D/start.cjs:2:9)",
@@ -80,8 +83,8 @@ TRANSCRIPT = "\n".join(
     ]
 )
 
-EXPECTED_LINKS = 40
-EXPECTED_SRC_MATCHES = 10
+EXPECTED_LINKS = 42
+EXPECTED_SRC_MATCHES = 12
 
 FAKE_CODEX = r'''#!/usr/bin/env python3
 import json
@@ -200,6 +203,12 @@ def prepare() -> tuple[str, str, str, Path]:
     (repo / ".git/config").write_text("[core]\n")
     (repo / "requirements.txt").write_text("demo==1\n")
     (repo / "src/my file.ts").write_text("x\n")
+    (repo / "src/http.ts").write_text(
+        "".join(f"line {n}\n" for n in range(1, 80))
+    )
+    (repo / "src/routes.ts").write_text(
+        "".join(f"line {n}\n" for n in range(1, 80))
+    )
     (repo / "R&D").mkdir()
     (repo / "R&D/start.cjs").write_text("x\n")
     (repo / "logs").mkdir()
@@ -299,7 +308,7 @@ def main() -> int:
         screen = screen_text(transcript, args.width, args.height)
         picker = picker_text(screen)
         screens["all"] = screen
-        checks["forty links"] = f"1/{EXPECTED_LINKS}" in picker
+        checks["forty-two links"] = f"1/{EXPECTED_LINKS}" in picker
         checks["spaced folder line 1 hidden"] = "My Docs/a.txt:1" not in picker
 
         views = [picker]
@@ -337,6 +346,8 @@ def main() -> int:
             "src/my file.ts:12",
             "src/my file.ts:12:5",
         } <= labels
+        checks["en dash markdown hash range"] = "src/http.ts:42" in labels
+        checks["en dash colon range"] = "src/routes.ts:12" in labels
         checks["curly double quoted path"] = "src/my dir/a.txt" in combined
         checks["curly single quoted path"] = "src/my dir/b.txt" in combined
         checks["straight quote inside curly prose"] = "src/my dir/c.txt" in combined
@@ -385,19 +396,22 @@ def main() -> int:
 
         os.write(master, b"\x1b")
         probe.pump(master, 0.3, transcript)
-        os.write(master, b"/links src\r")
+        os.write(master, b"/links src \r")
         checks["filtered picker"] = wait_screen(
             master, "links | enter open", args.timeout, transcript, args.width, args.height
         )
         probe.pump(master, 0.5, transcript)
         screen = screen_text(transcript, args.width, args.height)
+        filtered_top = picker_text(screen)
+        checks["query count"] = f"1/{EXPECTED_SRC_MATCHES}" in filtered_top
+        checks["query ignores cksum decoy"] = "checksums.txt" not in filtered_top
+        checks["query drops others"] = "My Docs/a.txt" not in filtered_top
+        os.write(master, b"j" * EXPECTED_SRC_MATCHES)
+        probe.pump(master, 0.5, transcript)
+        screen = screen_text(transcript, args.width, args.height)
         filtered = picker_text(screen)
         screens["filtered"] = screen
-        checks["query keeps match"] = (
-            "src/a.rs:4" in filtered and f"1/{EXPECTED_SRC_MATCHES}" in filtered
-        )
-        checks["query ignores cksum decoy"] = "checksums.txt" not in filtered
-        checks["query drops others"] = "My Docs/a.txt" not in filtered
+        checks["query keeps match"] = f"{EXPECTED_SRC_MATCHES}/{EXPECTED_SRC_MATCHES}" in filtered and "src/a.rs:4" in filtered
 
         os.write(master, b"\x1b")
         probe.pump(master, 0.3, transcript)

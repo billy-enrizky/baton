@@ -329,11 +329,11 @@ fn parse_line_hash_fragment(fragment: &str) -> Option<u64> {
         }
         tail = &after_column[digits..];
     }
-    if let Some(after_dash) = tail.strip_prefix('-') {
-        let after_dash = after_dash
+    if let Some(dash_len) = range_dash_len(tail) {
+        let after_dash = tail[dash_len..]
             .strip_prefix('L')
-            .or_else(|| after_dash.strip_prefix('l'))
-            .unwrap_or(after_dash);
+            .or_else(|| tail[dash_len..].strip_prefix('l'))
+            .unwrap_or(&tail[dash_len..]);
         let digits = leading_digits_len(after_dash);
         if digits == 0 {
             return None;
@@ -373,8 +373,24 @@ fn parse_range_location(text: &str) -> Option<ParsedLineTarget<'_>> {
     None
 }
 
+/// The byte length of a range separator: an ASCII hyphen or the en dash agents
+/// print in `path:42–64`.
+fn range_dash_len(text: &str) -> Option<usize> {
+    match text.chars().next()? {
+        '-' => Some(1),
+        '\u{2013}' => Some('\u{2013}'.len_utf8()),
+        _ => None,
+    }
+}
+
+fn split_range_dash(text: &str) -> Option<(&str, &str)> {
+    let index = text.find(['-', '\u{2013}'])?;
+    let dash_len = range_dash_len(&text[index..])?;
+    Some((&text[..index], &text[index + dash_len..]))
+}
+
 fn parse_colon_range(suffix: &str) -> Option<u64> {
-    let (start, end) = suffix.split_once('-')?;
+    let (start, end) = split_range_dash(suffix)?;
     let (line_digits, column_digits) = match start.split_once(':') {
         Some((line, column)) => (line, Some(column)),
         None => (start, None),
@@ -1770,6 +1786,34 @@ mod tests {
         assert_eq!(
             split_line_target("src/app.py:0-20"),
             ("src/app.py:0-20".into(), None)
+        );
+        assert_eq!(
+            split_line_target("src/app.py#L10\u{2013}L20"),
+            ("src/app.py".into(), Some(10))
+        );
+        assert_eq!(
+            split_line_target("src/app.py#L10C5\u{2013}L20C2"),
+            ("src/app.py".into(), Some(10))
+        );
+        assert_eq!(
+            split_line_target("src/app.py:12\u{2013}20"),
+            ("src/app.py".into(), Some(12))
+        );
+        assert_eq!(
+            split_line_target("src/app.py:12:5\u{2013}18:10"),
+            ("src/app.py".into(), Some(12))
+        );
+        assert_eq!(
+            split_line_target("src/app.py:12\u{2013}20:"),
+            ("src/app.py".into(), Some(12))
+        );
+        assert_eq!(
+            split_line_target("src/app.py#L12\u{2013}L20.md"),
+            ("src/app.py#L12\u{2013}L20.md".into(), None)
+        );
+        assert_eq!(
+            split_line_target("src/app.py:0\u{2013}20"),
+            ("src/app.py:0\u{2013}20".into(), None)
         );
         assert_eq!(split_line_target("mod.py:1:0"), ("mod.py".into(), Some(1)));
         assert_eq!(split_line_target("mod.py(1,0)"), ("mod.py".into(), Some(1)));

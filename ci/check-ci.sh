@@ -133,7 +133,7 @@ EXTENSION_GATE_IF =
   "if [ \x27${{ needs.changes.outputs.docs_only }}\x27 = \"false\" ]; then extension_selected=true; else extension_selected=false; fi".freeze
 EXTENSION_GATE_CALL =
   "check_gate extension \"$extension_selected\" \x27${{ needs.extension.result }}\x27".freeze
-EXTENSION_SCRIPT_LINES = ["set -euo pipefail", "cd extension", "export BATON_NO_STORE_OPEN=1"].freeze
+EXTENSION_SCRIPT_LINES = ["set -euo pipefail", "export BATON_NO_STORE_OPEN=1"].freeze
 EXTENSION_BUDGET_LINE = /\A(?:"?\$RUNNER_TEMP\/trusted-ci\/budget\.sh"?|"?base\/ci\/budget\.sh"?)\s+\d+\s+(.+)\z/.freeze
 
 def extension_condition(job)
@@ -167,7 +167,12 @@ def validate_extension_job!(job)
     lines = run.lines.map(&:strip).reject(&:empty?)
     next unless lines.any? { |line| line.include?("budget.sh") || line.match?(/\bbun\s+(install|run)\b/) }
     fail!("CI013", "extension command step has a step-level if") if step.key?("if")
+    in_extension = false
     lines.each do |line|
+      if line == "cd extension"
+        in_extension = true
+        next
+      end
       next if EXTENSION_SCRIPT_LINES.include?(line)
       command = extension_budget_command(line)
       if command.nil?
@@ -178,6 +183,9 @@ def validate_extension_job!(job)
       end
       unless EXTENSION_COMMANDS.include?(command)
         fail!("CI013", "extension job runs a command that is not an extension gate: #{command}")
+      end
+      unless in_extension
+        fail!("CI013", "extension command step must cd into extension before #{command}")
       end
       commands << command
     end

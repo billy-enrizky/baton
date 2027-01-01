@@ -308,6 +308,16 @@ for commented in extension-dead-command extension-echo-command; do
 done
 
 set +e
+output=$(bash "$root/check-ci.sh" --base "$valid" "$root/fixtures/check-ci/extension-root-command.yml" 2>&1)
+code=$?
+set -e
+if [[ $code -eq 0 ]] || ! grep -q 'CI013 extension command step must cd into extension before bun run lint' <<< "$output"; then
+  echo "an extension gate that runs from the repository root was accepted" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
+set +e
 output=$(bash "$root/check-ci.sh" --base "$valid" "$root/fixtures/check-ci/extension-budgeted-echo.yml" 2>&1)
 code=$?
 set -e

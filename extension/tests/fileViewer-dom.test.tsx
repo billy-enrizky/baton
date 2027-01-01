@@ -562,4 +562,29 @@ describe("file viewer pdf and notebook previews", () => {
     expect(document.querySelector("[data-file-lines]")?.textContent).toContain("cells");
     await act(async () => root.unmount());
   });
+
+  test("recovers a truncated notebook and hides the toggle for unparseable JSON", async () => {
+    const truncated = `{"cells":[{"cell_type":"markdown","source":["# Kept"]},{"cell_type":"code","source":["x = "${"y".repeat(200)}`;
+    const root = createRoot(document.getElementById("root")!);
+    const render = (path: string, text: string, truncatedFlag: boolean) => (
+      <FileViewer
+        preview={{ path, kind: "text", text, truncated: truncatedFlag }}
+        editor={editorDefaults}
+        {...editorHandlers}
+        onClose={() => {}}
+        onReload={() => {}}
+      />
+    );
+    await act(async () => root.render(render("analysis/big.ipynb", truncated, true)));
+    expect(document.querySelectorAll("[data-notebook-cell]")).toHaveLength(1);
+    expect(document.querySelector("[data-file-notice]")?.textContent).toContain(
+      "first 256 KiB of this notebook",
+    );
+
+    await act(async () => root.render(render("analysis/broken.ipynb", "not json", false)));
+    expect(document.querySelector("[data-file-notebook]")).toBeNull();
+    expect(document.querySelector('[data-action="file-notebook-toggle"]')).toBeNull();
+    expect(document.querySelector("[data-file-lines]")?.textContent).toContain("not json");
+    await act(async () => root.unmount());
+  });
 });

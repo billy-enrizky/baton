@@ -71,6 +71,24 @@ describe("notebook preview", () => {
     expect(model.truncated).toBe(true);
   });
 
+  test("recovers complete cells from a truncated notebook", () => {
+    const full = notebook(
+      [
+        { cell_type: "markdown", source: ["# First\n"] },
+        { cell_type: "code", source: [`print("${"x".repeat(600)}")`], outputs: [] },
+      ],
+      { language_info: { name: "python" } },
+    );
+    const cut = full.slice(0, full.indexOf("print(") + 6);
+    const model = parseNotebookPreview(cut)!;
+    expect(model.partial).toBe(true);
+    expect(model.truncated).toBe(false);
+    expect(model.cells).toHaveLength(1);
+    expect(model.cells[0]).toMatchObject({ kind: "markdown", source: "# First\n" });
+    expect(model.language).toBe("python");
+    expect(parseNotebookPreview(cut.slice(0, 40))).toBeNull();
+  });
+
   test("keeps the kernel fallback language and clips long outputs", () => {
     const long = "x".repeat(9000);
     const model = parseNotebookPreview(

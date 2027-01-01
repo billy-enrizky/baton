@@ -17,6 +17,7 @@ export type NotebookPreviewModel = {
   cells: NotebookCell[];
   language: string | null;
   truncated: boolean;
+  partial: boolean;
 };
 
 export const NOTEBOOK_CELL_LIMIT = 100;
@@ -89,15 +90,21 @@ function cellOutputs(cell: Record<string, unknown>): NotebookOutput[] {
   return outputs;
 }
 
-export function parseNotebookPreview(text: string): NotebookPreviewModel | null {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    return null;
-  }
-  const root = record(parsed);
-  if (!root || !Array.isArray(root.cells)) return null;
+function cellKind(value: unknown): NotebookCellKind {
+  return value === "markdown" ? "markdown" : value === "code" ? "code" : "raw";
+}
+
+function notebookCell(cell: Record<string, unknown>): NotebookCell {
+  const kind = cellKind(cell.cell_type);
+  return {
+    kind,
+    source: sourceText(cell.source),
+    outputs: kind === "code" ? cellOutputs(cell) : [],
+  };
+}
+
+function parseWholeNotebook(root: Record<string, unknown>): NotebookPreviewModel | null {
+  if (!Array.isArray(root.cells)) return null;
   const cells: NotebookCell[] = [];
   let truncated = false;
   for (const raw of root.cells) {
@@ -106,22 +113,95 @@ export function parseNotebookPreview(text: string): NotebookPreviewModel | null 
       break;
     }
     const cell = record(raw);
-    if (!cell) continue;
-    const kind: NotebookCellKind =
-      cell.cell_type === "markdown"
-        ? "markdown"
-        : cell.cell_type === "code"
-          ? "code"
-          : "raw";
-    cells.push({
-      kind,
-      source: sourceText(cell.source),
-      outputs: kind === "code" ? cellOutputs(cell) : [],
-    });
+    if (cell) cells.push(notebookCell(cell));
   }
   return {
     cells,
     language: notebookLanguage(record(root.metadata)),
     truncated,
+    partial: false,
   };
+}
+
+function matchingBrace(text: string, start: number) {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let index = start; index < text.length; index += 1) {
+    const char = text[index];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') inString = false;
+      continue;
+    }
+    if (char === '"') {
+      inString = true;
+      continue;
+    }
+    if (char === "{") depth += 1;
+    else if (char === "}") {
+      depth -= 1;
+      if (depth === 0) return index;
+    }
+  }
+  return -1;
+}
+
+function prefixCells(text: string, start: number) {
+  const cells: NotebookCell[] = [];
+  let index = start;
+  while (index < text.length && cells.length < NOTEBOOK_CELL_LIMIT) {
+    const char = text[index];
+    if (char === " " || char === "\n" || char === "\r" || char === "\t" || char === ",") {
+      index += 1;
+      continue;
+    }
+    if (char !== "{") break;
+    const end = matchingBrace(text, index);
+    if (end === -1) break;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text.slice(index, end + 1));
+    } catch {
+      break;
+    }
+    const cell = record(parsed);
+    if (cell) cells.push(notebookCell(cell));
+    index = end + 1;
+  }
+  return cells;
+}
+
+function prefixLanguage(text: string) {
+  const info = /"language_info"\s*:\s*\{[^{}]*"name"\s*:\s*"([^"]+)"/.exec(text);
+  if (info?.[1]) return info[1];
+  const spec = /"kernelspec"\s*:\s*\{[^{}]*"language"\s*:\s*"([^"]+)"/.exec(text);
+  if (spec?.[1]) return spec[1];
+  return null;
+}
+
+function parseNotebookPrefix(text: string): NotebookPreviewModel | null {
+  const marker = /"cells"\s*:\s*\[/g;
+  let match = marker.exec(text);
+  while (match !== null) {
+    const cells = prefixCells(text, match.index + match[0].length);
+    if (cells.length > 0) {
+      return { cells, language: prefixLanguage(text), truncated: false, partial: true };
+    }
+    match = marker.exec(text);
+  }
+  return null;
+}
+
+export function parseNotebookPreview(text: string): NotebookPreviewModel | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return parseNotebookPrefix(text);
+  }
+  const root = record(parsed);
+  if (!root) return null;
+  return parseWholeNotebook(root);
 }

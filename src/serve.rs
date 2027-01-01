@@ -9076,6 +9076,7 @@ const IMAGE_PREVIEW_BYTES: u64 = 512 * 1024;
 const IMAGE_PREVIEW_PIXELS: u64 = 64 * 1024 * 1024;
 const PDF_PREVIEW_BYTES: u64 = 512 * 1024;
 const IMAGE_SNIFF_BYTES: u64 = 32;
+const PDF_SNIFF_BYTES: u64 = 1024;
 const PDF_MAGIC: &[u8] = b"%PDF-";
 
 fn image_preview_mime(format: image::ImageFormat) -> Option<&'static str> {
@@ -9217,12 +9218,15 @@ fn file_read_request(
         Err(error) => return error_response(id, "internal", error.to_string()),
     };
     let sha256 = crate::files::file_sha256(&target);
-    let head = match read_file_prefix(&target, IMAGE_SNIFF_BYTES) {
+    let head = match read_file_prefix(&target, IMAGE_SNIFF_BYTES.max(PDF_SNIFF_BYTES)) {
         Ok(bytes) => bytes,
         Err(error) => return error_response(id, "internal", error.to_string()),
     };
     let detected_image = image::guess_format(&head).ok();
-    if head.starts_with(PDF_MAGIC) {
+    if head
+        .windows(PDF_MAGIC.len())
+        .any(|window| window == PDF_MAGIC)
+    {
         if metadata.len() > PDF_PREVIEW_BYTES {
             return response(
                 id,
@@ -9236,7 +9240,7 @@ fn file_read_request(
                 }),
             );
         }
-        let bytes = match std::fs::read(&target) {
+        let bytes = match read_file_prefix(&target, PDF_PREVIEW_BYTES + 1) {
             Ok(bytes) => bytes,
             Err(error) => return error_response(id, "internal", error.to_string()),
         };
@@ -9247,7 +9251,7 @@ fn file_read_request(
                     "path": path,
                     "kind": "pdf",
                     "mime_type": "application/pdf",
-                    "bytes": bytes.len(),
+                    "bytes": metadata.len(),
                     "sha256": sha256,
                     "truncated": true,
                 }),
@@ -18092,6 +18096,30 @@ exit 1
         assert_eq!(large_pdf_preview["result"]["truncated"], true);
         assert!(large_pdf_preview["result"].get("data_url").is_none());
         assert_eq!(large_pdf_preview["result"]["bytes"], PDF_PREVIEW_BYTES + 1);
+
+        let mut prefixed_pdf = b"% leading comment\n".to_vec();
+        prefixed_pdf.extend_from_slice(pdf_bytes);
+        std::fs::write(dir.path().join("prefixed.pdf"), &prefixed_pdf).unwrap();
+        let prefixed = file_read_request(
+            &store,
+            &read.summary,
+            json!(8),
+            &json!({"args": {"thread": thread.id, "path": "prefixed.pdf"}}),
+        );
+        assert_eq!(prefixed["ok"], true, "{prefixed}");
+        assert_eq!(prefixed["result"]["kind"], "pdf");
+
+        let mut late_pdf = vec![b'x'; (PDF_SNIFF_BYTES + 1) as usize];
+        late_pdf.extend_from_slice(pdf_bytes);
+        std::fs::write(dir.path().join("late.pdf"), &late_pdf).unwrap();
+        let late = file_read_request(
+            &store,
+            &read.summary,
+            json!(9),
+            &json!({"args": {"thread": thread.id, "path": "late.pdf"}}),
+        );
+        assert_eq!(late["ok"], true, "{late}");
+        assert_eq!(late["result"]["kind"], "text");
 
         let mut bmp = b"BM".to_vec();
         bmp.resize(64, 0);

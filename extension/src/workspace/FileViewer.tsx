@@ -148,9 +148,15 @@ export function FileViewer({
         : table && tablePreview
           ? `${tablePreview.rowCount} ${tablePreview.rowCount === 1 ? "row" : "rows"}`
           : `${lineCount} ${lineCount === 1 ? "line" : "lines"}`;
-  const notice = notebookPreview?.truncated
-    ? "Showing the first 100 cells."
-    : tableNotice(preview, tablePreview, formatted);
+  const notebookFormatted = notebook && notebookPreview !== null && formatted;
+  const notice =
+    notebookPreview && formatted
+      ? notebookPreview.truncated
+        ? "Showing the first 100 cells."
+        : notebookPreview.partial
+          ? "Showing the cells that fit in the first 256 KiB of this notebook."
+          : null
+      : tableNotice(preview, tablePreview, formatted);
   const html = useMemo(
     () =>
       image || pdf
@@ -206,7 +212,7 @@ export function FileViewer({
     imageReturnFocus.current?.focus({ preventScroll: true });
   }
 
-  const showWrap = !(formatted && (markdown || table || notebook));
+  const showWrap = !(formatted && (markdown || table || notebookFormatted));
   const showCopy = !image && !pdf && preview.text !== undefined;
 
   return (
@@ -289,7 +295,7 @@ export function FileViewer({
                 )}
               </button>
             ) : null}
-            {!deleteFlow && notebook ? (
+            {!deleteFlow && notebook && notebookPreview ? (
               <button
                 type="button"
                 className="file-viewer__button"
@@ -501,13 +507,16 @@ export function FileViewer({
             data-file-pdf
             src={preview.data_url}
             title={preview.path}
+            onLoad={(event) => {
+              event.currentTarget.dataset.filePdfLoaded = "true";
+            }}
           />
         ) : (
           <p className="file-viewer__state" role="status">
             No preview available.
           </p>
         )
-      ) : notebookPreview && formatted ? (
+      ) : notebookFormatted ? (
         <div className="file-viewer__notebook" data-file-notebook>
           {notebookPreview.cells.length === 0 ? (
             <p className="file-viewer__state" role="status">

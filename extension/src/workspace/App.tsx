@@ -235,6 +235,19 @@ import {
   type GoalActionState,
 } from "./goalAction";
 import {
+  INITIAL_TURN_CONTROL,
+  beginTurnControl,
+  isTurnControlCurrent,
+  resetTurnControl,
+  retryTurnControl,
+  turnControlDone,
+  turnControlFailed,
+  turnControlView,
+  type TurnControlAction,
+  type TurnControlPayload,
+  type TurnControlState,
+} from "./turnControl";
+import {
   INITIAL_SCHEDULE_ACTION,
   SCHEDULE_PAGE_KEY,
   beginScheduleAction,
@@ -2491,6 +2504,93 @@ function useInteractionAnswerController() {
   };
 }
 
+/// Owns the composer turn controls (Steer, Interrupt, Retry turn, and the
+/// permission switch) in a ref so each key keeps its own spinner and
+/// replayable failure, only the newest request id settles, and a thread switch
+/// drops every pending request and failure while keeping the request id
+/// counter monotonic.
+function useTurnControlController() {
+  const stateRef = useRef<TurnControlState>(INITIAL_TURN_CONTROL);
+  const [state, setState] = useState<TurnControlState>(INITIAL_TURN_CONTROL);
+  function commit(next: TurnControlState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    begin(payload: TurnControlPayload) {
+      const next = beginTurnControl(stateRef.current, payload);
+      commit(next.state);
+      return next.started ? next.requestId : null;
+    },
+    isCurrent(threadId: string, action: TurnControlAction, requestId: number) {
+      return isTurnControlCurrent(stateRef.current, threadId, action, requestId);
+    },
+    done(threadId: string, action: TurnControlAction, requestId: number) {
+      commit(turnControlDone(stateRef.current, threadId, action, requestId));
+    },
+    fail(
+      threadId: string,
+      action: TurnControlAction,
+      requestId: number,
+      message: string,
+    ) {
+      commit(
+        turnControlFailed(stateRef.current, threadId, action, requestId, message),
+      );
+    },
+    retry(threadId: string, action: TurnControlAction) {
+      const next = retryTurnControl(stateRef.current, threadId, action);
+      if (!next) return null;
+      commit(next.state);
+      return { requestId: next.requestId, payload: next.payload };
+    },
+    reset() {
+      commit(resetTurnControl(stateRef.current));
+    },
+  };
+}
+
+type SteerPayload = Extract<TurnControlPayload, { kind: "steer" }>;
+type InterruptPayload = Extract<TurnControlPayload, { kind: "interrupt" }>;
+type RetryPayload = Extract<TurnControlPayload, { kind: "retry" }>;
+type PermissionPayload = Extract<TurnControlPayload, { kind: "permission" }>;
+
+type TurnControlErrorProps = {
+  control: TurnControlAction;
+  message: string;
+  onRetry: () => void;
+};
+
+/// Plain inline failure beside the control that failed, so Try again replays
+/// the exact request without reaching the workspace banner.
+function TurnControlError({ control, message, onRetry }: TurnControlErrorProps) {
+  const shown = transportDetailMessage(message);
+  return (
+    <div className="composer__retry" role="alert" data-turn-control-error={control}>
+      <ExclamationTriangleIcon
+        aria-hidden
+        width={14}
+        height={14}
+        className="composer__retry-icon"
+      />
+      <span className="composer__retry-text" title={shown}>
+        {shown}
+      </span>
+      <button
+        type="button"
+        data-action="retry-turn-control"
+        data-control={control}
+        onMouseDown={(event) => event.preventDefault()}
+        onClick={onRetry}
+      >
+        Try again
+      </button>
+    </div>
+  );
+}
+
 const LAUNCH_SAVE_KEY = "launch-defaults";
 
 export function App() {
@@ -2536,8 +2636,8 @@ export function App() {
   const tasksRefresh = useTasksRefreshController();
   const localImportScan = useLocalImportScanController();
   const [grantCeiling, setGrantCeiling] = useState("default");
-  const [permissionBusy, setPermissionBusy] = useState(false);
   const goalAction = useGoalActionController();
+  const turnControl = useTurnControlController();
   const scheduleActions = useScheduleActionController();
   const profileActions = useProfileActionController();
   const taskStarts = useTaskStartController();
@@ -2599,7 +2699,6 @@ export function App() {
   const [turnStartedAt, setTurnStartedAt] = useState<string | null>(null);
   const [turnClock, setTurnClock] = useState(() => Date.now());
   const [sending, setSending] = useState(false);
-  const [steerBusy, setSteerBusy] = useState<"steer" | "interrupt" | null>(null);
   const [turnNotice, setTurnNotice] = useState<string | null>(null);
   const [queue, setQueue] = useState<QueueEntry[]>([]);
   const [retryable, setRetryable] = useState<RetryableTurn[]>([]);
@@ -2662,7 +2761,6 @@ export function App() {
   const [editingQueueId, setEditingQueueId] = useState<number | null>(null);
   const [editingQueueText, setEditingQueueText] = useState("");
   const queueActions = useQueueActionController();
-  const [retryBusy, setRetryBusy] = useState(false);
   const quickCommandActions = useQuickCommandController();
   const threadArchive = useThreadArchiveController();
   const [fileQuery, setFileQuery] = useState("");
@@ -2939,6 +3037,7 @@ export function App() {
     setAnswers({});
     interactionAnswer.reset();
     interactionAnswer.resetRoster();
+    turnControl.reset();
   }
   const cursor = useRef(0);
   const interactionSignature = useRef("");
@@ -5375,77 +5474,167 @@ export function App() {
     }
   }
 
-  async function steerRunning() {
-    if (!thread || !prompt.trim() || steerBusy !== null) return;
-    const pendingReply = replyTarget;
-    const scope = replyScope;
-    const text = pendingReply
-      ? withReplyQuote(prompt, pendingReply, agentLabelFor(selected))
-      : prompt;
-    setSteerBusy("steer");
+  /// Starts one turn-control request and clears the previous banner and turn
+  /// notice. A repeat click on the control that is already working is dropped.
+  function startTurnControl(payload: TurnControlPayload): number | null {
+    const requestId = turnControl.begin(payload);
+    if (requestId === null) return null;
     setError(null);
-    setTurnNotice(null);
+    if (payload.kind !== "permission") setTurnNotice(null);
+    return requestId;
+  }
+
+  function dispatchTurnControl(payload: TurnControlPayload, requestId: number) {
+    switch (payload.kind) {
+      case "steer":
+        void runSteer(payload, requestId);
+        return;
+      case "interrupt":
+        void runInterrupt(payload, requestId);
+        return;
+      case "retry":
+        void runRetry(payload, requestId);
+        return;
+      case "permission":
+        void runPermission(payload, requestId);
+        return;
+    }
+  }
+
+  /// Replays the exact payload that failed: the same text, turn, mode, and
+  /// idempotency key, so a request that actually landed is replayed instead of
+  /// delivered twice.
+  function retryTurnControlAction(action: TurnControlAction) {
+    if (!thread) return;
+    const retried = turnControl.retry(thread.id, action);
+    if (!retried) return;
+    setError(null);
+    if (action !== "permission") setTurnNotice(null);
+    dispatchTurnControl(retried.payload, retried.requestId);
+  }
+
+  async function runSteer(payload: SteerPayload, requestId: number) {
+    const current = () =>
+      turnControl.isCurrent(payload.threadId, "steer", requestId);
     try {
       let result: SteerResult | SteerStatus = await request<SteerResult>("steer", {
-        thread: thread.id,
-        text,
-        idempotency_key: crypto.randomUUID(),
+        thread: payload.threadId,
+        text: payload.text,
+        idempotency_key: payload.idempotencyKey,
       });
+      if (!current()) return;
       const deadline = Date.now() + 12000;
       while (result.pending && Date.now() < deadline) {
         await new Promise((resolve) => setTimeout(resolve, 250));
+        if (!current()) return;
         result = await request<SteerStatus>("steer-status", {
-          thread: thread.id,
-          text,
+          thread: payload.threadId,
+          text: payload.text,
         });
+        if (!current()) return;
       }
       if (result.delivered) {
+        turnControl.done(payload.threadId, "steer", requestId);
         setPrompt("");
         setComposerExpanded(false);
-        if (pendingReply) clearReplyTarget(scope, pendingReply.id);
+        if (payload.reply) clearReplyTarget(payload.reply.scope, payload.reply.id);
         setTurnNotice("Steer delivered to the running turn.");
       } else if (result.rejected) {
         await request("queue-add", {
-          thread: thread.id,
-          text,
-          idempotency_key: crypto.randomUUID(),
+          thread: payload.threadId,
+          text: payload.text,
+          // Derived from the steer key so a replayed steer queues at most once.
+          idempotency_key: `${payload.idempotencyKey}:queue`,
         });
+        if (!current()) return;
+        await refreshQueue(payload.threadId);
+        if (!current()) return;
+        turnControl.done(payload.threadId, "steer", requestId);
         setPrompt("");
         setComposerExpanded(false);
-        if (pendingReply) clearReplyTarget(scope, pendingReply.id);
-        await refreshQueue(thread.id);
+        if (payload.reply) clearReplyTarget(payload.reply.scope, payload.reply.id);
         setTurnNotice(
           `Steer not delivered (${result.reason ?? "unknown"}); queued for after this turn.`,
         );
       } else {
+        turnControl.done(payload.threadId, "steer", requestId);
         setTurnNotice("Steer sent; the harness has not confirmed delivery.");
       }
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setSteerBusy(null);
+      if (!current()) return;
+      turnControl.fail(payload.threadId, "steer", requestId, errorText(caught));
     }
   }
 
-  async function interruptRunning() {
-    if (!thread || steerBusy !== null) return;
-    setSteerBusy("interrupt");
-    setError(null);
-    setTurnNotice(null);
+  async function runInterrupt(payload: InterruptPayload, requestId: number) {
+    const current = () =>
+      turnControl.isCurrent(payload.threadId, "interrupt", requestId);
     try {
       const result = await request<InterruptResult>("interrupt", {
-        thread: thread.id,
-        idempotency_key: crypto.randomUUID(),
+        thread: payload.threadId,
+        idempotency_key: payload.idempotencyKey,
       });
+      if (!current()) return;
+      turnControl.done(payload.threadId, "interrupt", requestId);
       setTurnNotice(
         result.accepted ? "Interrupt requested." : "The host did not accept the interrupt.",
       );
       applyTurnPoll(ensureTurnPoll(turnPollRef.current, Date.now()));
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setSteerBusy(null);
+      if (!current()) return;
+      turnControl.fail(payload.threadId, "interrupt", requestId, errorText(caught));
     }
+  }
+
+  async function runRetry(payload: RetryPayload, requestId: number) {
+    const current = () =>
+      turnControl.isCurrent(payload.threadId, "retry", requestId);
+    try {
+      await request("retry", {
+        thread: payload.threadId,
+        turn: payload.turn,
+        idempotency_key: payload.idempotencyKey,
+      });
+      if (!current()) return;
+      turnControl.done(payload.threadId, "retry", requestId);
+      pendingSubmit.current = { threadId: payload.threadId, text: "" };
+      setRetryable([]);
+      startTurnPoll(true);
+      setTurnNotice(`Retrying turn ${payload.turn}...`);
+    } catch (caught) {
+      if (!current()) return;
+      turnControl.fail(payload.threadId, "retry", requestId, errorText(caught));
+    }
+  }
+
+  function steerRunning() {
+    if (!thread || !prompt.trim()) return;
+    const pendingReply = replyTarget;
+    const scope = replyScope;
+    const payload: SteerPayload = {
+      kind: "steer",
+      threadId: thread.id,
+      text: pendingReply
+        ? withReplyQuote(prompt, pendingReply, agentLabelFor(selected))
+        : prompt,
+      idempotencyKey: crypto.randomUUID(),
+      reply: pendingReply ? { scope, id: pendingReply.id } : null,
+    };
+    const requestId = startTurnControl(payload);
+    if (requestId === null) return;
+    void runSteer(payload, requestId);
+  }
+
+  function interruptRunning() {
+    if (!thread) return;
+    const payload: InterruptPayload = {
+      kind: "interrupt",
+      threadId: thread.id,
+      idempotencyKey: crypto.randomUUID(),
+    };
+    const requestId = startTurnControl(payload);
+    if (requestId === null) return;
+    void runInterrupt(payload, requestId);
   }
 
   function fileScopeArgs(): Record<string, unknown> | null {
@@ -6169,26 +6358,17 @@ export function App() {
     }
   }
 
-  async function retryTurn(turn: number) {
-    if (!thread || retryBusy) return;
-    setRetryBusy(true);
-    setError(null);
-    setTurnNotice(null);
-    try {
-      await request("retry", {
-        thread: thread.id,
-        turn,
-        idempotency_key: crypto.randomUUID(),
-      });
-      pendingSubmit.current = { threadId: thread.id, text: "" };
-      setRetryable([]);
-      startTurnPoll(true);
-      setTurnNotice(`Retrying turn ${turn}...`);
-    } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setRetryBusy(false);
-    }
+  function retryTurn(turn: number) {
+    if (!thread) return;
+    const payload: RetryPayload = {
+      kind: "retry",
+      threadId: thread.id,
+      turn,
+      idempotencyKey: crypto.randomUUID(),
+    };
+    const requestId = startTurnControl(payload);
+    if (requestId === null) return;
+    void runRetry(payload, requestId);
   }
 
   async function loadSessions() {
@@ -7920,30 +8100,47 @@ export function App() {
     setAttachments((current) => current.filter((entry) => entry.path !== path));
   }
 
-  async function changePermission(mode: PermissionMode) {
-    if (!thread) {
-      setDraftPermission(mode);
-      return;
-    }
-    setPermissionBusy(true);
-    setError(null);
+  async function runPermission(payload: PermissionPayload, requestId: number) {
+    const current = () =>
+      turnControl.isCurrent(payload.threadId, "permission", requestId);
     try {
       const result = await request<{
         thread: { id: string; permission_mode: string };
         changed: boolean;
-      }>("thread-permission", { thread: thread.id, mode });
-      setThread((current) => {
-        if (!current || current.id !== result.thread.id) return current;
-        const next = { ...current, permission_mode: result.thread.permission_mode };
+      }>("thread-permission", { thread: payload.threadId, mode: payload.mode });
+      if (!current()) return;
+      turnControl.done(payload.threadId, "permission", requestId);
+      setThread((currentThread) => {
+        if (!currentThread || currentThread.id !== result.thread.id) {
+          return currentThread;
+        }
+        const next = {
+          ...currentThread,
+          permission_mode: result.thread.permission_mode,
+        };
         void chrome.storage.local.set({ thread: next });
         return next;
       });
       void refreshThreads();
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setPermissionBusy(false);
+      if (!current()) return;
+      turnControl.fail(payload.threadId, "permission", requestId, errorText(caught));
     }
+  }
+
+  function changePermission(mode: PermissionMode) {
+    if (!thread) {
+      setDraftPermission(mode);
+      return;
+    }
+    const payload: PermissionPayload = {
+      kind: "permission",
+      threadId: thread.id,
+      mode,
+    };
+    const requestId = startTurnControl(payload);
+    if (requestId === null) return;
+    void runPermission(payload, requestId);
   }
 
   /// Changes one thread's goal through the per-thread goal action machine:
@@ -9590,6 +9787,19 @@ export function App() {
   const goalState = goalStateFromThread(thread);
   const goalBanner = goalBannerModel(thread, goalClock);
   const goalRow = thread ? goalActionRow(goalAction.state, thread.id) : null;
+  const turnThreadId = thread?.id ?? "";
+  const steerView = turnControlView(turnControl.state, turnThreadId, "steer");
+  const interruptView = turnControlView(
+    turnControl.state,
+    turnThreadId,
+    "interrupt",
+  );
+  const retryView = turnControlView(turnControl.state, turnThreadId, "retry");
+  const permissionView = turnControlView(
+    turnControl.state,
+    turnThreadId,
+    "permission",
+  );
 
   const sendControl = composerSendState({
     prompt,
@@ -15676,10 +15886,10 @@ export function App() {
                 data-action="retry-turn"
                 onMouseDown={(event) => event.preventDefault()}
                 onClick={() => void retryTurn(retryFirst.turn)}
-                disabled={retryBusy}
-                aria-busy={retryBusy || undefined}
+                disabled={retryView.busy}
+                aria-busy={retryView.busy || undefined}
               >
-                {retryBusy ? (
+                {retryView.busy ? (
                   <BusyLabel>Retrying...</BusyLabel>
                 ) : (
                   `Retry turn ${retryFirst.turn}`
@@ -15694,10 +15904,10 @@ export function App() {
                 data-action="steer"
                 onMouseDown={(event) => event.preventDefault()}
                 onClick={() => void steerRunning()}
-                disabled={!prompt.trim() || steerBusy !== null}
-                aria-busy={steerBusy === "steer" || undefined}
+                disabled={!prompt.trim() || steerView.busy}
+                aria-busy={steerView.busy || undefined}
               >
-                {steerBusy === "steer" ? (
+                {steerView.busy ? (
                   <BusyLabel>Steering...</BusyLabel>
                 ) : (
                   "Steer running turn"
@@ -15708,10 +15918,10 @@ export function App() {
                 data-action="interrupt"
                 onMouseDown={(event) => event.preventDefault()}
                 onClick={() => void interruptRunning()}
-                disabled={steerBusy !== null}
-                aria-busy={steerBusy === "interrupt" || undefined}
+                disabled={interruptView.busy}
+                aria-busy={interruptView.busy || undefined}
               >
-                {steerBusy === "interrupt" ? (
+                {interruptView.busy ? (
                   <BusyLabel>Stopping...</BusyLabel>
                 ) : (
                   "Interrupt"
@@ -15727,6 +15937,34 @@ export function App() {
               nowMs={turnClock}
               selectedKey={selectedSubagent ? subagentKey(selectedSubagent) : null}
               onOpen={(subagent) => setSelectedSubagent(subagent)}
+            />
+          ) : null}
+          {steerView.error ? (
+            <TurnControlError
+              control="steer"
+              message={steerView.error}
+              onRetry={() => retryTurnControlAction("steer")}
+            />
+          ) : null}
+          {interruptView.error ? (
+            <TurnControlError
+              control="interrupt"
+              message={interruptView.error}
+              onRetry={() => retryTurnControlAction("interrupt")}
+            />
+          ) : null}
+          {retryView.error ? (
+            <TurnControlError
+              control="retry"
+              message={retryView.error}
+              onRetry={() => retryTurnControlAction("retry")}
+            />
+          ) : null}
+          {permissionView.error ? (
+            <TurnControlError
+              control="permission"
+              message={permissionView.error}
+              onRetry={() => retryTurnControlAction("permission")}
             />
           ) : null}
           <div className="composer__card" data-composer-card>
@@ -16186,7 +16424,7 @@ export function App() {
                 <PermissionChip
                   mode={thread?.permission_mode ?? draftPermission}
                   ceiling={grantCeiling}
-                  busy={permissionBusy}
+                  busy={permissionView.busy}
                   onSelect={(mode) => void changePermission(mode)}
                 />
                 {composerBranchState ? (

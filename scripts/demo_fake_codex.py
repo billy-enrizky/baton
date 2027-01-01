@@ -213,7 +213,7 @@ for line in sys.stdin:
                 },
             })
             wait_for_response(9003)
-        if "question" in prompt_text:
+        elif "question" in prompt_text:
             send({
                 "jsonrpc": "2.0",
                 "id": 9002,

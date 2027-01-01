@@ -193,6 +193,26 @@ describe("question answer drafts", () => {
     });
   });
 
+  it("sends custom text alone for a multi-select prompt", () => {
+    expect(questionDraftAnswers(multiCustom, draft([], "  own path  "))).toEqual([
+      "own path",
+    ]);
+    const payload = questionAnswerPayload(
+      { ...QUESTION, questions: [multiCustom] },
+      { m: draft([], "  own path  ") },
+      "key-mc",
+    );
+    expect(payload).toEqual({
+      kind: "question",
+      requestId: "question-1",
+      answers: { m: ["own path"] },
+      idempotencyKey: "key-mc",
+    });
+    expect(
+      questionDraftReady({ ...QUESTION, questions: [multiCustom] }, { m: draft([], "own") }),
+    ).toBe(true);
+  });
+
   it("sends trimmed custom text alone for a single-select prompt", () => {
     const payload = questionAnswerPayload(
       { ...QUESTION, questions: [singleCustom] },

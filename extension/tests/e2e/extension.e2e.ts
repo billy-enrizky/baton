@@ -14874,6 +14874,808 @@ try {
   ) {
     throw new Error("profile selection did not survive reload");
   }
+  // Settings saves: the git load and save and the two keyed forms (Current
+  // project, Agent launch defaults) each own one explicit lifecycle. A held
+  // save shows its spinner, drops a repeat click, keeps the draft on failure,
+  // shows Try again inline (never the workspace banner), and Try again replays
+  // the exact payload. A held load failure is retryable, a non-repository cwd
+  // says so without a retry, and a late reply for another cwd never paints.
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    type SettingsGate = {
+      original: typeof original;
+      hold: { "git-settings": number; "git-settings-set": number };
+      calls: Array<{ command: string; args: Record<string, unknown> }>;
+      held: Array<{
+        command: string;
+        args: Record<string, unknown>;
+        resolve: (value: unknown) => void;
+      }>;
+    };
+    const gate: SettingsGate = {
+      original,
+      hold: { "git-settings": 0, "git-settings-set": 0 },
+      calls: [],
+      held: [],
+    };
+    (
+      window as unknown as { __batonSettingsGate?: SettingsGate }
+    ).__batonSettingsGate = gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const request = (
+        message as {
+          request?: { command?: string; args?: Record<string, unknown> };
+        } | null
+      )?.request;
+      const command = request?.command;
+      if (command === "git-settings" || command === "git-settings-set") {
+        const args = request?.args ?? {};
+        gate.calls.push({ command, args });
+        if (gate.hold[command] > 0) {
+          gate.hold[command] -= 1;
+          return await new Promise((resolve) => {
+            gate.held.push({ command, args, resolve });
+          });
+        }
+      }
+      return original(message);
+    }) as typeof runtime.sendMessage;
+  });
+  const settingsGateCalls = (
+    command: "git-settings" | "git-settings-set",
+  ): Promise<Array<{ command: string; args: Record<string, unknown> }>> =>
+    workspace.evaluate(
+      (wanted) =>
+        (
+          window as unknown as {
+            __batonSettingsGate?: {
+              calls: Array<{ command: string; args: Record<string, unknown> }>;
+            };
+          }
+        ).__batonSettingsGate?.calls.filter(
+          (call) => call.command === wanted,
+        ) ?? [],
+      command,
+    );
+  const settingsGateHold = (
+    patch: Partial<{ "git-settings": number; "git-settings-set": number }>,
+  ) =>
+    workspace.evaluate((next) => {
+      const gate = (
+        window as unknown as {
+          __batonSettingsGate?: {
+            hold: { "git-settings": number; "git-settings-set": number };
+          };
+        }
+      ).__batonSettingsGate;
+      if (!gate) throw new Error("settings gate missing");
+      gate.hold = { ...gate.hold, ...next };
+    }, patch);
+  const settingsGateWaitHeld = (count: number) =>
+    workspace.waitForFunction(
+      (expected) =>
+        ((window as unknown as { __batonSettingsGate?: { held: unknown[] } })
+          .__batonSettingsGate?.held.length ?? 0) >= expected,
+      count,
+      { timeout: 15000 },
+    );
+  const resolveSettingsGateHeld = (reply: unknown) =>
+    workspace.evaluate((value) => {
+      const gate = (
+        window as unknown as {
+          __batonSettingsGate?: {
+            held: Array<{
+              command: string;
+              args: Record<string, unknown>;
+              resolve: (value: unknown) => void;
+            }>;
+          };
+        }
+      ).__batonSettingsGate;
+      const held = gate?.held.shift();
+      if (!held) throw new Error("missing held settings request");
+      held.resolve(value);
+      return { command: held.command, args: held.args };
+    }, reply);
+  const switchCwd = async (next: string) => {
+    await workspace.locator('[data-rail="threads"]').click();
+    await openSessionSettings(workspace);
+    await workspace.locator('input[name="cwd"]').fill(next);
+    await workspace.locator('[data-rail="settings"]').click();
+  };
+  const waitForGitReady = (cwd: string, name: string) =>
+    workspace.waitForFunction(
+      (expected) => {
+        const section = document.querySelector("[data-git-settings]");
+        const input = document.querySelector<HTMLInputElement>(
+          'input[name="gitName"]',
+        );
+        return (
+          section?.getAttribute("data-git-state") === "ready" &&
+          (document.querySelector("[data-git-cwd]")?.textContent ?? "") ===
+            expected.cwd &&
+          input?.value === expected.name
+        );
+      },
+      { cwd, name },
+      { timeout: 15000 },
+    );
+
+  await workspace.locator('input[name="gitName"]').fill("Fresh Name");
+  await workspace.locator('input[name="gitEmail"]').fill("fresh@example.com");
+  await workspace.locator('input[name="gitDefaultBranch"]').fill("main");
+  await settingsGateHold({ "git-settings-set": 1 });
+  await workspace.locator('[data-action="save-git-settings"]').click();
+  await settingsGateWaitHeld(1);
+  const gitSaveBusy = await workspace.evaluate(() => {
+    const button = document.querySelector<HTMLButtonElement>(
+      '[data-action="save-git-settings"]',
+    );
+    button?.click();
+    const input = document.querySelector<HTMLInputElement>(
+      'input[name="gitName"]',
+    );
+    return {
+      state:
+        document
+          .querySelector("[data-git-settings]")
+          ?.getAttribute("data-git-state") ?? null,
+      busy: button?.getAttribute("aria-busy") ?? null,
+      disabled: button?.disabled ?? false,
+      spinner: button?.querySelector("[data-spinner]") !== null,
+      label: button?.textContent?.trim() ?? "",
+      inputDisabled: input?.disabled ?? false,
+      saved: document.querySelectorAll("[data-git-saved]").length,
+      error: document.querySelectorAll("[data-git-save-error]").length,
+    };
+  });
+  if (
+    gitSaveBusy.state !== "saving" ||
+    gitSaveBusy.busy !== "true" ||
+    !gitSaveBusy.disabled ||
+    !gitSaveBusy.spinner ||
+    !gitSaveBusy.label.includes("Saving...") ||
+    !gitSaveBusy.inputDisabled ||
+    gitSaveBusy.saved !== 0 ||
+    gitSaveBusy.error !== 0
+  ) {
+    throw new Error(
+      `a held git save lost its spinner or locked state: ${JSON.stringify(gitSaveBusy)}`,
+    );
+  }
+  const gitSaveAttempt = await resolveSettingsGateHeld({
+    ok: false,
+    error: "Error: native host timed out (git-settings-set)",
+  });
+  if (gitSaveAttempt.command !== "git-settings-set") {
+    throw new Error(`git save gate held ${gitSaveAttempt.command}`);
+  }
+  await workspace.locator("[data-git-save-error]").waitFor({ timeout: 15000 });
+  const gitSaveFailure = await workspace.evaluate(() => {
+    const block = document.querySelector("[data-git-save-error]");
+    const button = document.querySelector<HTMLButtonElement>(
+      '[data-action="save-git-settings"]',
+    );
+    const input = document.querySelector<HTMLInputElement>(
+      'input[name="gitName"]',
+    );
+    return {
+      text: block?.textContent?.trim() ?? "",
+      alert: block?.getAttribute("role") ?? null,
+      retry: block?.querySelector('[data-action="retry-git-settings"]') !== null,
+      state:
+        document
+          .querySelector("[data-git-settings]")
+          ?.getAttribute("data-git-state") ?? null,
+      busy: button?.getAttribute("aria-busy") ?? null,
+      disabled: button?.disabled ?? false,
+      spinner: button?.querySelector("[data-spinner]") !== null,
+      draft: input?.value ?? "",
+      inputDisabled: input?.disabled ?? false,
+      saved: document.querySelectorAll("[data-git-saved]").length,
+      globalError:
+        document.querySelector("[data-global-error]")?.textContent?.trim() ?? "",
+    };
+  });
+  if (
+    !gitSaveFailure.text.includes("Baton Helper is not responding.") ||
+    !gitSaveFailure.text.includes("Try again") ||
+    gitSaveFailure.text.includes("native host timed out") ||
+    gitSaveFailure.alert !== "alert" ||
+    !gitSaveFailure.retry ||
+    gitSaveFailure.state !== "ready" ||
+    gitSaveFailure.busy !== null ||
+    gitSaveFailure.disabled ||
+    gitSaveFailure.spinner ||
+    gitSaveFailure.draft !== "Fresh Name" ||
+    gitSaveFailure.inputDisabled ||
+    gitSaveFailure.saved !== 0 ||
+    gitSaveFailure.globalError !== ""
+  ) {
+    throw new Error(
+      `a failed git save lost its draft or showed the workspace banner: ${JSON.stringify(gitSaveFailure)}`,
+    );
+  }
+  const gitSaveCallsAfterFailure = await settingsGateCalls("git-settings-set");
+  if (gitSaveCallsAfterFailure.length !== 1) {
+    throw new Error(
+      `a held git save sent ${gitSaveCallsAfterFailure.length} requests, expected 1`,
+    );
+  }
+  if (process.env.BATON_E2E_SETTINGS_RACE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_SETTINGS_RACE_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace.locator('[data-action="retry-git-settings"]').click();
+  await workspace.locator("[data-git-saved]").waitFor({ timeout: 15000 });
+  const gitSaveCalls = await settingsGateCalls("git-settings-set");
+  const [firstGitSave, secondGitSave] = gitSaveCalls;
+  if (gitSaveCalls.length !== 2 || !firstGitSave || !secondGitSave) {
+    throw new Error(
+      `git save retry sent ${gitSaveCalls.length} requests, expected 2`,
+    );
+  }
+  if (JSON.stringify(secondGitSave.args) !== JSON.stringify(firstGitSave.args)) {
+    throw new Error(
+      `git save retry changed its payload: ${JSON.stringify(gitSaveCalls)}`,
+    );
+  }
+  const retriedGitName = Bun.spawnSync([
+    "git",
+    "-C",
+    projectDir,
+    "config",
+    "--local",
+    "user.name",
+  ]).stdout
+    .toString()
+    .trim();
+  if (retriedGitName !== "Fresh Name") {
+    throw new Error(`git save retry did not write the name: ${retriedGitName}`);
+  }
+
+  const settingsFixtureRoot = mkdtempSync(
+    join(tmpdir(), "baton-settings-fixture-"),
+  );
+  const secondRepo = join(settingsFixtureRoot, "second-repo");
+  mkdirSync(secondRepo, { recursive: true });
+  Bun.spawnSync(["git", "init", "-q"], { cwd: secondRepo });
+  Bun.spawnSync(["git", "-C", secondRepo, "config", "user.name", "Second Repo"]);
+  Bun.spawnSync([
+    "git",
+    "-C",
+    secondRepo,
+    "config",
+    "user.email",
+    "second@example.com",
+  ]);
+  const plainDir = join(settingsFixtureRoot, "plain-folder");
+  mkdirSync(plainDir, { recursive: true });
+
+  // Held git load: loading row with a spinner, no stale form, failure keeps a
+  // retryable inline error, and Try again sends one new load with the same cwd.
+  await settingsGateHold({ "git-settings": 1 });
+  await switchCwd(secondRepo);
+  await settingsGateWaitHeld(1);
+  const gitLoadBusy = await workspace.evaluate(() => {
+    const line = Array.from(document.querySelectorAll(".loading-line")).find(
+      (element) => (element.textContent ?? "").includes("Loading git settings..."),
+    );
+    return {
+      loading: line !== undefined,
+      spinner: line?.querySelector("[data-spinner]") !== null,
+      busy: line?.getAttribute("aria-busy") ?? null,
+      section: document.querySelectorAll("[data-git-settings]").length,
+      error: document.querySelectorAll("[data-git-error]").length,
+      cwd: document.querySelector("[data-git-cwd]")?.textContent ?? "",
+    };
+  });
+  if (
+    !gitLoadBusy.loading ||
+    !gitLoadBusy.spinner ||
+    gitLoadBusy.busy !== "true" ||
+    gitLoadBusy.section !== 0 ||
+    gitLoadBusy.error !== 0 ||
+    gitLoadBusy.cwd !== secondRepo
+  ) {
+    throw new Error(
+      `a held git load did not show its own spinner: ${JSON.stringify(gitLoadBusy)}`,
+    );
+  }
+  await resolveSettingsGateHeld({
+    ok: false,
+    error: "Error: native host timed out (git-settings)",
+  });
+  await workspace.locator("[data-git-error]").waitFor({ timeout: 15000 });
+  const gitLoadFailure = await workspace.evaluate(() => {
+    const block = document.querySelector("[data-git-error]");
+    return {
+      text: block?.textContent?.trim() ?? "",
+      alert: block?.getAttribute("role") ?? null,
+      retry: block?.querySelector('[data-action="retry-git-settings"]') !== null,
+      section: document.querySelectorAll("[data-git-settings]").length,
+      globalError:
+        document.querySelector("[data-global-error]")?.textContent?.trim() ?? "",
+    };
+  });
+  if (
+    !gitLoadFailure.text.includes("Baton Helper is not responding.") ||
+    !gitLoadFailure.text.includes("Try again") ||
+    gitLoadFailure.text.includes("native host timed out") ||
+    gitLoadFailure.alert !== "alert" ||
+    !gitLoadFailure.retry ||
+    gitLoadFailure.section !== 0 ||
+    gitLoadFailure.globalError !== ""
+  ) {
+    throw new Error(
+      `a failed git load lost its retry or showed the workspace banner: ${JSON.stringify(gitLoadFailure)}`,
+    );
+  }
+  await workspace.locator('[data-action="retry-git-settings"]').click();
+  await waitForGitReady(secondRepo, "Second Repo");
+  const secondRepoLoads = (await settingsGateCalls("git-settings")).filter(
+    (call) => call.args.cwd === secondRepo,
+  );
+  const [firstSecondRepoLoad, secondRepoLoad] = secondRepoLoads;
+  if (
+    secondRepoLoads.length !== 2 ||
+    !firstSecondRepoLoad ||
+    !secondRepoLoad
+  ) {
+    throw new Error(
+      `git load retry sent ${secondRepoLoads.length} requests, expected 2`,
+    );
+  }
+  if (
+    JSON.stringify(secondRepoLoad.args) !==
+    JSON.stringify(firstSecondRepoLoad.args)
+  ) {
+    throw new Error(
+      `git load retry changed its cwd: ${JSON.stringify(secondRepoLoads)}`,
+    );
+  }
+
+  // A load reply for the cwd the user already left never paints its form,
+  // saved notice, or error over the repository on screen.
+  await settingsGateHold({ "git-settings": 1 });
+  await switchCwd(projectDir);
+  await settingsGateWaitHeld(1);
+  await switchCwd(secondRepo);
+  await waitForGitReady(secondRepo, "Second Repo");
+  const staleLoad = await resolveSettingsGateHeld({
+    ok: true,
+    response: {
+      ok: true,
+      result: {
+        cwd: projectDir,
+        name: "Stale Name",
+        email: "stale@example.com",
+        default_branch: "stale",
+      },
+    },
+  });
+  if (staleLoad.args.cwd !== projectDir) {
+    throw new Error(`stale load gate held the wrong cwd: ${staleLoad.args.cwd}`);
+  }
+  await workspace.waitForTimeout(150);
+  const staleLoadView = await workspace.evaluate(() => ({
+    name:
+      document.querySelector<HTMLInputElement>('input[name="gitName"]')?.value ??
+      null,
+    cwd: document.querySelector("[data-git-cwd]")?.textContent ?? "",
+    state:
+      document
+        .querySelector("[data-git-settings]")
+        ?.getAttribute("data-git-state") ?? null,
+    saved: document.querySelectorAll("[data-git-saved]").length,
+    errors: document.querySelectorAll(
+      "[data-git-error], [data-git-save-error]",
+    ).length,
+  }));
+  if (
+    staleLoadView.name !== "Second Repo" ||
+    staleLoadView.cwd !== secondRepo ||
+    staleLoadView.state !== "ready" ||
+    staleLoadView.saved !== 0 ||
+    staleLoadView.errors !== 0
+  ) {
+    throw new Error(
+      `a stale git load painted over the current repository: ${JSON.stringify(staleLoadView)}`,
+    );
+  }
+
+  await switchCwd(projectDir);
+  await waitForGitReady(projectDir, "Fresh Name");
+  await switchCwd(plainDir);
+  await workspace.waitForFunction(
+    () =>
+      (document.body.textContent ?? "").includes("Not a git repository.") &&
+      document.querySelectorAll("[data-git-settings]").length === 0 &&
+      document.querySelectorAll("[data-git-error]").length === 0,
+    undefined,
+    { timeout: 15000 },
+  );
+  const plainFolder = await workspace.evaluate(() => ({
+    retry: document.querySelectorAll('[data-action="retry-git-settings"]').length,
+    saved: document.querySelectorAll("[data-git-saved]").length,
+  }));
+  if (plainFolder.retry !== 0 || plainFolder.saved !== 0) {
+    throw new Error(
+      `a non-repository cwd offered a retry or saved notice: ${JSON.stringify(plainFolder)}`,
+    );
+  }
+  await switchCwd(projectDir);
+  await waitForGitReady(projectDir, "Fresh Name");
+
+  // Current project and Agent launch defaults saves: a held storage write
+  // shows the button spinner, a repeat click sends nothing, a failure keeps
+  // the draft with inline Try again, Try again replays the same payload, and
+  // editing clears the saved notice.
+  await workspace.evaluate(() => {
+    const storage = chrome.storage.local as unknown as {
+      set: (items: Record<string, unknown>) => Promise<unknown>;
+    };
+    const originalSet = storage.set.bind(chrome.storage.local);
+    type StorageGate = {
+      originalSet: typeof originalSet;
+      hold: { project: boolean; launch: boolean };
+      calls: Array<{ key: string; payload: string }>;
+      held: Array<{
+        key: string;
+        items: Record<string, unknown>;
+        settle: (fail: boolean) => void;
+      }>;
+    };
+    const gate: StorageGate = {
+      originalSet,
+      hold: { project: false, launch: false },
+      calls: [],
+      held: [],
+    };
+    (
+      window as unknown as { __batonSettingsStorage?: StorageGate }
+    ).__batonSettingsStorage = gate;
+    storage.set = (async (items: Record<string, unknown>) => {
+      const key =
+        "projectSettings" in items
+          ? "project"
+          : "launchDefaults" in items
+            ? "launch"
+            : null;
+      if (key !== null) {
+        gate.calls.push({ key, payload: JSON.stringify(items) });
+        if (gate.hold[key]) {
+          gate.hold[key] = false;
+          return await new Promise((resolve, reject) => {
+            gate.held.push({
+              key,
+              items,
+              settle: (fail) => {
+                if (fail) {
+                  reject(new Error("storage write failed"));
+                  return;
+                }
+                void originalSet(items).then(resolve, reject);
+              },
+            });
+          });
+        }
+      }
+      return originalSet(items);
+    }) as typeof storage.set;
+  });
+  const storageGateHold = (key: "project" | "launch") =>
+    workspace.evaluate((wanted) => {
+      const gate = (
+        window as unknown as {
+          __batonSettingsStorage?: {
+            hold: { project: boolean; launch: boolean };
+          };
+        }
+      ).__batonSettingsStorage;
+      if (!gate) throw new Error("settings storage gate missing");
+      gate.hold[wanted] = true;
+    }, key);
+  const storageGateWaitHeld = (count: number) =>
+    workspace.waitForFunction(
+      (expected) =>
+        ((window as unknown as {
+          __batonSettingsStorage?: { held: unknown[] };
+        }).__batonSettingsStorage?.held.length ?? 0) >= expected,
+      count,
+      { timeout: 15000 },
+    );
+  const settleStorageGateHeld = (fail: boolean) =>
+    workspace.evaluate((shouldFail) => {
+      const gate = (
+        window as unknown as {
+          __batonSettingsStorage?: {
+            held: Array<{ key: string; settle: (fail: boolean) => void }>;
+          };
+        }
+      ).__batonSettingsStorage;
+      const held = gate?.held.shift();
+      if (!held) throw new Error("missing held storage write");
+      held.settle(shouldFail);
+      return held.key;
+    }, fail);
+  const storageGateCalls = (key: "project" | "launch") =>
+    workspace.evaluate(
+      (wanted) =>
+        (
+          window as unknown as {
+            __batonSettingsStorage?: {
+              calls: Array<{ key: string; payload: string }>;
+            };
+          }
+        ).__batonSettingsStorage?.calls.filter(
+          (call) => call.key === wanted,
+        ) ?? [],
+      key,
+    );
+
+  await workspace.locator('input[name="projectName"]').fill("Renamed project");
+  await storageGateHold("project");
+  await workspace.locator('[data-action="save-project-settings"]').click();
+  await storageGateWaitHeld(1);
+  const projectSaveBusy = await workspace.evaluate(() => {
+    const button = document.querySelector<HTMLButtonElement>(
+      '[data-action="save-project-settings"]',
+    );
+    button?.click();
+    return {
+      busy: button?.getAttribute("aria-busy") ?? null,
+      disabled: button?.disabled ?? false,
+      spinner: button?.querySelector("[data-spinner]") !== null,
+      label: button?.textContent?.trim() ?? "",
+      inputDisabled:
+        document.querySelector<HTMLInputElement>('input[name="projectName"]')
+          ?.disabled ?? false,
+      saved: document.querySelectorAll("[data-project-saved]").length,
+      error: document.querySelectorAll("[data-project-save-error]").length,
+    };
+  });
+  if (
+    projectSaveBusy.busy !== "true" ||
+    !projectSaveBusy.disabled ||
+    !projectSaveBusy.spinner ||
+    !projectSaveBusy.label.includes("Saving...") ||
+    !projectSaveBusy.inputDisabled ||
+    projectSaveBusy.saved !== 0 ||
+    projectSaveBusy.error !== 0
+  ) {
+    throw new Error(
+      `a held project save lost its spinner: ${JSON.stringify(projectSaveBusy)}`,
+    );
+  }
+  const projectSaveHeld = await settleStorageGateHeld(true);
+  if (projectSaveHeld !== "project") {
+    throw new Error(`storage gate held ${projectSaveHeld} while saving the project`);
+  }
+  await workspace.locator("[data-project-save-error]").waitFor({ timeout: 15000 });
+  const projectSaveFailure = await workspace.evaluate(() => {
+    const block = document.querySelector("[data-project-save-error]");
+    const button = document.querySelector<HTMLButtonElement>(
+      '[data-action="save-project-settings"]',
+    );
+    return {
+      text: block?.textContent?.trim() ?? "",
+      alert: block?.getAttribute("role") ?? null,
+      retry: block?.querySelector('[data-action="retry-project-save"]') !== null,
+      busy: button?.getAttribute("aria-busy") ?? null,
+      disabled: button?.disabled ?? false,
+      spinner: button?.querySelector("[data-spinner]") !== null,
+      draft:
+        document.querySelector<HTMLInputElement>('input[name="projectName"]')
+          ?.value ?? "",
+      saved: document.querySelectorAll("[data-project-saved]").length,
+      globalError:
+        document.querySelector("[data-global-error]")?.textContent?.trim() ?? "",
+    };
+  });
+  if (
+    !projectSaveFailure.text.includes("storage write failed") ||
+    !projectSaveFailure.text.includes("Try again") ||
+    projectSaveFailure.alert !== "alert" ||
+    !projectSaveFailure.retry ||
+    projectSaveFailure.busy !== null ||
+    projectSaveFailure.disabled ||
+    projectSaveFailure.spinner ||
+    projectSaveFailure.draft !== "Renamed project" ||
+    projectSaveFailure.saved !== 0 ||
+    projectSaveFailure.globalError !== ""
+  ) {
+    throw new Error(
+      `a failed project save lost its draft or retry: ${JSON.stringify(projectSaveFailure)}`,
+    );
+  }
+  const projectCallsAfterFailure = await storageGateCalls("project");
+  if (projectCallsAfterFailure.length !== 1) {
+    throw new Error(
+      `a held project save sent ${projectCallsAfterFailure.length} writes, expected 1`,
+    );
+  }
+  await workspace.locator('[data-action="retry-project-save"]').click();
+  await workspace.locator("[data-project-saved]").waitFor({ timeout: 15000 });
+  const projectCalls = await storageGateCalls("project");
+  const [firstProjectCall, secondProjectCall] = projectCalls;
+  if (
+    projectCalls.length !== 2 ||
+    !firstProjectCall ||
+    !secondProjectCall ||
+    firstProjectCall.payload !== secondProjectCall.payload
+  ) {
+    throw new Error(
+      `project save retry changed its payload: ${JSON.stringify(projectCalls)}`,
+    );
+  }
+  const storedProject = await workspace.evaluate(async () => {
+    const stored = await chrome.storage.local.get("projectSettings");
+    return JSON.stringify(stored.projectSettings ?? {});
+  });
+  if (!storedProject.includes("Renamed project")) {
+    throw new Error(`project save retry did not persist the name: ${storedProject}`);
+  }
+  await workspace.locator('input[name="projectName"]').fill("Fixture project");
+  await workspace.waitForTimeout(50);
+  if ((await workspace.locator("[data-project-saved]").count()) !== 0) {
+    throw new Error("editing the project name did not clear its saved notice");
+  }
+  await workspace.locator('[data-action="save-project-settings"]').click();
+  await workspace.locator("[data-project-saved]").waitFor({ timeout: 15000 });
+  if ((await storageGateCalls("project")).length !== 3) {
+    throw new Error("saving the restored project name sent an unexpected write");
+  }
+
+  const launchModelValue = await workspace
+    .locator('input[name="defaultModel"]')
+    .inputValue();
+  await storageGateHold("launch");
+  await workspace.locator('[data-action="save-launch-defaults"]').click();
+  await storageGateWaitHeld(1);
+  const launchSaveBusy = await workspace.evaluate(() => {
+    const button = document.querySelector<HTMLButtonElement>(
+      '[data-action="save-launch-defaults"]',
+    );
+    button?.click();
+    return {
+      busy: button?.getAttribute("aria-busy") ?? null,
+      disabled: button?.disabled ?? false,
+      spinner: button?.querySelector("[data-spinner]") !== null,
+      label: button?.textContent?.trim() ?? "",
+      inputDisabled:
+        document.querySelector<HTMLInputElement>('input[name="defaultModel"]')
+          ?.disabled ?? false,
+      saved: document.querySelectorAll("[data-launch-saved]").length,
+      error: document.querySelectorAll("[data-launch-save-error]").length,
+    };
+  });
+  if (
+    launchSaveBusy.busy !== "true" ||
+    !launchSaveBusy.disabled ||
+    !launchSaveBusy.spinner ||
+    !launchSaveBusy.label.includes("Saving...") ||
+    !launchSaveBusy.inputDisabled ||
+    launchSaveBusy.saved !== 0 ||
+    launchSaveBusy.error !== 0
+  ) {
+    throw new Error(
+      `a held launch save lost its spinner: ${JSON.stringify(launchSaveBusy)}`,
+    );
+  }
+  const launchSaveHeld = await settleStorageGateHeld(true);
+  if (launchSaveHeld !== "launch") {
+    throw new Error(`storage gate held ${launchSaveHeld} while saving launch defaults`);
+  }
+  await workspace.locator("[data-launch-save-error]").waitFor({ timeout: 15000 });
+  const launchSaveFailure = await workspace.evaluate(() => {
+    const block = document.querySelector("[data-launch-save-error]");
+    const button = document.querySelector<HTMLButtonElement>(
+      '[data-action="save-launch-defaults"]',
+    );
+    return {
+      text: block?.textContent?.trim() ?? "",
+      alert: block?.getAttribute("role") ?? null,
+      retry: block?.querySelector('[data-action="retry-launch-save"]') !== null,
+      busy: button?.getAttribute("aria-busy") ?? null,
+      disabled: button?.disabled ?? false,
+      spinner: button?.querySelector("[data-spinner]") !== null,
+      draft:
+        document.querySelector<HTMLInputElement>('input[name="defaultModel"]')
+          ?.value ?? "",
+      saved: document.querySelectorAll("[data-launch-saved]").length,
+      globalError:
+        document.querySelector("[data-global-error]")?.textContent?.trim() ?? "",
+    };
+  });
+  if (
+    !launchSaveFailure.text.includes("storage write failed") ||
+    !launchSaveFailure.text.includes("Try again") ||
+    launchSaveFailure.alert !== "alert" ||
+    !launchSaveFailure.retry ||
+    launchSaveFailure.busy !== null ||
+    launchSaveFailure.disabled ||
+    launchSaveFailure.spinner ||
+    launchSaveFailure.draft !== launchModelValue ||
+    launchSaveFailure.saved !== 0 ||
+    launchSaveFailure.globalError !== ""
+  ) {
+    throw new Error(
+      `a failed launch save lost its draft or retry: ${JSON.stringify(launchSaveFailure)}`,
+    );
+  }
+  const launchCallsAfterFailure = await storageGateCalls("launch");
+  if (launchCallsAfterFailure.length !== 1) {
+    throw new Error(
+      `a held launch save sent ${launchCallsAfterFailure.length} writes, expected 1`,
+    );
+  }
+  await workspace.locator('[data-action="retry-launch-save"]').click();
+  await workspace.locator("[data-launch-saved]").waitFor({ timeout: 15000 });
+  const launchCalls = await storageGateCalls("launch");
+  const [firstLaunchCall, secondLaunchCall] = launchCalls;
+  if (
+    launchCalls.length !== 2 ||
+    !firstLaunchCall ||
+    !secondLaunchCall ||
+    firstLaunchCall.payload !== secondLaunchCall.payload
+  ) {
+    throw new Error(
+      `launch save retry changed its payload: ${JSON.stringify(launchCalls)}`,
+    );
+  }
+  await workspace.locator('input[name="defaultModel"]').fill("temp-model");
+  await workspace.waitForTimeout(50);
+  if ((await workspace.locator("[data-launch-saved]").count()) !== 0) {
+    throw new Error("editing the launch model did not clear its saved notice");
+  }
+  await workspace.locator('input[name="defaultModel"]').fill(launchModelValue);
+  if ((await storageGateCalls("launch")).length !== 2) {
+    throw new Error("editing the launch model sent an unexpected write");
+  }
+
+  await workspace.evaluate(() => {
+    const settingsGate = (
+      window as unknown as {
+        __batonSettingsGate?: {
+          original: (...args: unknown[]) => Promise<unknown>;
+        };
+      }
+    ).__batonSettingsGate;
+    if (settingsGate) {
+      (
+        chrome.runtime as unknown as {
+          sendMessage: (...args: unknown[]) => Promise<unknown>;
+        }
+      ).sendMessage = settingsGate.original;
+      delete (window as unknown as { __batonSettingsGate?: unknown })
+        .__batonSettingsGate;
+    }
+    const storageGate = (
+      window as unknown as {
+        __batonSettingsStorage?: {
+          originalSet: (items: Record<string, unknown>) => Promise<unknown>;
+        };
+      }
+    ).__batonSettingsStorage;
+    if (storageGate) {
+      (
+        chrome.storage.local as unknown as {
+          set: (items: Record<string, unknown>) => Promise<unknown>;
+        }
+      ).set = storageGate.originalSet;
+      delete (window as unknown as { __batonSettingsStorage?: unknown })
+        .__batonSettingsStorage;
+    }
+  });
+
   await workspace
     .locator('[data-profile-provider="codex"] select[name="profile-codex"]')
     .selectOption("default");

@@ -109,6 +109,7 @@ export function WorkerDock({
                       selectedKey === row.key ? "true" : undefined
                     }
                     data-action="open-subagent"
+                    onMouseDown={(event) => event.preventDefault()}
                     aria-label={[
                       row.title,
                       row.stateLabel,
@@ -144,6 +145,7 @@ export function WorkerDock({
         aria-expanded={open}
         aria-controls={open ? listId : undefined}
         aria-label={workerDockPillLabel(summary)}
+        onMouseDown={(event) => event.preventDefault()}
         onClick={(event) => {
           setMotion(event.detail !== 0);
           setExpanded((value) => !value);

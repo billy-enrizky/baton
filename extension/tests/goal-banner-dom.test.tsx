@@ -235,6 +235,51 @@ describe("goal banner last check DOM", () => {
     await act(async () => root.unmount());
   });
 
+  test("goal banner actions keep the composer focus on mousedown", async () => {
+    const model = goalBannerModel(
+      {
+        goal: "Ship the release",
+        goal_paused: false,
+        goal_status: "active",
+        goal_started_at: "2026-12-25T12:00:00.000Z",
+        goal_paused_at: null,
+        goal_checks: 1,
+        goal_last_check: "Verify the test result.",
+      },
+      NOW,
+    );
+    if (!model) throw new Error("expected a banner model");
+    const root = createRoot(document.getElementById("root")!);
+    await act(async () => {
+      root.render(
+        <GoalBanner
+          model={model}
+          error="Baton Helper is not responding."
+          onRetry={() => {}}
+          onPause={() => {}}
+          onResume={() => {}}
+          onClear={() => {}}
+        />,
+      );
+    });
+    for (const selector of [
+      '[data-goal-action="clear"]',
+      '[data-goal-action="pause"]',
+      '[data-goal-action="expand"]',
+      '[data-action="retry-goal-action"]',
+    ]) {
+      const button = document.querySelector<HTMLElement>(selector);
+      expect(button).not.toBeNull();
+      const event = new dom.window.MouseEvent("mousedown", {
+        bubbles: true,
+        cancelable: true,
+      });
+      button?.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(true);
+    }
+    await act(async () => root.unmount());
+  });
+
   test("retrying from the goal menu returns focus to the trigger when the menu closes", async () => {
     const root = createRoot(document.getElementById("root")!);
     let retried = 0;

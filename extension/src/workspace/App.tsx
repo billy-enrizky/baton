@@ -5433,13 +5433,16 @@ export function App() {
     setPrompt(drafts[threadId] ?? "");
   }
 
+  /// Queue reads paint only while their thread is still the one on screen, so
+  /// a reply that lands after a thread switch never repaints the previous
+  /// thread's queue or its error on the next thread.
   async function refreshQueue(threadId: string) {
     try {
       const page = await request<QueuePage>("queue", { thread: threadId });
-      setQueue(page.queue);
+      if (activeThreadIdRef.current === threadId) setQueue(page.queue);
       return page.queue;
     } catch (caught) {
-      setError(String(caught));
+      if (activeThreadIdRef.current === threadId) setError(String(caught));
       return [];
     }
   }

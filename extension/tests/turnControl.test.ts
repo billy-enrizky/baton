@@ -205,6 +205,32 @@ describe("turn control model", () => {
     expect(turnControlView(stale, "t1", "steer").error).toBeNull();
   });
 
+  it("ignores a stale failure after Try again has a retry in flight", () => {
+    const first = beginTurnControl(INITIAL_TURN_CONTROL, steer());
+    const failed = turnControlFailed(
+      first.state,
+      "t1",
+      "steer",
+      first.requestId!,
+      "Baton Helper is not responding.",
+    );
+    const retried = retryTurnControl(failed, "t1", "steer")!;
+    const stale = turnControlFailed(
+      retried.state,
+      "t1",
+      "steer",
+      first.requestId!,
+      "late timeout",
+    );
+    expect(stale).toBe(retried.state);
+    expect(turnControlView(stale, "t1", "steer")).toEqual({
+      busy: true,
+      action: "steer",
+      error: null,
+      retryPayload: null,
+    });
+  });
+
   it("records the failed request payload, not a later draft", () => {
     const first = beginTurnControl(
       INITIAL_TURN_CONTROL,
@@ -344,10 +370,28 @@ describe("turn control model", () => {
 
     const next = beginTurnControl(reset, steer("new thread question", "new-key", "t2"));
     expect(next.requestId).toBe(3);
-    expect(turnControlDone(reset, "t1", "steer", first.requestId!)).toBe(reset);
-    expect(turnControlFailed(reset, "t1", "interrupt", second.requestId!, "late")).toBe(
-      reset,
+    const staleDone = turnControlDone(next.state, "t1", "steer", first.requestId!);
+    expect(staleDone).toBe(next.state);
+    const staleFailure = turnControlFailed(
+      next.state,
+      "t1",
+      "interrupt",
+      second.requestId!,
+      "late",
     );
+    expect(staleFailure).toBe(next.state);
+    expect(turnControlView(staleDone, "t2", "steer")).toEqual({
+      busy: true,
+      action: "steer",
+      error: null,
+      retryPayload: null,
+    });
+    expect(turnControlView(staleFailure, "t2", "steer")).toEqual({
+      busy: true,
+      action: "steer",
+      error: null,
+      retryPayload: null,
+    });
   });
 
   it("is a no-op reset when nothing is pending or failed", () => {

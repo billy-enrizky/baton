@@ -10291,6 +10291,322 @@ try {
     { timeout: 30000 },
   );
 
+  // Approvals and questions answers: each interaction owns its own spinner
+  // and inline Try again. A held answer shows a spinner on the clicked choice
+  // and disables its sibling choices, a timeout clears only that spinner and
+  // shows the plain error with Try again (never the workspace banner), and
+  // Try again replays the exact answer with the same idempotency key.
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    type AnswerGate = {
+      original: typeof original;
+      hold: number;
+      calls: Array<{ command: string; args: Record<string, unknown> }>;
+      held: Array<{
+        command: string;
+        args: Record<string, unknown>;
+        resolve: (value: unknown) => void;
+      }>;
+    };
+    const gate: AnswerGate = { original, hold: 0, calls: [], held: [] };
+    (window as unknown as { __batonAnswerGate?: AnswerGate }).__batonAnswerGate = gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const request = (
+        message as {
+          request?: { command?: string; args?: Record<string, unknown> };
+        } | null
+      )?.request;
+      const command = request?.command;
+      if (command === "respond" || command === "answer") {
+        const args = request?.args ?? {};
+        gate.calls.push({ command, args });
+        if (gate.hold > 0) {
+          gate.hold -= 1;
+          return await new Promise((resolve) => {
+            gate.held.push({ command, args, resolve });
+          });
+        }
+      }
+      return original(message);
+    }) as typeof runtime.sendMessage;
+  });
+  await workspace.locator('textarea[name="prompt"]').fill("approval turn");
+  await workspace.locator('[data-action="send"]').click();
+  const raceApproval = workspace.locator("[data-approval-id]").first();
+  await raceApproval.waitFor({ timeout: 30000 });
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonAnswerGate?: { hold: number } }
+    ).__batonAnswerGate;
+    if (!gate) throw new Error("answer gate missing");
+    gate.hold = 1;
+  });
+  await raceApproval.locator('[data-choice="accept"]').click();
+  await workspace.waitForFunction(
+    () =>
+      ((window as unknown as {
+        __batonAnswerGate?: { held: unknown[] };
+      }).__batonAnswerGate?.held.length ?? 0) === 1,
+    undefined,
+    { timeout: 15000 },
+  );
+  const approvalBusy = await workspace.evaluate(() => {
+    const card = document.querySelector("[data-approval-id]");
+    const acceptButton = card?.querySelector<HTMLButtonElement>(
+      '[data-choice="accept"]',
+    );
+    const denyButton = card?.querySelector<HTMLButtonElement>('[data-choice="deny"]');
+    return {
+      articleBusy: card?.getAttribute("aria-busy") ?? null,
+      acceptBusy: acceptButton?.getAttribute("aria-busy") ?? null,
+      acceptDisabled: acceptButton?.disabled ?? false,
+      acceptSpinner: acceptButton?.querySelector("[data-spinner]") !== null,
+      acceptText: acceptButton?.textContent?.trim() ?? "",
+      denyDisabled: denyButton?.disabled ?? false,
+      sectionBusy:
+        document.querySelector("[data-approvals]")?.getAttribute("aria-busy") ?? null,
+    };
+  });
+  if (
+    approvalBusy.articleBusy !== "true" ||
+    approvalBusy.acceptBusy !== "true" ||
+    !approvalBusy.acceptDisabled ||
+    !approvalBusy.acceptSpinner ||
+    !approvalBusy.acceptText.includes("Answering...") ||
+    !approvalBusy.denyDisabled ||
+    approvalBusy.sectionBusy !== "true"
+  ) {
+    throw new Error(
+      `a held approval did not show its own spinner: ${JSON.stringify(approvalBusy)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonAnswerGate?: { held: Array<{ resolve: (value: unknown) => void }> };
+      }
+    ).__batonAnswerGate;
+    const held = gate?.held[0];
+    if (!held) throw new Error("missing held approval answer");
+    held.resolve({ ok: false, error: "Error: native host timed out (respond)" });
+  });
+  await workspace.locator("[data-interaction-error]").first().waitFor({ timeout: 15000 });
+  const approvalFailure = await workspace.evaluate(() => {
+    const block = document.querySelector("[data-interaction-error]");
+    const card = document.querySelector("[data-approval-id]");
+    const acceptButton = card?.querySelector<HTMLButtonElement>(
+      '[data-choice="accept"]',
+    );
+    return {
+      text: block?.textContent?.trim() ?? "",
+      alert: block?.getAttribute("role") ?? null,
+      retry: block?.querySelector('[data-action="retry-interaction-answer"]') !== null,
+      articleBusy: card?.getAttribute("aria-busy") ?? null,
+      acceptDisabled: acceptButton?.disabled ?? false,
+      acceptSpinner: acceptButton?.querySelector("[data-spinner]") !== null,
+      globalError: document.querySelector("[data-global-error]")?.textContent ?? "",
+      approvalsPresent: document.querySelectorAll("[data-approval-id]").length,
+    };
+  });
+  if (
+    !approvalFailure.text.includes("Baton Helper is not responding.") ||
+    !approvalFailure.text.includes("Try again") ||
+    approvalFailure.text.includes("native host timed out") ||
+    approvalFailure.alert !== "alert" ||
+    !approvalFailure.retry ||
+    approvalFailure.articleBusy === "true" ||
+    approvalFailure.acceptDisabled ||
+    approvalFailure.acceptSpinner ||
+    approvalFailure.globalError.includes("Baton Helper") ||
+    approvalFailure.approvalsPresent !== 1
+  ) {
+    throw new Error(
+      `a failed approval answer lost its inline error: ${JSON.stringify(approvalFailure)}`,
+    );
+  }
+  if (process.env.BATON_E2E_INTERACTION_ANSWER_RACE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.locator("[data-approvals]").scrollIntoViewIfNeeded();
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_INTERACTION_ANSWER_RACE_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace.locator('[data-action="retry-interaction-answer"]').click();
+  await workspace.locator("[data-approvals]").waitFor({ state: "detached", timeout: 15000 });
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector('[data-action="send"]')?.textContent?.trim() ===
+      "Send prompt",
+    undefined,
+    { timeout: 30000 },
+  );
+  const approvalReplay = await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonAnswerGate?: {
+          calls: Array<{ command: string; args: Record<string, unknown> }>;
+          held: unknown[];
+        };
+      }
+    ).__batonAnswerGate;
+    const calls = (gate?.calls ?? []).filter((call) => call.command === "respond");
+    return {
+      count: calls.length,
+      choices: calls.map((call) => call.args.choice),
+      keys: calls.map((call) => call.args.idempotency_key),
+      held: gate?.held.length ?? -1,
+    };
+  });
+  if (
+    approvalReplay.count !== 2 ||
+    approvalReplay.choices[0] !== "accept" ||
+    approvalReplay.choices[1] !== "accept" ||
+    approvalReplay.keys[0] !== approvalReplay.keys[1] ||
+    approvalReplay.held !== 1
+  ) {
+    throw new Error(
+      `Try again did not replay the exact approval answer: ${JSON.stringify(approvalReplay)}`,
+    );
+  }
+  await workspace.locator('textarea[name="prompt"]').fill("question turn");
+  await workspace.locator('[data-action="send"]').click();
+  const raceQuestion = workspace.locator("[data-question-id]").first();
+  await raceQuestion.waitFor({ timeout: 30000 });
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonAnswerGate?: { hold: number } }
+    ).__batonAnswerGate;
+    if (!gate) throw new Error("answer gate missing");
+    gate.hold = 1;
+  });
+  await raceQuestion
+    .locator('[data-action="question-option"]', { hasText: "Alpha" })
+    .click();
+  await raceQuestion.locator('[data-action="answer-question"]').click();
+  await workspace.waitForFunction(
+    () =>
+      ((window as unknown as {
+        __batonAnswerGate?: { held: unknown[] };
+      }).__batonAnswerGate?.held.length ?? 0) === 2,
+    undefined,
+    { timeout: 15000 },
+  );
+  const questionBusy = await workspace.evaluate(() => {
+    const card = document.querySelector("[data-question-id]");
+    const submit = card?.querySelector<HTMLButtonElement>(
+      '[data-action="answer-question"]',
+    );
+    const options = Array.from(
+      card?.querySelectorAll<HTMLButtonElement>('[data-action="question-option"]') ?? [],
+    );
+    return {
+      articleBusy: card?.getAttribute("aria-busy") ?? null,
+      submitBusy: submit?.getAttribute("aria-busy") ?? null,
+      submitDisabled: submit?.disabled ?? false,
+      submitSpinner: submit?.querySelector("[data-spinner]") !== null,
+      submitText: submit?.textContent?.trim() ?? "",
+      optionCount: options.length,
+      optionsDisabled: options.length > 0 && options.every((button) => button.disabled),
+    };
+  });
+  if (
+    questionBusy.articleBusy !== "true" ||
+    questionBusy.submitBusy !== "true" ||
+    !questionBusy.submitDisabled ||
+    !questionBusy.submitSpinner ||
+    !questionBusy.submitText.includes("Submitting...") ||
+    questionBusy.optionCount !== 2 ||
+    !questionBusy.optionsDisabled
+  ) {
+    throw new Error(
+      `a held question answer did not show its own spinner: ${JSON.stringify(questionBusy)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonAnswerGate?: { held: Array<{ resolve: (value: unknown) => void }> };
+      }
+    ).__batonAnswerGate;
+    const held = gate?.held[1];
+    if (!held) throw new Error("missing held question answer");
+    held.resolve({ ok: false, error: "Error: native host timed out (answer)" });
+  });
+  await workspace.locator("[data-interaction-error]").first().waitFor({ timeout: 15000 });
+  const questionFailure = await workspace.evaluate(() => {
+    const block = document.querySelector("[data-interaction-error]");
+    const card = document.querySelector("[data-question-id]");
+    return {
+      text: block?.textContent?.trim() ?? "",
+      retry: block?.querySelector('[data-action="retry-interaction-answer"]') !== null,
+      articleBusy: card?.getAttribute("aria-busy") ?? null,
+      globalError: document.querySelector("[data-global-error]")?.textContent ?? "",
+    };
+  });
+  if (
+    !questionFailure.text.includes("Baton Helper is not responding.") ||
+    questionFailure.text.includes("native host timed out") ||
+    !questionFailure.retry ||
+    questionFailure.articleBusy === "true" ||
+    questionFailure.globalError.includes("Baton Helper")
+  ) {
+    throw new Error(
+      `a failed question answer lost its inline error: ${JSON.stringify(questionFailure)}`,
+    );
+  }
+  await workspace.locator('[data-action="retry-interaction-answer"]').click();
+  await workspace.locator("[data-questions]").waitFor({ state: "detached", timeout: 15000 });
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector('[data-action="send"]')?.textContent?.trim() ===
+      "Send prompt",
+    undefined,
+    { timeout: 30000 },
+  );
+  const questionReplay = await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonAnswerGate?: {
+          calls: Array<{ command: string; args: Record<string, unknown> }>;
+        };
+      }
+    ).__batonAnswerGate;
+    const calls = (gate?.calls ?? []).filter((call) => call.command === "answer");
+    return {
+      count: calls.length,
+      keys: calls.map((call) => call.args.idempotency_key),
+      answers: calls.map((call) => call.args.answers),
+    };
+  });
+  if (
+    questionReplay.count !== 2 ||
+    questionReplay.keys[0] !== questionReplay.keys[1] ||
+    JSON.stringify(questionReplay.answers[0]) !==
+      JSON.stringify(questionReplay.answers[1]) ||
+    JSON.stringify(questionReplay.answers[0]) !== JSON.stringify({ q1: "option-0" })
+  ) {
+    throw new Error(
+      `Try again did not replay the exact question answer: ${JSON.stringify(questionReplay)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonAnswerGate?: { original: unknown };
+      }
+    ).__batonAnswerGate;
+    if (gate) {
+      (chrome.runtime as unknown as { sendMessage: unknown }).sendMessage =
+        gate.original;
+    }
+    delete (window as unknown as { __batonAnswerGate?: unknown }).__batonAnswerGate;
+  });
+
   if (headful) {
     // A minimized headful window is hidden, so the next question creates a
     // browser notification. Headless Chrome keeps extension tabs visible.

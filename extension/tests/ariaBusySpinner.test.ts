@@ -63,8 +63,6 @@ function subtreeShowsSpinner(node: AstNode): boolean {
       }
     }
   }
-  if (node.type === "JSXText" && /spinner/i.test(String(node.value ?? ""))) return true;
-  if (node.type === "StringLiteral" && /spinner/i.test(String(node.value ?? ""))) return true;
   return childNodes(node).some(subtreeShowsSpinner);
 }
 
@@ -149,6 +147,15 @@ describe("aria-busy spinner guard", () => {
     );
     expect(sites).toHaveLength(3);
     expect(sites.every((site) => site.hasSpinner)).toBe(true);
+  });
+
+  test("plain spinner text is not a loading mark", () => {
+    const sites = busySites(
+      `export const e = <button aria-busy={busy}>spinner</button>;`,
+      "fixture.tsx",
+    );
+    expect(sites).toHaveLength(1);
+    expect(sites[0]?.hasSpinner).toBe(false);
   });
 
   test("every aria-busy control in the workspace source renders a spinner", () => {

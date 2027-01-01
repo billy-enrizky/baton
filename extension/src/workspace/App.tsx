@@ -513,6 +513,15 @@ import {
   type HostUpdateInfo,
   type UpdateCheckResult,
 } from "./updateModel";
+import {
+  INITIAL_UPDATE_ACTION,
+  beginUpdateApply,
+  isUpdateCurrent,
+  updateApplyDone,
+  updateApplyFailed,
+  updateView,
+  type UpdateActionState,
+} from "./updateAction";
 import { Tour } from "./Tour";
 import { TOUR_DONE_KEY } from "./tourModel";
 import {
@@ -1722,6 +1731,41 @@ function useThreadDeleteController() {
   };
 }
 
+/// Owns the Settings helper update row in a ref so the manual button and the
+/// boot auto-apply share one `update-apply` run: a repeat click is dropped,
+/// a reply for an older run never paints, and a failure keeps the row open
+/// with the plain error for one retry.
+function useUpdateActionController() {
+  const stateRef = useRef<UpdateActionState>(INITIAL_UPDATE_ACTION);
+  const [state, setState] = useState<UpdateActionState>(INITIAL_UPDATE_ACTION);
+  function commit(next: UpdateActionState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    begin(expectedRequestId?: number) {
+      const next = beginUpdateApply(stateRef.current, expectedRequestId);
+      if (!next.started) return null;
+      commit(next.state);
+      return next.requestId;
+    },
+    requestId() {
+      return stateRef.current.requestId;
+    },
+    isCurrent(requestId: number) {
+      return isUpdateCurrent(stateRef.current, requestId);
+    },
+    done(requestId: number, message: string) {
+      commit(updateApplyDone(stateRef.current, requestId, message));
+    },
+    fail(requestId: number, message: string) {
+      commit(updateApplyFailed(stateRef.current, requestId, message));
+    },
+  };
+}
+
 /// Owns the Settings account profile switches in a ref so each provider keeps
 /// its own spinner and failure: a reply for an older switch never clears a
 /// newer one, and two providers can switch independently.
@@ -2767,10 +2811,11 @@ export function App() {
     protocol: null,
   });
   const [updateCheck, setUpdateCheck] = useState<UpdateCheckResult | null>(null);
-  const [updateBusy, setUpdateBusy] = useState(false);
-  const [updateNotice, setUpdateNotice] = useState<string | null>(null);
+  const updateAction = useUpdateActionController();
+  const update = updateView(updateAction.state);
   const helperUpdate = hostUpdateState(hostInfo, updateCheck);
-  const helperUpdateVisible = helperUpdate.kind !== "none" || updateNotice !== null;
+  const helperUpdateVisible =
+    helperUpdate.kind !== "none" || update.notice !== null;
   const [harnesses, setHarnesses] = useState<Harness[]>([]);
   const [selected, setSelected] = useState("");
   const [models, setModels] = useState<string[]>([]);
@@ -4818,7 +4863,6 @@ export function App() {
       load.clearErrorIf(isTransportError);
     }
     clear(setProfileMessage);
-    clear(setUpdateNotice);
   }
 
   useEffect(() => {
@@ -6075,41 +6119,35 @@ export function App() {
       if (!result.available || !result.eligible || result.mode !== "auto") return;
       const stored = await chrome.storage.local.get("autoUpdateVersion");
       if (stored.autoUpdateVersion === result.latest) return;
+      const baseline = updateAction.requestId();
       await chrome.storage.local.set({ autoUpdateVersion: result.latest });
-      try {
-        const applied = await request<{ updated?: boolean; message?: string }>(
-          "update-apply",
-        );
-        setUpdateNotice(updateAppliedMessage(applied));
-        setUpdateCheck((current) =>
-          current ? { ...current, available: false } : current,
-        );
-      } catch {
-        // Keep the Settings row so the user can retry.
-      }
+      void applyHelperUpdate(baseline);
     } catch {
       // Update checks are optional and never block the workspace.
     }
   }
 
-  async function applyHelperUpdate() {
-    if (updateBusy) return;
-    setUpdateBusy(true);
-    setUpdateNotice(null);
+  /// One `update-apply` at a time, shared by the Update helper button and the
+  /// boot auto-apply: a repeat click is dropped, a reply for an older run
+  /// never paints, and a failure keeps the row open with the plain error and
+  /// an idle button for one retry.
+  async function applyHelperUpdate(expectedRequestId?: number) {
+    const requestId = updateAction.begin(expectedRequestId);
+    if (requestId === null) return;
     try {
       const applied = await request<{ updated?: boolean; message?: string }>(
         "update-apply",
       );
-      setUpdateNotice(updateAppliedMessage(applied));
+      if (!updateAction.isCurrent(requestId)) return;
+      updateAction.done(requestId, updateAppliedMessage(applied));
       if (applied.updated) {
         setUpdateCheck((current) =>
           current ? { ...current, available: false } : current,
         );
       }
     } catch (caught) {
-      setUpdateNotice(transportDetailMessage(String(caught)));
-    } finally {
-      setUpdateBusy(false);
+      if (!updateAction.isCurrent(requestId)) return;
+      updateAction.fail(requestId, transportDetailMessage(String(caught)));
     }
   }
 
@@ -14435,19 +14473,20 @@ export function App() {
             className="settings-update"
             data-settings-update
             data-update-kind={helperUpdate.kind}
+            data-update-state={updateAction.state.phase}
           >
             <p className="settings-update__message">
-              {updateNotice ?? helperUpdate.message}
+              {update.notice ?? helperUpdate.message}
             </p>
             {helperUpdate.kind !== "none" ? (
               <button
                 type="button"
                 data-action="update-helper"
                 onClick={() => void applyHelperUpdate()}
-                disabled={updateBusy}
-                aria-busy={updateBusy || undefined}
+                disabled={update.busy}
+                aria-busy={update.busy || undefined}
               >
-                {updateBusy ? (
+                {update.busy ? (
                   <BusyLabel>Updating...</BusyLabel>
                 ) : (
                   helperUpdate.actionLabel

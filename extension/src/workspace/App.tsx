@@ -263,6 +263,17 @@ import {
   type LocalImportScanState,
 } from "./localImportRefresh";
 import {
+  INITIAL_ATTACHMENT_STAGE,
+  attachmentStageDone,
+  attachmentStageFailed,
+  attachmentStageScope,
+  attachmentStageView,
+  beginAttachmentStage,
+  isAttachmentStageCurrent,
+  resetAttachmentStage,
+  type AttachmentStageState,
+} from "./attachmentStage";
+import {
   INITIAL_BRANCH_SWITCH,
   beginBranchSwitch,
   branchSwitchDone,
@@ -1624,6 +1635,45 @@ function useLocalImportScanController() {
   };
 }
 
+/// Owns the composer attachment staging batch in a ref so a pick or drop
+/// while a batch is in flight is dropped, only the newest request id settles
+/// it, and a late reply after a thread switch never adds a chip to the wrong
+/// composer.
+function useAttachmentStageController() {
+  const stateRef = useRef<AttachmentStageState>(INITIAL_ATTACHMENT_STAGE);
+  const [state, setState] = useState<AttachmentStageState>(
+    INITIAL_ATTACHMENT_STAGE,
+  );
+  function commit(next: AttachmentStageState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    begin(scope: string) {
+      const next = beginAttachmentStage(stateRef.current, scope);
+      commit(next.state);
+      return next.started ? next.requestId : null;
+    },
+    done(requestId: number) {
+      commit(attachmentStageDone(stateRef.current, requestId));
+    },
+    fail(requestId: number, message: string) {
+      commit(attachmentStageFailed(stateRef.current, requestId, message));
+    },
+    isCurrent(requestId: number) {
+      return isAttachmentStageCurrent(stateRef.current, requestId);
+    },
+    reset() {
+      commit(resetAttachmentStage(stateRef.current));
+    },
+    busy() {
+      return stateRef.current.pending !== null;
+    },
+  };
+}
+
 /// Owns the queue Clear, Remove, and Save actions in a ref so each queued row
 /// keeps its own spinner and failure: a reply for an older action never clears
 /// a newer one, and two rows can act independently.
@@ -2061,7 +2111,8 @@ export function App() {
   const [cwd, setCwd] = useState("");
   const [prompt, setPrompt] = useState("");
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
-  const [attachBusy, setAttachBusy] = useState(false);
+  const attachmentStage = useAttachmentStageController();
+  const attachStageFiles = useRef<{ scope: string; files: File[] } | null>(null);
   const attachInputRef = useRef<HTMLInputElement>(null);
   const [draftPermission, setDraftPermission] = useState("default");
   const [taskQuery, setTaskQuery] = useState("");
@@ -2928,6 +2979,7 @@ export function App() {
   ).trim();
   const tasksView = tasksRefreshView(tasksRefresh.state, taskCwd);
   const localImportView = localImportScanView(localImportScan.state);
+  const attachView = attachmentStageView(attachmentStage.state);
   const activeProjectSettings = projectSettings[activeProjectRoot];
   const projectLabel =
     activeProjectSettings?.name?.trim() || workspaceName(activeProjectRoot);
@@ -7260,34 +7312,51 @@ export function App() {
     }
   }
 
-  async function stageAttachments(files: FileList | null) {
-    if (!files || files.length === 0) return;
-    setAttachBusy(true);
+  async function stageAttachments(files: FileList | File[] | null) {
+    const list = files ? Array.from(files) : [];
+    if (list.length === 0) return;
+    const scope = attachmentStageScope(thread?.id ?? null, thread?.cwd ?? cwd);
+    const requestId = attachmentStage.begin(scope);
+    if (requestId === null) return;
+    attachStageFiles.current = { scope, files: list };
     setError(null);
     try {
-      for (const file of Array.from(files)) {
+      for (const file of list) {
+        if (!attachmentStage.isCurrent(requestId)) return;
         const kind = attachmentKindForName(file.name);
         if (!attachmentSupport(selectedHarness, kind)) {
           setError(attachmentSupportMessage(kind));
           continue;
         }
         const data = await readFileBase64(file);
+        if (!attachmentStage.isCurrent(requestId)) return;
         const staged = await request<PendingAttachment>("attach-stage", {
           name: file.name,
           data,
         });
+        if (!attachmentStage.isCurrent(requestId)) return;
         setAttachments((current) =>
           current.length >= 4 || current.some((entry) => entry.path === staged.path)
             ? current
             : [...current, { ...staged, kind }],
         );
       }
+      attachmentStage.done(requestId);
+      attachStageFiles.current = null;
     } catch (caught) {
-      setError(String(caught));
+      attachmentStage.fail(requestId, errorText(caught));
     } finally {
-      setAttachBusy(false);
       if (attachInputRef.current) attachInputRef.current.value = "";
     }
+  }
+
+  /// Replays the files of the failed batch. The scope change effect clears
+  /// both the failure and this ref, so a stale failure can never replay into
+  /// another thread.
+  function retryStageAttachments() {
+    const pending = attachStageFiles.current;
+    if (!pending) return;
+    void stageAttachments(pending.files);
   }
 
   function removeAttachment(path: string) {
@@ -8103,6 +8172,8 @@ export function App() {
     }
     clearDraft(target.id);
     setAttachments([]);
+    attachmentStage.reset();
+    attachStageFiles.current = null;
     setTurnNotice(null);
     setRetryable([]);
     if (
@@ -8233,7 +8304,15 @@ export function App() {
 
   async function send(override?: string) {
     const outboundText = override ?? prompt;
-    if (!selected || !outboundText.trim() || sending || handoffBusy) return;
+    if (
+      !selected ||
+      !outboundText.trim() ||
+      sending ||
+      handoffBusy ||
+      attachmentStage.busy()
+    ) {
+      return;
+    }
     setSending(true);
     setError(null);
     if (!providerOnboardingDismissed && !thread && messages.length === 0) {
@@ -8310,6 +8389,17 @@ export function App() {
     fileEdit.close();
     fileCreate.reset();
   }, [activeCwd]);
+
+  const composerAttachmentScope = attachmentStageScope(
+    thread?.id ?? null,
+    thread?.cwd ?? cwd,
+  );
+
+  useEffect(() => {
+    attachmentStage.reset();
+    attachStageFiles.current = null;
+    setAttachments([]);
+  }, [composerAttachmentScope]);
 
   const fileFilterActive = fileQuery.trim().length > 0;
   const fileTree = useMemo(() => {
@@ -9001,6 +9091,7 @@ export function App() {
     handoffPending: handoff !== null,
     turnRunning,
     queueLength: queue.length,
+    attaching: attachView.busy,
   });
 
   function focusSlashSuggestion(index: number) {
@@ -14949,6 +15040,24 @@ export function App() {
                 ))}
               </ul>
             ) : null}
+            {attachView.error ? (
+              <div
+                className="session-error composer__attach-error"
+                role="alert"
+                data-attachment-error
+              >
+                <span>{transportDetailMessage(attachView.error)}</span>
+                <button
+                  type="button"
+                  className="session-error__retry"
+                  data-action="retry-attach"
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={retryStageAttachments}
+                >
+                  Try again
+                </button>
+              </div>
+            ) : null}
             <label className="composer__prompt">
               <span className="sr-only">Prompt</span>
               <div
@@ -15277,10 +15386,10 @@ export function App() {
                   aria-label="Attach a file"
                   title="Attach a file"
                   onClick={() => attachInputRef.current?.click()}
-                  disabled={attachBusy}
-                  aria-busy={attachBusy || undefined}
+                  disabled={attachView.busy}
+                  aria-busy={attachView.busy || undefined}
                 >
-                  {attachBusy ? (
+                  {attachView.busy ? (
                     <Spinner />
                   ) : (
                     <PlusIcon aria-hidden width={16} height={16} />
@@ -15383,12 +15492,15 @@ export function App() {
                   aria-busy={
                     sendControl.state === "sending" ||
                     sendControl.state === "handoff" ||
+                    sendControl.state === "attaching" ||
                     undefined
                   }
                   onClick={() => void send()}
                   disabled={sendControl.disabled}
                 >
-                  {sendControl.state === "sending" || sendControl.state === "handoff" ? (
+                  {sendControl.state === "sending" ||
+                  sendControl.state === "handoff" ||
+                  sendControl.state === "attaching" ? (
                     <Spinner />
                   ) : (
                     <ArrowUpIcon aria-hidden width={16} height={16} />

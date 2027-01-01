@@ -272,15 +272,24 @@ export function composerSendState(input: {
   handoffPending: boolean;
   turnRunning: boolean;
   queueLength: number;
+  attaching?: boolean;
 }) {
   const hasPrompt = input.prompt.trim().length > 0;
+  const attaching = input.attaching === true;
   const disabled =
-    !hasPrompt || input.sending || input.handoffBusy || input.handoffPending;
+    !hasPrompt ||
+    input.sending ||
+    input.handoffBusy ||
+    input.handoffPending ||
+    attaching;
   if (input.handoffBusy) {
     return { state: "handoff" as const, label: "Checking handoff...", disabled };
   }
   if (input.sending) {
     return { state: "sending" as const, label: "Starting...", disabled };
+  }
+  if (attaching) {
+    return { state: "attaching" as const, label: "Attaching...", disabled };
   }
   if (input.turnRunning) {
     return hasPrompt

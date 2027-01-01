@@ -7543,6 +7543,12 @@ details[open] > summary > .disclosure-chevron {
   color: var(--canvas-text);
 }
 
+.composer__attach-error {
+  padding: 0 2px;
+  font-size: 12px;
+  line-height: 16px;
+}
+
 .composer__footer {
   display: flex;
   flex-wrap: wrap;

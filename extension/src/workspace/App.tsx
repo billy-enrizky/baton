@@ -564,6 +564,18 @@ import {
   type ChooserGateEvent,
   type ChooserGateState,
 } from "./projects";
+import {
+  INITIAL_CHOOSER_ACTION,
+  beginChooserAction,
+  chooserActionDone,
+  chooserActionFailed,
+  chooserActionView,
+  clearChooserActionError,
+  isChooserActionCurrent,
+  resetChooserAction,
+  type ChooserActionKind,
+  type ChooserActionState,
+} from "./chooserAction";
 import { HiddenProjectsSection } from "./HiddenProjectsSection";
 import {
   hideProject,
@@ -1762,6 +1774,44 @@ function useUpdateActionController() {
     },
     fail(requestId: number, message: string) {
       commit(updateApplyFailed(stateRef.current, requestId, message));
+    },
+  };
+}
+
+/// Owns the three project chooser transitions in a ref so at most one of
+/// Open project, Start without a folder, and Select folder runs at a time, a
+/// reply or poll for an earlier action never changes the folder or opens the
+/// workspace, and a failure keeps the chooser on the same input with the
+/// plain error for one retry.
+function useChooserActionController() {
+  const stateRef = useRef<ChooserActionState>(INITIAL_CHOOSER_ACTION);
+  const [state, setState] = useState<ChooserActionState>(INITIAL_CHOOSER_ACTION);
+  function commit(next: ChooserActionState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    begin(action: ChooserActionKind) {
+      const next = beginChooserAction(stateRef.current, action);
+      commit(next.state);
+      return next.started ? next.requestId : null;
+    },
+    isCurrent(requestId: number) {
+      return isChooserActionCurrent(stateRef.current, requestId);
+    },
+    done(requestId: number) {
+      commit(chooserActionDone(stateRef.current, requestId));
+    },
+    fail(requestId: number, detail: string) {
+      commit(chooserActionFailed(stateRef.current, requestId, detail));
+    },
+    clearError() {
+      commit(clearChooserActionError(stateRef.current));
+    },
+    reset() {
+      commit(resetChooserAction(stateRef.current));
     },
   };
 }
@@ -3019,11 +3069,12 @@ export function App() {
   const [defaultCwd, setDefaultCwd] = useState("");
   const [projectInput, setProjectInput] = useState("");
   const [projectChoice, setProjectChoice] = useState<ProjectChoice | null>(null);
-  const [projectChoiceError, setProjectChoiceError] = useState<string | null>(null);
+  const [projectPreviewError, setProjectPreviewError] = useState<string | null>(null);
   const [projectChoiceChecking, setProjectChoiceChecking] = useState(false);
-  const [projectCreating, setProjectCreating] = useState(false);
-  const [scratchCreating, setScratchCreating] = useState(false);
-  const [projectPickerBusy, setProjectPickerBusy] = useState(false);
+  const chooserActions = useChooserActionController();
+  const chooserAction = chooserActionView(chooserActions.state);
+  const [defaultCwdPicking, setDefaultCwdPicking] = useState(false);
+  const [defaultCwdPickError, setDefaultCwdPickError] = useState<string | null>(null);
   const [chooserGate, setChooserGate] = useState<ChooserGateState>(initialChooserGate);
   const chooserGateRef = useRef<ChooserGateState>(initialChooserGate);
   const [projectList, setProjectList] = useState<ProjectListRow[]>([]);
@@ -3637,7 +3688,7 @@ export function App() {
     chooserProbing || reconnecting || bridge.kind === "connecting";
   const projectChoiceState = projectChoiceView(
     projectChoice,
-    projectChoiceError,
+    chooserAction.error ?? projectPreviewError,
     projectChoiceChecking,
     chooserLock.detail,
   );
@@ -4311,8 +4362,14 @@ export function App() {
   }, [bootNonce]);
 
   useEffect(() => {
-    setProjectChoiceError(null);
+    if (chooseProjectView) return;
+    chooserActions.reset();
+  }, [chooseProjectView]);
+
+  useEffect(() => {
     if (!chooseProjectView) return;
+    chooserActions.clearError();
+    setProjectPreviewError(null);
     if (chooserGate.phase !== "ready" || bridge.kind !== "connected") {
       setProjectChoiceChecking(false);
       return;
@@ -4320,19 +4377,19 @@ export function App() {
     const input = projectInput.trim();
     if (!input) {
       setProjectChoice(null);
-      setProjectChoiceError(null);
       setProjectChoiceChecking(false);
       return;
     }
     let active = true;
     const epoch = chooserGateRef.current.epoch;
+    setProjectChoice(null);
     setProjectChoiceChecking(true);
     const timer = window.setTimeout(() => {
       void request<ProjectChoice>("project-choice", { input })
         .then((choice) => {
           if (!active) return;
           setProjectChoice(choice);
-          setProjectChoiceError(null);
+          setProjectPreviewError(null);
         })
         .catch((caught) => {
           if (!active) return;
@@ -4341,7 +4398,7 @@ export function App() {
           if (isTransportError(detail)) {
             applyChooserGate({ type: "chooser-failed", detail, epoch });
           } else {
-            setProjectChoiceError(detail);
+            setProjectPreviewError(detail);
           }
         })
         .finally(() => {
@@ -4359,13 +4416,6 @@ export function App() {
     chooserGate.epoch,
     bridge.kind,
   ]);
-
-  useEffect(() => {
-    if (bridge.kind !== "connected") return;
-    setProjectChoiceError((current) =>
-      current && isTransportError(current) ? null : current,
-    );
-  }, [bridge.kind]);
 
   const pollThreadId = thread?.id;
 
@@ -4846,7 +4896,7 @@ export function App() {
       setter((current) => (current && isTransportError(current) ? null : current));
     clear(setError);
     clear(setBrowserError);
-    clear(setProjectChoiceError);
+    clear(setProjectPreviewError);
     clear(setOpenBrowserMessage);
     clear(setBranchError);
     gitActions.clearTransportErrors(isTransportError);
@@ -4955,7 +5005,8 @@ export function App() {
       setHostUsage(parseHostUsage(status.usage));
       dispatchHostHealth({ type: "boot-connected" });
       applyChooserGate({ type: "retry-ok" });
-      setProjectChoiceError(null);
+      chooserActions.clearError();
+      setProjectPreviewError(null);
       setError((current) =>
         current && isTransportError(current) ? null : current,
       );
@@ -7658,54 +7709,111 @@ export function App() {
       });
   }
 
-  async function pickProjectFolder(
-    apply: (path: string) => void = setProjectInput,
-    scopeChooser = true,
-  ) {
-    if (projectPickerBusy) return;
-    if (scopeChooser && chooserLocked) return;
-    setProjectPickerBusy(true);
-    setProjectChoiceError(null);
-    const epoch = chooserGateRef.current.epoch;
-    const fail = (caught: unknown) => {
-      const detail = String(caught);
-      if (scopeChooser && isTransportError(detail)) {
-        applyChooserGate({ type: "chooser-failed", detail, epoch });
-      } else {
-        setProjectChoiceError(detail);
-      }
-    };
+  type FolderPickOutcome =
+    | { kind: "path"; path: string }
+    | { kind: "cancelled" }
+    | { kind: "error"; message: string }
+    | { kind: "transport"; detail: string }
+    | { kind: "stale" };
+
+  /// Host folder pick: start the native picker and poll until it answers.
+  /// The caller owns the busy state and passes the current-request check so a
+  /// reply or poll that lands after the chooser left or another action
+  /// started is dropped.
+  async function runFolderPick(
+    isCurrent: () => boolean,
+  ): Promise<FolderPickOutcome> {
+    let started: FolderPickStart;
     try {
-      const started = await request<FolderPickStart>("project-pick-folder", {});
-      const deadline = Date.now() + 9 * 60 * 1000;
-      for (;;) {
-        await new Promise((resolve) => setTimeout(resolve, 250));
-        let status: FolderPickStatus;
-        try {
-          status = await request<FolderPickStatus>("project-pick-status", {
-            pick_id: started.pick_id,
-          });
-        } catch (caught) {
-          fail(caught);
-          break;
-        }
-        if (status.state === "pending") {
-          if (Date.now() > deadline) {
-            setProjectChoiceError("The folder picker did not answer in time.");
-            break;
-          }
-          continue;
-        }
-        if (status.state === "done") apply(status.path);
-        else if (status.state === "error") {
-          setProjectChoiceError(status.message ?? "The folder picker failed.");
-        }
-        break;
-      }
+      started = await request<FolderPickStart>("project-pick-folder", {});
     } catch (caught) {
-      fail(caught);
-    } finally {
-      setProjectPickerBusy(false);
+      const detail = String(caught);
+      return isTransportError(detail)
+        ? { kind: "transport", detail }
+        : { kind: "error", message: detail };
+    }
+    if (!isCurrent()) return { kind: "stale" };
+    const deadline = Date.now() + 9 * 60 * 1000;
+    for (;;) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      if (!isCurrent()) return { kind: "stale" };
+      let status: FolderPickStatus;
+      try {
+        status = await request<FolderPickStatus>("project-pick-status", {
+          pick_id: started.pick_id,
+        });
+      } catch (caught) {
+        const detail = String(caught);
+        return isTransportError(detail)
+          ? { kind: "transport", detail }
+          : { kind: "error", message: detail };
+      }
+      if (!isCurrent()) return { kind: "stale" };
+      if (status.state === "pending") {
+        if (Date.now() > deadline) {
+          return {
+            kind: "error",
+            message: "The folder picker did not answer in time.",
+          };
+        }
+        continue;
+      }
+      if (status.state === "done") return { kind: "path", path: status.path };
+      if (status.state === "cancelled") return { kind: "cancelled" };
+      return {
+        kind: "error",
+        message: status.message ?? "The folder picker failed.",
+      };
+    }
+  }
+
+  function applyChosenProject(path: string) {
+    setCwd(path);
+    setDefaultCwd(path);
+    setProjectRootHint(path);
+    void chrome.storage.local.set({ defaultCwd: path });
+    setProjectInput("");
+    setProjectChoice(null);
+    setProjectChoiceChecking(false);
+    openWorkspace();
+    void refreshThreads();
+    loadRecentProjects({ lockChooser: false });
+  }
+
+  /// A transport failure locks the chooser through its helper gate and ends
+  /// the action; any other failure keeps the chooser on the same input with
+  /// the plain error and idle controls for one retry.
+  function failChooserAction(requestId: number, detail: string, epoch: number) {
+    if (!chooserActions.isCurrent(requestId)) return;
+    if (isTransportError(detail)) {
+      chooserActions.done(requestId);
+      applyChooserGate({ type: "chooser-failed", detail, epoch });
+    } else {
+      setProjectChoice(null);
+      chooserActions.fail(requestId, detail);
+    }
+  }
+
+  async function pickProjectFolder() {
+    if (chooserLocked || chooserAction.busy) return;
+    const requestId = chooserActions.begin("pick");
+    if (requestId === null) return;
+    const epoch = chooserGateRef.current.epoch;
+    setProjectPreviewError(null);
+    const outcome = await runFolderPick(() =>
+      chooserActions.isCurrent(requestId),
+    );
+    if (outcome.kind === "stale") return;
+    if (outcome.kind === "path") {
+      if (!chooserActions.isCurrent(requestId)) return;
+      chooserActions.done(requestId);
+      setProjectInput(outcome.path);
+    } else if (outcome.kind === "cancelled") {
+      chooserActions.done(requestId);
+    } else if (outcome.kind === "transport") {
+      failChooserAction(requestId, outcome.detail, epoch);
+    } else {
+      failChooserAction(requestId, outcome.message, epoch);
     }
   }
 
@@ -7722,64 +7830,58 @@ export function App() {
 
   async function chooseProject() {
     const input = projectInput.trim();
-    if (!input || projectCreating || !projectChoiceState.canSubmit || chooserLocked) {
+    if (
+      !input ||
+      chooserAction.busy ||
+      !projectChoiceState.canSubmit ||
+      chooserLocked
+    ) {
       return;
     }
+    const requestId = chooserActions.begin("open");
+    if (requestId === null) return;
     const epoch = chooserGateRef.current.epoch;
-    setProjectCreating(true);
-    setProjectChoiceError(null);
+    setProjectPreviewError(null);
     try {
       const created = await request<ProjectCreateResult>("project-create", { input });
-      setCwd(created.path);
-      setDefaultCwd(created.path);
-      setProjectRootHint(created.path);
-      void chrome.storage.local.set({ defaultCwd: created.path });
-      setProjectInput("");
-      setProjectChoice(null);
-      setProjectChoiceChecking(false);
-      openWorkspace();
-      void refreshThreads();
-      loadRecentProjects({ lockChooser: false });
+      if (!chooserActions.isCurrent(requestId)) return;
+      chooserActions.done(requestId);
+      applyChosenProject(created.path);
     } catch (caught) {
-      setProjectChoice(null);
-      const detail = String(caught);
-      if (isTransportError(detail)) {
-        applyChooserGate({ type: "chooser-failed", detail, epoch });
-      } else {
-        setProjectChoiceError(detail);
-      }
-    } finally {
-      setProjectCreating(false);
+      failChooserAction(requestId, String(caught), epoch);
     }
   }
 
   async function startWithoutFolder() {
-    if (scratchCreating || projectCreating || chooserLocked) return;
+    if (chooserAction.busy || chooserLocked) return;
+    const requestId = chooserActions.begin("scratch");
+    if (requestId === null) return;
     const epoch = chooserGateRef.current.epoch;
-    setScratchCreating(true);
-    setProjectChoiceError(null);
+    setProjectPreviewError(null);
     try {
       const created = await request<ProjectCreateResult>("project-scratch", {});
-      setCwd(created.path);
-      setDefaultCwd(created.path);
-      setProjectRootHint(created.path);
-      void chrome.storage.local.set({ defaultCwd: created.path });
-      setProjectInput("");
-      setProjectChoice(null);
-      setProjectChoiceChecking(false);
-      openWorkspace();
-      void refreshThreads();
-      loadRecentProjects({ lockChooser: false });
+      if (!chooserActions.isCurrent(requestId)) return;
+      chooserActions.done(requestId);
+      applyChosenProject(created.path);
     } catch (caught) {
-      setProjectChoice(null);
-      const detail = String(caught);
-      if (isTransportError(detail)) {
-        applyChooserGate({ type: "chooser-failed", detail, epoch });
-      } else {
-        setProjectChoiceError(detail);
+      failChooserAction(requestId, String(caught), epoch);
+    }
+  }
+
+  async function pickDefaultCwd() {
+    if (defaultCwdPicking) return;
+    setDefaultCwdPicking(true);
+    setDefaultCwdPickError(null);
+    try {
+      const outcome = await runFolderPick(() => true);
+      if (outcome.kind === "path") setDefaultCwd(outcome.path);
+      else if (outcome.kind === "transport") {
+        setDefaultCwdPickError("Baton Helper is not responding.");
+      } else if (outcome.kind === "error") {
+        setDefaultCwdPickError(outcome.message);
       }
     } finally {
-      setScratchCreating(false);
+      setDefaultCwdPicking(false);
     }
   }
 
@@ -12659,6 +12761,8 @@ export function App() {
           className="project-chooser"
           aria-labelledby="choose-project-heading"
           data-chooser-locked={chooserLocked ? "true" : "false"}
+          data-chooser-action={chooserActions.state.phase}
+          data-chooser-action-kind={chooserActions.state.action ?? ""}
         >
           <header className="project-chooser__intro">
             <h2 id="choose-project-heading">Choose a project</h2>
@@ -12681,7 +12785,7 @@ export function App() {
                   autoComplete="off"
                   spellCheck={false}
                   autoFocus
-                  disabled={chooserLocked}
+                  disabled={chooserLocked || chooserAction.busy}
                   onChange={(event) => setProjectInput(event.target.value)}
                 />
               </label>
@@ -12690,10 +12794,10 @@ export function App() {
                 className="project-chooser__pick"
                 data-action="pick-project-folder"
                 onClick={() => void pickProjectFolder()}
-                disabled={projectPickerBusy || chooserLocked}
-                aria-busy={projectPickerBusy || undefined}
+                disabled={chooserAction.busy || chooserLocked}
+                aria-busy={chooserAction.running === "pick" || undefined}
               >
-                {projectPickerBusy ? (
+                {chooserAction.running === "pick" ? (
                   <BusyLabel>Waiting for folder...</BusyLabel>
                 ) : (
                   "Select folder"
@@ -12738,10 +12842,10 @@ export function App() {
                 className="project-chooser__scratch"
                 data-action="start-without-folder"
                 onClick={() => void startWithoutFolder()}
-                disabled={scratchCreating || projectCreating || chooserLocked}
-                aria-busy={scratchCreating || undefined}
+                disabled={chooserAction.busy || chooserLocked}
+                aria-busy={chooserAction.running === "scratch" || undefined}
               >
-                {scratchCreating ? (
+                {chooserAction.running === "scratch" ? (
                   <BusyLabel>Preparing...</BusyLabel>
                 ) : (
                   "Start without a folder"
@@ -12752,11 +12856,13 @@ export function App() {
                 className="project-chooser__submit"
                 data-action="choose-project"
                 disabled={
-                  !projectChoiceState.canSubmit || projectCreating || chooserLocked
+                  !projectChoiceState.canSubmit ||
+                  chooserAction.busy ||
+                  chooserLocked
                 }
-                aria-busy={projectCreating || undefined}
+                aria-busy={chooserAction.running === "open" || undefined}
               >
-                {projectCreating ? (
+                {chooserAction.running === "open" ? (
                   <BusyLabel>Opening...</BusyLabel>
                 ) : (
                   projectChoiceState.actionLabel
@@ -12777,8 +12883,12 @@ export function App() {
                       type="button"
                       data-action="pick-recent-project"
                       data-project-root={project.root}
-                      onClick={() => setProjectInput(project.root)}
-                      disabled={chooserLocked}
+                      onClick={() => {
+                        chooserActions.clearError();
+                        setProjectPreviewError(null);
+                        setProjectInput(project.root);
+                      }}
+                      disabled={chooserLocked || chooserAction.busy}
                     >
                       <span className="project-chooser__recent-name">{project.name}</span>
                       <span className="project-chooser__recent-path">
@@ -14587,17 +14697,20 @@ export function App() {
               name="defaultCwd"
               type="text"
               value={defaultCwd}
-              onChange={(event) => setDefaultCwd(event.target.value)}
+              onChange={(event) => {
+                setDefaultCwdPickError(null);
+                setDefaultCwd(event.target.value);
+              }}
             />
           </label>
           <button
             type="button"
             data-action="pick-default-cwd"
-            onClick={() => void pickProjectFolder(setDefaultCwd, false)}
-            disabled={projectPickerBusy}
-            aria-busy={projectPickerBusy || undefined}
+            onClick={() => void pickDefaultCwd()}
+            disabled={defaultCwdPicking}
+            aria-busy={defaultCwdPicking || undefined}
           >
-            {projectPickerBusy ? (
+            {defaultCwdPicking ? (
               <BusyLabel>Waiting for folder...</BusyLabel>
             ) : (
               "Select folder"
@@ -14615,6 +14728,23 @@ export function App() {
             Save directory
           </button>
         </div>
+        {defaultCwdPickError ? (
+          <div
+            className="session-error session-error--row"
+            role="alert"
+            data-default-cwd-error
+          >
+            <span>{transportDetailMessage(defaultCwdPickError)}</span>
+            <button
+              type="button"
+              className="session-error__retry"
+              data-action="retry-default-cwd-pick"
+              onClick={() => void pickDefaultCwd()}
+            >
+              Try again
+            </button>
+          </div>
+        ) : null}
         <h3>Agent launch defaults</h3>
         <div className="picker-row">
           <label>

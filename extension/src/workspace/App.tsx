@@ -4369,7 +4369,6 @@ export function App() {
 
   useEffect(() => {
     if (!chooseProjectView) return;
-    chooserActions.clearError();
     setProjectPreviewError(null);
     if (chooserGate.phase !== "ready" || bridge.kind !== "connected") {
       setProjectChoiceChecking(false);
@@ -5006,7 +5005,6 @@ export function App() {
       setHostUsage(parseHostUsage(status.usage));
       dispatchHostHealth({ type: "boot-connected" });
       applyChooserGate({ type: "retry-ok" });
-      chooserActions.clearError();
       setProjectPreviewError(null);
       setError((current) =>
         current && isTransportError(current) ? null : current,
@@ -12793,7 +12791,10 @@ export function App() {
                   spellCheck={false}
                   autoFocus
                   disabled={chooserLocked || chooserAction.busy}
-                  onChange={(event) => setProjectInput(event.target.value)}
+                  onChange={(event) => {
+                    chooserActions.clearError();
+                    setProjectInput(event.target.value);
+                  }}
                 />
               </label>
               <button
@@ -12892,6 +12893,7 @@ export function App() {
                       data-project-root={project.root}
                       onClick={() => {
                         chooserActions.clearError();
+                        if (project.root === projectInput) return;
                         setProjectPreviewError(null);
                         setProjectInput(project.root);
                       }}

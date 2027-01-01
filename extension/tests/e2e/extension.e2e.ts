@@ -1628,6 +1628,461 @@ async function proveUpdateRowLifecycle(workspace: import("playwright").Page) {
   }
 }
 
+async function installChooserActionGate(page: import("playwright").Page) {
+  await page.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    const gate = {
+      original,
+      hold: {} as Record<string, number>,
+      replies: {} as Record<string, unknown[]>,
+      calls: [] as string[],
+      held: [] as Array<{ command: string; resolve: (value: unknown) => void }>,
+    };
+    (
+      window as unknown as { __batonChooserGate?: typeof gate }
+    ).__batonChooserGate = gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const command = (message as { request?: { command?: string } } | null)
+        ?.request?.command;
+      if (command && command.startsWith("project-")) {
+        gate.calls.push(command);
+        const queued = gate.replies[command];
+        if (queued && queued.length > 0) return queued.shift();
+        const hold = gate.hold[command] ?? 0;
+        if (hold > 0) {
+          gate.hold[command] = hold - 1;
+          return await new Promise((resolve) => {
+            gate.held.push({ command, resolve });
+          });
+        }
+      }
+      return original(message);
+    }) as typeof runtime.sendMessage;
+  });
+}
+
+function holdChooserActionGate(
+  page: import("playwright").Page,
+  command: string,
+  count = 1,
+) {
+  return page.evaluate(
+    ({ command, count }) => {
+      const gate = (
+        window as unknown as {
+          __batonChooserGate?: { hold: Record<string, number> };
+        }
+      ).__batonChooserGate;
+      if (!gate) throw new Error("chooser action gate missing");
+      gate.hold[command] = (gate.hold[command] ?? 0) + count;
+    },
+    { command, count },
+  );
+}
+
+function queueChooserActionGateReply(
+  page: import("playwright").Page,
+  command: string,
+  reply: unknown,
+) {
+  return page.evaluate(
+    ({ command, reply }) => {
+      const gate = (
+        window as unknown as {
+          __batonChooserGate?: { replies: Record<string, unknown[]> };
+        }
+      ).__batonChooserGate;
+      if (!gate) throw new Error("chooser action gate missing");
+      (gate.replies[command] ??= []).push(reply);
+    },
+    { command, reply },
+  );
+}
+
+function chooserActionGateCalls(
+  page: import("playwright").Page,
+): Promise<string[]> {
+  return page.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonChooserGate?: { calls: string[] } }
+    ).__batonChooserGate;
+    return gate?.calls ? [...gate.calls] : [];
+  });
+}
+
+function waitChooserActionGateHeld(
+  page: import("playwright").Page,
+  command: string,
+  count = 1,
+) {
+  return page.waitForFunction(
+    ({ command, count }) => {
+      const gate = (
+        window as unknown as {
+          __batonChooserGate?: { held: Array<{ command: string }> };
+        }
+      ).__batonChooserGate;
+      return (
+        (gate?.held.filter((entry) => entry.command === command).length ?? 0) >=
+        count
+      );
+    },
+    { command, count },
+    { timeout: 15000 },
+  );
+}
+
+function resolveChooserActionGateHeld(
+  page: import("playwright").Page,
+  command: string,
+  reply: unknown,
+) {
+  return page.evaluate(
+    ({ command, reply }) => {
+      const gate = (
+        window as unknown as {
+          __batonChooserGate?: {
+            held: Array<{
+              command: string;
+              resolve: (value: unknown) => void;
+            }>;
+          };
+        }
+      ).__batonChooserGate;
+      const index =
+        gate?.held.findIndex((entry) => entry.command === command) ?? -1;
+      if (!gate || index < 0) {
+        throw new Error(
+          `missing held ${command} (calls=${JSON.stringify(gate?.calls ?? [])} held=${JSON.stringify(
+            (gate?.held ?? []).map((entry: { command: string }) => entry.command),
+          )})`,
+        );
+      }
+      const [entry] = gate.held.splice(index, 1);
+      if (!entry) throw new Error(`missing held ${command}`);
+      entry.resolve(reply);
+    },
+    { command, reply },
+  );
+}
+
+async function removeChooserActionGate(page: import("playwright").Page) {
+  await page.evaluate(() => {
+    const runtime = chrome.runtime as unknown as { sendMessage: unknown };
+    const gate = (
+      window as unknown as {
+        __batonChooserGate?: { original?: unknown };
+      }
+    ).__batonChooserGate;
+    if (gate?.original) runtime.sendMessage = gate.original;
+    delete (window as unknown as { __batonChooserGate?: unknown })
+      .__batonChooserGate;
+  });
+}
+
+/// Proves the project chooser's three transitions share one lifecycle: while
+/// a held project-create is in flight the Open project button shows a spinner
+/// with aria-busy and every other chooser control is disabled, a click on
+/// another control sends nothing, a host error keeps the chooser on the same
+/// input with the plain error and idle controls, and editing clears it. The
+/// Select folder picker runs through the same single action, polls pending to
+/// done, and applies its path once. A late project-choice preview reply never
+/// clears the failed action's error.
+async function proveChooserActionLifecycle(
+  workspace: import("playwright").Page,
+  projectDir: string,
+) {
+  await installChooserActionGate(workspace);
+  const input = workspace.locator('input[name="projectPath"]');
+  await input.fill(projectDir);
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-project-preview]")
+        ?.getAttribute("data-state") === "existing",
+    undefined,
+    { timeout: 15000 },
+  );
+
+  await holdChooserActionGate(workspace, "project-create", 1);
+  await workspace.locator('[data-action="choose-project"]').click();
+  await waitChooserActionGateHeld(workspace, "project-create", 1);
+  const busy = await workspace.evaluate(() => {
+    const section = document.querySelector(".project-chooser");
+    const button = (action: string) =>
+      section?.querySelector<HTMLButtonElement>(`[data-action="${action}"]`);
+    const open = button("choose-project");
+    const pick = button("pick-project-folder");
+    const scratch = button("start-without-folder");
+    const field = section?.querySelector<HTMLInputElement>(
+      'input[name="projectPath"]',
+    );
+    return {
+      state: section?.getAttribute("data-chooser-action") ?? null,
+      kind: section?.getAttribute("data-chooser-action-kind") ?? null,
+      openText: open?.textContent?.trim() ?? null,
+      openDisabled: open?.disabled ?? null,
+      openBusy: open?.getAttribute("aria-busy") ?? null,
+      openSpinner: open?.querySelector("[data-spinner]") !== null,
+      pickDisabled: pick?.disabled ?? null,
+      pickBusy: pick?.getAttribute("aria-busy") ?? null,
+      scratchDisabled: scratch?.disabled ?? null,
+      scratchBusy: scratch?.getAttribute("aria-busy") ?? null,
+      fieldDisabled: field?.disabled ?? null,
+    };
+  });
+  if (
+    busy.state !== "running" ||
+    busy.kind !== "open" ||
+    busy.openText !== "Opening..." ||
+    busy.openDisabled !== true ||
+    busy.openBusy !== "true" ||
+    !busy.openSpinner ||
+    busy.pickDisabled !== true ||
+    busy.pickBusy !== null ||
+    busy.scratchDisabled !== true ||
+    busy.scratchBusy !== null ||
+    busy.fieldDisabled !== true
+  ) {
+    throw new Error(
+      `the held chooser action is not locked: ${JSON.stringify(busy)}`,
+    );
+  }
+  if (process.env.BATON_E2E_CHOOSER_ACTION_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_CHOOSER_ACTION_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace.evaluate(() => {
+    document
+      .querySelector<HTMLButtonElement>('[data-action="start-without-folder"]')
+      ?.click();
+    document
+      .querySelector<HTMLButtonElement>('[data-action="pick-project-folder"]')
+      ?.click();
+    document
+      .querySelector<HTMLButtonElement>('[data-action="choose-project"]')
+      ?.click();
+  });
+  await Bun.sleep(200);
+  const heldCalls = await chooserActionGateCalls(workspace);
+  if (
+    heldCalls.filter((command) => command === "project-create").length !== 1 ||
+    heldCalls.includes("project-scratch") ||
+    heldCalls.includes("project-pick-folder")
+  ) {
+    throw new Error(
+      `a held chooser action accepted a second transition: ${JSON.stringify(heldCalls)}`,
+    );
+  }
+  await resolveChooserActionGateHeld(workspace, "project-create", {
+    ok: true,
+    response: {
+      ok: false,
+      error: { message: "That folder cannot be opened." },
+    },
+  });
+  await workspace.waitForFunction(
+    () => {
+      const section = document.querySelector(".project-chooser");
+      const preview = section?.querySelector("[data-project-preview]");
+      const open = section?.querySelector<HTMLButtonElement>(
+        '[data-action="choose-project"]',
+      );
+      const pick = section?.querySelector<HTMLButtonElement>(
+        '[data-action="pick-project-folder"]',
+      );
+      const scratch = section?.querySelector<HTMLButtonElement>(
+        '[data-action="start-without-folder"]',
+      );
+      return (
+        section?.getAttribute("data-chooser-action") === "error" &&
+        section?.getAttribute("data-chooser-action-kind") === "open" &&
+        preview?.getAttribute("data-state") === "error" &&
+        preview.textContent?.includes("That folder cannot be opened.") ===
+          true &&
+        open?.disabled === true &&
+        open.getAttribute("aria-busy") === null &&
+        open.querySelector("[data-spinner]") === null &&
+        pick?.disabled === false &&
+        scratch?.disabled === false
+      );
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  if ((await workspace.locator('[data-choose-project="true"]').count()) !== 1) {
+    throw new Error("a failed chooser action left the chooser");
+  }
+  await input.fill(`${projectDir} `);
+  await workspace.waitForFunction(
+    () => {
+      const section = document.querySelector(".project-chooser");
+      return (
+        section?.getAttribute("data-chooser-action") === "idle" &&
+        section
+          ?.querySelector("[data-project-preview]")
+          ?.getAttribute("data-state") === "existing"
+      );
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+
+  await input.fill("");
+  await holdChooserActionGate(workspace, "project-pick-folder", 1);
+  await queueChooserActionGateReply(workspace, "project-pick-status", {
+    ok: true,
+    response: { ok: true, result: { state: "pending" } },
+  });
+  await queueChooserActionGateReply(workspace, "project-pick-status", {
+    ok: true,
+    response: { ok: true, result: { state: "done", path: projectDir } },
+  });
+  await workspace.locator('[data-action="pick-project-folder"]').click();
+  await waitChooserActionGateHeld(workspace, "project-pick-folder", 1);
+  const picking = await workspace.evaluate(() => {
+    const section = document.querySelector(".project-chooser");
+    const pick = section?.querySelector<HTMLButtonElement>(
+      '[data-action="pick-project-folder"]',
+    );
+    const open = section?.querySelector<HTMLButtonElement>(
+      '[data-action="choose-project"]',
+    );
+    return {
+      state: section?.getAttribute("data-chooser-action") ?? null,
+      kind: section?.getAttribute("data-chooser-action-kind") ?? null,
+      text: pick?.textContent?.trim() ?? null,
+      busy: pick?.getAttribute("aria-busy") ?? null,
+      spinner: pick?.querySelector("[data-spinner]") !== null,
+      openDisabled: open?.disabled ?? null,
+    };
+  });
+  if (
+    picking.state !== "running" ||
+    picking.kind !== "pick" ||
+    picking.text !== "Waiting for folder..." ||
+    picking.busy !== "true" ||
+    !picking.spinner ||
+    picking.openDisabled !== true
+  ) {
+    throw new Error(
+      `the held folder picker is not locked: ${JSON.stringify(picking)}`,
+    );
+  }
+  await resolveChooserActionGateHeld(workspace, "project-pick-folder", {
+    ok: true,
+    response: { ok: true, result: { pick_id: "pick-e2e" } },
+  });
+  await workspace.waitForFunction(
+    (expected) => {
+      const section = document.querySelector(".project-chooser");
+      return (
+        section?.getAttribute("data-chooser-action") === "idle" &&
+        (
+          section?.querySelector(
+            'input[name="projectPath"]',
+          ) as HTMLInputElement | null
+        )?.value === expected &&
+        section
+          ?.querySelector("[data-project-preview]")
+          ?.getAttribute("data-state") === "existing"
+      );
+    },
+    projectDir,
+    { timeout: 15000 },
+  );
+
+  await holdChooserActionGate(workspace, "project-choice", 1);
+  await input.fill(`${projectDir} `);
+  await waitChooserActionGateHeld(workspace, "project-choice", 1);
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-project-preview]")
+        ?.getAttribute("data-state") === "checking",
+    undefined,
+    { timeout: 15000, polling: 50 },
+  );
+  await holdChooserActionGate(workspace, "project-scratch", 1);
+  await workspace.locator('[data-action="start-without-folder"]').click();
+  await waitChooserActionGateHeld(workspace, "project-scratch", 1);
+  await resolveChooserActionGateHeld(workspace, "project-scratch", {
+    ok: true,
+    response: {
+      ok: false,
+      error: { message: "Could not create the workspace." },
+    },
+  });
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector(".project-chooser")
+        ?.getAttribute("data-chooser-action") === "error" &&
+      document
+        .querySelector("[data-project-preview]")
+        ?.textContent?.includes("Could not create the workspace.") === true,
+    undefined,
+    { timeout: 15000 },
+  );
+  await resolveChooserActionGateHeld(workspace, "project-choice", {
+    ok: true,
+    response: {
+      ok: true,
+      result: {
+        path: projectDir,
+        name: projectDir.split("/").pop() ?? "",
+        exists: true,
+        will_create: false,
+        is_git: false,
+      },
+    },
+  });
+  await Bun.sleep(300);
+  const afterLatePreview = await workspace.evaluate(() => {
+    const section = document.querySelector(".project-chooser");
+    const preview = section?.querySelector("[data-project-preview]");
+    return {
+      state: section?.getAttribute("data-chooser-action") ?? null,
+      previewState: preview?.getAttribute("data-state") ?? null,
+      text: preview?.textContent ?? "",
+      spinners: section?.querySelectorAll("[data-spinner]").length ?? 0,
+    };
+  });
+  if (
+    afterLatePreview.state !== "error" ||
+    afterLatePreview.previewState !== "error" ||
+    !afterLatePreview.text.includes("Could not create the workspace.") ||
+    afterLatePreview.spinners !== 0
+  ) {
+    throw new Error(
+      `a late preview reply cleared the chooser action error: ${JSON.stringify(afterLatePreview)}`,
+    );
+  }
+  await removeChooserActionGate(workspace);
+  await input.fill(projectDir);
+  await workspace.waitForFunction(
+    () => {
+      const section = document.querySelector(".project-chooser");
+      return (
+        section?.getAttribute("data-chooser-action") === "idle" &&
+        section
+          ?.querySelector("[data-project-preview]")
+          ?.getAttribute("data-state") === "existing"
+      );
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+}
+
 async function removeThreadDeleteGate(page: import("playwright").Page) {
   await page.evaluate(() => {
     const gate = (
@@ -3281,6 +3736,7 @@ try {
     if (gate?.original) runtime.sendMessage = gate.original;
     delete (window as unknown as { __batonListGate?: unknown }).__batonListGate;
   });
+  await proveChooserActionLifecycle(workspace, projectDir);
   await chooserInput.fill(projectDir);
   await workspace.waitForFunction(
     () =>

@@ -272,9 +272,8 @@ def main() -> int:
         error = str(exc)
     finally:
         try:
-            os.write(master, b"\x03")
-            pump(master, 0.3, transcript)
-            os.write(master, b"\x03")
+            os.write(master, b"/quit\r")
+            pump(master, 0.5, transcript)
         except OSError:
             pass
         exit_code = reap(pid, 5)

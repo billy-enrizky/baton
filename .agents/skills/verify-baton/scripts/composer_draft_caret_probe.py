@@ -181,6 +181,7 @@ def main() -> int:
             raise RuntimeError("the first tab restored the caret at the end")
         (evidence / "screen-first-tab-caret.txt").write_text(text + "\n")
 
+        send(master, b"\x15", transcript, 0.2)
         send(master, b"/quit\r", transcript, 0.5)
         exit_code = reap(pid, 5)
         reaped = True

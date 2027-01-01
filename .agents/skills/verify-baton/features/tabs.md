@@ -12,8 +12,8 @@ Goals:
 - Show each tab's position and a short title, with the active tab highlighted.
 - Switch with Alt plus a number from 1 through 9.
 - Keep one tab per thread, refresh its title, and close the tab when its thread is archived.
-- Keep an unsaved draft in its tab so switching away and back does not lose it.
-- Keep composer text with the thread it was typed in.
+- Keep an unsaved draft and its composer caret in its tab so switching away and back does not lose them.
+- Keep composer text and its caret with the thread it was typed in.
 - Keep a live turn running when its tab is not active, with its stream and tool rows preserved.
 - Show one secondary pane for another open tab, with a focus swap between the two panes.
 
@@ -46,7 +46,7 @@ Non-goals:
 - During a live orchestration, the cycle walks the orchestrator and every worker whose thread id the run has published, in plan order. A worker whose publish raced its stored row joins the strip on the next Tab press; a worker tab the reader closed on purpose stays closed.
 - Archiving a thread removes its tab. Archiving the active thread still starts `/new`, and the new draft gets its own tab.
 - A draft that has never been sent has no store row. Its tab stores the whole thread row, so switching back restores its title, provider, model, cwd, permission mode, and goal before the first message persists it.
-- Composer text is saved under the current thread id on every thread open and restored for the thread being opened, so a tab switch never sends one thread's draft to another. Archiving a thread drops its saved composer text.
+- Composer text and its caret are saved under the current thread id on every thread open and restored for the thread being opened, so a tab switch never sends one thread's draft to another and returning to a mid-draft caret keeps its place. An emptied draft clears both, archiving drops them, and a restored caret clamps to the text length.
 - A tab whose working directory differs from the previous tab reloads that directory's prompt history, custom commands, and banner. `/new`, `/task`, `/open`, `/threads`, and every tab switch use the same refresh.
 - Permission mode, session mode, goal, and an orchestration-derived title refresh the active tab's stored row.
 - The strip is only drawn on the normal transcript surface. Full-screen report, multi, review, and activity surfaces keep their existing layouts.
@@ -60,6 +60,8 @@ Non-goals:
 ## Approach
 
 `TuiState` holds `open_tabs: Vec<OpenThreadTab>`, and each tab holds a `ThreadRow`. Threads that exist in the store are authoritative; a tab's stored row is the fallback for an unsaved draft. `remember_open_thread` updates an existing tab by id or appends a new one, and `forget_open_tab` removes one on archive.
+
+`stash_composer` saves the active thread's composer text, caret, images, and files under its thread id, and `restore_composer` loads them for the new active thread. The caret lives in `thread_draft_cursors` and is clamped to the draft's character length on save and restore; an emptied draft removes the saved caret. `forget_open_tab` removes both entries on archive, the active archive clears the composer before `/new` so the archived draft is not stashed again, and closing a persisted thread keeps its entries for a later reopen.
 
 Every path that replaces `state.thread` calls `remember_open_thread` with the same row. The turn-finished refresh, an orchestration title derivation, and the draft config setters call `sync_active_tab` or `remember_open_thread` so the active tab never reports a stale title or mode. `switch_open_tab` reads the tab, prefers the stored thread when it exists, and otherwise calls `load_thread_state` with the tab row.
 
@@ -90,7 +92,8 @@ The key handler reads Alt plus a digit before overlay handling. It checks the pe
 | A worker publish loses the race against its stored row | `materialize_worker_tabs` adds the missing tab on the next Tab press, while `tab_opened` keeps a tab the reader closed closed; `tab_materializes_worker_tabs_missing_from_the_strip` proves both halves. |
 | Unsaved draft lost on a switch | The tab stores the full row and `switch_open_tab` falls back to it when the store has no row. |
 | Stale draft mode or title | `apply_permission_mode`, `set_session_mode`, `set_goal_state`, the orchestration title derivation, and the turn-finished refresh update the tab row. |
-| Composer text follows a tab switch | `stash_composer` saves the active thread's text before the swap, and `restore_composer` loads the target thread's text after it. |
+| Composer text or caret follows a tab switch | `stash_composer` saves the active thread's text and caret before the swap, and `restore_composer` loads the target thread's text and caret after it. |
+| A restored caret jumps to the end | `thread_draft_cursors` saves the caret with the draft, `restore_composer` applies it after `set_input`, and both save and restore clamp to the text length; `tab_switches_keep_each_drafts_caret` and `a_restored_draft_caret_is_clamped_to_the_text` prove it. |
 | Switching tears a live turn | `save_run_state` and `restore_run_state` move the running flag, queued provider, stream, tool rows, and live subagents with the thread. The `thread-run-state-machine` gate checks that a switch preserves every thread's state. |
 | A background finish leaves a tab stuck running | The non-active `TurnFinished` branch clears the stored running flag and live buffers even when another tab is active. |
 | A worker thread grows the background map | Only a thread with an open tab is tracked; `a_worker_turn_does_not_create_a_background_tab` proves it. |
@@ -112,6 +115,14 @@ The key handler reads Alt plus a digit before overlay handling. It checks the pe
 
 Start Baton in a clean home. The composer opens with one thread and no strip. Run `/new second`. The strip shows `1:New thread` and `2:second`. Press Alt+1 to return to the first thread, then Alt+2 to return to the unsaved draft. Alt+9 reports `no tab 9`. Run `/new tab3` through `/new tab10`; tab 10 stays visible in a sliding window with `...` on the left, Tab wraps to tab 1, and Shift+Tab returns to visible tab 10. The tabs probe writes the screen after each step.
 
+The composer draft caret probe opens two tabs, moves the caret into each draft with Left, switches back and forth, types a marker, and checks the marker lands at the saved character instead of the end:
+
+```sh
+.agents/skills/verify-baton/scripts/composer_draft_caret_probe.py \
+  --binary "$PWD/target/debug/baton" \
+  --evidence-dir local_docs/verification/evidence
+```
+
 The background turn probe starts a fake Codex turn that streams `alpha `, waits, then streams `omega`. It switches to a new tab while the first delta is live, types a draft there, returns to see `alpha`, switches away again, waits for the `*` marker to clear after completion, returns to see `alpha omega`, and confirms the other tab's draft survived:
 
 ```sh
@@ -129,9 +140,12 @@ The background turn probe starts a fake Codex turn that streams `alpha `, waits,
 - `opening_threads_adds_tabs_and_alt_number_switches`
 - `opening_the_same_thread_keeps_one_tab`
 - `archiving_a_thread_removes_its_tab`
+- `archiving_the_active_thread_drops_its_draft_and_caret`
 - `alt_number_without_a_tab_reports_it`
 - `alt_number_restores_an_unsaved_draft_tab`
 - `tab_switches_keep_a_draft_per_thread`
+- `tab_switches_keep_each_drafts_caret`
+- `a_restored_draft_caret_is_clamped_to_the_text`
 - `the_tab_strip_keeps_the_active_worker_visible_past_nine_tabs`
 - `tab_cycles_through_more_than_nine_open_worker_tabs`
 - `tab_materializes_worker_tabs_missing_from_the_strip`
@@ -153,6 +167,7 @@ The background turn probe starts a fake Codex turn that streams `alpha `, waits,
 - `pane_picker_needs_another_open_tab`
 - `secondary_pane_renders_the_other_transcript`
 - `tabs_probe.py`
+- `composer_draft_caret_probe.py`
 - `background_turn_probe.py`
 - `orchestrate_worker_probe.py --fake-codex`: Tab across the orchestrator and all three workers stayed at or under 15 ms against a 100 ms budget, and Shift+Tab and Alt+number matched. Every switch is proved by the unique banner title row, not the `opened` notice, because a notice stays in scrollback and can satisfy a later check without a switch. The live panel row click runs before the tab cycles, so a fast real worker cannot settle and remove the row first. `report_tab_probe.py`: Tab out of the settled report in 112 ms and Shift+Tab back in 60 ms against a 250 ms budget.
 - `pane_probe.py`

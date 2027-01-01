@@ -111,11 +111,17 @@ export type ProjectChoiceView = {
   actionLabel: string;
 };
 
+/// `error` is a folder preview that failed for the typed path, so submit stays
+/// disabled until the input changes. `actionError` is a failed Open project,
+/// Start without a folder, or Select folder attempt: it owns the message but
+/// leaves submit enabled when the same input still has a valid preview, so the
+/// user can retry without editing the folder.
 export function projectChoiceView(
   choice: ProjectChoice | null,
   error: string | null,
   checking: boolean,
   lockDetail: string | null = null,
+  actionError: string | null = null,
 ): ProjectChoiceView {
   if (lockDetail !== null) {
     return {
@@ -131,6 +137,14 @@ export function projectChoiceView(
       message: transportDetailMessage(error),
       canSubmit: false,
       actionLabel: "Open project",
+    };
+  }
+  if (actionError) {
+    return {
+      state: "error",
+      message: transportDetailMessage(actionError),
+      canSubmit: choice !== null,
+      actionLabel: choice?.will_create ? "Create project" : "Open project",
     };
   }
   if (checking) {

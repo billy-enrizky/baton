@@ -112,6 +112,39 @@ def without_windows_gate(steps)
   end
 end
 
+# The extension gates run Bun-native typecheck, lint, build, and tests over the
+# extension tree. The job is selected by the docs_only output the rest of the
+# workflow reads: every non-PR event reports docs_only=false, so the job runs on
+# every non-PR event, and a docs-only pull request skips it. The guard admits
+# this shape before the workflow uses it because the trusted base linter runs on
+# a pull request.
+EXTENSION_SELECTED_IF = "needs.changes.outputs.docs_only == false".freeze
+EXTENSION_COMMANDS = [
+  "bun install --frozen-lockfile",
+  "bun run typecheck",
+  "bun run lint",
+  "bun run test",
+].freeze
+EXTENSION_GATE = "check_gate extension".freeze
+EXTENSION_GATE_IF =
+  "if [ \x27${{ needs.changes.outputs.docs_only }}\x27 = \"false\" ]; then extension_selected=true; else extension_selected=false; fi".freeze
+EXTENSION_GATE_CALL =
+  "check_gate extension \"$extension_selected\" \x27${{ needs.extension.result }}\x27".freeze
+
+def extension_selection_form(job)
+  if_value = job["if"].to_s.delete("\x27\x22").gsub(/\s+/, " ").strip
+  needs = Array(job["needs"]).map(&:to_s)
+  "selected" if if_value == EXTENSION_SELECTED_IF && needs == ["changes"]
+end
+
+def without_extension_gate(steps)
+  Array(steps).map do |step|
+    run = step["run"].to_s
+    next step unless run.include?("extension_selected") || run.include?(EXTENSION_GATE)
+    step.merge("run" => run.lines.reject { |line| line.include?("extension") }.join)
+  end
+end
+
 head_path, base_path, allow_change, bootstrap = ARGV
 allow_change = allow_change == "true"
 bootstrap = bootstrap == "true"
@@ -521,6 +554,10 @@ ALLOWED_ADDED_JOBS = {
     "commands" => WINDOWS_COMMANDS,
     "if" => "github.event_name != pull_request",
   },
+  "extension" => {
+    "commands" => EXTENSION_COMMANDS,
+    "if" => EXTENSION_SELECTED_IF,
+  },
 }.freeze
 
 # Every job name the linter knows, and what it must run, independent of which
@@ -545,6 +582,9 @@ if changes_text.include?(SELECT_TESTS)
 end
 if Array(jobs["selection"]["steps"]).any? { |step| step["run"].to_s.include?("baseline-guard.sh") }
   known_commands["selection"] << "baseline-guard.sh"
+end
+if jobs["extension"].is_a?(Hash)
+  known_commands["extension"] = EXTENSION_COMMANDS
 end
 required_commands = known_commands.dup
 required_commands["check"] = required_commands["check"] + DEBT_COMMANDS unless jobs["debt"].is_a?(Hash)
@@ -588,7 +628,7 @@ elsif File.file?(base_path)
     fail!("CI013", "job added: #{name}") unless spec
     job = jobs[name]
     if_value = job["if"].to_s.delete("\x27\x22")
-    fail!("CI013", "added job #{name} must be push-only") unless if_value.include?(spec["if"])
+    fail!("CI013", "added job #{name} lost its selection condition") unless if_value.include?(spec["if"])
     text = Array(job["steps"]).map { |step| step["run"].to_s }.join("\n")
     spec["commands"].each do |command|
       budgeted = Regexp.new("budget\\.sh\"?\\s+\\d+\\s+\\S*" + Regexp.escape(command))
@@ -598,6 +638,11 @@ elsif File.file?(base_path)
     end
   end
   allowed_added = added
+  if jobs["extension"].is_a?(Hash)
+    unless extension_selection_form(jobs["extension"]) == "selected"
+      fail!("CI013", "extension job must be selected by changes.outputs.docs_only")
+    end
+  end
   removed = base_keys - head_jobs
   removed_with_surviving_checks = []
   unless removed.empty?
@@ -736,8 +781,17 @@ elsif File.file?(base_path)
       elsif verify_text.include?(WINDOWS_GATE)
         fail!("CI013", "verify must not gate windows while the job is push-only")
       end
+      if jobs["extension"].is_a?(Hash)
+        unless verify_text.include?(EXTENSION_GATE_IF) && verify_text.include?(EXTENSION_GATE_CALL)
+          fail!("CI013", "verify must gate the extension result once the extension job exists")
+        end
+      elsif verify_text.include?("extension_selected") || verify_text.include?(EXTENSION_GATE)
+        fail!("CI013", "verify must not gate extension while the job does not exist")
+      end
       head_job = head_job.merge("steps" => without_windows_gate(head_job["steps"]))
       base_job = base_job.merge("steps" => without_windows_gate(base_job["steps"]))
+      head_job = head_job.merge("steps" => without_extension_gate(head_job["steps"]))
+      base_job = base_job.merge("steps" => without_extension_gate(base_job["steps"]))
     end
     head_shell = canonical_job_shell(head_job)
     base_shell = canonical_job_shell(base_job)

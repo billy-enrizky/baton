@@ -239,6 +239,42 @@ if [[ $code -eq 0 ]] || ! grep -q 'CI013 windows job must be push-only or select
   exit 1
 fi
 
+if ! output=$(bash "$root/check-ci.sh" --base "$valid" "$root/fixtures/check-ci/extension-selected-head.yml" 2>&1); then
+  echo "the pull-request-selected extension job was refused" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
+set +e
+output=$(bash "$root/check-ci.sh" --base "$valid" "$root/fixtures/check-ci/extension-selected-no-gate.yml" 2>&1)
+code=$?
+set -e
+if [[ $code -eq 0 ]] || ! grep -q 'CI013 verify must gate the extension result' <<< "$output"; then
+  echo "an extension job without a verify gate was accepted" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
+set +e
+output=$(bash "$root/check-ci.sh" --base "$valid" "$root/fixtures/check-ci/extension-wrong-selection.yml" 2>&1)
+code=$?
+set -e
+if [[ $code -eq 0 ]] || ! grep -q 'CI013 added job extension lost its selection condition' <<< "$output"; then
+  echo "an extension job with the wrong selection condition was accepted" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
+set +e
+output=$(bash "$root/check-ci.sh" --base "$valid" "$root/fixtures/check-ci/extension-unbudgeted.yml" 2>&1)
+code=$?
+set -e
+if [[ $code -eq 0 ]] || ! grep -q 'extension runs bun run lint outside ci/budget.sh' <<< "$output"; then
+  echo "an unbudgeted extension command was accepted" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
 if ! output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/windows-fail-closed-base.yml" "$root/fixtures/check-ci/windows-fail-closed-base.yml" 2>&1); then
   echo "the unchanged windows skip shape was refused" >&2
   printf '%s\n' "$output" >&2

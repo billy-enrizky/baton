@@ -808,6 +808,23 @@ import {
   type TabActivityKind,
 } from "./tabActivity";
 import {
+  INITIAL_TAB_ACTION,
+  beginTabAction,
+  clearTabActionFailure,
+  isTabActionCurrent,
+  resetTabActions,
+  retryTabAction,
+  tabActionDone,
+  tabActionFailed,
+  tabActionKey,
+  tabActionView,
+  tabRowKey,
+  revokeOriginKey,
+  activityTabKey,
+  type TabActionPayload,
+  type TabActionState,
+} from "./tabAction";
+import {
   TAB_MENTION_BLOCK_BYTES,
   TAB_MENTION_TOTAL_BYTES,
   findTabMentions,
@@ -1601,6 +1618,49 @@ function useScheduleActionController() {
   };
 }
 
+/// Owns the Browser tabs actions in a ref so each control keeps its own
+/// spinner and failure: a reply for an older request never clears a newer
+/// spinner or sets an error, and two tabs or controls can act at the same
+/// time.
+function useTabActionController() {
+  const stateRef = useRef<TabActionState>(INITIAL_TAB_ACTION);
+  const [state, setState] = useState<TabActionState>(INITIAL_TAB_ACTION);
+  function commit(next: TabActionState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    begin(payload: TabActionPayload) {
+      const next = beginTabAction(stateRef.current, payload);
+      commit(next.state);
+      return next.started ? next.requestId : null;
+    },
+    retry(key: string) {
+      const next = retryTabAction(stateRef.current, key);
+      if (next === null) return null;
+      commit(next.state);
+      return { requestId: next.requestId, payload: next.payload };
+    },
+    done(key: string, requestId: number) {
+      commit(tabActionDone(stateRef.current, key, requestId));
+    },
+    fail(key: string, requestId: number, message: string) {
+      commit(tabActionFailed(stateRef.current, key, requestId, message));
+    },
+    isCurrent(key: string, requestId: number) {
+      return isTabActionCurrent(stateRef.current, key, requestId);
+    },
+    clearFailure(key: string) {
+      commit(clearTabActionFailure(stateRef.current, key));
+    },
+    reset() {
+      commit(resetTabActions(stateRef.current));
+    },
+  };
+}
+
 /// Owns the Settings account profile switches in a ref so each provider keeps
 /// its own spinner and failure: a reply for an older switch never clears a
 /// newer one, and two providers can switch independently.
@@ -2307,6 +2367,38 @@ function ScheduleError({
   );
 }
 
+/// One plain inline error for a Browser tabs control with Try again that
+/// replays the exact failed payload.
+function TabActionError({
+  actionKey,
+  message,
+  onRetry,
+}: {
+  actionKey: string;
+  message: string | null;
+  onRetry: () => void;
+}) {
+  if (!message) return null;
+  return (
+    <div
+      className="session-error tab-action-error"
+      role="alert"
+      data-tab-action-error={actionKey}
+    >
+      <span>{transportDetailMessage(message)}</span>
+      <button
+        type="button"
+        className="session-error__retry"
+        data-action="retry-tab-action"
+        data-tab-action-retry={actionKey}
+        onClick={onRetry}
+      >
+        Try again
+      </button>
+    </div>
+  );
+}
+
 /// Owns the open preview's edit, save, and delete phases in a ref so a save or
 /// delete reply for another preview is dropped before it paints or closes.
 function useFileEditorController() {
@@ -2890,8 +2982,8 @@ export function App() {
   const [tabs, setTabs] = useState<TabInfo[]>([]);
   const [tabActivity, setTabActivity] = useState<TabActivityEntry[]>([]);
   const [tabsLoaded, setTabsLoaded] = useState(false);
-  const [tabsBusy, setTabsBusy] = useState(false);
-  const [browserAction, setBrowserAction] = useState<string | null>(null);
+  const tabActions = useTabActionController();
+  const tabListSeq = useRef(0);
   const [grants, setGrants] = useState<string[]>([]);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [openUrlValue, setOpenUrlValue] = useState("");
@@ -8438,144 +8530,443 @@ export function App() {
     }, 1500);
   }
 
-  async function openUrlFromMessage(url: string) {
-    if (browserAction !== null) return false;
-    setBrowserAction("message-open-url");
+  /// Starts one Browser tabs action from a control. Returns the request id or
+  /// null when the key already has a request in flight (a repeat click).
+  function startTabAction(payload: TabActionPayload): number | null {
+    const requestId = tabActions.begin(payload);
+    if (requestId === null) return null;
+    void runTabActionPayload(payload, requestId);
+    return requestId;
+  }
+
+  /// Replays the exact payload that failed on a control key.
+  function retryTabActionKey(key: string) {
+    const next = tabActions.retry(key);
+    if (next === null) return;
+    void runTabActionPayload(next.payload, next.requestId);
+  }
+
+  /// Runs one Browser tabs action. Only the newest request for its key paints
+  /// state, settles its spinner, or records a failure that keeps the exact
+  /// payload Try again replays.
+  async function runTabActionPayload(
+    payload: TabActionPayload,
+    requestId: number,
+  ): Promise<boolean> {
+    const key = tabActionKey(payload);
     setBrowserError(null);
-    setTurnNotice(null);
     try {
-      const opened = await openUrlAction(url, "Open from message");
-      setLastAction({ id: opened.actionId, kind: "open_url", label: `Opened ${url}` });
-      rememberOpenedTab(opened.actionId, "open_url", opened.tabId, url);
-      await readTabsNow();
+      switch (payload.kind) {
+        case "new-tab": {
+          const opened = await newTabAction("New tab");
+          if (!tabActions.isCurrent(key, requestId)) return true;
+          setLastAction({
+            id: opened.actionId,
+            kind: "new_tab",
+            label: "Opened a new tab",
+          });
+          rememberOpenedTab(opened.actionId, "new_tab", opened.tabId, "");
+          await refreshTabList();
+          break;
+        }
+        case "read-active": {
+          const active = await readActiveTab();
+          if (!tabActions.isCurrent(key, requestId)) return true;
+          setSnapshot(active);
+          break;
+        }
+        case "read-tabs": {
+          await loadTabList();
+          break;
+        }
+        case "open-url": {
+          const opened = await openUrlAction(payload.url, "Open URL");
+          if (!tabActions.isCurrent(key, requestId)) return true;
+          setLastAction({
+            id: opened.actionId,
+            kind: "open_url",
+            label: `Opened ${payload.url}`,
+          });
+          rememberOpenedTab(opened.actionId, "open_url", opened.tabId, payload.url);
+          setOpenUrlValue("");
+          await refreshTabList();
+          break;
+        }
+        case "search-web": {
+          const opened = await openSearchAction(payload.query, "Search the web");
+          if (!tabActions.isCurrent(key, requestId)) return true;
+          setLastAction({
+            id: opened.actionId,
+            kind: "open_search",
+            label: `Searched ${payload.query}`,
+          });
+          rememberOpenedTab(opened.actionId, "open_search", opened.tabId, "");
+          setOpenUrlValue("");
+          await refreshTabList();
+          break;
+        }
+        case "undo": {
+          await undoTabAction(payload.actionId);
+          if (!tabActions.isCurrent(key, requestId)) return true;
+          setLastAction(null);
+          await refreshTabList();
+          break;
+        }
+        case "enable-sessions": {
+          const granted = await requestSessionsPermission();
+          if (!tabActions.isCurrent(key, requestId)) return true;
+          setSessionsGranted(granted);
+          break;
+        }
+        case "close-origin": {
+          const result = await closeTabsMatching(payload.origin, "Close matching tabs");
+          if (!tabActions.isCurrent(key, requestId)) return true;
+          setLastAction({
+            id: result.actionId,
+            kind: "close_tabs_matching",
+            label: `Closed ${result.count} tabs from ${payload.origin}`,
+          });
+          setPendingCloseOrigin(null);
+          await refreshTabList();
+          break;
+        }
+        case "close-selected": {
+          const result = await closeTabsAction(payload.tabs, "Close selected tabs");
+          if (!tabActions.isCurrent(key, requestId)) return true;
+          setLastAction({
+            id: result.actionId,
+            kind: "close_tabs",
+            label: `Closed ${countLabel(result.count, "tab")}`,
+          });
+          setPendingCloseSelected(false);
+          setSelectedTabs([]);
+          await refreshTabList();
+          break;
+        }
+        case "revoke": {
+          try {
+            await revokeOrigin(payload.origin);
+          } finally {
+            await refreshGrants();
+          }
+          break;
+        }
+        case "message-open-url": {
+          const opened = await openUrlAction(payload.url, "Open from message");
+          if (!tabActions.isCurrent(key, requestId)) return true;
+          setLastAction({
+            id: opened.actionId,
+            kind: "open_url",
+            label: `Opened ${payload.url}`,
+          });
+          rememberOpenedTab(opened.actionId, "open_url", opened.tabId, payload.url);
+          await refreshTabList();
+          break;
+        }
+        case "switch-activity": {
+          let info: chrome.tabs.Tab;
+          try {
+            info = await chrome.tabs.get(payload.tabId);
+          } catch {
+            if (tabActions.isCurrent(key, requestId)) {
+              updateTabActivity((entries) => markTabClosed(entries, payload.tabId));
+              tabActions.fail(key, requestId, "Tab is no longer open");
+            }
+            return false;
+          }
+          const tab: TabInfo = {
+            id: payload.tabId,
+            windowId: info.windowId ?? payload.windowId,
+            title: info.title ?? payload.title,
+            url: info.url ?? payload.url,
+            active: info.active,
+            pinned: info.pinned,
+            muted: info.mutedInfo?.muted ?? false,
+            discarded: info.discarded,
+            incognito: info.incognito,
+            groupId: info.groupId ?? -1,
+            index: info.index ?? 0,
+          };
+          const result = await focusTabAction(tab, "Switch to tab");
+          if (!tabActions.isCurrent(key, requestId)) return true;
+          setLastAction({
+            id: result.actionId,
+            kind: "focus_tab",
+            label: `Focused ${tab.title || tab.url}`,
+          });
+          await refreshTabList();
+          break;
+        }
+        case "focus": {
+          const result = await focusTabAction(payload.tab, "Focus tab");
+          if (!tabActions.isCurrent(key, requestId)) return true;
+          setLastAction({
+            id: result.actionId,
+            kind: "focus_tab",
+            label: `Focused ${payload.tab.title || payload.tab.url}`,
+          });
+          await refreshTabList();
+          break;
+        }
+        case "read": {
+          const read = await readTab(payload.tab);
+          if (!tabActions.isCurrent(key, requestId)) return true;
+          setSnapshot(read);
+          break;
+        }
+        case "allow-read": {
+          const origin = originOf(payload.tab.url);
+          if (!origin) return false;
+          await grantOrigin(origin);
+          await refreshGrants();
+          const read = await readTab(payload.tab);
+          if (!tabActions.isCurrent(key, requestId)) return true;
+          setSnapshot(read);
+          break;
+        }
+        case "pin": {
+          const result = await setPinnedAction(
+            payload.tab,
+            payload.pinned,
+            payload.pinned ? "Pin tab" : "Unpin tab",
+          );
+          if (!tabActions.isCurrent(key, requestId)) return true;
+          setLastAction({
+            id: result.actionId,
+            kind: "pin_tab",
+            label: `${payload.pinned ? "Pinned" : "Unpinned"} ${
+              payload.tab.title || payload.tab.url
+            }`,
+          });
+          await refreshTabList();
+          break;
+        }
+        case "mute": {
+          const result = await setMutedAction(
+            payload.tab,
+            payload.muted,
+            payload.muted ? "Mute tab" : "Unmute tab",
+          );
+          if (!tabActions.isCurrent(key, requestId)) return true;
+          setLastAction({
+            id: result.actionId,
+            kind: "mute_tab",
+            label: `${payload.muted ? "Muted" : "Unmuted"} ${
+              payload.tab.title || payload.tab.url
+            }`,
+          });
+          await refreshTabList();
+          break;
+        }
+        case "reload": {
+          const result = await reloadTabAction(payload.tab, "Reload tab");
+          if (!tabActions.isCurrent(key, requestId)) return true;
+          setLastAction({
+            id: result.actionId,
+            kind: "reload_tab",
+            label: `Reloaded ${payload.tab.title || payload.tab.url}`,
+          });
+          await refreshTabList();
+          break;
+        }
+        case "duplicate": {
+          const result = await duplicateTabAction(payload.tab, "Duplicate tab");
+          if (!tabActions.isCurrent(key, requestId)) return true;
+          setLastAction({
+            id: result.actionId,
+            kind: "duplicate_tab",
+            label: `Duplicated ${payload.tab.title || payload.tab.url}`,
+          });
+          rememberOpenedTab(result.actionId, "duplicate_tab", result.tabId, payload.tab.url);
+          await refreshTabList();
+          break;
+        }
+        case "move": {
+          const result = await moveTabAction(payload.tab, "Move tab to a new window");
+          if (!tabActions.isCurrent(key, requestId)) return true;
+          setLastAction({
+            id: result.actionId,
+            kind: "move_tab",
+            label: `Moved ${payload.tab.title || payload.tab.url} to a new window`,
+          });
+          await refreshTabList();
+          break;
+        }
+        case "discard": {
+          const result = await discardTabAction(payload.tab, "Discard tab");
+          if (!tabActions.isCurrent(key, requestId)) return true;
+          setLastAction({
+            id: result.actionId,
+            kind: "discard_tab",
+            label: `Discarded ${payload.tab.title || payload.tab.url}`,
+          });
+          await refreshTabList();
+          break;
+        }
+        case "group": {
+          const result = await groupTabsAction(payload.tab, "Group tabs");
+          if (!tabActions.isCurrent(key, requestId)) return true;
+          setLastAction({
+            id: result.actionId,
+            kind: "group_tabs",
+            label: `Grouped ${result.count} tabs from ${
+              originOf(payload.tab.url) ?? "this site"
+            }`,
+          });
+          await refreshTabList();
+          break;
+        }
+        case "rename": {
+          const result = await renameTabAction(payload.tab, payload.name, "Rename tab");
+          if (!tabActions.isCurrent(key, requestId)) return true;
+          setLastAction({
+            id: result.actionId,
+            kind: "rename_tab",
+            label: `Renamed ${payload.tab.title || payload.tab.url} to ${payload.name}`,
+          });
+          setPendingRename(null);
+          await refreshTabList();
+          break;
+        }
+        case "grant-rename": {
+          const origin = originOf(payload.tab.url);
+          if (!origin) return false;
+          await grantOrigin(origin);
+          await refreshGrants();
+          const result = await renameTabAction(payload.tab, payload.name, "Rename tab");
+          if (!tabActions.isCurrent(key, requestId)) return true;
+          setLastAction({
+            id: result.actionId,
+            kind: "rename_tab",
+            label: `Renamed ${payload.tab.title || payload.tab.url} to ${payload.name}`,
+          });
+          setPendingRename(null);
+          await refreshTabList();
+          break;
+        }
+        case "navigate": {
+          const result = await updateTabUrlAction(payload.tab, payload.url, "Update tab URL");
+          if (!tabActions.isCurrent(key, requestId)) return true;
+          setLastAction({
+            id: result.actionId,
+            kind: "update_tab",
+            label: `Updated ${payload.tab.title || payload.tab.url} to ${payload.url}`,
+          });
+          setPendingNavigate(null);
+          await refreshTabList();
+          break;
+        }
+        case "close": {
+          const closed = await closeTabAction(payload.tab, "Close tab");
+          if (!tabActions.isCurrent(key, requestId)) return true;
+          setLastAction({
+            id: closed.actionId,
+            kind: "close_tab",
+            label: `Closed ${payload.tab.title || payload.tab.url}`,
+          });
+          setPendingClose(null);
+          await refreshTabList();
+          break;
+        }
+      }
+      if (tabActions.isCurrent(key, requestId)) tabActions.done(key, requestId);
       return true;
     } catch (caught) {
-      setTurnNotice(`Could not open the tab: ${transportDetailMessage(String(caught))}`);
+      if (tabActions.isCurrent(key, requestId)) {
+        tabActions.fail(key, requestId, String(caught));
+      }
+      if (payload.kind === "message-open-url") {
+        setTurnNotice(
+          `Could not open the tab: ${transportDetailMessage(String(caught))}`,
+        );
+      }
       return false;
-    } finally {
-      setBrowserAction(null);
     }
   }
 
-  async function switchToActivityTab(entry: TabActivityEntry) {
-    setBrowserAction(`activity:${entry.tabId}`);
-    setBrowserError(null);
-    let info: chrome.tabs.Tab;
+  /// Reads the tab list and everything derived from it. A newer read
+  /// supersedes an older reply, so an older list never rewinds the panel.
+  async function loadTabList(): Promise<void> {
+    const seq = ++tabListSeq.current;
+    const found = await readTabs();
+    if (seq !== tabListSeq.current) return;
+    setTabs(found);
+    setTabsLoaded(true);
+    setSelectedTabs((current) =>
+      current.filter((id) => found.some((tab) => tab.id === id)),
+    );
+    setPendingRename((current) =>
+      current && found.some((tab) => tab.id === current.id) ? current : null,
+    );
+    setPendingNavigate((current) =>
+      current && found.some((tab) => tab.id === current.id) ? current : null,
+    );
+    setPendingClose((current) =>
+      current !== null && found.some((tab) => tab.id === current) ? current : null,
+    );
+    await auditTabs(found);
+    await refreshGrants();
+    const granted = await hasSessionsPermission();
+    if (seq === tabListSeq.current) setSessionsGranted(granted);
+  }
+
+  /// Reloads the tab list after a settled action. A list failure is a notice,
+  /// not a failure of the action that already succeeded.
+  async function refreshTabList(): Promise<void> {
     try {
-      info = await chrome.tabs.get(entry.tabId);
-    } catch {
-      updateTabActivity((entries) => markTabClosed(entries, entry.tabId));
-      setBrowserError("Tab is no longer open");
-      setBrowserAction(null);
-      return;
-    }
-    const tab: TabInfo = {
-      id: entry.tabId,
-      windowId: info.windowId ?? entry.windowId,
-      title: info.title ?? entry.title,
-      url: info.url ?? entry.url,
-      active: info.active,
-      pinned: info.pinned,
-      muted: info.mutedInfo?.muted ?? false,
-      discarded: info.discarded,
-      incognito: info.incognito,
-      groupId: info.groupId ?? -1,
-      index: info.index ?? 0,
-    };
-    try {
-      const result = await focusTabAction(tab, "Switch to tab");
-      setLastAction({
-        id: result.actionId,
-        kind: "focus_tab",
-        label: `Focused ${tab.title || tab.url}`,
-      });
-      await readTabsNow();
+      await loadTabList();
     } catch (caught) {
       setBrowserError(String(caught));
-    } finally {
-      setBrowserAction(null);
     }
   }
 
-  async function readTabsNow() {
-    setTabsBusy(true);
-    setBrowserError(null);
-    try {
-      const found = await readTabs();
-      setTabs(found);
-      setTabsLoaded(true);
-      setSelectedTabs((current) =>
-        current.filter((id) => found.some((tab) => tab.id === id)),
-      );
-      setPendingRename((current) =>
-        current && found.some((tab) => tab.id === current.id) ? current : null,
-      );
-      setPendingNavigate((current) =>
-        current && found.some((tab) => tab.id === current.id) ? current : null,
-      );
-      await auditTabs(found);
-      await refreshGrants();
-      setSessionsGranted(await hasSessionsPermission());
-    } catch (caught) {
-      setBrowserError(String(caught));
-    } finally {
-      setTabsBusy(false);
-    }
+  function newTabNow() {
+    startTabAction({ kind: "new-tab" });
   }
 
-  async function searchNow() {
+  function readActivePage() {
+    startTabAction({ kind: "read-active" });
+  }
+
+  function readTabsNow() {
+    startTabAction({ kind: "read-tabs" });
+  }
+
+  function switchToActivityTab(entry: TabActivityEntry) {
+    startTabAction({
+      kind: "switch-activity",
+      tabId: entry.tabId,
+      windowId: entry.windowId,
+      title: entry.title,
+      url: entry.url,
+    });
+  }
+
+  function searchNow() {
     const query = openUrlValue.trim();
-    if (!query || browserAction !== null) return;
-    setBrowserAction("search-web");
-    setBrowserError(null);
-    try {
-      const opened = await openSearchAction(query, "Search the web");
-      setLastAction({ id: opened.actionId, kind: "open_search", label: `Searched ${query}` });
-      rememberOpenedTab(opened.actionId, "open_search", opened.tabId, "");
-      setOpenUrlValue("");
-      await readTabsNow();
-    } catch (caught) {
-      setBrowserError(String(caught));
-    } finally {
-      setBrowserAction(null);
-    }
+    if (!query) return;
+    startTabAction({ kind: "search-web", query });
   }
 
-  async function openUrlNow() {
+  function openUrlNow() {
     const url = openUrlValue.trim();
-    if (!url || browserAction !== null) return;
-    setBrowserAction("open-url");
-    setBrowserError(null);
-    try {
-      const opened = await openUrlAction(url, "Open URL");
-      setLastAction({ id: opened.actionId, kind: "open_url", label: `Opened ${url}` });
-      rememberOpenedTab(opened.actionId, "open_url", opened.tabId, url);
-      setOpenUrlValue("");
-      await readTabsNow();
-    } catch (caught) {
-      setBrowserError(String(caught));
-    } finally {
-      setBrowserAction(null);
-    }
+    if (!url) return;
+    startTabAction({ kind: "open-url", url });
   }
 
-  async function newTabNow() {
-    if (browserAction !== null) return;
-    setBrowserAction("new-tab");
-    setBrowserError(null);
-    try {
-      const opened = await newTabAction("New tab");
-      setLastAction({ id: opened.actionId, kind: "new_tab", label: "Opened a new tab" });
-      rememberOpenedTab(opened.actionId, "new_tab", opened.tabId, "");
-      await readTabsNow();
-    } catch (caught) {
-      setBrowserError(String(caught));
-    } finally {
-      setBrowserAction(null);
-    }
+  /// Opens a link from a message through the same broker and lifecycle; a
+  /// failed open keeps the message button's own notice.
+  async function openUrlFromMessage(url: string): Promise<boolean> {
+    const payload: TabActionPayload = { kind: "message-open-url", url };
+    const requestId = tabActions.begin(payload);
+    if (requestId === null) return false;
+    setTurnNotice(null);
+    return runTabActionPayload(payload, requestId);
   }
 
-  async function runRowAction(tab: TabInfo, action: string) {
+  /// Opens the rename, change URL, or close-origin form for a row, or starts
+  /// the broker action for the menu choices that run immediately.
+  function runRowAction(tab: TabInfo, action: string) {
     if (action === "rename") {
       setPendingNavigate(null);
       setPendingRename({ id: tab.id, value: tab.title });
@@ -8591,123 +8982,36 @@ export function App() {
       if (origin) setPendingCloseOrigin(origin);
       return;
     }
-    if (browserAction !== null) return;
-    setBrowserAction(`${action}:${tab.id}`);
-    setBrowserError(null);
-    try {
-      if (action === "pin") {
-        const pinned = !tab.pinned;
-        const result = await setPinnedAction(tab, pinned, pinned ? "Pin tab" : "Unpin tab");
-        setLastAction({
-          id: result.actionId,
-          kind: "pin_tab",
-          label: `${pinned ? "Pinned" : "Unpinned"} ${tab.title || tab.url}`,
-        });
-      } else if (action === "mute") {
-        const muted = !tab.muted;
-        const result = await setMutedAction(tab, muted, muted ? "Mute tab" : "Unmute tab");
-        setLastAction({
-          id: result.actionId,
-          kind: "mute_tab",
-          label: `${muted ? "Muted" : "Unmuted"} ${tab.title || tab.url}`,
-        });
-      } else if (action === "reload") {
-        const result = await reloadTabAction(tab, "Reload tab");
-        setLastAction({
-          id: result.actionId,
-          kind: "reload_tab",
-          label: `Reloaded ${tab.title || tab.url}`,
-        });
-      } else if (action === "duplicate") {
-        const result = await duplicateTabAction(tab, "Duplicate tab");
-        setLastAction({
-          id: result.actionId,
-          kind: "duplicate_tab",
-          label: `Duplicated ${tab.title || tab.url}`,
-        });
-        rememberOpenedTab(result.actionId, "duplicate_tab", result.tabId, tab.url);
-      } else if (action === "move") {
-        const result = await moveTabAction(tab, "Move tab to a new window");
-        setLastAction({
-          id: result.actionId,
-          kind: "move_tab",
-          label: `Moved ${tab.title || tab.url} to a new window`,
-        });
-      } else if (action === "discard") {
-        const result = await discardTabAction(tab, "Discard tab");
-        setLastAction({
-          id: result.actionId,
-          kind: "discard_tab",
-          label: `Discarded ${tab.title || tab.url}`,
-        });
-      } else if (action === "group") {
-        const result = await groupTabsAction(tab, "Group tabs");
-        setLastAction({
-          id: result.actionId,
-          kind: "group_tabs",
-          label: `Grouped ${result.count} tabs from ${originOf(tab.url) ?? "this site"}`,
-        });
-      } else if (action === "focus") {
-        const result = await focusTabAction(tab, "Focus tab");
-        setLastAction({
-          id: result.actionId,
-          kind: "focus_tab",
-          label: `Focused ${tab.title || tab.url}`,
-        });
-      } else {
-        return;
-      }
-      await readTabsNow();
-    } catch (caught) {
-      setBrowserError(String(caught));
-    } finally {
-      setBrowserAction(null);
+    if (action === "focus") {
+      startTabAction({ kind: "focus", tab });
+    } else if (action === "pin") {
+      startTabAction({ kind: "pin", tab, pinned: !tab.pinned });
+    } else if (action === "mute") {
+      startTabAction({ kind: "mute", tab, muted: !tab.muted });
+    } else if (action === "reload") {
+      startTabAction({ kind: "reload", tab });
+    } else if (action === "duplicate") {
+      startTabAction({ kind: "duplicate", tab });
+    } else if (action === "move") {
+      startTabAction({ kind: "move", tab });
+    } else if (action === "discard") {
+      startTabAction({ kind: "discard", tab });
+    } else if (action === "group") {
+      startTabAction({ kind: "group", tab });
     }
   }
 
-  async function closeOriginNow() {
+  function closeOriginNow() {
     const origin = pendingCloseOrigin;
     if (!origin) return;
-    setBrowserAction("close-origin");
-    setBrowserError(null);
-    try {
-      const result = await closeTabsMatching(origin, "Close matching tabs");
-      setLastAction({
-        id: result.actionId,
-        kind: "close_tabs_matching",
-        label: `Closed ${result.count} tabs from ${origin}`,
-      });
-      setPendingCloseOrigin(null);
-      await readTabsNow();
-    } catch (caught) {
-      setBrowserError(String(caught));
-      setPendingCloseOrigin(null);
-    } finally {
-      setBrowserAction(null);
-    }
+    startTabAction({ kind: "close-origin", origin });
   }
 
-  async function confirmClose(tab: TabInfo) {
-    setBrowserAction(`close:${tab.id}`);
-    setBrowserError(null);
-    try {
-      const closed = await closeTabAction(tab, "Close tab");
-      setLastAction({
-        id: closed.actionId,
-        kind: "close_tab",
-        label: `Closed ${tab.title || tab.url}`,
-      });
-      setPendingClose(null);
-      await readTabsNow();
-    } catch (caught) {
-      setBrowserError(String(caught));
-      setPendingClose(null);
-    } finally {
-      setBrowserAction(null);
-    }
+  function confirmClose(tab: TabInfo) {
+    startTabAction({ kind: "close", tab });
   }
 
-  async function confirmRename(tab: TabInfo) {
+  function confirmRename(tab: TabInfo) {
     const draft = pendingRename;
     if (!draft || draft.id !== tab.id) return;
     const name = draft.value.trim();
@@ -8715,65 +9019,29 @@ export function App() {
       setBrowserError("Enter a tab name");
       return;
     }
-    setBrowserAction(`rename:${tab.id}`);
-    setBrowserError(null);
-    try {
-      const result = await renameTabAction(tab, name, "Rename tab");
-      setLastAction({
-        id: result.actionId,
-        kind: "rename_tab",
-        label: `Renamed ${tab.title || tab.url} to ${name}`,
-      });
-      setPendingRename(null);
-      await readTabsNow();
-    } catch (caught) {
-      setBrowserError(String(caught));
-    } finally {
-      setBrowserAction(null);
-    }
+    startTabAction({ kind: "rename", tab, name });
   }
 
-  async function grantAndRename(tab: TabInfo) {
-    const origin = originOf(tab.url);
-    if (!origin) return;
-    setBrowserAction(`rename:${tab.id}`);
-    setBrowserError(null);
-    try {
-      await grantOrigin(origin);
-      await refreshGrants();
-    } catch (caught) {
-      setBrowserError(String(caught));
-      setBrowserAction(null);
+  function grantAndRename(tab: TabInfo) {
+    const draft = pendingRename;
+    if (!draft || draft.id !== tab.id) return;
+    const name = draft.value.trim();
+    if (!name) {
+      setBrowserError("Enter a tab name");
       return;
     }
-    setBrowserAction(null);
-    await confirmRename(tab);
+    startTabAction({ kind: "grant-rename", tab, name });
   }
 
-  async function confirmNavigate(tab: TabInfo) {
+  function confirmNavigate(tab: TabInfo) {
     const draft = pendingNavigate;
     if (!draft || draft.id !== tab.id) return;
-    const value = draft.value.trim();
-    if (!normalizeTabUrl(value)) {
+    const normalized = normalizeTabUrl(draft.value.trim());
+    if (!normalized) {
       setBrowserError("Enter an http or https URL");
       return;
     }
-    setBrowserAction(`navigate:${tab.id}`);
-    setBrowserError(null);
-    try {
-      const result = await updateTabUrlAction(tab, value, "Update tab URL");
-      setLastAction({
-        id: result.actionId,
-        kind: "update_tab",
-        label: `Updated ${tab.title || tab.url} to ${value}`,
-      });
-      setPendingNavigate(null);
-      await readTabsNow();
-    } catch (caught) {
-      setBrowserError(String(caught));
-    } finally {
-      setBrowserAction(null);
-    }
+    startTabAction({ kind: "navigate", tab, url: normalized });
   }
 
   function toggleTabSelected(tabId: number) {
@@ -8785,110 +9053,35 @@ export function App() {
     );
   }
 
-  async function confirmCloseSelected() {
+  function confirmCloseSelected() {
     const targets = tabs.filter((tab) => selectedTabs.includes(tab.id));
     if (targets.length === 0) {
       setPendingCloseSelected(false);
       return;
     }
-    setBrowserAction("close-selected");
-    setBrowserError(null);
-    try {
-      const result = await closeTabsAction(targets, "Close selected tabs");
-      setLastAction({
-        id: result.actionId,
-        kind: "close_tabs",
-        label: `Closed ${countLabel(result.count, "tab")}`,
-      });
-      setPendingCloseSelected(false);
-      setSelectedTabs([]);
-      await readTabsNow();
-    } catch (caught) {
-      setBrowserError(String(caught));
-      setPendingCloseSelected(false);
-    } finally {
-      setBrowserAction(null);
-    }
+    startTabAction({ kind: "close-selected", tabs: targets });
   }
 
-  async function undoLast() {
+  function undoLast() {
     if (!lastAction) return;
-    setBrowserAction("undo");
-    setBrowserError(null);
-    try {
-      await undoTabAction(lastAction.id);
-      setLastAction(null);
-      await readTabsNow();
-    } catch (caught) {
-      setBrowserError(String(caught));
-    } finally {
-      setBrowserAction(null);
-    }
+    startTabAction({ kind: "undo", actionId: lastAction.id });
   }
 
-  async function enableSessions() {
-    setBrowserAction("enable-sessions");
-    setBrowserError(null);
-    try {
-      setSessionsGranted(await requestSessionsPermission());
-    } catch (caught) {
-      setBrowserError(String(caught));
-    } finally {
-      setBrowserAction(null);
-    }
+  function enableSessions() {
+    startTabAction({ kind: "enable-sessions" });
   }
 
-  async function allowAndRead(tab: TabInfo) {
-    const origin = originOf(tab.url);
-    if (!origin) return;
-    setBrowserAction(`read:${tab.id}`);
-    setBrowserError(null);
-    try {
-      await grantOrigin(origin);
-      await refreshGrants();
-      setSnapshot(await readTab(tab));
-    } catch (caught) {
-      setBrowserError(String(caught));
-    } finally {
-      setBrowserAction(null);
-    }
+  function allowAndRead(tab: TabInfo) {
+    if (!originOf(tab.url)) return;
+    startTabAction({ kind: "allow-read", tab });
   }
 
-  async function readActivePage() {
-    setBrowserAction("read-active");
-    setBrowserError(null);
-    try {
-      setSnapshot(await readActiveTab());
-    } catch (caught) {
-      setBrowserError(String(caught));
-    } finally {
-      setBrowserAction(null);
-    }
+  function readGranted(tab: TabInfo) {
+    startTabAction({ kind: "read", tab });
   }
 
-  async function readGranted(tab: TabInfo) {
-    setBrowserAction(`read:${tab.id}`);
-    setBrowserError(null);
-    try {
-      setSnapshot(await readTab(tab));
-    } catch (caught) {
-      setBrowserError(String(caught));
-    } finally {
-      setBrowserAction(null);
-    }
-  }
-
-  async function revoke(origin: string) {
-    setBrowserAction(`revoke:${origin}`);
-    setBrowserError(null);
-    try {
-      await revokeOrigin(origin);
-    } catch (caught) {
-      setBrowserError(String(caught));
-    } finally {
-      await refreshGrants();
-      setBrowserAction(null);
-    }
+  function revoke(origin: string) {
+    startTabAction({ kind: "revoke", origin });
   }
 
   async function saveApiKey() {
@@ -9156,6 +9349,11 @@ export function App() {
     attachStageFiles.current = null;
     setAttachments([]);
   }, [composerAttachmentScope]);
+
+  useEffect(() => {
+    if (workspaceSection === "browser") return;
+    tabActions.reset();
+  }, [workspaceSection]);
 
   const fileFilterActive = fileQuery.trim().length > 0;
   const fileTree = useMemo(() => {
@@ -11734,6 +11932,16 @@ export function App() {
       ),
     [findQuery, inlineSubagentRuns, messages],
   );
+
+  const newTabView = tabActionView(tabActions.state, "new-tab");
+  const readActiveView = tabActionView(tabActions.state, "read-active");
+  const readTabsView = tabActionView(tabActions.state, "read-tabs");
+  const openUrlView = tabActionView(tabActions.state, "open-url");
+  const searchWebView = tabActionView(tabActions.state, "search-web");
+  const undoView = tabActionView(tabActions.state, "undo");
+  const enableSessionsView = tabActionView(tabActions.state, "enable-sessions");
+  const closeOriginView = tabActionView(tabActions.state, "close-origin");
+  const closeSelectedView = tabActionView(tabActions.state, "close-selected");
 
   return (
     <div
@@ -14825,20 +15033,20 @@ export function App() {
             <button
               type="button"
               data-action="new-tab"
-              onClick={() => void newTabNow()}
-              disabled={browserAction !== null}
-              aria-busy={browserAction === "new-tab" || undefined}
+              onClick={() => newTabNow()}
+              disabled={newTabView.busy}
+              aria-busy={newTabView.busy || undefined}
             >
-              {browserAction === "new-tab" ? <BusyLabel>Opening...</BusyLabel> : "New tab"}
+              {newTabView.busy ? <BusyLabel>Opening...</BusyLabel> : "New tab"}
             </button>
             <button
               type="button"
               data-action="read-active-tab"
-              onClick={() => void readActivePage()}
-              disabled={browserAction !== null}
-              aria-busy={browserAction === "read-active" || undefined}
+              onClick={() => readActivePage()}
+              disabled={readActiveView.busy}
+              aria-busy={readActiveView.busy || undefined}
             >
-              {browserAction === "read-active" ? (
+              {readActiveView.busy ? (
                 <BusyLabel>Reading...</BusyLabel>
               ) : (
                 "Read active page"
@@ -14847,13 +15055,29 @@ export function App() {
             <button
               type="button"
               data-action="read-tabs"
-              onClick={() => void readTabsNow()}
-              aria-busy={tabsBusy || undefined}
+              onClick={() => readTabsNow()}
+              disabled={readTabsView.busy}
+              aria-busy={readTabsView.busy || undefined}
             >
-              {tabsBusy ? <BusyLabel>Reading...</BusyLabel> : "Read tabs"}
+              {readTabsView.busy ? <BusyLabel>Reading...</BusyLabel> : "Read tabs"}
             </button>
           </div>
         </div>
+        <TabActionError
+          actionKey="new-tab"
+          message={newTabView.error}
+          onRetry={() => retryTabActionKey("new-tab")}
+        />
+        <TabActionError
+          actionKey="read-active"
+          message={readActiveView.error}
+          onRetry={() => retryTabActionKey("read-active")}
+        />
+        <TabActionError
+          actionKey="read-tabs"
+          message={readTabsView.error}
+          onRetry={() => retryTabActionKey("read-tabs")}
+        />
         {browserError ? (
           <p className="workspace__error" role="alert">
             {transportDetailMessage(browserError)}
@@ -14861,25 +15085,30 @@ export function App() {
         ) : null}
         {grants.length > 0 ? (
           <ul className="grant-list">
-            {grants.map((origin) => (
-              <li key={origin}>
-                <span>{origin}</span>
-                <button
-                  type="button"
-                  data-action="revoke-grant"
-                  data-origin={origin}
-                  onClick={() => void revoke(origin)}
-                  disabled={browserAction !== null}
-                  aria-busy={browserAction === `revoke:${origin}` || undefined}
-                >
-                  {browserAction === `revoke:${origin}` ? (
-                    <BusyLabel>Revoking...</BusyLabel>
-                  ) : (
-                    "Revoke"
-                  )}
-                </button>
-              </li>
-            ))}
+            {grants.map((origin) => {
+              const revokeKey = revokeOriginKey(origin);
+              const revokeView = tabActionView(tabActions.state, revokeKey);
+              return (
+                <li key={origin}>
+                  <span>{origin}</span>
+                  <button
+                    type="button"
+                    data-action="revoke-grant"
+                    data-origin={origin}
+                    onClick={() => revoke(origin)}
+                    disabled={revokeView.busy}
+                    aria-busy={revokeView.busy || undefined}
+                  >
+                    {revokeView.busy ? <BusyLabel>Revoking...</BusyLabel> : "Revoke"}
+                  </button>
+                  <TabActionError
+                    actionKey={revokeKey}
+                    message={revokeView.error}
+                    onRetry={() => retryTabActionKey(revokeKey)}
+                  />
+                </li>
+              );
+            })}
           </ul>
         ) : null}
         <div className="open-row">
@@ -14889,95 +15118,129 @@ export function App() {
               name="openUrl"
               type="text"
               value={openUrlValue}
-              onChange={(event) => setOpenUrlValue(event.target.value)}
+              onChange={(event) => {
+                setOpenUrlValue(event.target.value);
+                tabActions.clearFailure("open-url");
+                tabActions.clearFailure("search-web");
+              }}
               placeholder="https://example.com or search terms"
             />
           </label>
           <button
             type="button"
             data-action="open-url"
-            onClick={() => void openUrlNow()}
-            disabled={!openUrlValue.trim() || browserAction !== null}
-            aria-busy={browserAction === "open-url" || undefined}
+            onClick={() => openUrlNow()}
+            disabled={!openUrlValue.trim() || openUrlView.busy}
+            aria-busy={openUrlView.busy || undefined}
           >
-            {browserAction === "open-url" ? <BusyLabel>Opening...</BusyLabel> : "Open URL"}
+            {openUrlView.busy ? <BusyLabel>Opening...</BusyLabel> : "Open URL"}
           </button>
           <button
             type="button"
             data-action="search-web"
-            onClick={() => void searchNow()}
-            disabled={!openUrlValue.trim() || browserAction !== null}
-            aria-busy={browserAction === "search-web" || undefined}
+            onClick={() => searchNow()}
+            disabled={!openUrlValue.trim() || searchWebView.busy}
+            aria-busy={searchWebView.busy || undefined}
           >
-            {browserAction === "search-web" ? (
+            {searchWebView.busy ? (
               <BusyLabel>Searching...</BusyLabel>
             ) : (
               "Search web"
             )}
           </button>
         </div>
+        <TabActionError
+          actionKey="open-url"
+          message={openUrlView.error}
+          onRetry={() => retryTabActionKey("open-url")}
+        />
+        <TabActionError
+          actionKey="search-web"
+          message={searchWebView.error}
+          onRetry={() => retryTabActionKey("search-web")}
+        />
         {lastAction ? (
-          <div className="undo-bar" role="status">
-            <span>{lastAction.label}</span>
-            {isCloseAction(lastAction.kind) && !sessionsGranted ? (
-              <span className="undo-note">Session restore is off. This reopens the URL.</span>
-            ) : null}
-            <button
-              type="button"
-              data-action="undo-tab-action"
-              onClick={() => void undoLast()}
-              disabled={browserAction !== null}
-              aria-busy={browserAction === "undo" || undefined}
-            >
-              {browserAction === "undo" ? (
-                <BusyLabel>Undoing...</BusyLabel>
-              ) : isCloseAction(lastAction.kind) && !sessionsGranted ? (
-                "Reopen last closed tab"
-              ) : (
-                "Undo"
-              )}
-            </button>
-            {isCloseAction(lastAction.kind) && !sessionsGranted ? (
+          <>
+            <div className="undo-bar" role="status">
+              <span>{lastAction.label}</span>
+              {isCloseAction(lastAction.kind) && !sessionsGranted ? (
+                <span className="undo-note">Session restore is off. This reopens the URL.</span>
+              ) : null}
               <button
                 type="button"
-                data-action="enable-session-undo"
-                onClick={() => void enableSessions()}
-                disabled={browserAction !== null}
-                aria-busy={browserAction === "enable-sessions" || undefined}
+                data-action="undo-tab-action"
+                onClick={() => undoLast()}
+                disabled={undoView.busy}
+                aria-busy={undoView.busy || undefined}
               >
-                {browserAction === "enable-sessions" ? (
-                  <BusyLabel>Enabling...</BusyLabel>
+                {undoView.busy ? (
+                  <BusyLabel>Undoing...</BusyLabel>
+                ) : isCloseAction(lastAction.kind) && !sessionsGranted ? (
+                  "Reopen last closed tab"
                 ) : (
-                  "Enable full undo"
+                  "Undo"
                 )}
               </button>
-            ) : null}
-          </div>
+              {isCloseAction(lastAction.kind) && !sessionsGranted ? (
+                <button
+                  type="button"
+                  data-action="enable-session-undo"
+                  onClick={() => enableSessions()}
+                  disabled={enableSessionsView.busy}
+                  aria-busy={enableSessionsView.busy || undefined}
+                >
+                  {enableSessionsView.busy ? (
+                    <BusyLabel>Enabling...</BusyLabel>
+                  ) : (
+                    "Enable full undo"
+                  )}
+                </button>
+              ) : null}
+            </div>
+            <TabActionError
+              actionKey="undo"
+              message={undoView.error}
+              onRetry={() => retryTabActionKey("undo")}
+            />
+            <TabActionError
+              actionKey="enable-sessions"
+              message={enableSessionsView.error}
+              onRetry={() => retryTabActionKey("enable-sessions")}
+            />
+          </>
         ) : null}
         {pendingCloseOrigin ? (
-          <div className="undo-bar" role="alert">
-            <span>Close all tabs from {pendingCloseOrigin}?</span>
-            <button
-              type="button"
-              data-action="confirm-close-origin"
-              onClick={() => void closeOriginNow()}
-              disabled={browserAction !== null}
-              aria-busy={browserAction === "close-origin" || undefined}
-            >
-              {browserAction === "close-origin" ? (
-                <BusyLabel>Closing...</BusyLabel>
-              ) : (
-                "Confirm close"
-              )}
-            </button>
-            <button
-              type="button"
-              data-action="cancel-close-origin"
-              onClick={() => setPendingCloseOrigin(null)}
-            >
-              Cancel
-            </button>
-          </div>
+          <>
+            <div className="undo-bar" role="alert">
+              <span>Close all tabs from {pendingCloseOrigin}?</span>
+              <button
+                type="button"
+                data-action="confirm-close-origin"
+                onClick={() => closeOriginNow()}
+                disabled={closeOriginView.busy}
+                aria-busy={closeOriginView.busy || undefined}
+              >
+                {closeOriginView.busy ? (
+                  <BusyLabel>Closing...</BusyLabel>
+                ) : (
+                  "Confirm close"
+                )}
+              </button>
+              <button
+                type="button"
+                data-action="cancel-close-origin"
+                onClick={() => setPendingCloseOrigin(null)}
+                disabled={closeOriginView.busy}
+              >
+                Cancel
+              </button>
+            </div>
+            <TabActionError
+              actionKey="close-origin"
+              message={closeOriginView.error}
+              onRetry={() => retryTabActionKey("close-origin")}
+            />
+          </>
         ) : null}
         {tabsLoaded && tabs.length === 0 ? <p>No tabs found.</p> : null}
         {tabs.length > 0 ? (
@@ -15012,44 +15275,56 @@ export function App() {
           </div>
         ) : null}
         {pendingCloseSelected ? (
-          <div className="undo-bar" role="alert">
-            <span>
-              {tabClosePreview(tabs.filter((tab) => selectedTabs.includes(tab.id)))}
-            </span>
-            <button
-              type="button"
-              data-action="confirm-close-selected"
-              onClick={() => void confirmCloseSelected()}
-              disabled={browserAction !== null}
-              aria-busy={browserAction === "close-selected" || undefined}
-            >
-              {browserAction === "close-selected" ? (
-                <BusyLabel>Closing...</BusyLabel>
-              ) : (
-                "Confirm close"
-              )}
-            </button>
-            <button
-              type="button"
-              data-action="cancel-close-selected"
-              onClick={() => setPendingCloseSelected(false)}
-            >
-              Cancel
-            </button>
-          </div>
+          <>
+            <div className="undo-bar" role="alert">
+              <span>
+                {tabClosePreview(tabs.filter((tab) => selectedTabs.includes(tab.id)))}
+              </span>
+              <button
+                type="button"
+                data-action="confirm-close-selected"
+                onClick={() => confirmCloseSelected()}
+                disabled={closeSelectedView.busy}
+                aria-busy={closeSelectedView.busy || undefined}
+              >
+                {closeSelectedView.busy ? (
+                  <BusyLabel>Closing...</BusyLabel>
+                ) : (
+                  "Confirm close"
+                )}
+              </button>
+              <button
+                type="button"
+                data-action="cancel-close-selected"
+                onClick={() => setPendingCloseSelected(false)}
+                disabled={closeSelectedView.busy}
+              >
+                Cancel
+              </button>
+            </div>
+            <TabActionError
+              actionKey="close-selected"
+              message={closeSelectedView.error}
+              onRetry={() => retryTabActionKey("close-selected")}
+            />
+          </>
         ) : null}
         {tabs.length > 0 ? (
           <ul className="tab-list">
             {tabs.map((tab) => {
               const origin = originOf(tab.url);
               const granted = origin !== null && grants.includes(origin);
-              const renameBusy = browserAction === `rename:${tab.id}`;
-              const navigateBusy = browserAction === `navigate:${tab.id}`;
-              const readBusy = browserAction === `read:${tab.id}`;
-              const closeBusy = browserAction === `close:${tab.id}`;
-              const focusBusy = browserAction === `focus:${tab.id}`;
-              const rowBusy =
-                browserAction !== null && browserAction.endsWith(`:${tab.id}`);
+              const rowKey = tabRowKey(tab.id);
+              const rowView = tabActionView(tabActions.state, rowKey);
+              const rowBusy = rowView.busy;
+              const renameBusy =
+                rowBusy &&
+                (rowView.action === "rename" || rowView.action === "grant-rename");
+              const navigateBusy = rowBusy && rowView.action === "navigate";
+              const readBusy =
+                rowBusy && (rowView.action === "read" || rowView.action === "allow-read");
+              const closeBusy = rowBusy && rowView.action === "close";
+              const focusBusy = rowBusy && rowView.action === "focus";
               return (
                 <li
                   key={tab.id}
@@ -15072,9 +15347,10 @@ export function App() {
                         type="text"
                         aria-label="Tab name"
                         value={pendingRename.value}
-                        onChange={(event) =>
-                          setPendingRename({ id: tab.id, value: event.target.value })
-                        }
+                        onChange={(event) => {
+                          setPendingRename({ id: tab.id, value: event.target.value });
+                          tabActions.clearFailure(rowKey);
+                        }}
                         onKeyDown={(event) => {
                           if (event.key === "Enter") {
                             event.preventDefault();
@@ -15112,6 +15388,7 @@ export function App() {
                         type="button"
                         data-action="cancel-rename"
                         onClick={() => setPendingRename(null)}
+                        disabled={renameBusy}
                       >
                         Cancel
                       </button>
@@ -15123,9 +15400,10 @@ export function App() {
                         type="text"
                         aria-label="Tab URL"
                         value={pendingNavigate.value}
-                        onChange={(event) =>
-                          setPendingNavigate({ id: tab.id, value: event.target.value })
-                        }
+                        onChange={(event) => {
+                          setPendingNavigate({ id: tab.id, value: event.target.value });
+                          tabActions.clearFailure(rowKey);
+                        }}
                         onKeyDown={(event) => {
                           if (event.key === "Enter") {
                             event.preventDefault();
@@ -15148,6 +15426,7 @@ export function App() {
                         type="button"
                         data-action="cancel-navigate"
                         onClick={() => setPendingNavigate(null)}
+                        disabled={navigateBusy}
                       >
                         Cancel
                       </button>
@@ -15160,7 +15439,7 @@ export function App() {
                         data-action="focus-tab"
                         title="Switch to this tab"
                         onClick={() => void runRowAction(tab, "focus")}
-                        disabled={browserAction !== null}
+                        disabled={rowBusy}
                         aria-busy={focusBusy || undefined}
                       >
                         {focusBusy ? (
@@ -15177,7 +15456,7 @@ export function App() {
                             type="button"
                             data-action="read-tab"
                             onClick={() => void readGranted(tab)}
-                            disabled={browserAction !== null}
+                            disabled={rowBusy}
                             aria-busy={readBusy || undefined}
                           >
                             {readBusy ? <BusyLabel>Reading...</BusyLabel> : "Read page"}
@@ -15187,7 +15466,7 @@ export function App() {
                             type="button"
                             data-action="grant-read-tab"
                             onClick={() => void allowAndRead(tab)}
-                            disabled={browserAction !== null}
+                            disabled={rowBusy}
                             aria-busy={readBusy || undefined}
                           >
                             {readBusy ? (
@@ -15213,6 +15492,7 @@ export function App() {
                             type="button"
                             data-action="cancel-close"
                             onClick={() => setPendingClose(null)}
+                            disabled={closeBusy}
                           >
                             Cancel
                           </button>
@@ -15231,7 +15511,7 @@ export function App() {
                         data-action="tab-more"
                         aria-label={`Actions for ${tab.title || "tab"}`}
                         defaultValue=""
-                        disabled={browserAction !== null}
+                        disabled={rowBusy}
                         onChange={(event) => {
                           const action = event.target.value;
                           event.target.value = "";
@@ -15261,6 +15541,11 @@ export function App() {
                       </select>
                     </>
                   )}
+                  <TabActionError
+                    actionKey={rowKey}
+                    message={rowView.error}
+                    onRetry={() => retryTabActionKey(rowKey)}
+                  />
                 </li>
               );
             })}
@@ -15430,43 +15715,49 @@ export function App() {
               </button>
             </div>
             <ul className="tab-activity__list">
-              {tabActivity.map((entry) => (
-                <li
-                  key={`${entry.actionId}:${entry.tabId}`}
-                  className="tab-activity__row"
-                  data-tab-activity-row
-                  data-tab-activity-state={entry.state}
-                >
-                  <GlobeIcon aria-hidden width={13} height={13} className="tab-activity__icon" />
-                  <span className="tab-activity__title">{tabActivityLabel(entry)}</span>
-                  <span className="tab-activity__origin">{entry.origin || entry.url || "New tab"}</span>
-                  <span
-                    className="tab-activity__status"
-                    data-tab-activity-status
-                    aria-busy={entry.state === "loading" || undefined}
+              {tabActivity.map((entry) => {
+                const switchKey = activityTabKey(entry.tabId);
+                const switchView = tabActionView(tabActions.state, switchKey);
+                return (
+                  <li
+                    key={`${entry.actionId}:${entry.tabId}`}
+                    className="tab-activity__row"
+                    data-tab-activity-row
+                    data-tab-activity-state={entry.state}
                   >
-                    {entry.state === "loading" ? <Spinner /> : null}
-                    {tabActivityStatusLabel(entry.state)}
-                  </span>
-                  <button
-                    type="button"
-                    className="tab-activity__switch"
-                    data-action="switch-activity-tab"
-                    disabled={
-                      entry.state === "closed" ||
-                      browserAction === `activity:${entry.tabId}`
-                    }
-                    aria-busy={browserAction === `activity:${entry.tabId}` || undefined}
-                    onClick={() => void switchToActivityTab(entry)}
-                  >
-                    {browserAction === `activity:${entry.tabId}` ? (
-                      <BusyLabel>Switching...</BusyLabel>
-                    ) : (
-                      "Switch"
-                    )}
-                  </button>
-                </li>
-              ))}
+                    <GlobeIcon aria-hidden width={13} height={13} className="tab-activity__icon" />
+                    <span className="tab-activity__title">{tabActivityLabel(entry)}</span>
+                    <span className="tab-activity__origin">{entry.origin || entry.url || "New tab"}</span>
+                    <span
+                      className="tab-activity__status"
+                      data-tab-activity-status
+                      aria-busy={entry.state === "loading" || undefined}
+                    >
+                      {entry.state === "loading" ? <Spinner /> : null}
+                      {tabActivityStatusLabel(entry.state)}
+                    </span>
+                    <button
+                      type="button"
+                      className="tab-activity__switch"
+                      data-action="switch-activity-tab"
+                      disabled={entry.state === "closed" || switchView.busy}
+                      aria-busy={switchView.busy || undefined}
+                      onClick={() => switchToActivityTab(entry)}
+                    >
+                      {switchView.busy ? (
+                        <BusyLabel>Switching...</BusyLabel>
+                      ) : (
+                        "Switch"
+                      )}
+                    </button>
+                    <TabActionError
+                      actionKey={switchKey}
+                      message={switchView.error}
+                      onRetry={() => retryTabActionKey(switchKey)}
+                    />
+                  </li>
+                );
+              })}
             </ul>
           </section>
         ) : null}

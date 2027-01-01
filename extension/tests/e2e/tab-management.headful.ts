@@ -300,10 +300,13 @@ try {
   await renameInput.waitFor({ timeout: 15000 });
   await renameInput.fill("Renamed fixture");
   await fixtureRow.locator('[data-action="confirm-rename"]').click();
-  await page.locator(".workspace__error").waitFor({ timeout: 15000 });
-  const renameError = await page.locator(".workspace__error").textContent();
+  await fixtureRow.locator("[data-tab-action-error]").waitFor({ timeout: 15000 });
+  const renameError = await fixtureRow.locator("[data-tab-action-error]").textContent();
   if (!renameError?.includes("Grant http://127.0.0.1")) {
     throw new Error(`rename did not report the grant gate: ${renameError}`);
+  }
+  if ((await page.locator(".workspace__error").count()) > 0) {
+    throw new Error("a rename refusal leaked into the workspace banner");
   }
   await shot(page, "tab-management-rename-grant");
   const titleAfterRefusal = await page.evaluate(

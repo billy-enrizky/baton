@@ -1142,6 +1142,416 @@ async function removeWorkerPaneGate(page: import("playwright").Page) {
   });
 }
 
+/// Wraps chrome.runtime.sendMessage so one Browser tabs host request can be
+/// held in flight while the test inspects per-row busy state and resolves it
+/// with a transport timeout or the real host reply.
+async function installTabActionGate(page: import("playwright").Page) {
+  await page.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    const gate = {
+      original,
+      hold: 0,
+      calls: [] as Array<{ command: string; args: Record<string, unknown> }>,
+      held: [] as Array<{
+        command: string;
+        args: Record<string, unknown>;
+        resolve: (value: unknown) => void;
+      }>,
+    };
+    (window as unknown as { __batonTabGate?: typeof gate }).__batonTabGate =
+      gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const request = (
+        message as {
+          request?: { command?: string; args?: Record<string, unknown> };
+        } | null
+      )?.request;
+      const command = request?.command;
+      if (command === "tab-action") {
+        const args = request?.args ?? {};
+        gate.calls.push({ command, args });
+        if (gate.hold > 0) {
+          gate.hold -= 1;
+          return await new Promise((resolve) => {
+            gate.held.push({ command, args, resolve });
+          });
+        }
+      }
+      return original(message);
+    }) as typeof runtime.sendMessage;
+  });
+}
+
+function holdTabActionGate(page: import("playwright").Page) {
+  return page.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonTabGate?: { hold: number } }
+    ).__batonTabGate;
+    if (!gate) throw new Error("tab action gate missing");
+    gate.hold += 1;
+  });
+}
+
+function tabActionGateCalls(
+  page: import("playwright").Page,
+): Promise<Array<{ command: string; args: Record<string, unknown> }>> {
+  return page.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonTabGate?: {
+          calls: Array<{ command: string; args: Record<string, unknown> }>;
+        };
+      }
+    ).__batonTabGate;
+    return gate?.calls ?? [];
+  });
+}
+
+function waitTabActionGateHeld(page: import("playwright").Page, count: number) {
+  return page.waitForFunction(
+    (expected) =>
+      ((window as unknown as { __batonTabGate?: { held: unknown[] } })
+        .__batonTabGate?.held.length ?? 0) >= expected,
+    count,
+    { timeout: 15000 },
+  );
+}
+
+function resolveTabActionGateHeld(
+  page: import("playwright").Page,
+  reply: unknown,
+): Promise<{ command: string; args: Record<string, unknown> }> {
+  return page.evaluate((value) => {
+    const gate = (
+      window as unknown as {
+        __batonTabGate?: {
+          held: Array<{
+            command: string;
+            args: Record<string, unknown>;
+            resolve: (reply: unknown) => void;
+          }>;
+        };
+      }
+    ).__batonTabGate;
+    const held = gate?.held.shift();
+    if (!held) throw new Error("missing held tab action request");
+    held.resolve(value);
+    return { command: held.command, args: held.args };
+  }, reply);
+}
+
+async function removeTabActionGate(page: import("playwright").Page) {
+  await page.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonTabGate?: {
+          original: (...args: unknown[]) => Promise<unknown>;
+        };
+      }
+    ).__batonTabGate;
+    if (!gate) return;
+    (
+      chrome.runtime as unknown as {
+        sendMessage: (...args: unknown[]) => Promise<unknown>;
+      }
+    ).sendMessage = gate.original;
+    delete (window as unknown as { __batonTabGate?: unknown }).__batonTabGate;
+  });
+}
+
+// request shows only its own row spinner and drops a repeat click, another
+/// row and a page action settle independently, a timeout shows the plain
+/// error with Try again inline in that row (never the workspace banner), and
+/// Try again replays the exact payload.
+async function proveTabActionLifecycle(
+  workspace: import("playwright").Page,
+  context: import("playwright").BrowserContext,
+  tabUrl: string,
+) {
+const raceA = await context.newPage();
+const raceAUrl = `${tabUrl}?race=a`;
+await raceA.goto(raceAUrl);
+const raceB = await context.newPage();
+const raceBUrl = `${tabUrl}?race=b`;
+await raceB.goto(raceBUrl);
+await workspace.bringToFront();
+await workspace.locator('[data-action="read-tabs"]').click();
+const raceIds = await workspace.evaluate(async (urls) => {
+  const tabs = await chrome.tabs.query({});
+  return urls.map((url) => tabs.find((tab) => tab.url === url)?.id ?? null);
+}, [raceAUrl, raceBUrl]);
+const raceAId = raceIds[0];
+const raceBId = raceIds[1];
+if (typeof raceAId !== "number" || typeof raceBId !== "number") {
+  throw new Error(`tab action race fixtures were not listed: ${JSON.stringify(raceIds)}`);
+}
+const raceARow = workspace.locator(`[data-tab-id="${raceAId}"]`);
+const raceBRow = workspace.locator(`[data-tab-id="${raceBId}"]`);
+await raceARow.waitFor({ timeout: 15000 });
+await raceBRow.waitFor({ timeout: 15000 });
+await installTabActionGate(workspace);
+await holdTabActionGate(workspace);
+await raceARow.locator('[data-action="tab-more"]').selectOption("pin");
+await waitTabActionGateHeld(workspace, 1);
+await workspace.waitForFunction(
+  (id) => {
+    const row = document.querySelector(`[data-tab-id="${id}"]`);
+    return row?.getAttribute("aria-busy") === "true";
+  },
+  raceAId,
+  { timeout: 15000 },
+);
+const heldBusy = await workspace.evaluate(
+  ({ a, b }) => {
+    const rowA = document.querySelector(`[data-tab-id="${a}"]`);
+    const rowB = document.querySelector(`[data-tab-id="${b}"]`);
+    const header = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(
+        '[data-action="new-tab"], [data-action="read-active-tab"], [data-action="read-tabs"]',
+      ),
+    );
+    return {
+      aBusy: rowA?.getAttribute("aria-busy") ?? null,
+      aSpinner: rowA?.querySelector("[data-spinner]") !== null,
+      aSelectDisabled:
+        rowA?.querySelector<HTMLSelectElement>('[data-action="tab-more"]')?.disabled ?? false,
+      bBusy: rowB?.getAttribute("aria-busy") ?? null,
+      bSelectDisabled:
+        rowB?.querySelector<HTMLSelectElement>('[data-action="tab-more"]')?.disabled ?? false,
+      headerBusy: header.filter(
+        (button) => button.disabled || button.getAttribute("aria-busy") === "true",
+      ).length,
+      headerCount: header.length,
+      errors: document.querySelectorAll("[data-tab-action-error]").length,
+      globalError:
+        document.querySelector(".workspace__error")?.textContent?.trim() ?? "",
+    };
+  },
+  { a: raceAId, b: raceBId },
+);
+if (
+  heldBusy.aBusy !== "true" ||
+  !heldBusy.aSpinner ||
+  !heldBusy.aSelectDisabled ||
+  heldBusy.bBusy !== null ||
+  heldBusy.bSelectDisabled ||
+  heldBusy.headerBusy !== 0 ||
+  heldBusy.headerCount !== 3 ||
+  heldBusy.errors !== 0 ||
+  heldBusy.globalError !== ""
+) {
+  throw new Error(`a held tab pin leaked its busy state: ${JSON.stringify(heldBusy)}`);
+}
+await workspace.evaluate((id) => {
+  document
+    .querySelector<HTMLButtonElement>(`[data-tab-id="${id}"] [data-action="focus-tab"]`)
+    ?.click();
+}, raceAId);
+const callsWhileHeld = await tabActionGateCalls(workspace);
+if (callsWhileHeld.length !== 1) {
+  throw new Error(
+    `a repeat tab action sent ${callsWhileHeld.length} requests, expected 1`,
+  );
+}
+await raceBRow.locator('[data-action="tab-more"]').selectOption("mute");
+await waitForAsyncCondition(
+  workspace,
+  async (id) => (await chrome.tabs.get(id)).mutedInfo?.muted === true,
+  raceBId,
+  "sibling tab mute",
+);
+await workspace.waitForFunction(
+  (id) => {
+    const row = document.querySelector(`[data-tab-id="${id}"]`);
+    return row != null && row.getAttribute("aria-busy") === null;
+  },
+  raceBId,
+  { timeout: 15000 },
+);
+await workspace.locator('[data-action="read-tabs"]').click();
+await workspace.waitForFunction(
+  () => {
+    const button = document.querySelector<HTMLButtonElement>('[data-action="read-tabs"]');
+    return (
+      button != null &&
+      !button.disabled &&
+      button.getAttribute("aria-busy") === null &&
+      !button.textContent?.includes("Reading...")
+    );
+  },
+  undefined,
+  { timeout: 15000 },
+);
+const afterSibling = await workspace.evaluate((id) => ({
+  aBusy:
+    document.querySelector(`[data-tab-id="${id}"]`)?.getAttribute("aria-busy") ?? null,
+  aSpinner:
+    document.querySelector(`[data-tab-id="${id}"] [data-spinner]`) !== null,
+}), raceAId);
+if (afterSibling.aBusy !== "true" || !afterSibling.aSpinner) {
+  throw new Error(
+    `a sibling tab action cleared the held row: ${JSON.stringify(afterSibling)}`,
+  );
+}
+const failedPin = await resolveTabActionGateHeld(workspace, {
+  ok: false,
+  error: "Error: native host timed out (tab-action)",
+});
+if (failedPin.command !== "tab-action") {
+  throw new Error(`tab action gate held ${failedPin.command}`);
+}
+await raceARow
+  .locator(`[data-tab-action-error="tab:${raceAId}"]`)
+  .waitFor({ timeout: 15000 });
+const pinFailure = await workspace.evaluate((id) => {
+  const row = document.querySelector(`[data-tab-id="${id}"]`);
+  const block = row?.querySelector(`[data-tab-action-error="tab:${id}"]`);
+  return {
+    text: block?.textContent?.trim() ?? "",
+    alert: block?.getAttribute("role") ?? null,
+    retry: block?.querySelector('[data-action="retry-tab-action"]') !== null,
+    retryLabel:
+      block?.querySelector('[data-action="retry-tab-action"]')?.textContent?.trim() ?? "",
+    busy: row?.getAttribute("aria-busy") ?? null,
+    spinner: row?.querySelector("[data-spinner]") !== null,
+    selectDisabled:
+      row?.querySelector<HTMLSelectElement>('[data-action="tab-more"]')?.disabled ?? true,
+    otherErrors: document.querySelectorAll("[data-tab-action-error]").length - 1,
+    globalError:
+      document.querySelector(".workspace__error")?.textContent?.trim() ?? "",
+    undo: document.querySelector(".undo-bar")?.textContent?.trim() ?? "",
+  };
+}, raceAId);
+if (
+  !pinFailure.text.includes("Baton Helper is not responding.") ||
+  pinFailure.alert !== "alert" ||
+  !pinFailure.retry ||
+  pinFailure.retryLabel !== "Try again" ||
+  pinFailure.busy !== null ||
+  pinFailure.spinner ||
+  pinFailure.selectDisabled ||
+  pinFailure.otherErrors !== 0 ||
+  pinFailure.globalError !== "" ||
+  !pinFailure.undo.includes("Muted")
+) {
+  throw new Error(`a failed tab pin lost its retry: ${JSON.stringify(pinFailure)}`);
+}
+if (process.env.BATON_E2E_TAB_ACTION_RACE_SCREENSHOT) {
+  const previous = workspace.viewportSize();
+  await workspace.setViewportSize({ width: 1448, height: 1018 });
+  await workspace.screenshot({
+    path: process.env.BATON_E2E_TAB_ACTION_RACE_SCREENSHOT,
+  });
+  if (previous) await workspace.setViewportSize(previous);
+}
+await raceARow
+  .locator(`[data-tab-action-error="tab:${raceAId}"] [data-action="retry-tab-action"]`)
+  .click();
+await waitForAsyncCondition(
+  workspace,
+  async (id) => (await chrome.tabs.get(id)).pinned === true,
+  raceAId,
+  "tab pin retry",
+);
+await raceARow
+  .locator(`[data-tab-action-error="tab:${raceAId}"]`)
+  .waitFor({ state: "detached", timeout: 15000 });
+await workspace.waitForFunction(
+  () => document.querySelector(".undo-bar")?.textContent?.includes("Pinned") === true,
+  undefined,
+  { timeout: 15000 },
+);
+const tabGateCalls = await tabActionGateCalls(workspace);
+const pinCalls = tabGateCalls.filter(
+  (call) =>
+    call.args.kind === "pin_tab" &&
+    (call.args.target as { tabId?: number } | undefined)?.tabId === raceAId,
+);
+const [firstPinCall, secondPinCall] = pinCalls;
+if (
+  pinCalls.length !== 2 ||
+  !firstPinCall ||
+  !secondPinCall ||
+  JSON.stringify(firstPinCall.args) !== JSON.stringify(secondPinCall.args)
+) {
+  throw new Error(
+    `tab pin Try again changed its payload: ${JSON.stringify(tabGateCalls)}`,
+  );
+}
+await removeTabActionGate(workspace);
+await installTabActionGate(workspace);
+// Leaving the Browser tabs panel drops a pending request and its failure while
+// keeping request ids monotonic, so a late failure paints nothing on return.
+await holdTabActionGate(workspace);
+await raceBRow.locator('[data-action="tab-more"]').selectOption("pin");
+await waitTabActionGateHeld(workspace, 1);
+await workspace.waitForFunction(
+  (id) =>
+    document.querySelector(`[data-tab-id="${id}"]`)?.getAttribute("aria-busy") ===
+    "true",
+  raceBId,
+  { timeout: 15000 },
+);
+await workspace.locator('[data-rail="threads"]').click();
+await workspace.locator('[data-rail="browser"]').click();
+await workspace.locator('[data-action="read-tabs"]').waitFor({ timeout: 15000 });
+const afterLeave = await workspace.evaluate((id) => {
+  const row = document.querySelector(`[data-tab-id="${id}"]`);
+  return {
+    row: row !== null,
+    busy: row?.getAttribute("aria-busy") ?? null,
+    spinner: row?.querySelector("[data-spinner]") !== null,
+    errors: document.querySelectorAll("[data-tab-action-error]").length,
+  };
+}, raceBId);
+if (
+  !afterLeave.row ||
+  afterLeave.busy !== null ||
+  afterLeave.spinner ||
+  afterLeave.errors !== 0
+) {
+  throw new Error(
+    `leaving Browser tabs kept a pending action: ${JSON.stringify(afterLeave)}`,
+  );
+}
+const lateFailure = await resolveTabActionGateHeld(workspace, {
+  ok: false,
+  error: "Error: native host timed out (tab-action)",
+});
+if (lateFailure.command !== "tab-action") {
+  throw new Error(`tab action gate held ${lateFailure.command}`);
+}
+const lateState = await workspace.evaluate(async (id) => {
+  await new Promise<void>((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+  });
+  const row = document.querySelector(`[data-tab-id="${id}"]`);
+  return {
+    busy: row?.getAttribute("aria-busy") ?? null,
+    spinner: row?.querySelector("[data-spinner]") !== null,
+    errors: document.querySelectorAll("[data-tab-action-error]").length,
+    globalError:
+      document.querySelector(".workspace__error")?.textContent?.trim() ?? "",
+  };
+}, raceBId);
+if (
+  lateState.busy !== null ||
+  lateState.spinner ||
+  lateState.errors !== 0 ||
+  lateState.globalError !== ""
+) {
+  throw new Error(
+    `a late tab failure painted after leaving the panel: ${JSON.stringify(lateState)}`,
+  );
+}
+await removeTabActionGate(workspace);
+await raceA.close();
+await raceB.close();
+}
+
 async function assertStaticStatusMark(
   page: import("playwright").Page,
   selector: string,
@@ -13666,9 +14076,14 @@ try {
   await workspace
     .locator(`[data-tab-id="${goneTabId}"] [data-action="confirm-close"]`)
     .dispatchEvent("click");
-  await workspace.locator(".workspace__error").waitFor({ timeout: 15000 });
+  await workspace
+    .locator(`[data-tab-action-error="tab:${goneTabId}"]`)
+    .waitFor({ timeout: 15000 });
   if ((await workspace.locator(".undo-bar").count()) > 0) {
     throw new Error("a vanished tab produced an undo action");
+  }
+  if ((await workspace.locator(".workspace__error").count()) > 0) {
+    throw new Error("a vanished tab close leaked into the workspace banner");
   }
 
   await workspace.locator('[data-action="read-tabs"]').click();
@@ -13884,13 +14299,16 @@ try {
   await groupRow.waitFor({ timeout: 15000 });
   await groupRow.locator('[data-action="tab-more"]').selectOption("group");
   await workspace.waitForFunction(
-    () =>
+    (id) =>
       document.querySelector(".undo-bar")?.textContent?.includes("Grouped 2 tabs") === true ||
-      (document.querySelector(".workspace__error")?.textContent?.length ?? 0) > 0,
-    undefined,
+      document.querySelector(`[data-tab-action-error="tab:${id}"]`) !== null,
+    groupRowId,
     { timeout: 15000 },
   );
-  const groupError = await workspace.locator(".workspace__error").textContent().catch(() => null);
+  const groupError = await workspace
+    .locator(`[data-tab-action-error="tab:${groupRowId}"]`)
+    .textContent()
+    .catch(() => null);
   if (groupError?.trim()) throw new Error(`tab grouping failed: ${groupError.trim()}`);
   await waitForAsyncCondition(
     workspace,
@@ -14169,6 +14587,8 @@ try {
     );
     if (ids.length > 0) await chrome.tabs.remove(ids).catch(() => undefined);
   }, multiUrls);
+
+  await proveTabActionLifecycle(workspace, context, tabUrl);
 
   // Composer @ tab mention: a fresh thread lists tabs for `@tab:`, picking one
   // grants its origin when missing, inserts @tab:<id>, and the sent prompt

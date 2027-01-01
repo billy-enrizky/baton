@@ -474,6 +474,7 @@ mod tests {
                 ],
                 allow_custom: false,
                 multi_select: false,
+                max_selections: None,
                 secret: false,
                 single_line: false,
             },
@@ -484,6 +485,7 @@ mod tests {
                 options: Vec::new(),
                 allow_custom: true,
                 multi_select: false,
+                max_selections: None,
                 secret: true,
                 single_line: false,
             },
@@ -541,6 +543,7 @@ mod tests {
             ],
             allow_custom: false,
             multi_select: false,
+            max_selections: None,
             secret: false,
             single_line: false,
         };

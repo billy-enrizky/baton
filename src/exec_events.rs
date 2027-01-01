@@ -646,6 +646,7 @@ mod tests {
                     options: Vec::new(),
                     allow_custom: true,
                     multi_select: false,
+                    max_selections: None,
                     secret: false,
                     single_line: false,
                 }],

@@ -1177,6 +1177,7 @@ fn question_prompts(tool_input: &Value) -> Vec<QuestionPrompt> {
                     .get("multiSelect")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                max_selections: None,
                 secret: false,
                 single_line: false,
             })

@@ -690,6 +690,9 @@ pub struct QuestionPrompt {
     pub options: Vec<QuestionOption>,
     pub allow_custom: bool,
     pub multi_select: bool,
+    /// The most listed options one multi-select answer may carry. `None` lets
+    /// the answer use every option.
+    pub max_selections: Option<usize>,
     pub secret: bool,
     /// The provider declared a one-line answer field. Line breaks fold to
     /// spaces and Shift+Enter or Alt+Enter submit instead of adding a line.
@@ -710,13 +713,17 @@ impl QuestionPrompt {
     /// The option an answer value names, by stable id or by its raw label.
     /// A custom answer names no option.
     pub fn option_for_answer(&self, value: &str) -> Option<&QuestionOption> {
-        if let Some(index) = value
-            .strip_prefix("option-")
-            .and_then(|value| value.parse::<usize>().ok())
+        if let Some(option) = self
+            .options
+            .iter()
+            .find(|option| option.id == value || option.label == value)
         {
-            return self.options.get(index);
+            return Some(option);
         }
-        self.options.iter().find(|option| option.label == value)
+        let index = value
+            .strip_prefix("option-")
+            .and_then(|value| value.parse::<usize>().ok())?;
+        self.options.get(index)
     }
 
     /// The provider label for one answer value. A custom value is returned
@@ -743,6 +750,13 @@ impl QuestionPrompt {
             return true;
         }
         if !self.multi_select && answers.len() > 1 {
+            return false;
+        }
+        let selected = answers
+            .iter()
+            .filter(|value| self.option_for_answer(value).is_some())
+            .count();
+        if self.max_selections.is_some_and(|max| selected > max) {
             return false;
         }
         answers
@@ -906,6 +920,7 @@ mod tests {
             ],
             allow_custom: false,
             multi_select: false,
+            max_selections: None,
             secret: false,
             single_line: false,
         };
@@ -922,9 +937,41 @@ mod tests {
 
         let multi = QuestionPrompt {
             multi_select: true,
+            max_selections: None,
             ..prompt
         };
         assert!(multi.accepts(&["Rust".into(), "Go".into()]));
+    }
+
+    #[test]
+    fn a_multi_select_prompt_caps_its_listed_options() {
+        let prompt = QuestionPrompt {
+            id: "files".into(),
+            header: "Files".into(),
+            question: "Which files?".into(),
+            options: vec![
+                QuestionOption::with_id("a", "Alpha", ""),
+                QuestionOption::with_id("b", "Beta", ""),
+                QuestionOption::with_id("c", "Gamma", ""),
+            ],
+            allow_custom: true,
+            multi_select: true,
+            max_selections: Some(2),
+            secret: false,
+            single_line: false,
+        };
+        assert!(prompt.accepts(&["a".into(), "b".into()]));
+        assert!(!prompt.accepts(&["a".into(), "b".into(), "c".into()]));
+        assert!(
+            prompt.accepts(&["a".into(), "another".into()]),
+            "a custom answer does not count toward the listed option cap"
+        );
+        assert!(
+            prompt.accepts(&["a".into(), "b".into(), "another".into()]),
+            "custom text rides beside the listed cap instead of counting as an option"
+        );
+        assert!(prompt.accepts(&["Alpha".into(), "Beta".into()]));
+        assert!(prompt.accepts(&[]));
     }
 
     #[test]
@@ -941,6 +988,7 @@ mod tests {
             ],
             allow_custom: true,
             multi_select: false,
+            max_selections: None,
             secret: false,
             single_line: false,
         };

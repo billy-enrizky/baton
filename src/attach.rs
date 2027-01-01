@@ -475,6 +475,9 @@ pub struct RemoteQuestionPrompt {
     pub options: Vec<RemoteQuestionOption>,
     pub allow_custom: bool,
     pub multi_select: bool,
+    /// The most listed options one multi-select answer may carry. An older
+    /// host that sends no limit leaves the answer unlimited.
+    pub max_selections: Option<usize>,
     pub secret: bool,
     pub single_line: bool,
 }
@@ -572,6 +575,10 @@ impl AttachQuestions {
                             .get("multi_select")
                             .and_then(Value::as_bool)
                             .unwrap_or(false),
+                        max_selections: prompt
+                            .get("max_selections")
+                            .and_then(Value::as_u64)
+                            .map(|value| value as usize),
                         secret: prompt
                             .get("secret")
                             .and_then(Value::as_bool)
@@ -609,6 +616,7 @@ impl AttachQuestions {
                     })).collect::<Vec<_>>(),
                     "allow_custom": prompt.allow_custom,
                     "multi_select": prompt.multi_select,
+                    "max_selections": prompt.max_selections,
                     "secret": prompt.secret,
                     "single_line": prompt.single_line,
                 })).collect::<Vec<_>>(),
@@ -1516,6 +1524,50 @@ mod tests {
         assert!(parse_attach_response(&ok.to_string(), STATUS_REQUEST_ID).is_ok());
         assert!(parse_attach_response("", STATUS_REQUEST_ID).is_err());
         assert!(parse_attach_response(&ok.to_string(), STATUS_REQUEST_ID + 1).is_err());
+    }
+
+    #[test]
+    fn attach_questions_carry_a_multi_select_cap() {
+        let response = json!({
+            "result": {
+                "questions": [{
+                    "request_id": "q-1",
+                    "thread_id": "thread-1",
+                    "questions": [{
+                        "id": "files",
+                        "header": "Files",
+                        "question": "Which files?",
+                        "options": [
+                            {"id": "a", "label": "Alpha", "description": ""},
+                            {"id": "b", "label": "Beta", "description": ""}
+                        ],
+                        "allow_custom": false,
+                        "multi_select": true,
+                        "max_selections": 1,
+                        "secret": false,
+                        "single_line": false
+                    }, {
+                        "id": "note",
+                        "header": "Note",
+                        "question": "Anything else?",
+                        "options": [],
+                        "allow_custom": true,
+                        "multi_select": false,
+                        "secret": false,
+                        "single_line": false
+                    }]
+                }]
+            }
+        });
+        let parsed = AttachQuestions::from_response(&response).unwrap();
+        assert_eq!(parsed.questions[0].questions[0].max_selections, Some(1));
+        assert_eq!(parsed.questions[0].questions[1].max_selections, None);
+        let rendered = parsed.json();
+        assert_eq!(
+            rendered["questions"][0]["questions"][0]["max_selections"],
+            1
+        );
+        assert!(rendered["questions"][0]["questions"][1]["max_selections"].is_null());
     }
 
     #[test]

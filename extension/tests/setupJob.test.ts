@@ -3,6 +3,7 @@ import {
   INITIAL_SETUP_JOB,
   attachSetupJob,
   beginSetupJob,
+  cancelSetupJob,
   continueSetupJob,
   isSetupJobCurrent,
   resetSetupJob,
@@ -151,6 +152,43 @@ describe("provider setup job state machine", () => {
     const retry = beginSetupJob(settled, "login");
     expect(retry.requestId).toBe(2);
     expect(isSetupJobCurrent(retry.state, 1)).toBe(false);
+  });
+
+  test("cancelling advances the id at once and drops every reply of the cancelled leg", () => {
+    const run = beginSetupJob(INITIAL_SETUP_JOB, "login");
+    const attached = attachSetupJob(
+      run.state,
+      1,
+      snapshot({ kind: "login", job_id: "login-1", device_code: "ABCD-1234" }),
+    );
+    const cancelled = cancelSetupJob(attached, 1);
+    expect(cancelled.phase).toBe("cancelling");
+    expect(cancelled.kind).toBe("login");
+    expect(cancelled.jobId).toBe("login-1");
+    expect(cancelled.snapshot?.device_code).toBe("ABCD-1234");
+    expect(cancelled.continueWithSignIn).toBe(false);
+    expect(cancelled.requestId).toBe(2);
+    expect(isSetupJobCurrent(cancelled, 1)).toBe(false);
+    expect(isSetupJobCurrent(cancelled, 2)).toBe(false);
+    expect(attachSetupJob(cancelled, 1, snapshot())).toBe(cancelled);
+    expect(updateSetupJob(cancelled, 1, snapshot({ state: "succeeded" }))).toBe(cancelled);
+    expect(settleSetupJob(cancelled, 1)).toBe(cancelled);
+    expect(continueSetupJob(cancelled, 1, "login")).toBe(cancelled);
+    expect(setupJobContinuesWithSignIn(cancelled, 1)).toBe(false);
+    const dropped = beginSetupJob(cancelled, "login");
+    expect(dropped.started).toBe(false);
+    expect(dropped.state).toBe(cancelled);
+    expect(cancelSetupJob(cancelled, 2)).toBe(cancelled);
+    expect(cancelSetupJob(attached, 2)).toBe(attached);
+    const settled = resetSetupJob(cancelled);
+    expect(settled.phase).toBe("idle");
+    expect(settled.requestId).toBe(3);
+  });
+
+  test("cancel only applies to a running sign-in", () => {
+    const install = beginSetupJob(INITIAL_SETUP_JOB, "install", true);
+    expect(cancelSetupJob(install.state, 1)).toBe(install.state);
+    expect(cancelSetupJob(INITIAL_SETUP_JOB, 0)).toBe(INITIAL_SETUP_JOB);
   });
 
   test("resetting invalidates a running job and leaves an idle one alone", () => {

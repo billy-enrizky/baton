@@ -15,6 +15,7 @@ import {
   INITIAL_SETUP_JOB,
   attachSetupJob,
   beginSetupJob,
+  cancelSetupJob,
   continueSetupJob,
   isSetupJobCurrent,
   resetSetupJob,
@@ -138,14 +139,13 @@ export function ProviderSetup({
   const [savedForInstall, setSavedForInstall] = useState<string | null>(null);
   const [plan, setPlan] = useState<HarnessInstallPlan | null>(null);
   const [planLoading, setPlanLoading] = useState(false);
-  const [cancelBusy, setCancelBusy] = useState(false);
   const [customRegion, setCustomRegion] = useState(false);
   const [customAwsProfile, setCustomAwsProfile] = useState(false);
   const mounted = useRef(true);
   const planToken = useRef(0);
 
   const ready = readyHarness(harnesses, profiles);
-  const busy = busyAction !== null || setupJob.phase === "running";
+  const busy = busyAction !== null || setupJob.phase !== "idle";
 
   /// One commit point for the job lifecycle so an async poll always reads the
   /// newest state through `jobRef` instead of a stale render closure.
@@ -303,7 +303,14 @@ export function ProviderSetup({
       if (!mounted.current || !isSetupJobCurrent(jobRef.current, requestId)) return;
       commitJob(updateSetupJob(jobRef.current, requestId, snapshot));
       if (snapshot.state === "running") continue;
-      await finishSetupJob(kind, requestId, provider, snapshot, finishAfterInstall);
+      try {
+        await finishSetupJob(kind, requestId, provider, snapshot, finishAfterInstall);
+      } catch (caught) {
+        // The job already settled; the host refresh after it can still fail,
+        // and its error belongs to this request only.
+        if (!mounted.current || jobRef.current.requestId !== requestId) return;
+        setFeedback({ tone: "error", message: errorMessage(caught) });
+      }
       return;
     }
   }
@@ -325,7 +332,11 @@ export function ProviderSetup({
         commitJob(settleSetupJob(jobRef.current, requestId));
         setFeedback({ tone: "ok", message: "Signed in." });
         await onConnected(provider);
-        if (mounted.current && onStartChatting) {
+        if (
+          mounted.current &&
+          jobRef.current.requestId === requestId &&
+          onStartChatting
+        ) {
           setOpen(false);
           setMethod(null);
         }
@@ -344,7 +355,11 @@ export function ProviderSetup({
       if (finishAfterInstall) {
         setSavedForInstall(null);
         await onConnected(provider);
-        if (mounted.current && onStartChatting) {
+        if (
+          mounted.current &&
+          jobRef.current.requestId === requestId &&
+          onStartChatting
+        ) {
           setOpen(false);
           setMethod(null);
         }
@@ -411,16 +426,23 @@ export function ProviderSetup({
 
   async function cancelSignIn() {
     const current = jobRef.current;
-    if (current.kind !== "login" || !current.jobId || cancelBusy) return;
+    if (current.phase !== "running" || current.kind !== "login" || !current.jobId) {
+      return;
+    }
     const jobId = current.jobId;
-    setCancelBusy(true);
+    const cancelled = cancelSetupJob(current, current.requestId);
+    if (cancelled === current) return;
+    // Invalidate the running request before awaiting the host cancel, so a
+    // poll that lands while the cancel is in flight stops at its next check.
+    commitJob(cancelled);
     try {
       await request<OnboardingJob>("auth-login-cancel", { job_id: jobId });
     } catch (caught) {
-      setFeedback({ tone: "error", message: errorMessage(caught) });
+      if (mounted.current && jobRef.current.requestId === cancelled.requestId) {
+        setFeedback({ tone: "error", message: errorMessage(caught) });
+      }
     } finally {
-      if (mounted.current) {
-        setCancelBusy(false);
+      if (mounted.current && jobRef.current.requestId === cancelled.requestId) {
         commitJob(resetSetupJob(jobRef.current));
       }
     }
@@ -520,7 +542,8 @@ export function ProviderSetup({
   const missingNotice = plan ? prerequisiteNotice(plan) : null;
   const job = setupJob.snapshot;
   const jobKind = setupJob.kind;
-  const jobRunning = setupJob.phase === "running";
+  const jobVisible = setupJob.phase !== "idle";
+  const cancelling = setupJob.phase === "cancelling";
   const oauthUrl = job?.oauth_url ?? null;
   const deviceCode = job?.device_code ?? null;
 
@@ -636,7 +659,7 @@ export function ProviderSetup({
   }
 
   function renderJob() {
-    if (!jobRunning) return null;
+    if (!jobVisible) return null;
     return (
       <div className="provider-setup__job" data-auth-job={jobKind ?? undefined}>
         {deviceCode ? (
@@ -667,10 +690,10 @@ export function ProviderSetup({
             className="provider-setup__secondary"
             data-action="auth-login-cancel"
             onClick={() => void cancelSignIn()}
-            disabled={cancelBusy}
-            aria-busy={cancelBusy || undefined}
+            disabled={cancelling || setupJob.jobId === null}
+            aria-busy={cancelling || undefined}
           >
-            {cancelBusy ? <BusyLabel>Cancelling...</BusyLabel> : "Cancel"}
+            {cancelling ? <BusyLabel>Cancelling...</BusyLabel> : "Cancel"}
           </button>
         ) : null}
       </div>

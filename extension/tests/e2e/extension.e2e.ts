@@ -21432,6 +21432,11 @@ try {
     undefined,
     { timeout: 20000 },
   );
+  // A second click on the busy Sign in button while the job runs is dropped:
+  // the gate still records one sign-in request.
+  await subscriptionSheet
+    .locator('[data-action="auth-login-start"]')
+    .dispatchEvent("click");
   const signInLeg = await setupJobGateState(workspace);
   if (
     signInLeg.calls.filter((command) => command === "harness-install").length !== 1 ||

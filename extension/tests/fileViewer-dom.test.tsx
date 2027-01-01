@@ -464,3 +464,102 @@ describe("file viewer editing and delete controls", () => {
     await act(async () => root.unmount());
   });
 });
+
+describe("file viewer pdf and notebook previews", () => {
+  test("renders a PDF in an iframe and explains a truncated PDF", async () => {
+    const root = createRoot(document.getElementById("root")!);
+    const render = (preview: Parameters<typeof FileViewer>[0]["preview"]) => (
+      <FileViewer
+        preview={preview}
+        editor={editorDefaults}
+        {...editorHandlers}
+        onClose={() => {}}
+        onReload={() => {}}
+      />
+    );
+    await act(async () =>
+      root.render(
+        render({
+          path: "docs/report.pdf",
+          kind: "pdf",
+          mime_type: "application/pdf",
+          data_url: "data:application/pdf;base64,JVBERi0=",
+          bytes: 2048,
+          truncated: false,
+        }),
+      ),
+    );
+    const frame = document.querySelector<HTMLIFrameElement>("[data-file-pdf]");
+    expect(frame).not.toBeNull();
+    expect(frame?.getAttribute("src")).toBe("data:application/pdf;base64,JVBERi0=");
+    expect(document.querySelector("[data-file-meta]")?.textContent).toBe("2 KB");
+    expect(document.querySelector('[data-action="file-copy"]')).toBeNull();
+
+    await act(async () =>
+      root.render(
+        render({
+          path: "docs/large.pdf",
+          kind: "pdf",
+          mime_type: "application/pdf",
+          bytes: 2 * 1024 * 1024,
+          truncated: true,
+        }),
+      ),
+    );
+    expect(document.querySelector("[data-file-pdf]")).toBeNull();
+    expect(document.querySelector("[data-file-notice]")?.textContent).toContain(
+      "Preview limited to 512 KB",
+    );
+    expect(document.querySelector("[data-file-notice]")?.textContent).toContain("2 MB");
+    await act(async () => root.unmount());
+  });
+
+  test("renders notebook cells and toggles to the raw JSON source", async () => {
+    const notebook = JSON.stringify({
+      cells: [
+        { cell_type: "markdown", source: ["# Heading\n", "body"] },
+        {
+          cell_type: "code",
+          source: ["print('hi')"],
+          outputs: [{ output_type: "stream", text: "hi\n" }],
+        },
+      ],
+      metadata: { language_info: { name: "python" } },
+    });
+    const root = createRoot(document.getElementById("root")!);
+    await act(async () => {
+      root.render(
+        <FileViewer
+          preview={{
+            path: "analysis/demo.ipynb",
+            kind: "text",
+            text: notebook,
+            truncated: false,
+          }}
+          editor={editorDefaults}
+          {...editorHandlers}
+          onClose={() => {}}
+          onReload={() => {}}
+        />,
+      );
+    });
+    expect(document.querySelector("[data-file-notebook]")).not.toBeNull();
+    expect(document.querySelectorAll("[data-notebook-cell]")).toHaveLength(2);
+    expect(
+      document.querySelector('[data-notebook-cell="markdown"] h1')?.textContent,
+    ).toBe("Heading");
+    expect(document.querySelector('[data-notebook-output="text"]')?.textContent).toContain(
+      "hi",
+    );
+    expect(document.querySelector("[data-file-meta]")?.textContent).toBe("2 cells");
+    expect(document.querySelector("[data-file-lines]")).toBeNull();
+
+    const toggle = document.querySelector<HTMLButtonElement>(
+      '[data-action="file-notebook-toggle"]',
+    )!;
+    await act(async () => click(toggle));
+    expect(document.querySelector("[data-file-notebook]")).toBeNull();
+    expect(document.querySelector("[data-file-lines]")?.textContent).toContain("cells");
+    await act(async () => root.unmount());
+  });
+});

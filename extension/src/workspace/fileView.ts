@@ -26,6 +26,7 @@ const LANGUAGE_BY_EXTENSION: Record<string, string> = {
   pyi: "python",
   json: "json",
   jsonc: "json",
+  ipynb: "json",
   toml: "ini",
   ini: "ini",
   cfg: "ini",

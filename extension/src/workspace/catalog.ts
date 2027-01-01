@@ -382,7 +382,7 @@ export type GrepListing = {
 
 export type FilePreview = {
   path: string;
-  kind?: "text" | "image";
+  kind?: "text" | "image" | "pdf";
   text?: string;
   truncated: boolean;
   mime_type?: string;

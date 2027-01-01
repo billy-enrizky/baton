@@ -1,0 +1,3 @@
+extension/src/workspace/App.tsx
+extension/tests/composer.test.ts
+extension/bun.lock

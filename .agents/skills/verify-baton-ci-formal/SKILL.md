@@ -13,7 +13,7 @@ The model is committed at `ci/formal/ci-admission/`.
 
 ## What is verified
 
-- `ci/classify-paths.sh`: selected gates for push, merge group, dispatch, pull request, and unknown paths.
+- `ci/classify-paths.sh`: selected gates for push, merge group, dispatch, pull request, and unknown paths, and the pull-request path classes: `docs` selects nothing, `extension` selects only the Extension job (`docs_only=false`, Rust gates false), and `code`, `meta`, `unknown`, `empty` select every gate. The classifier module `BatonCiClassifier.tla` checks the decision table.
 - `ci/check-ci.sh`: command identity and workflow guard.
 - `.github/workflows/ci.yml`: `changes`, `selection`, `check`, `build`, `test`, and `verify` gate names and relationships. `changes` has no checkout and no pass/fail guards; `selection` runs them.
 
@@ -26,6 +26,11 @@ The model covers selection, start, result, skip cause, command identity, a `Comm
 - `NoRetryMasking`: a failure never becomes a green run.
 - `ChangesFailOpen`: an unknown diff selects every gate.
 - `CommandsMatch`: with `CommandDriftAllowed = FALSE`, a green run uses the base workflow commands. The one mutation config that sets the constant to TRUE exists only to prove the property depends on it.
+- `ExtensionOnlySkipsRust`: a pull-request diff whose class is `extension` selects the Extension job and no Rust gate.
+- `DocsOnlyRunsNothing`: a `docs` pull-request diff selects no gate and reports `docs_only`.
+- `StrongerClassesRunRust`: `code`, `meta`, `unknown`, and `empty` pull-request classes select every gate.
+- `NonPrRunsEveryGate`: push, merge group, dispatch, and unknown events select every gate.
+- `ExtensionRunsUnlessDocs`: the Extension job condition `docs_only == 'false'` selects it exactly when `docs_only` is false.
 
 ## Run
 
@@ -49,12 +54,17 @@ Read every failing trace with the pstack `/statechart` skill. It presents the sh
 - `BatonCiAdmissionUnknownSelection.cfg`: unknown path selects nothing. Catches `ChangesFailOpen`.
 - `BatonCiAdmissionCommandDrift.cfg`: sets `CommandDriftAllowed = TRUE` so changed commands pass. Catches `CommandsMatch`.
 - `BatonCiAdmissionReportWithoutStart.cfg`: a gate reports success without starting. Catches `NoFalseGreen`.
+- `BatonCiClassifierExtensionSkips.cfg`: the `extension` class reports `docs_only` and skips the Extension job. Catches `ExtensionOnlySkipsRust`.
+- `BatonCiClassifierExtensionRust.cfg`: the `extension` class also selects the Rust gates. Catches `ExtensionOnlySkipsRust`.
+- `BatonCiClassifierDocsRun.cfg`: the `docs` class selects `check`. Catches `DocsOnlyRunsNothing`.
+- `BatonCiClassifierUnknownSkips.cfg`: the `unknown` class skips `build`. Catches `StrongerClassesRunRust`.
+- `BatonCiClassifierNonPrSkips.cfg`: a non-PR event skips `test`. Catches `NonPrRunsEveryGate`.
 
 ## Coverage record
 
 | Covered code | What the model constrains | Invariant |
 |---|---|---|
-| `ci/classify-paths.sh` | which gates are selected for `pull_request`, `push`, `merge_group`, `workflow_dispatch`, and an unknown event | `FullSelection`, `ChangesFailOpen` |
+| `ci/classify-paths.sh` | which gates are selected for `pull_request`, `push`, `merge_group`, `workflow_dispatch`, and an unknown event; the pull-request `docs` and `extension` path classes and the `docs_only` condition that selects the Extension job | `FullSelection`, `ChangesFailOpen`, `ExtensionOnlySkipsRust`, `DocsOnlyRunsNothing`, `StrongerClassesRunRust`, `NonPrRunsEveryGate`, `ExtensionRunsUnlessDocs` |
 | `ci/check-ci.sh` | the command identity the workflow guard compares, and the `CommandDriftAllowed` constant | `CommandsMatch` |
 | `.github/workflows/ci.yml` | the `changes`, `selection`, `check`, `build`, `test`, and `verify` gates, their skip causes, and when `verify` may turn green | `NoFalseGreen`, `NoRetryMasking` |
 

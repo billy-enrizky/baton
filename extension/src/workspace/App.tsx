@@ -8730,7 +8730,7 @@ export function App() {
     setGrepQuery("");
     fileEdit.close();
     fileCreate.reset();
-  }, [activeCwd]);
+  }, [activeCwd, filesScope]);
 
   const composerAttachmentScope = attachmentStageScope(
     thread?.id ?? null,

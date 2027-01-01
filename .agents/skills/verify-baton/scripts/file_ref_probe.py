@@ -15,7 +15,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from slash_probe import screen_text
 from tui_probe import binary_identity, pump, set_size, wait_for
 
-FILES = ("src/main.rs", "src/parser/mod.rs", "README.md", "docs/My File.md")
+FILES = (
+    "src/main.rs",
+    "src/parser/mod.rs",
+    "README.md",
+    "docs/My File.md",
+    "My Café Dir/note.md",
+)
 
 
 def prepare() -> tuple[str, str, Path]:
@@ -260,6 +266,58 @@ def main() -> int:
         if "project file" in prefixed_prose or "project directory" in prefixed_prose:
             missing.append("a space after a stripped path prefix opened the file picker")
         for _ in range(len("@./ My File")):
+            os.write(master, b"\x7f")
+        pump(master, 0.4, transcript)
+
+        os.write(master, "@My Café".encode())
+        pump(master, 1.0, transcript)
+        accented_directory = screen_text(transcript, args.width, args.height)
+        (evidence / "accented-directory-mentions.txt").write_text(accented_directory + "\n")
+        for value in ["My Café Dir/", "project directory"]:
+            if value not in accented_directory:
+                missing.append(f"accented directory mention: {value}")
+        os.write(master, b"\t")
+        pump(master, 0.6, transcript)
+        accented_inserted = screen_text(transcript, args.width, args.height)
+        (evidence / "accented-directory-inserted.txt").write_text(accented_inserted + "\n")
+        if "@My Café Dir/" not in accented_inserted:
+            missing.append("accented directory insertion adds the trailing slash")
+        os.write(master, b"\x1b")
+        pump(master, 0.2, transcript)
+        for _ in range(len("@My Café Dir/")):
+            os.write(master, b"\x7f")
+        pump(master, 0.4, transcript)
+
+        os.write(master, b"@@src")
+        pump(master, 1.0, transcript)
+        repeated_prefix = screen_text(transcript, args.width, args.height)
+        (evidence / "repeated-at-mentions.txt").write_text(repeated_prefix + "\n")
+        for value in ["src/", "project directory", "src/main.rs", "project file"]:
+            if value not in repeated_prefix:
+                missing.append(f"repeated @ mention: {value}")
+        os.write(master, b"\t")
+        pump(master, 0.6, transcript)
+        repeated_directory = screen_text(transcript, args.width, args.height)
+        (evidence / "repeated-at-directory-inserted.txt").write_text(repeated_directory + "\n")
+        if "@src/" not in repeated_directory:
+            missing.append("repeated @ mention insertion replaces both @ signs")
+        if "@@src" in repeated_directory:
+            missing.append("repeated @ mention insertion left the second @ behind")
+        os.write(master, b"ma")
+        pump(master, 1.2, transcript)
+        repeated_narrowed = screen_text(transcript, args.width, args.height)
+        (evidence / "repeated-at-narrowed.txt").write_text(repeated_narrowed + "\n")
+        if "src/main.rs" not in repeated_narrowed:
+            missing.append("repeated @ mention directory narrows to the file")
+        os.write(master, b"\t")
+        pump(master, 0.6, transcript)
+        repeated_inserted = screen_text(transcript, args.width, args.height)
+        (evidence / "repeated-at-inserted.txt").write_text(repeated_inserted + "\n")
+        if "@src/main.rs " not in repeated_inserted:
+            missing.append("narrowed repeated @ mention completes the file")
+        os.write(master, b"\x1b")
+        pump(master, 0.2, transcript)
+        for _ in range(len("@src/main.rs ")):
             os.write(master, b"\x7f")
         pump(master, 0.4, transcript)
 

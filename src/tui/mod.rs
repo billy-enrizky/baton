@@ -11091,13 +11091,17 @@ fn file_mention_boundary(ch: char) -> bool {
         )
 }
 
-/// The `@` token ending at the caret, when it is a file mention. The nearest
-/// `@` must follow a boundary, so `看看@ma` opens the picker while an address
+/// The `@` token ending at the caret, when it is a file mention. The first
+/// `@` of a repeated `@` run must follow a boundary, so `@@src` is one mention
+/// that starts at its first `@`, `看看@ma` opens the picker, and an address
 /// such as `a@b` does not.
 fn file_reference_token(input: &str, cursor: usize) -> Option<(usize, usize, String)> {
     let chars = input.chars().collect::<Vec<_>>();
     let cursor = cursor.min(chars.len());
-    let start = (0..cursor).rev().find(|index| chars[*index] == '@')?;
+    let mut start = (0..cursor).rev().find(|index| chars[*index] == '@')?;
+    while start > 0 && chars[start - 1] == '@' {
+        start -= 1;
+    }
     if start > 0 && !file_mention_boundary(chars[start - 1]) {
         return None;
     }
@@ -11215,6 +11219,18 @@ fn file_reference_path_query(query: &str) -> String {
     }
 }
 
+/// Directories match the typed spelling with a leading path prefix stripped,
+/// so `@My Café` still finds `My Café Dir/`. A space right after the stripped
+/// prefix is prose, so it offers no directory row.
+fn file_reference_directory_query(query: &str) -> Option<&str> {
+    let stripped = strip_path_query_prefix(query);
+    if stripped.is_empty() || stripped.chars().next().is_some_and(char::is_whitespace) {
+        None
+    } else {
+        Some(stripped)
+    }
+}
+
 fn file_reference_suggestions(state: &TuiState) -> Vec<CommandSuggestion> {
     if state.input.starts_with('/') || shell_mode_input(&state.input) {
         return Vec::new();
@@ -11236,10 +11252,10 @@ fn file_reference_suggestions(state: &TuiState) -> Vec<CommandSuggestion> {
     let spaced = query.chars().any(char::is_whitespace);
     let path_query = file_reference_path_query(&query);
     if !state.file_ref.entries.is_empty() {
-        if !path_query.is_empty() {
+        if let Some(directory_query) = file_reference_directory_query(&query) {
             for directory in crate::files::directory_candidates(
                 &state.file_ref.entries,
-                &path_query,
+                directory_query,
                 FILE_REF_DIRECTORY_SUGGESTIONS,
             ) {
                 suggestions.push(CommandSuggestion {
@@ -100056,6 +100072,17 @@ exit 1
         assert_eq!(file_reference_path_query("./.github"), ".github");
         assert_eq!(file_reference_path_query(".github"), ".github");
         assert_eq!(file_reference_path_query("..."), "...");
+        assert_eq!(file_reference_path_query("@@src"), "src");
+        assert_eq!(file_reference_path_query("./@src"), "src");
+        assert_eq!(
+            file_reference_token("@@src", 5),
+            Some((0, 5, "@src".to_string()))
+        );
+        assert_eq!(
+            file_reference_token("run @@src", 9),
+            Some((4, 9, "@src".to_string()))
+        );
+        assert_eq!(file_reference_token("mail a@@b", 9), None);
 
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -100063,13 +100090,14 @@ exit 1
         state.file_ref.root = Some(state.thread.cwd.clone());
         state.file_ref.entries = vec![
             ".env".to_string(),
+            "My Café Dir/note.md".to_string(),
             "docs/My File.md".to_string(),
             "src/a_s_t_r_a.rs".to_string(),
             "src/astra/mod.rs".to_string(),
             "src/main.rs".to_string(),
         ];
 
-        for query in ["@./My File", "@../My File", "@My File"] {
+        for query in ["@./My File", "@../My File", "@My File", "@@My File"] {
             state.input = query.to_string();
             state.input_cursor = state.input.chars().count();
             let suggestions = suggestions_for(&state);
@@ -100081,7 +100109,7 @@ exit 1
             );
         }
 
-        for query in ["@./src", "@../src", "@src"] {
+        for query in ["@./src", "@../src", "@src", "@@src"] {
             state.input = query.to_string();
             state.input_cursor = state.input.chars().count();
             let suggestions = suggestions_for(&state);
@@ -100127,7 +100155,25 @@ exit 1
             "a literal match outranks a subsequence after stripping the prefix: {suggestions:?}"
         );
 
-        for query in ["@./ My File", "@./ src"] {
+        for query in ["@My Café", "@./My Café"] {
+            state.input = query.to_string();
+            state.input_cursor = state.input.chars().count();
+            let suggestions = suggestions_for(&state);
+            assert!(
+                suggestions
+                    .iter()
+                    .any(|suggestion| suggestion.insert == "My Café Dir/"),
+                "{query} must offer the accented directory: {suggestions:?}"
+            );
+            assert!(
+                suggestions
+                    .iter()
+                    .any(|suggestion| suggestion.insert == "My Café Dir/note.md"),
+                "{query} must offer the file inside the accented directory: {suggestions:?}"
+            );
+        }
+
+        for query in ["@./ My File", "@./ src", "@@ My File"] {
             state.input = query.to_string();
             state.input_cursor = state.input.chars().count();
             assert!(

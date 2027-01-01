@@ -535,7 +535,11 @@ export function FileViewer({
                       ? notebookPreview.language ?? "code"
                       : cell.kind}
                   </span>
-                  <span className="notebook-cell__index">{`In [${index + 1}]`}</span>
+                  {cell.kind === "code" ? (
+                    <span className="notebook-cell__index">
+                      {cell.executionCount === null ? "In [ ]" : `In [${cell.executionCount}]`}
+                    </span>
+                  ) : null}
                 </header>
                 {cell.kind === "markdown" ? (
                   <div

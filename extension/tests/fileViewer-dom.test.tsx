@@ -520,6 +520,7 @@ describe("file viewer pdf and notebook previews", () => {
         { cell_type: "markdown", source: ["# Heading\n", "body"] },
         {
           cell_type: "code",
+          execution_count: 4,
           source: ["print('hi')"],
           outputs: [{ output_type: "stream", text: "hi\n" }],
         },
@@ -552,6 +553,8 @@ describe("file viewer pdf and notebook previews", () => {
       "hi",
     );
     expect(document.querySelector("[data-file-meta]")?.textContent).toBe("2 cells");
+    expect(document.querySelectorAll(".notebook-cell__index")).toHaveLength(1);
+    expect(document.querySelector(".notebook-cell__index")?.textContent).toBe("In [4]");
     expect(document.querySelector("[data-file-lines]")).toBeNull();
 
     const toggle = document.querySelector<HTMLButtonElement>(

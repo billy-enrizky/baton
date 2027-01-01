@@ -9,6 +9,18 @@ function notebook(cells: unknown[], metadata: Record<string, unknown> = {}) {
   return JSON.stringify({ nbformat: 4, metadata, cells });
 }
 
+function pngHeader(width: number, height: number) {
+  const bytes = Buffer.alloc(33);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(bytes, 0);
+  bytes.writeUInt32BE(13, 8);
+  bytes.write("IHDR", 12, "ascii");
+  bytes.writeUInt32BE(width, 16);
+  bytes.writeUInt32BE(height, 20);
+  bytes[24] = 8;
+  bytes[25] = 6;
+  return bytes.toString("base64");
+}
+
 describe("notebook preview", () => {
   test("reads markdown and code cells with their outputs", () => {
     const model = parseNotebookPreview(
@@ -17,11 +29,12 @@ describe("notebook preview", () => {
           { cell_type: "markdown", source: ["# Title\n", "body"] },
           {
             cell_type: "code",
+            execution_count: 3,
             source: "print(1)",
             outputs: [
               { output_type: "stream", text: ["1\n"] },
               { output_type: "execute_result", data: { "text/plain": ["2"] } },
-              { output_type: "display_data", data: { "image/png": "iVBORw0KGgo=" } },
+              { output_type: "display_data", data: { "image/png": pngHeader(1, 1) } },
               {
                 output_type: "error",
                 ename: "ValueError",
@@ -42,12 +55,14 @@ describe("notebook preview", () => {
       kind: "markdown",
       source: "# Title\nbody",
       outputs: [],
+      executionCount: null,
     });
     expect(model!.cells[1]!.kind).toBe("code");
+    expect(model!.cells[1]!.executionCount).toBe(3);
     expect(model!.cells[1]!.outputs).toEqual([
       { kind: "text", text: "1\n" },
       { kind: "text", text: "2" },
-      { kind: "image", dataUrl: "data:image/png;base64,iVBORw0KGgo=" },
+      { kind: "image", dataUrl: `data:image/png;base64,${pngHeader(1, 1)}` },
       { kind: "error", text: "line 1\nline 2" },
     ]);
   });
@@ -87,6 +102,27 @@ describe("notebook preview", () => {
     expect(model.cells[0]).toMatchObject({ kind: "markdown", source: "# First\n" });
     expect(model.language).toBe("python");
     expect(parseNotebookPreview(cut.slice(0, 40))).toBeNull();
+  });
+
+  test("drops notebook output images over the pixel limit or without a PNG header", () => {
+    const huge = pngHeader(100_000, 100_000);
+    const tiny = pngHeader(16, 16);
+    const model = parseNotebookPreview(
+      notebook([
+        {
+          cell_type: "code",
+          source: "plot()",
+          outputs: [
+            { output_type: "display_data", data: { "image/png": huge } },
+            { output_type: "display_data", data: { "image/png": tiny } },
+            { output_type: "display_data", data: { "image/png": "iVBORw0KGgo=" } },
+          ],
+        },
+      ]),
+    )!;
+    expect(model.cells[0]!.outputs).toEqual([
+      { kind: "image", dataUrl: `data:image/png;base64,${tiny}` },
+    ]);
   });
 
   test("keeps the kernel fallback language and clips long outputs", () => {

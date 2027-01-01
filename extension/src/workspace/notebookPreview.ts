@@ -11,6 +11,7 @@ export type NotebookCell = {
   kind: NotebookCellKind;
   source: string;
   outputs: NotebookOutput[];
+  executionCount: number | null;
 };
 
 export type NotebookPreviewModel = {
@@ -24,6 +25,7 @@ export const NOTEBOOK_CELL_LIMIT = 100;
 const NOTEBOOK_OUTPUT_LIMIT = 12;
 const NOTEBOOK_OUTPUT_CHARS = 8_000;
 const NOTEBOOK_IMAGE_CHARS = 400_000;
+const NOTEBOOK_IMAGE_PIXELS = 64 * 1024 * 1024;
 
 export function isNotebookPath(path: string) {
   return fileExtension(path) === "ipynb";
@@ -54,6 +56,33 @@ function notebookLanguage(metadata: Record<string, unknown> | null) {
   return null;
 }
 
+function readUint32(bytes: string, offset: number) {
+  return (
+    ((bytes.charCodeAt(offset) << 24) |
+      (bytes.charCodeAt(offset + 1) << 16) |
+      (bytes.charCodeAt(offset + 2) << 8) |
+      bytes.charCodeAt(offset + 3)) >>>
+    0
+  );
+}
+
+function pngPixels(base64: string) {
+  if (base64.length < 32) return null;
+  let header: string;
+  try {
+    header = atob(base64.slice(0, 32));
+  } catch {
+    return null;
+  }
+  if (!header.startsWith("\x89PNG\r\n\x1a\n") || header.slice(12, 16) !== "IHDR") {
+    return null;
+  }
+  const width = readUint32(header, 16);
+  const height = readUint32(header, 20);
+  if (width === 0 || height === 0) return null;
+  return width * height <= NOTEBOOK_IMAGE_PIXELS ? width * height : null;
+}
+
 function cellOutputs(cell: Record<string, unknown>): NotebookOutput[] {
   if (!Array.isArray(cell.outputs)) return [];
   const outputs: NotebookOutput[] = [];
@@ -82,7 +111,7 @@ function cellOutputs(cell: Record<string, unknown>): NotebookOutput[] {
       const text = sourceText(data["text/plain"]);
       if (text) outputs.push({ kind: "text", text: clip(text, NOTEBOOK_OUTPUT_CHARS) });
       const png = sourceText(data["image/png"]).replace(/\s+/g, "");
-      if (png && png.length <= NOTEBOOK_IMAGE_CHARS) {
+      if (png && png.length <= NOTEBOOK_IMAGE_CHARS && pngPixels(png) !== null) {
         outputs.push({ kind: "image", dataUrl: `data:image/png;base64,${png}` });
       }
     }
@@ -100,6 +129,8 @@ function notebookCell(cell: Record<string, unknown>): NotebookCell {
     kind,
     source: sourceText(cell.source),
     outputs: kind === "code" ? cellOutputs(cell) : [],
+    executionCount:
+      kind === "code" && typeof cell.execution_count === "number" ? cell.execution_count : null,
   };
 }
 

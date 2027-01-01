@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Prove /files and /preview split quick-open line targets the way Orca quick open does."""
+"""Prove /files and /preview split quick-open line targets the way Orca quick open does.
+
+Covers the ASCII and en dash location shapes, the en dash input, the fixed line
+target syntax, and the literal-file and preview reload behavior.
+"""
 
 from __future__ import annotations
 
@@ -323,6 +327,36 @@ def main() -> int:
             master,
             transcript,
             args,
+            "/files src/app.py:12\u201320",
+            [
+                ("en dash range opens at the first line", 'files matching "src/app.py" | line 12 | 1'),
+            ],
+            [],
+            "src/app.py:12",
+            evidence,
+            "en-dash-range",
+            checks,
+        )
+
+        run_files_picker(
+            master,
+            transcript,
+            args,
+            "/files src/app.py#L12\u2013L20",
+            [
+                ("en dash hash range opens at the first line", 'files matching "src/app.py" | line 12 | 1'),
+            ],
+            [],
+            "src/app.py:12",
+            evidence,
+            "en-dash-hash-range",
+            checks,
+        )
+
+        run_files_picker(
+            master,
+            transcript,
+            args,
             "/files src/app.py:12:5-18:10",
             [
                 (
@@ -451,6 +485,36 @@ def main() -> int:
             [],
             evidence,
             "preview-range",
+            checks,
+        )
+
+        run_preview(
+            master,
+            transcript,
+            args,
+            "/preview src/app.py:12\u201320",
+            [
+                ("en dash range preview starts at the first line", "12-44/80 lines"),
+                ("en dash range preview marks line 12", "12 │ value = 12"),
+            ],
+            [],
+            evidence,
+            "preview-en-dash-range",
+            checks,
+        )
+
+        run_preview(
+            master,
+            transcript,
+            args,
+            "/preview src/app.py:12:5\u201318:10",
+            [
+                ("en dash column range preview starts at the first line", "12-44/80 lines"),
+                ("en dash column range preview marks line 12", "12 │ value = 12"),
+            ],
+            [],
+            evidence,
+            "preview-en-dash-column-range",
             checks,
         )
 

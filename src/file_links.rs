@@ -1083,7 +1083,7 @@ fn markdown_fragment_index(href: &str) -> Option<usize> {
 fn line_hash_fragment_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
     REGEX.get_or_init(|| {
-        Regex::new(r"^#[Ll]([0-9]+)(?:[Cc]([0-9]+))?(?:-[Ll]?[0-9]+(?:[Cc][0-9]+)?)?$")
+        Regex::new(r"^#[Ll]([0-9]+)(?:[Cc]([0-9]+))?(?:[-\u{2013}][Ll]?[0-9]+(?:[Cc][0-9]+)?)?$")
             .expect("line hash fragment regex")
     })
 }
@@ -1143,6 +1143,9 @@ fn is_bare_file_link_location(text: &str) -> bool {
 }
 
 fn split_colon_location(value: &str) -> (&str, Option<u64>, Option<u64>) {
+    if let Some((path, line, column)) = split_colon_range_suffix(value) {
+        return (path, Some(line), column);
+    }
     let mut path = value;
     let mut numbers: Vec<Option<u64>> = Vec::new();
     while numbers.len() < 2 {
@@ -1174,6 +1177,69 @@ fn split_colon_location(value: &str) -> (&str, Option<u64>, Option<u64>) {
         1 => (path, numbers[0], None),
         _ => (path, numbers[1], numbers[0]),
     }
+}
+
+/// A line range suffix like `:42-64`, `:42–64`, or `:12:5–18:10`. It opens at
+/// its first position.
+fn split_colon_range_suffix(value: &str) -> Option<(&str, u64, Option<u64>)> {
+    for (colon, _) in value.match_indices(':') {
+        if colon == 1
+            && value
+                .as_bytes()
+                .first()
+                .is_some_and(|byte| byte.is_ascii_alphabetic())
+        {
+            continue;
+        }
+        if let Some((line, column)) = parse_colon_range_suffix(&value[colon + 1..]) {
+            return Some((&value[..colon], line, column));
+        }
+    }
+    None
+}
+
+fn parse_colon_range_suffix(suffix: &str) -> Option<(u64, Option<u64>)> {
+    let bytes = suffix.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        index += 1;
+    }
+    if index == 0 {
+        return None;
+    }
+    let line = parse_positive_position(&suffix[..index]).flatten()?;
+    let mut column = None;
+    if bytes.get(index) == Some(&b':') {
+        let mut end = index + 1;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        if end == index + 1 {
+            return None;
+        }
+        column = parse_positive_position(&suffix[index + 1..end]).flatten();
+        index = end;
+    }
+    let dash_len = range_dash_len(bytes, index)?;
+    let mut cursor = index + dash_len;
+    let range_start = cursor;
+    while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+        cursor += 1;
+    }
+    if cursor == range_start {
+        return None;
+    }
+    if bytes.get(cursor) == Some(&b':') {
+        let mut end = cursor + 1;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        if end == cursor + 1 {
+            return None;
+        }
+        cursor = end;
+    }
+    (cursor == bytes.len()).then_some((line, column))
 }
 
 fn parse_markdown_target(href: &str) -> Option<(String, Option<u64>, Option<u64>)> {
@@ -1479,6 +1545,13 @@ fn detect_markdown_candidates(line: &str) -> MarkdownScan {
         let href = unescape_markdown_destination(written);
         let mut readings = Vec::new();
         if let Some(parsed) = parse_markdown_target(&href) {
+            // A range-shaped destination may also be a literal file name; try
+            // that file before splitting the range suffix off.
+            let query_stripped =
+                path_query_index(&href).map_or(href.as_str(), |index| &href[..index]);
+            if split_colon_range_suffix(query_stripped).is_some() {
+                readings.push((query_stripped.to_string(), None, None));
+            }
             readings.push(parsed);
         }
         // `src\#a.md` may be a Windows folder or an escaped `#`; try the
@@ -1920,6 +1993,20 @@ fn trim_windows_candidate(raw: &str) -> &str {
     &raw[..end]
 }
 
+/// The byte length of a range separator: an ASCII hyphen or the en dash agents
+/// print in `path:42–64`.
+fn range_dash_len(bytes: &[u8], index: usize) -> Option<usize> {
+    match bytes.get(index) {
+        Some(b'-') => Some(1),
+        Some(0xE2)
+            if bytes.get(index + 1) == Some(&0x80) && bytes.get(index + 2) == Some(&0x93) =>
+        {
+            Some(3)
+        }
+        _ => None,
+    }
+}
+
 fn line_hash_fragment_at(rest: &str) -> Option<(Option<u64>, Option<u64>, usize)> {
     let bytes = rest.as_bytes();
     if bytes.first() != Some(&b'#') {
@@ -1949,8 +2036,8 @@ fn line_hash_fragment_at(rest: &str) -> Option<(Option<u64>, Option<u64>, usize)
             column = parse_positive_position(&rest[column_start..index]).flatten();
         }
     }
-    if bytes.get(index) == Some(&b'-') {
-        let mut cursor = index + 1;
+    if let Some(dash_len) = range_dash_len(bytes, index) {
+        let mut cursor = index + dash_len;
         if matches!(bytes.get(cursor), Some(b'L' | b'l')) {
             cursor += 1;
         }
@@ -2005,6 +2092,25 @@ fn colon_location_at(rest: &str) -> Option<(Option<u64>, Option<u64>, usize)> {
         if end > index + 1 {
             column = parse_positive_position(&rest[index + 1..end]).flatten();
             consumed = end;
+        }
+    }
+    if let Some(dash_len) = range_dash_len(bytes, consumed) {
+        let mut cursor = consumed + dash_len;
+        let range_start = cursor;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+            cursor += 1;
+        }
+        if cursor > range_start {
+            if bytes.get(cursor) == Some(&b':') {
+                let mut end = cursor + 1;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if end > cursor + 1 {
+                    cursor = end;
+                }
+            }
+            consumed = cursor;
         }
     }
     if rest[consumed..]
@@ -3078,6 +3184,83 @@ mod tests {
         assert!(!bounded
             .iter()
             .any(|link| link.path.ends_with(".txt") || link.path.ends_with("text")));
+    }
+
+    #[test]
+    fn en_dash_line_ranges_open_at_the_first_position_in_text_and_markdown() {
+        let root = project();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join("src/a.ts"), "x\n").unwrap();
+
+        for line in [
+            "see src/a.ts:12\u{2013}20",
+            "see src/a.ts#L12\u{2013}L20",
+            "[a](src/a.ts#L12-L20)",
+            "[b](src/a.ts#L12\u{2013}L20)",
+            "[c](src/a.ts:12-20)",
+            "[d](src/a.ts:12\u{2013}20)",
+        ] {
+            let links = scan([line], root.path());
+            assert_eq!(links.len(), 1, "{line}: {links:?}");
+            assert_eq!(
+                (links[0].path.as_str(), links[0].line),
+                ("src/a.ts", Some(12)),
+                "{line}"
+            );
+        }
+        let columned = scan(["see src/a.ts:12:5\u{2013}18:10"], root.path());
+        assert_eq!(columned.len(), 1, "{columned:?}");
+        assert_eq!((columned[0].line, columned[0].column), (Some(12), Some(5)));
+        assert_eq!(
+            split_colon_location("src/a.ts:12\u{2013}20"),
+            ("src/a.ts", Some(12), None)
+        );
+        assert_eq!(
+            split_colon_location("C:12\u{2013}20"),
+            ("C:12\u{2013}20", None, None),
+            "a drive-like single letter stays whole"
+        );
+
+        for line in [
+            "[f](src/a.ts:12:5-18:10)",
+            "[g](src/a.ts:12:5\u{2013}18:10)",
+        ] {
+            let links = scan([line], root.path());
+            assert_eq!(links.len(), 1, "{line}: {links:?}");
+            assert_eq!(
+                (links[0].path.as_str(), links[0].line, links[0].column),
+                ("src/a.ts", Some(12), Some(5)),
+                "{line}"
+            );
+        }
+
+        let decoy = scan(["[e](src/a.ts#L12\u{2013}L20text)"], root.path());
+        assert_eq!(decoy.len(), 1, "{decoy:?}");
+        assert_eq!(
+            decoy[0].line, None,
+            "range text after the range is not a line"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_markdown_range_shaped_literal_file_wins_when_it_exists() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join("src/a.ts"), "x\n").unwrap();
+        std::fs::write(root.path().join("src/a.ts:12\u{2013}20"), "x\n").unwrap();
+        std::fs::write(root.path().join("src/a.ts:12:5-18:10"), "x\n").unwrap();
+
+        for line in ["[a](src/a.ts:12\u{2013}20)", "[b](src/a.ts:12:5-18:10)"] {
+            let links = scan([line], root.path());
+            assert_eq!(links.len(), 1, "{line}: {links:?}");
+            assert_eq!(links[0].line, None, "{line}: {links:?}");
+            assert_ne!(links[0].path, "src/a.ts", "{line}: {links:?}");
+            assert!(
+                root.path().join(&links[0].path).is_file(),
+                "{line}: {links:?}"
+            );
+        }
     }
 
     #[test]

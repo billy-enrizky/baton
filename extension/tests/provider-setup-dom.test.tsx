@@ -796,7 +796,7 @@ describe("provider setup sheet", () => {
       started_at: 0,
       finished_at: state === "succeeded" ? 1 : null,
     });
-    handler = (command) => {
+    handler = (command, args) => {
       if (command === "auth-options") return { ok: true, result: AUTH_OPTIONS };
       if (command === "harness-install-plan") {
         return {
@@ -824,7 +824,12 @@ describe("provider setup sheet", () => {
       }
       if (command === "auth-login") return pendingStart;
       if (command === "auth-login-status") return pendingStatus;
-      if (command === "auth-login-cancel") return pendingCancel;
+      if (command === "auth-login-cancel") {
+        if (args.job_id !== "login-1") {
+          return { ok: false, error: `cancel sent for the wrong job: ${String(args.job_id)}` };
+        }
+        return pendingCancel;
+      }
       return { ok: true, result: {} };
     };
     const connected: string[] = [];
@@ -852,6 +857,9 @@ describe("provider setup sheet", () => {
       calls.some((call) => call.command === "auth-login-status") ? true : null,
     );
     await click(cancelReady);
+    expect(
+      calls.find((call) => call.command === "auth-login-cancel")?.args,
+    ).toEqual({ job_id: "login-1" });
     const cancelling = document.querySelector<HTMLButtonElement>(
       "[data-action='auth-login-cancel']",
     );
@@ -866,6 +874,14 @@ describe("provider setup sheet", () => {
       await pendingStatus;
     });
     await flush();
+    const statusCalls = () =>
+      calls.filter((call) => call.command === "auth-login-status").length;
+    expect(statusCalls()).toBe(1);
+    // Wait past one poll interval: the loop stopped, so no status call lands.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 800));
+    });
+    expect(statusCalls()).toBe(1);
     expect(connected).toEqual([]);
     expect(document.querySelector("[data-provider-feedback='ok']")).toBeNull();
     expect(document.querySelector("[data-auth-job='login']")).not.toBeNull();

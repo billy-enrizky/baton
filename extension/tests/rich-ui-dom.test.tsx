@@ -126,4 +126,49 @@ describe("rich ui button spinners", () => {
     expect(buttons[1]?.getAttribute("aria-busy")).toBeNull();
     expect(container!.querySelector("[data-rich-notice]")?.textContent).toBe("Copied");
   });
+
+  test("a failed open request shows the plain error and Try again replays the stored action", async () => {
+    let attempts = 0;
+    await act(async () => {
+      root!.render(
+        <RichUiBlock
+          spec={spec}
+          source="{}"
+          onOpenUrl={() => {
+            attempts += 1;
+            if (attempts === 1) {
+              return {
+                ok: false,
+                message: "Baton Helper is not responding.",
+                retry: () => {
+                  attempts += 1;
+                  return true;
+                },
+              };
+            }
+            return true;
+          }}
+        />,
+      );
+    });
+    const buttons = container!.querySelectorAll<HTMLButtonElement>(".rich-button");
+    await act(async () => {
+      buttons[0]?.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+    });
+    const notice = container!.querySelector("[data-rich-notice]");
+    expect(notice?.textContent).toContain("Baton Helper is not responding.");
+    expect(notice?.getAttribute("data-tone")).toBe("error");
+    const retry = container!.querySelector<HTMLButtonElement>(
+      '[data-action="retry-rich-url"]',
+    );
+    expect(retry).not.toBeNull();
+    await act(async () => {
+      retry?.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+    });
+    expect(attempts).toBe(2);
+    expect(container!.querySelector("[data-rich-notice]")?.textContent).toBe(
+      "Opened in a new tab",
+    );
+    expect(container!.querySelector('[data-action="retry-rich-url"]')).toBeNull();
+  });
 });

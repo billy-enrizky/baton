@@ -13,6 +13,52 @@ export type RichUiHandlers = {
   onOpenUrl?: (url: string) => unknown;
 };
 
+/// What an open-URL button handler returns. A plain boolean keeps the short
+/// notice path; an object adds the plain failure and the Try again that
+/// replays the stored action payload.
+export type RichOpenUrlResult =
+  | boolean
+  | {
+      ok: boolean;
+      message?: string;
+      retry?: () => Promise<RichOpenUrlResult> | RichOpenUrlResult;
+    };
+
+type RichOpenUrlOutcome = {
+  ok: boolean;
+  message: string;
+  retry: (() => Promise<RichOpenUrlResult> | RichOpenUrlResult) | null;
+};
+
+function readOpenUrlResult(value: unknown): RichOpenUrlOutcome {
+  if (value !== null && typeof value === "object" && "ok" in value) {
+    const outcome = value as {
+      ok?: unknown;
+      message?: unknown;
+      retry?: unknown;
+    };
+    const ok = outcome.ok === true;
+    return {
+      ok,
+      message:
+        typeof outcome.message === "string" && outcome.message.trim() !== ""
+          ? outcome.message
+          : ok
+            ? "Opened in a new tab"
+            : "Could not open the tab",
+      retry:
+        !ok && typeof outcome.retry === "function"
+          ? (outcome.retry as () => Promise<RichOpenUrlResult> | RichOpenUrlResult)
+          : null,
+    };
+  }
+  return {
+    ok: value !== false,
+    message: value === false ? "Could not open the tab" : "Opened in a new tab",
+    retry: null,
+  };
+}
+
 function colorVar(index: number): string {
   return `var(--chart-${(index % 8) + 1})`;
 }
@@ -32,6 +78,31 @@ export function RichUiBlock({
   const [sliders, setSliders] = useState<Record<number, number>>({});
   const [notice, setNotice] = useState("");
   const [busyButton, setBusyButton] = useState<string | null>(null);
+  const [retry, setRetry] = useState<{
+    run: () => Promise<RichOpenUrlResult> | RichOpenUrlResult;
+  } | null>(null);
+
+  const showOpenUrlResult = (value: unknown) => {
+    const outcome = readOpenUrlResult(value);
+    setNotice(outcome.message);
+    setRetry(outcome.retry ? { run: outcome.retry } : null);
+  };
+
+  const retryOpenUrl = async () => {
+    if (!retry || busyButton !== null) return;
+    const action = retry;
+    setBusyButton("retry");
+    setNotice("");
+    setRetry(null);
+    try {
+      showOpenUrlResult(await action.run());
+    } catch {
+      setNotice("Could not open the tab");
+      setRetry(action);
+    } finally {
+      setBusyButton(null);
+    }
+  };
 
   const updateSlider = (index: number, raw: string) => {
     const next = Number(raw);
@@ -43,6 +114,7 @@ export function RichUiBlock({
     if (busyButton !== null) return;
     setBusyButton(key);
     setNotice("");
+    setRetry(null);
     try {
       if (button.action === "prompt") {
         if (!onUsePrompt) return;
@@ -52,8 +124,7 @@ export function RichUiBlock({
       }
       if (button.action === "url") {
         if (!onOpenUrl) return;
-        const result = await onOpenUrl(button.value);
-        setNotice(result === false ? "Could not open the tab" : "Opened in a new tab");
+        showOpenUrlResult(await onOpenUrl(button.value));
         return;
       }
       if (!navigator.clipboard) {
@@ -64,6 +135,7 @@ export function RichUiBlock({
       setNotice("Copied");
     } catch {
       setNotice(button.action === "url" ? "Could not open the tab" : "Copy failed");
+      setRetry(null);
     } finally {
       setBusyButton(null);
     }
@@ -289,8 +361,29 @@ export function RichUiBlock({
               {renderBlock(block, index)}
             </div>
           ))}
-          <p className="rich-ui__notice" role="status" data-rich-notice>
-            {notice}
+          <p
+            className="rich-ui__notice"
+            role="status"
+            data-rich-notice
+            data-tone={retry ? "error" : undefined}
+          >
+            <span>{notice}</span>
+            {retry ? (
+              <button
+                type="button"
+                className="session-error__retry"
+                data-action="retry-rich-url"
+                disabled={busyButton !== null}
+                aria-busy={busyButton === "retry" || undefined}
+                onClick={() => void retryOpenUrl()}
+              >
+                {busyButton === "retry" ? (
+                  <BusyLabel>Opening...</BusyLabel>
+                ) : (
+                  "Try again"
+                )}
+              </button>
+            ) : null}
           </p>
         </div>
       )}

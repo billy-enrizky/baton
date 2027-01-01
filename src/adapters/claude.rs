@@ -1485,11 +1485,15 @@ impl BatonAdapter for ClaudeAdapter {
                     let _ = state.shutdown().await;
                 }
             }
-            let (fresh_reader, state) = (self.spawner)(&input, session.as_ref())?;
-            *writer.lock().await = Some(state);
-            reader = fresh_reader;
-            reused = false;
-            write_error = write_value(&writer, &user_message).await.err();
+            match (self.spawner)(&input, session.as_ref()) {
+                Ok((fresh_reader, state)) => {
+                    *writer.lock().await = Some(state);
+                    reader = fresh_reader;
+                    reused = false;
+                    write_error = write_value(&writer, &user_message).await.err();
+                }
+                Err(error) => write_error = Some(error),
+            }
         }
         if let Some(error) = write_error {
             *self.active_turn.lock().await = None;
@@ -3674,5 +3678,68 @@ mod tests {
         let ((first, second), ()) = tokio::join!(turns, driver);
         assert_eq!(completed_text(&first), Some("first"));
         assert_eq!(completed_text(&second), Some("second"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_respawn_after_a_stale_pin_clears_the_turn_state() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let project = tempfile::tempdir().unwrap();
+        let guard = hooks_skill("hooks-stale");
+        write_skill(
+            project.path(),
+            &guard,
+            "hooks:\n  PreToolUse:\n    - matcher: Bash\n      hooks: []\n",
+        );
+        let (halves, server_read, mut server_write) = crate::adapters::duplex_halves(64 * 1024);
+        let slot = Arc::new(std::sync::Mutex::new(Some(halves)));
+        let spawner: ClaudeSpawner = Arc::new(move |_, _| {
+            slot.lock().unwrap().take().ok_or_else(|| {
+                anyhow::anyhow!("no kept process was reused and no fresh one spawned")
+            })
+        });
+        let mut adapter = ClaudeAdapter::new(spawner);
+        let cwd = project.path().to_string_lossy().to_string();
+        let first = async {
+            let mut server_read = tokio::io::BufReader::new(server_read);
+            let mut line = String::new();
+            server_read.read_line(&mut line).await.unwrap();
+            let frame = result_frame("first");
+            server_write
+                .write_all(format!("{frame}\n").as_bytes())
+                .await
+                .unwrap();
+            server_write.flush().await.unwrap();
+            // Dropping the server halves closes the kept process's write side.
+        };
+        let turns = async {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            adapter
+                .start_turn(session_turn(&cwd, 1, &format!("/{guard}")), None, sender)
+                .await
+                .unwrap();
+            let events: Vec<TurnEvent> = receiver.try_iter().collect();
+            completed_text(&events).map(str::to_string)
+        };
+        let (text, ()) = tokio::join!(turns, first);
+        assert_eq!(text.as_deref(), Some("first"));
+
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        let result = adapter
+            .start_turn(session_turn(&cwd, 2, "next"), session_ref(), sender)
+            .await;
+        assert!(result.is_err(), "a dead pin and a failed spawn must fail");
+        assert!(
+            adapter.active_turn.lock().await.is_none(),
+            "a failed turn must clear its active turn"
+        );
+        assert!(
+            !adapter
+                .active_tools
+                .lock()
+                .await
+                .contains_key("thread-session-hooks"),
+            "a failed turn must clear its active tools"
+        );
     }
 }

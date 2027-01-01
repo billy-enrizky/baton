@@ -179,6 +179,7 @@ def main() -> int:
     checks: dict[str, bool] = {}
     missing: list[str] = []
     error = None
+    exit_code = None
     evidence = Path(args.evidence_dir) / f"claude-skill-hooks-{int(time.time())}-{os.getpid()}"
     evidence.mkdir(parents=True, exist_ok=True)
     try:
@@ -276,7 +277,7 @@ def main() -> int:
             os.write(master, b"\x03")
         except OSError:
             pass
-        reap(pid, 5)
+        exit_code = reap(pid, 5)
     try:
         (evidence / "screen.txt").write_text(
             screen_text(transcript, args.width, args.height) + "\n"
@@ -287,8 +288,14 @@ def main() -> int:
             "checks": checks,
             "missing": missing,
             "error": error,
+            "exit_code": exit_code,
             "binary": binary_identity(binary),
-            "passed": error is None and bool(checks) and all(checks.values()),
+            "passed": (
+                error is None
+                and exit_code == 0
+                and bool(checks)
+                and all(checks.values())
+            ),
             "evidence": str(evidence),
         }
         (evidence / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")

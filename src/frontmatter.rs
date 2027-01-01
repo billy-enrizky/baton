@@ -263,7 +263,7 @@ pub fn mapping_from_lines(lines: &[&str], key: &str) -> bool {
         };
         let first = rest.trim();
         if let Some(flow) = first.strip_prefix('{') {
-            return !flow.trim_start().starts_with('}');
+            return flow_has_entry(flow, &lines[index + 1..]);
         }
         if !first.is_empty() && !first.starts_with('#') {
             return false;
@@ -282,6 +282,20 @@ pub fn mapping_from_lines(lines: &[&str], key: &str) -> bool {
             return is_mapping_line(value);
         }
         return false;
+    }
+    false
+}
+
+/// Whether a YAML flow mapping that opened with `{` holds an entry before its
+/// closing `}`. The flow may span lines and carry comments; the first
+/// character that is neither whitespace nor a comment decides it.
+fn flow_has_entry(rest: &str, following: &[&str]) -> bool {
+    for line in std::iter::once(rest).chain(following.iter().copied()) {
+        let content = line.trim_start();
+        if content.is_empty() || content.starts_with('#') {
+            continue;
+        }
+        return !content.starts_with('}');
     }
     false
 }
@@ -699,6 +713,16 @@ mod tests {
         assert!(!mapping_from_lines(&comment_then_list, "hooks"));
         let flow = ["hooks: {PreToolUse: []}"];
         assert!(mapping_from_lines(&flow, "hooks"));
+        assert!(mapping_from_lines(
+            &["hooks: {", "  PreToolUse: []", "}"],
+            "hooks"
+        ));
+        assert!(!mapping_from_lines(&["hooks: {", "}"], "hooks"));
+        assert!(!mapping_from_lines(&["hooks: { # guard", "}"], "hooks"));
+        assert!(!mapping_from_lines(
+            &["hooks: {", "  # guard", "  }"],
+            "hooks"
+        ));
         assert!(!mapping_from_lines(&["hooks: {}"], "hooks"));
         assert!(!mapping_from_lines(&["hooks: { } # empty"], "hooks"));
         assert!(!mapping_from_lines(&["hooks: []"], "hooks"));

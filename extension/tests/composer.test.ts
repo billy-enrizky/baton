@@ -193,6 +193,16 @@ describe("composer selection", () => {
       label: "Send prompt",
       disabled: true,
     });
+    expect(composerSendState({ ...base, prompt: "hi", attaching: true })).toEqual({
+      state: "attaching",
+      label: "Attaching...",
+      disabled: true,
+    });
+    expect(composerSendState({ ...base, attaching: true })).toEqual({
+      state: "attaching",
+      label: "Attaching...",
+      disabled: true,
+    });
   });
 });
 

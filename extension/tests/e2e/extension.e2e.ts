@@ -5809,6 +5809,220 @@ try {
   }
   await attachmentChip.locator('[data-action="remove-attachment"]').click();
   await attachmentChip.waitFor({ state: "detached", timeout: 15000 });
+  // Attachment staging race: one batch at a time for the composer, a repeat
+  // drop while a batch is in flight is dropped, a timeout shows a plain
+  // inline error with Try again (never the workspace banner), a passing host
+  // reply does not clear it, and Try again replays the same file.
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    type AttachGate = {
+      original: typeof original;
+      mode: "pass" | "holdBefore";
+      held: Array<{ message: unknown; resolve: (value: unknown) => void }>;
+      names: string[];
+    };
+    const gate: AttachGate = { original, mode: "pass", held: [], names: [] };
+    (window as unknown as { __batonAttachGate?: AttachGate }).__batonAttachGate = gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const request = (
+        message as {
+          request?: { command?: string; args?: Record<string, unknown> };
+        } | null
+      )?.request;
+      if (request?.command === "attach-stage") {
+        const name = request.args?.name;
+        gate.names.push(typeof name === "string" ? name : "");
+        if (gate.mode === "holdBefore") {
+          return await new Promise((resolve) => {
+            gate.held.push({ message, resolve });
+          });
+        }
+      }
+      return original(message);
+    }) as typeof runtime.sendMessage;
+  });
+  await workspace.evaluate(() => {
+    const gate = (window as unknown as { __batonAttachGate?: { mode: string } })
+      .__batonAttachGate;
+    if (!gate) throw new Error("attach gate missing");
+    gate.mode = "holdBefore";
+  });
+  await attachmentInput.setInputFiles(attachmentFile);
+  await workspace
+    .locator('[data-action="attach-file"][aria-busy="true"]')
+    .waitFor({ timeout: 15000 });
+  await workspace.waitForFunction(
+    () => {
+      const gate = (
+        window as unknown as { __batonAttachGate?: { held: unknown[] } }
+      ).__batonAttachGate;
+      return (gate?.held.length ?? 0) === 1;
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  const attachBusy = await workspace.evaluate(() => {
+    const button = document.querySelector<HTMLButtonElement>('[data-action="attach-file"]');
+    const send = document.querySelector<HTMLButtonElement>('[data-action="send"]');
+    const gate = (
+      window as unknown as {
+        __batonAttachGate?: { held: Array<{ message: unknown }> };
+      }
+    ).__batonAttachGate;
+    const request = (
+      gate?.held[0]?.message as { request?: { args?: Record<string, unknown> } } | null
+    )?.request;
+    return {
+      ariaBusy: button?.getAttribute("aria-busy") ?? null,
+      disabled: button?.disabled ?? null,
+      spinner: button?.querySelector("[data-spinner]") !== null,
+      sendDisabled: send?.disabled ?? null,
+      sendState: send?.getAttribute("data-send-state") ?? null,
+      held: gate?.held.length ?? -1,
+      name: typeof request?.args?.name === "string" ? request.args.name : null,
+      data: typeof request?.args?.data === "string" ? request.args.data.length : 0,
+      chip: document.querySelector("[data-attachments]") !== null,
+      globalError: document.querySelector("[data-global-error]")?.textContent ?? "",
+    };
+  });
+  if (
+    attachBusy.ariaBusy !== "true" ||
+    attachBusy.disabled !== true ||
+    !attachBusy.spinner ||
+    attachBusy.held !== 1 ||
+    attachBusy.name !== "attach-note.txt" ||
+    attachBusy.data === 0 ||
+    attachBusy.chip ||
+    attachBusy.globalError.includes("attach") ||
+    attachBusy.sendState !== "attaching" ||
+    attachBusy.sendDisabled !== true
+  ) {
+    throw new Error(
+      `an attachment stage lost its spinner or payload: ${JSON.stringify(attachBusy)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const composer = document.querySelector(".composer");
+    if (!composer) throw new Error("composer missing for repeat attach drop");
+    const transfer = new DataTransfer();
+    transfer.items.add(
+      new File(["second fixture\n"], "second-note.txt", { type: "text/plain" }),
+    );
+    composer.dispatchEvent(
+      new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: transfer }),
+    );
+  });
+  const repeatedDrop = await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonAttachGate?: { held: unknown[]; names: string[] };
+      }
+    ).__batonAttachGate;
+    return { held: gate?.held.length ?? -1, names: gate?.names ?? [] };
+  });
+  if (repeatedDrop.held !== 1 || repeatedDrop.names.length !== 1) {
+    throw new Error(
+      `a repeat drop while a batch is in flight was not dropped: ${JSON.stringify(repeatedDrop)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonAttachGate?: { held: Array<{ resolve: (value: unknown) => void }> };
+      }
+    ).__batonAttachGate;
+    const item = gate?.held.shift();
+    if (!item) throw new Error("missing held attach-stage request");
+    item.resolve({ ok: false, error: "Error: native host timed out (attach-stage)" });
+  });
+  await workspace.locator("[data-attachment-error]").waitFor({ timeout: 15000 });
+  await workspace.waitForTimeout(200);
+  const attachFailure = await workspace.evaluate(() => {
+    const block = document.querySelector("[data-attachment-error]");
+    const button = document.querySelector<HTMLButtonElement>('[data-action="attach-file"]');
+    const send = document.querySelector<HTMLButtonElement>('[data-action="send"]');
+    return {
+      text: block?.textContent?.trim() ?? "",
+      alert: block?.getAttribute("role") ?? null,
+      ariaBusy: button?.getAttribute("aria-busy") ?? null,
+      disabled: button?.disabled ?? null,
+      spinner: button?.querySelector("[data-spinner]") !== null,
+      sendState: send?.getAttribute("data-send-state") ?? null,
+      chip: document.querySelector("[data-attachments]") !== null,
+      globalError: document.querySelector("[data-global-error]")?.textContent ?? "",
+      retry: document.querySelector('[data-action="retry-attach"]') !== null,
+    };
+  });
+  if (
+    !attachFailure.text.includes("Baton Helper is not responding.") ||
+    !attachFailure.text.includes("Try again") ||
+    attachFailure.text.includes("native host timed out") ||
+    attachFailure.alert !== "alert" ||
+    attachFailure.ariaBusy !== null ||
+    attachFailure.disabled !== false ||
+    attachFailure.spinner ||
+    attachFailure.sendState !== "ready" ||
+    attachFailure.chip ||
+    attachFailure.globalError.includes("attach") ||
+    !attachFailure.retry
+  ) {
+    throw new Error(
+      `a failed attachment stage lost its inline error: ${JSON.stringify(attachFailure)}`,
+    );
+  }
+  if (process.env.BATON_E2E_ATTACH_RACE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.evaluate(() => window.scrollTo(0, 0));
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_ATTACH_RACE_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace.evaluate(() => {
+    const gate = (window as unknown as { __batonAttachGate?: { mode: string } })
+      .__batonAttachGate;
+    if (!gate) throw new Error("attach gate missing");
+    gate.mode = "pass";
+  });
+  await workspace.locator('[data-action="retry-attach"]').click();
+  await attachmentChip.waitFor({ timeout: 15000 });
+  const attachRetried = await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonAttachGate?: { names: string[] } }
+    ).__batonAttachGate;
+    return {
+      text: document.querySelector("[data-attachments]")?.textContent ?? "",
+      error: document.querySelector("[data-attachment-error]") !== null,
+      names: gate?.names ?? [],
+    };
+  });
+  if (
+    !attachRetried.text.includes("attach-note.txt") ||
+    attachRetried.error ||
+    attachRetried.names.length !== 2 ||
+    attachRetried.names.some((name) => name !== "attach-note.txt")
+  ) {
+    throw new Error(
+      `Try again did not replay the failed attachment batch: ${JSON.stringify(attachRetried)}`,
+    );
+  }
+  await attachmentChip.locator('[data-action="remove-attachment"]').click();
+  await attachmentChip.waitFor({ state: "detached", timeout: 15000 });
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonAttachGate?: { original: (...args: unknown[]) => Promise<unknown> };
+      }
+    ).__batonAttachGate;
+    if (gate) {
+      (chrome.runtime as unknown as { sendMessage: unknown }).sendMessage = gate.original;
+    }
+    delete (window as unknown as { __batonAttachGate?: unknown }).__batonAttachGate;
+  });
   await attachmentInput.setInputFiles(attachmentFile);
   await attachmentChip.waitFor({ timeout: 15000 });
   if (process.env.BATON_E2E_ATTACH_SCREENSHOT) {

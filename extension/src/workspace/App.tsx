@@ -3688,9 +3688,10 @@ export function App() {
     chooserProbing || reconnecting || bridge.kind === "connecting";
   const projectChoiceState = projectChoiceView(
     projectChoice,
-    chooserAction.error ?? projectPreviewError,
+    projectPreviewError,
     projectChoiceChecking,
     chooserLock.detail,
+    chooserAction.error,
   );
   const workspaceTitle = chooseProjectView
     ? "Baton"
@@ -7781,17 +7782,23 @@ export function App() {
   }
 
   /// A transport failure locks the chooser through its helper gate and ends
-  /// the action; any other failure keeps the chooser on the same input with
-  /// the plain error and idle controls for one retry.
+  /// the action. When the gate drops the event (a recovery already advanced
+  /// its epoch, or a probe is in flight) the chooser stays unlocked, so the
+  /// failure stays on the action for one retry instead of disappearing. Any
+  /// other failure keeps the chooser on the same input with the plain error
+  /// and idle controls.
   function failChooserAction(requestId: number, detail: string, epoch: number) {
     if (!chooserActions.isCurrent(requestId)) return;
     if (isTransportError(detail)) {
-      chooserActions.done(requestId);
-      applyChooserGate({ type: "chooser-failed", detail, epoch });
-    } else {
-      setProjectChoice(null);
-      chooserActions.fail(requestId, detail);
+      const gate = applyChooserGate({ type: "chooser-failed", detail, epoch });
+      if (gate.phase === "blocked") {
+        chooserActions.done(requestId);
+      } else {
+        chooserActions.fail(requestId, detail);
+      }
+      return;
     }
+    chooserActions.fail(requestId, detail);
   }
 
   async function pickProjectFolder() {

@@ -82,23 +82,23 @@ jobs:
         run: |
           set -euo pipefail
           cd extension
-          base/ci/budget.sh 180 bun install --frozen-lockfile
+          "$RUNNER_TEMP/trusted-ci/budget.sh" 180 bun install --frozen-lockfile
       - name: Extension typecheck
         run: |
           set -euo pipefail
           cd extension
-          base/ci/budget.sh 60 bun run typecheck
+          "$RUNNER_TEMP/trusted-ci/budget.sh" 60 bun run typecheck
       - name: Extension lint
         run: |
           set -euo pipefail
           cd extension
-          base/ci/budget.sh 60 echo bun run lint
+          "$RUNNER_TEMP/trusted-ci/budget.sh" 60 echo bun run lint
       - name: Extension tests
         run: |
           set -euo pipefail
           export BATON_NO_STORE_OPEN=1
           cd extension
-          base/ci/budget.sh 240 bun run test
+          "$RUNNER_TEMP/trusted-ci/budget.sh" 240 bun run test
   verify:
     if: always()
     needs: [changes, selection, check, build, test, debt, extension]

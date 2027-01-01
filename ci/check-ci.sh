@@ -134,7 +134,7 @@ EXTENSION_GATE_IF =
 EXTENSION_GATE_CALL =
   "check_gate extension \"$extension_selected\" \x27${{ needs.extension.result }}\x27".freeze
 EXTENSION_SCRIPT_LINES = ["set -euo pipefail", "export BATON_NO_STORE_OPEN=1"].freeze
-EXTENSION_BUDGET_LINE = /\A(?:"?\$RUNNER_TEMP\/trusted-ci\/budget\.sh"?|"?base\/ci\/budget\.sh"?)\s+\d+\s+(.+)\z/.freeze
+EXTENSION_BUDGET_LINE = /\A"?\$RUNNER_TEMP\/trusted-ci\/budget\.sh"?\s+\d+\s+(.+)\z/.freeze
 
 def extension_condition(job)
   job["if"].to_s.gsub(/\s+/, " ").strip

@@ -9,15 +9,25 @@ function notebook(cells: unknown[], metadata: Record<string, unknown> = {}) {
   return JSON.stringify({ nbformat: 4, metadata, cells });
 }
 
-function pngHeader(width: number, height: number) {
-  const bytes = Buffer.alloc(33);
-  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(bytes, 0);
-  bytes.writeUInt32BE(13, 8);
-  bytes.write("IHDR", 12, "ascii");
+const TINY_PNG =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+function crc32(bytes: Uint8Array) {
+  let crc = 0xffffffff;
+  for (const byte of bytes) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit += 1) {
+      crc = crc & 1 ? (crc >>> 1) ^ 0xedb88320 : crc >>> 1;
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function pngWithSize(width: number, height: number) {
+  const bytes = Buffer.from(TINY_PNG, "base64");
   bytes.writeUInt32BE(width, 16);
   bytes.writeUInt32BE(height, 20);
-  bytes[24] = 8;
-  bytes[25] = 6;
+  bytes.writeUInt32BE(crc32(bytes.subarray(12, 29)), 29);
   return bytes.toString("base64");
 }
 
@@ -34,7 +44,7 @@ describe("notebook preview", () => {
             outputs: [
               { output_type: "stream", text: ["1\n"] },
               { output_type: "execute_result", data: { "text/plain": ["2"] } },
-              { output_type: "display_data", data: { "image/png": pngHeader(1, 1) } },
+              { output_type: "display_data", data: { "image/png": TINY_PNG } },
               {
                 output_type: "error",
                 ename: "ValueError",
@@ -62,7 +72,7 @@ describe("notebook preview", () => {
     expect(model!.cells[1]!.outputs).toEqual([
       { kind: "text", text: "1\n" },
       { kind: "text", text: "2" },
-      { kind: "image", dataUrl: `data:image/png;base64,${pngHeader(1, 1)}` },
+      { kind: "image", dataUrl: `data:image/png;base64,${TINY_PNG}` },
       { kind: "error", text: "line 1\nline 2" },
     ]);
   });
@@ -86,6 +96,19 @@ describe("notebook preview", () => {
     expect(model.truncated).toBe(true);
   });
 
+  test("reports the cell limit reached inside a truncated notebook", () => {
+    const cells = Array.from({ length: NOTEBOOK_CELL_LIMIT + 5 }, (_, index) => ({
+      cell_type: "markdown",
+      source: `cell ${index}`,
+    }));
+    const full = notebook(cells);
+    const cut = full.slice(0, full.indexOf('"cell 104"'));
+    const model = parseNotebookPreview(cut)!;
+    expect(model.partial).toBe(true);
+    expect(model.truncated).toBe(true);
+    expect(model.cells).toHaveLength(NOTEBOOK_CELL_LIMIT);
+  });
+
   test("recovers complete cells from a truncated notebook", () => {
     const full = notebook(
       [
@@ -105,8 +128,7 @@ describe("notebook preview", () => {
   });
 
   test("drops notebook output images over the pixel limit or without a PNG header", () => {
-    const huge = pngHeader(100_000, 100_000);
-    const tiny = pngHeader(16, 16);
+    const huge = pngWithSize(100_000, 100_000);
     const model = parseNotebookPreview(
       notebook([
         {
@@ -114,14 +136,14 @@ describe("notebook preview", () => {
           source: "plot()",
           outputs: [
             { output_type: "display_data", data: { "image/png": huge } },
-            { output_type: "display_data", data: { "image/png": tiny } },
+            { output_type: "display_data", data: { "image/png": TINY_PNG } },
             { output_type: "display_data", data: { "image/png": "iVBORw0KGgo=" } },
           ],
         },
       ]),
     )!;
     expect(model.cells[0]!.outputs).toEqual([
-      { kind: "image", dataUrl: `data:image/png;base64,${tiny}` },
+      { kind: "image", dataUrl: `data:image/png;base64,${TINY_PNG}` },
     ]);
   });
 

@@ -151,11 +151,13 @@ export function FileViewer({
   const notebookFormatted = notebook && notebookPreview !== null && formatted;
   const notice =
     notebookPreview && formatted
-      ? notebookPreview.truncated
-        ? "Showing the first 100 cells."
-        : notebookPreview.partial
-          ? "Showing the cells that fit in the first 256 KiB of this notebook."
-          : null
+      ? notebookPreview.truncated && notebookPreview.partial
+        ? "Showing the first 100 cells from the first 256 KiB of this notebook."
+        : notebookPreview.truncated
+          ? "Showing the first 100 cells."
+          : notebookPreview.partial
+            ? "Showing the cells that fit in the first 256 KiB of this notebook."
+            : null
       : tableNotice(preview, tablePreview, formatted);
   const html = useMemo(
     () =>

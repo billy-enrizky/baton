@@ -179,29 +179,34 @@ function matchingBrace(text: string, start: number) {
   return -1;
 }
 
-function prefixCells(text: string, start: number) {
+type PrefixScan = { cells: NotebookCell[]; truncated: boolean; stopped: boolean };
+
+function prefixCells(text: string, start: number): PrefixScan {
   const cells: NotebookCell[] = [];
   let index = start;
-  while (index < text.length && cells.length < NOTEBOOK_CELL_LIMIT) {
+  while (index < text.length) {
     const char = text[index];
     if (char === " " || char === "\n" || char === "\r" || char === "\t" || char === ",") {
       index += 1;
       continue;
     }
-    if (char !== "{") break;
+    if (char !== "{") return { cells, truncated: false, stopped: false };
+    if (cells.length >= NOTEBOOK_CELL_LIMIT) {
+      return { cells, truncated: true, stopped: true };
+    }
     const end = matchingBrace(text, index);
-    if (end === -1) break;
+    if (end === -1) return { cells, truncated: false, stopped: true };
     let parsed: unknown;
     try {
       parsed = JSON.parse(text.slice(index, end + 1));
     } catch {
-      break;
+      return { cells, truncated: false, stopped: true };
     }
     const cell = record(parsed);
     if (cell) cells.push(notebookCell(cell));
     index = end + 1;
   }
-  return cells;
+  return { cells, truncated: false, stopped: false };
 }
 
 function prefixLanguage(text: string) {
@@ -213,14 +218,40 @@ function prefixLanguage(text: string) {
 }
 
 function parseNotebookPrefix(text: string): NotebookPreviewModel | null {
-  const marker = /"cells"\s*:\s*\[/g;
-  let match = marker.exec(text);
-  while (match !== null) {
-    const cells = prefixCells(text, match.index + match[0].length);
-    if (cells.length > 0) {
-      return { cells, language: prefixLanguage(text), truncated: false, partial: true };
+  let inString = false;
+  let escaped = false;
+  let stringStart = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') {
+        inString = false;
+        if (text.slice(stringStart, index) !== "cells") continue;
+        let cursor = index + 1;
+        while (cursor < text.length && " \n\r\t".includes(text[cursor] ?? "")) cursor += 1;
+        if (text[cursor] !== ":") continue;
+        cursor += 1;
+        while (cursor < text.length && " \n\r\t".includes(text[cursor] ?? "")) cursor += 1;
+        if (text[cursor] !== "[") continue;
+        const scan = prefixCells(text, cursor + 1);
+        if (scan.cells.length > 0) {
+          return {
+            cells: scan.cells,
+            language: prefixLanguage(text),
+            truncated: scan.truncated,
+            partial: true,
+          };
+        }
+        if (scan.stopped) return null;
+      }
+      continue;
     }
-    match = marker.exec(text);
+    if (char === '"') {
+      inString = true;
+      stringStart = index + 1;
+    }
   }
   return null;
 }

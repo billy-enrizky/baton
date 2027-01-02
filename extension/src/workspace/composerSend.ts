@@ -11,6 +11,8 @@
 /// in its own thread and a late success drops it, so the message is never
 /// lost and the thread on screen never changes.
 
+import type { ReplyClaim } from "./replyQuote";
+
 export type ComposerSendPhase =
   | "idle"
   | "preparing"
@@ -19,7 +21,9 @@ export type ComposerSendPhase =
   | "delivering"
   | "failed";
 
-export type ComposerSendReply = { scope: string; id: string };
+/// The reply target a delivery quoted; its claim lets a successful replay
+/// clear that target only while no newer send has claimed the same strip.
+export type ComposerSendReply = ReplyClaim;
 
 export type ComposerHandoff = {
   payload: string;

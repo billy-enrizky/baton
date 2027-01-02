@@ -204,3 +204,63 @@ export function replyChipLabel(quote: Pick<ReplyQuote, "author" | "label">): str
     ? `Replied to ${quote.label?.trim() || "Agent"}`
     : "Replied to your message";
 }
+
+/// A reply target one send claimed. The claim is a monotonic id unique to
+/// that send, so a late success can clear the strip only while it still owns
+/// the newest claim: a newer send that quoted the same strip keeps it.
+export type ReplyClaim = {
+  scope: string;
+  id: string;
+  claim: number;
+};
+
+export type ReplyClaimState = {
+  /// The newest claim for each reply scope.
+  owners: Record<string, number>;
+  /// The newest claim id issued.
+  seq: number;
+};
+
+export const INITIAL_REPLY_CLAIMS: ReplyClaimState = { owners: {}, seq: 0 };
+
+/// Claims the displayed reply target for one send. A second send on the same
+/// target claims it again under a new id, so the older send's success no
+/// longer owns the strip.
+export function beginReplyClaim(
+  state: ReplyClaimState,
+  scope: string,
+  target: Pick<ReplyTarget, "id"> | null,
+): { state: ReplyClaimState; reply: ReplyClaim | null } {
+  if (!target) return { state, reply: null };
+  const claim = state.seq + 1;
+  return {
+    state: { owners: { ...state.owners, [scope]: claim }, seq: claim },
+    reply: { scope, id: target.id, claim },
+  };
+}
+
+/// Releases a claim on a successful send. Only the newest claim for the scope
+/// still owns the strip; an older claim clears nothing.
+export function releaseReplyClaim(
+  state: ReplyClaimState,
+  reply: ReplyClaim,
+): { state: ReplyClaimState; owned: boolean } {
+  if (state.owners[reply.scope] !== reply.claim) {
+    return { state, owned: false };
+  }
+  const owners = { ...state.owners };
+  delete owners[reply.scope];
+  return { state: { ...state, owners }, owned: true };
+}
+
+/// Drops a scope's claim when its strip is cancelled or replaced, so a send
+/// that quoted the old strip can no longer release it.
+export function forgetReplyClaim(
+  state: ReplyClaimState,
+  scope: string,
+): ReplyClaimState {
+  if (!(scope in state.owners)) return state;
+  const owners = { ...state.owners };
+  delete owners[scope];
+  return { ...state, owners };
+}

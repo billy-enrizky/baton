@@ -9,13 +9,11 @@
 /// the next thread.
 
 import type { PermissionMode } from "./permissions";
+import type { ReplyClaim } from "./replyQuote";
 
 export type TurnControlAction = "steer" | "interrupt" | "retry" | "permission";
 
-export type TurnControlReply = {
-  scope: string;
-  id: string;
-};
+export type TurnControlReply = ReplyClaim;
 
 export type TurnControlPayload =
   | {

@@ -534,10 +534,15 @@ import {
 import { groupThreadsByProject, threadProjectRoot } from "./sidebarGroups";
 import { ReplyQuoteChip, ReplyStrip } from "./ReplyStrip";
 import {
+  beginReplyClaim,
+  forgetReplyClaim,
+  INITIAL_REPLY_CLAIMS,
+  releaseReplyClaim,
   replyExcerpt,
   replyQuoteOf,
   replyStripLabel,
   withReplyQuote,
+  type ReplyClaimState,
   type ReplyTarget,
 } from "./replyQuote";
 import { parseHostUsage, usageStatusChip, type HostUsage } from "./usage";
@@ -3398,6 +3403,7 @@ export function App() {
   const scrollAnchorRef = useRef<ScrollAnchor | null>(null);
   const scrollGuardUntil = useRef(0);
   const replySeq = useRef(0);
+  const replyClaims = useRef<ReplyClaimState>(INITIAL_REPLY_CLAIMS);
   const replyAnnounceTimer = useRef<number | null>(null);
   const replyLandingTimer = useRef<number | null>(null);
   useEffect(
@@ -5915,7 +5921,7 @@ export function App() {
         turnControl.done(payload.threadId, "steer", requestId);
         setPrompt("");
         setComposerExpanded(false);
-        if (payload.reply) clearReplyTarget(payload.reply.scope, payload.reply.id);
+        if (payload.reply) clearReplyTarget(payload.reply.scope, payload.reply.id, payload.reply.claim);
         setTurnNotice("Steer delivered to the running turn.");
       } else if (result.rejected) {
         await request("queue-add", {
@@ -5930,7 +5936,7 @@ export function App() {
         turnControl.done(payload.threadId, "steer", requestId);
         setPrompt("");
         setComposerExpanded(false);
-        if (payload.reply) clearReplyTarget(payload.reply.scope, payload.reply.id);
+        if (payload.reply) clearReplyTarget(payload.reply.scope, payload.reply.id, payload.reply.claim);
         setTurnNotice(
           `Steer not delivered (${result.reason ?? "unknown"}); queued for after this turn.`,
         );
@@ -5988,7 +5994,8 @@ export function App() {
   function steerRunning() {
     if (!thread || !prompt.trim()) return;
     const pendingReply = replyTarget;
-    const scope = replyScope;
+    const claimed = beginReplyClaim(replyClaims.current, replyScope, pendingReply);
+    replyClaims.current = claimed.state;
     const payload: SteerPayload = {
       kind: "steer",
       threadId: thread.id,
@@ -5996,7 +6003,7 @@ export function App() {
         ? withReplyQuote(prompt, pendingReply, agentLabelFor(selected))
         : prompt,
       idempotencyKey: crypto.randomUUID(),
-      reply: pendingReply ? { scope, id: pendingReply.id } : null,
+      reply: claimed.reply,
     };
     const requestId = startTurnControl(payload);
     if (requestId === null) return;
@@ -8801,6 +8808,7 @@ export function App() {
 
   function startReply(message: Message) {
     replySeq.current += 1;
+    replyClaims.current = forgetReplyClaim(replyClaims.current, replyScope);
     const target: ReplyTarget = {
       id: `${Date.now().toString(36)}-${replySeq.current}`,
       messageId: String(message.id),
@@ -8815,6 +8823,7 @@ export function App() {
 
   function cancelReply() {
     if (!replyTarget) return;
+    replyClaims.current = forgetReplyClaim(replyClaims.current, replyScope);
     setReplyTargets((current) => {
       if (!current[replyScope]) return current;
       const next = { ...current };
@@ -8824,7 +8833,13 @@ export function App() {
     announceReply("Reply cancelled");
   }
 
-  function clearReplyTarget(scope: string, id: string) {
+  /// Clears the reply strip a successful delivery quoted, only while that
+  /// delivery still owns the strip: a newer send that quoted the same target
+  /// has claimed it again, so an older send's late success clears nothing.
+  function clearReplyTarget(scope: string, id: string, claim: number) {
+    const released = releaseReplyClaim(replyClaims.current, { scope, id, claim });
+    replyClaims.current = released.state;
+    if (!released.owned) return;
     setReplyTargets((current) => {
       if (current[scope]?.id !== id) return current;
       const next = { ...current };
@@ -9463,7 +9478,7 @@ export function App() {
     owned: { draftKey: string; draft: string } | null,
   ) {
     if (owned && owned.draft) clearDraftIf(owned.draftKey, owned.draft);
-    if (delivery.reply) clearReplyTarget(delivery.reply.scope, delivery.reply.id);
+    if (delivery.reply) clearReplyTarget(delivery.reply.scope, delivery.reply.id, delivery.reply.claim);
   }
 
   /// Sends the delivery request for one run and applies its result while the
@@ -9695,7 +9710,9 @@ export function App() {
       const expanded = await expandTabMentions(withAttachmentMarkers(outboundText, attachments));
       if (!composerSend.isCurrent(requestId)) return;
       const pendingReply = replyTarget;
-      const scope = replyScope;
+      const claimed = beginReplyClaim(replyClaims.current, replyScope, pendingReply);
+      replyClaims.current = claimed.state;
+      const reply = claimed.reply;
       const outbound = pendingReply
         ? withReplyQuote(expanded.text, pendingReply, agentLabelFor(selected))
         : expanded.text;
@@ -9716,19 +9733,14 @@ export function App() {
             payload: preview.payload ?? "",
             unseen: preview.unseen,
             prompt: outbound,
-            reply: pendingReply ? { scope, id: pendingReply.id } : null,
+            reply,
           });
           if (expanded.omitted > 0) setTurnNotice(tabMentionNotice(expanded.omitted));
           return;
         }
       }
       composerSend.delivering(requestId);
-      await deliver(
-        outbound,
-        false,
-        requestId,
-        pendingReply ? { scope, id: pendingReply.id } : null,
-      );
+      await deliver(outbound, false, requestId, reply);
       const current = composerSend.isCurrent(requestId);
       composerSend.done(requestId);
       if (!current) return;

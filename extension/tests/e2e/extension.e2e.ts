@@ -3247,6 +3247,173 @@ async function proveComposerSendLifecycle(workspace: import("playwright").Page) 
       `a retried reply did not settle: ${JSON.stringify(replySettled)}`,
     );
   }
+
+  // A parked send and a newer send on the same thread can quote the same
+  // reply strip. The parked send's late success must not clear the strip the
+  // newer send now owns; that newer send's failed Try again keeps the strip
+  // and clears it only when the retry succeeds.
+  const sharedReplyTarget = workspace
+    .locator('.transcript article[data-role="assistant"]:not([data-live="true"])')
+    .last();
+  await sharedReplyTarget
+    .locator('[data-action="reply-message"]')
+    .waitFor({ timeout: 15000 });
+  await sharedReplyTarget.locator('[data-action="reply-message"]').click();
+  await workspace.locator("[data-reply-strip]").waitFor({ timeout: 15000 });
+  await workspace.locator('textarea[name="prompt"]').fill("parked reply one");
+  await holdComposerSendGate(workspace, "submit");
+  await workspace.locator('[data-action="send"]').click();
+  await waitComposerSendGateHeld(workspace, 1);
+  await waitComposerSendState(workspace, "sending");
+  await workspace.locator(`.sidebar [data-thread-id="${otherId}"]`).first().click();
+  await workspace.waitForFunction(
+    (id) =>
+      document
+        .querySelector('.sidebar .thread-row[aria-current="true"]')
+        ?.getAttribute("data-thread-id") === id,
+    otherId,
+    { timeout: 15000 },
+  );
+  await workspace.locator(`.sidebar [data-thread-id="${threadA}"]`).first().click();
+  await workspace.waitForFunction(
+    (id) =>
+      document
+        .querySelector('.sidebar .thread-row[aria-current="true"]')
+        ?.getAttribute("data-thread-id") === id,
+    threadA,
+    { timeout: 15000 },
+  );
+  await workspace.locator("[data-reply-strip]").waitFor({ timeout: 15000 });
+  await workspace.locator('textarea[name="prompt"]').fill("newer reply two");
+  await holdComposerSendGate(workspace, "submit");
+  await workspace.locator('[data-action="send"]').click();
+  await waitComposerSendGateHeld(workspace, 2);
+  await waitComposerSendState(workspace, "sending");
+  // The parked send succeeds first with a synthetic host reply: its claim is
+  // stale, so the reply strip and the newer send on screen stay untouched.
+  await resolveComposerSendGateHeld(workspace, {
+    ok: true,
+    response: { ok: true, result: null },
+  });
+  await settleTransitions(workspace);
+  await Bun.sleep(150);
+  const parkedSuccess = await workspace.evaluate(() => ({
+    strip: document.querySelectorAll("[data-reply-strip]").length,
+    prompt:
+      document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')
+        ?.value ?? "",
+    state:
+      document.querySelector('[data-action="send"]')?.getAttribute("data-send-state") ??
+      null,
+    sendError: document.querySelectorAll("[data-composer-send-error]").length,
+  }));
+  if (
+    parkedSuccess.strip !== 1 ||
+    parkedSuccess.prompt !== "newer reply two" ||
+    parkedSuccess.state !== "sending" ||
+    parkedSuccess.sendError !== 0
+  ) {
+    throw new Error(
+      `a parked reply send cleared the newer reply strip: ${JSON.stringify(parkedSuccess)}`,
+    );
+  }
+  // The newer send fails: its reply strip stays for Try again.
+  await resolveComposerSendGateHeld(workspace, {
+    ok: false,
+    error: "Error: native host timed out (submit)",
+  });
+  await workspace.locator("[data-composer-send-error]").waitFor({ timeout: 15000 });
+  const sharedFailure = await workspace.evaluate(() => ({
+    strip: document.querySelectorAll("[data-reply-strip]").length,
+    prompt:
+      document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')
+        ?.value ?? "",
+  }));
+  if (sharedFailure.strip !== 1 || sharedFailure.prompt !== "newer reply two") {
+    throw new Error(
+      `a failed newer reply lost its reply strip: ${JSON.stringify(sharedFailure)}`,
+    );
+  }
+  const repliesBeforeSharedRetry = await workspace
+    .locator('.transcript article[data-role="assistant"]')
+    .count();
+  await holdComposerSendGate(workspace, "submit");
+  await workspace.locator('[data-action="retry-composer-send"]').click();
+  await waitComposerSendGateHeld(workspace, 1);
+  await waitComposerSendState(workspace, "sending");
+  await releaseComposerSendGateHeld(workspace);
+  try {
+    await workspace.waitForFunction(
+      (count) => {
+        const transcript = document.querySelector(".transcript");
+        if (!transcript) return false;
+        const added = Array.from(
+          transcript.querySelectorAll('article[data-role="assistant"]'),
+        ).slice(count);
+        return (
+          added.some((article) =>
+            (article.textContent ?? "").includes("rewrote the file"),
+          ) &&
+          document
+            .querySelector('[data-action="send"]')
+            ?.getAttribute("data-send-state") === "ready"
+        );
+      },
+      repliesBeforeSharedRetry,
+      { timeout: 30000 },
+    );
+  } catch (caught) {
+    const detail = await workspace.evaluate((count) => {
+      const transcript = document.querySelector(".transcript");
+      const articles = Array.from(
+        transcript?.querySelectorAll('article[data-role="assistant"]') ?? [],
+      );
+      return {
+        sendState:
+          document.querySelector('[data-action="send"]')?.getAttribute("data-send-state") ??
+          null,
+        prompt:
+          document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')?.value ?? "",
+        sendError:
+          document.querySelector("[data-composer-send-error]")?.textContent?.trim() ?? "",
+        strip: document.querySelectorAll("[data-reply-strip]").length,
+        articlesBefore: count,
+        articlesAfter: articles.length,
+      };
+    }, repliesBeforeSharedRetry);
+    throw new Error(
+      `a retried shared reply send did not settle: ${JSON.stringify(detail)} (${String(caught)})`,
+    );
+  }
+  await settleTransitions(workspace);
+  const sharedSettled = await workspace.evaluate(() => {
+    const users = Array.from(
+      document.querySelectorAll('.transcript article[data-role="user"]'),
+    );
+    const last = users[users.length - 1];
+    return {
+      prompt:
+        document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')
+          ?.value ?? "",
+      strip: document.querySelectorAll("[data-reply-strip]").length,
+      quotes: last?.querySelectorAll("[data-reply-quote]").length ?? 0,
+      quote: last?.querySelector("[data-reply-quote]")?.textContent ?? "",
+      sendError: document.querySelectorAll("[data-composer-send-error]").length,
+      banner: document.querySelector("[data-global-error]")?.textContent?.trim() ?? "",
+    };
+  });
+  if (
+    sharedSettled.prompt !== "" ||
+    sharedSettled.strip !== 0 ||
+    sharedSettled.quotes !== 1 ||
+    !sharedSettled.quote.includes("Replied to Codex") ||
+    sharedSettled.sendError !== 0 ||
+    sharedSettled.banner !== ""
+  ) {
+    throw new Error(
+      `a retried shared reply did not settle: ${JSON.stringify(sharedSettled)}`,
+    );
+  }
   await removeComposerSendGate(workspace);
 }
 

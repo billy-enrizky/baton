@@ -541,7 +541,7 @@ describe("composer send state machine", () => {
   });
 
   test("a reply target stays on the delivery through failure and retry", () => {
-    const reply = { scope: "thread-a", id: "reply-1" };
+    const reply = { scope: "thread-a", id: "reply-1", claim: 7 };
     const delivering = composerSendDelivery(
       deliveringState(1),
       1,

@@ -282,7 +282,7 @@ describe("turn control model", () => {
       threadId: "t1",
       text: "quoted steer",
       idempotencyKey: "reply-key",
-      reply: { scope: "t1", id: "m7" },
+      reply: { scope: "t1", id: "m7", claim: 3 },
     };
     const first = beginTurnControl(INITIAL_TURN_CONTROL, payload);
     const failed = turnControlFailed(

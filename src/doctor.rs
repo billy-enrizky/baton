@@ -1624,6 +1624,32 @@ mod tests {
     }
 
     #[test]
+    fn unread_resources_report_unknown_levels() {
+        let home = tempfile::tempdir().unwrap();
+        let mut unread = report();
+        unread.resources = crate::resources::HostResources::default();
+        unread.pressure = crate::resources::observe_pressure(
+            home.path(),
+            &unread.resources,
+            "2027-01-02T00:00:00.000Z",
+        );
+        let value = to_json(&unread);
+        assert_eq!(value["resources"]["memory_level"], "unknown");
+        assert_eq!(value["resources"]["disk_level"], "unknown");
+        assert_eq!(value["resources"]["cpu_level"], "unknown");
+        assert_eq!(value["resources"]["worst_level"], "unknown");
+        assert_eq!(value["pressure"]["memory_level"], "unknown");
+        assert_eq!(value["pressure"]["disk_level"], "unknown");
+        assert_eq!(value["pressure"]["cpu_level"], "unknown");
+        assert!(value["pressure"]["memory_since"].is_null());
+        let text = render(&unread);
+        assert!(
+            text.contains("resources: memory unavailable | disk unavailable | load unavailable"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn next_action_covers_setup_states() {
         let mut no_harness = report();
         for provider in &mut no_harness.providers {

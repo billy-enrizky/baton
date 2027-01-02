@@ -13,6 +13,8 @@ const GIB: u64 = 1024 * MIB;
 pub enum Level {
     #[default]
     None,
+    /// The kind could not be measured: not calm, and not a warning either.
+    Unknown,
     Elevated,
     Severe,
 }
@@ -21,9 +23,26 @@ impl Level {
     pub fn as_str(self) -> &'static str {
         match self {
             Level::None => "none",
+            Level::Unknown => "unknown",
             Level::Elevated => "elevated",
             Level::Severe => "severe",
         }
+    }
+}
+
+/// A level worth a warning marker, an instant, or a badge part. Unknown is
+/// none of those; it only keeps a calm reading from standing in for it.
+fn is_raised(level: Level) -> bool {
+    matches!(level, Level::Elevated | Level::Severe)
+}
+
+/// An unreadable sample keeps a raised level (the last reading still stands)
+/// and otherwise reports unknown rather than calm.
+fn unread_level(previous: Level) -> Level {
+    if is_raised(previous) {
+        previous
+    } else {
+        Level::Unknown
     }
 }
 
@@ -71,12 +90,22 @@ impl HostResources {
         grade_disk(self.disk_free_bytes, self.disk_total_bytes)
     }
 
-    /// The worst of the graded kinds, for a future status badge.
+    pub fn cpu_level(&self) -> Level {
+        grade_cpu(self.load_per_cpu())
+    }
+
+    /// The worst of the graded kinds, for a future status badge. An unread
+    /// kind outranks calm, so an unmeasured host never reads as calm.
     pub fn worst_level(&self) -> Level {
-        match (self.memory_level(), self.disk_level()) {
-            (Level::Severe, _) | (_, Level::Severe) => Level::Severe,
-            (Level::Elevated, _) | (_, Level::Elevated) => Level::Elevated,
-            _ => Level::None,
+        let levels = [self.memory_level(), self.disk_level(), self.cpu_level()];
+        if levels.contains(&Level::Severe) {
+            Level::Severe
+        } else if levels.contains(&Level::Elevated) {
+            Level::Elevated
+        } else if levels.contains(&Level::Unknown) {
+            Level::Unknown
+        } else {
+            Level::None
         }
     }
 }
@@ -87,12 +116,14 @@ fn share(part: Option<u64>, total: Option<u64>) -> Option<f64> {
 }
 
 /// A one-shot availability level, not the upstream stall level: severe below
-/// five percent free and elevated below twelve.
+/// five percent free and elevated below twelve. An unreadable sample, or a
+/// zero total, grades unknown instead of calm.
 pub fn grade_memory(available: Option<u64>, total: Option<u64>) -> Level {
     match share(available, total) {
         Some(share) if share < 0.05 => Level::Severe,
         Some(share) if share < 0.12 => Level::Elevated,
-        _ => Level::None,
+        Some(_) => Level::None,
+        None => Level::Unknown,
     }
 }
 
@@ -100,10 +131,10 @@ pub fn grade_memory(available: Option<u64>, total: Option<u64>) -> Level {
 /// smaller, and elevated below 20 GiB or fifteen percent.
 pub fn grade_disk(free: Option<u64>, total: Option<u64>) -> Level {
     let (Some(free), Some(total)) = (free, total) else {
-        return Level::None;
+        return Level::Unknown;
     };
     if total == 0 {
-        return Level::None;
+        return Level::Unknown;
     }
     let limit = |short: u64, share_percent: u128| {
         let shared = (total as u128 * share_percent / 100).min(u64::MAX as u128) as u64;
@@ -130,7 +161,7 @@ pub fn grade_memory_with_previous(
     total: Option<u64>,
 ) -> Level {
     let Some(share) = share(available, total) else {
-        return Level::None;
+        return unread_level(previous);
     };
     match previous {
         Level::Severe if share < 0.05 * DEAD_BAND => Level::Severe,
@@ -143,10 +174,10 @@ pub fn grade_memory_with_previous(
 /// band applied to both the byte and the share limit.
 pub fn grade_disk_with_previous(previous: Level, free: Option<u64>, total: Option<u64>) -> Level {
     let (Some(free), Some(total)) = (free, total) else {
-        return Level::None;
+        return unread_level(previous);
     };
     if total == 0 {
-        return Level::None;
+        return unread_level(previous);
     }
     let limit = |short: u64, share_percent: u128| {
         let shared = (total as u128 * share_percent / 100).min(u64::MAX as u128) as u64;
@@ -166,7 +197,7 @@ pub fn grade_disk_with_previous(previous: Level, free: Option<u64>, total: Optio
 /// CPU is elevated; two is severe.
 pub fn grade_cpu(load_per_cpu: Option<f64>) -> Level {
     let Some(load) = load_per_cpu else {
-        return Level::None;
+        return Level::Unknown;
     };
     if load >= 2.0 {
         Level::Severe
@@ -181,7 +212,7 @@ pub fn grade_cpu(load_per_cpu: Option<f64>) -> Level {
 /// below its threshold minus ten percent.
 pub fn grade_cpu_with_previous(previous: Level, load_per_cpu: Option<f64>) -> Level {
     let Some(load) = load_per_cpu else {
-        return Level::None;
+        return unread_level(previous);
     };
     match previous {
         Level::Severe if load >= 1.8 => Level::Severe,
@@ -198,7 +229,7 @@ pub struct Badge {
 
 fn level_marker(level: Level) -> &'static str {
     match level {
-        Level::None => "",
+        Level::None | Level::Unknown => "",
         Level::Elevated => "!",
         Level::Severe => "!!",
     }
@@ -221,7 +252,7 @@ pub fn badge(resources: &HostResources) -> Option<Badge> {
         resources,
         resources.memory_level(),
         resources.disk_level(),
-        grade_cpu(resources.load_per_cpu()),
+        resources.cpu_level(),
     )
 }
 
@@ -234,28 +265,23 @@ pub fn badge_with_levels(
     cpu: Level,
 ) -> Option<Badge> {
     let mut parts = Vec::new();
-    if memory != Level::None {
-        if let Some(share) = resources.memory_share() {
-            parts.push(format!(
-                "{} mem {:.0}%",
-                level_marker(memory),
-                share * 100.0
-            ));
-        }
+    if is_raised(memory) {
+        parts.push(match resources.memory_share() {
+            Some(share) => format!("{} mem {:.0}%", level_marker(memory), share * 100.0),
+            None => format!("{} mem unavailable", level_marker(memory)),
+        });
     }
-    if disk != Level::None {
-        if let Some(free) = resources.disk_free_bytes {
-            parts.push(format!(
-                "{} disk {}",
-                level_marker(disk),
-                format_bytes_compact(free)
-            ));
-        }
+    if is_raised(disk) {
+        parts.push(match resources.disk_free_bytes {
+            Some(free) => format!("{} disk {}", level_marker(disk), format_bytes_compact(free)),
+            None => format!("{} disk unavailable", level_marker(disk)),
+        });
     }
-    if cpu != Level::None {
-        if let Some(load) = resources.load_per_cpu() {
-            parts.push(format!("{} cpu {load:.1}x", level_marker(cpu)));
-        }
+    if is_raised(cpu) {
+        parts.push(match resources.load_per_cpu() {
+            Some(load) => format!("{} cpu {load:.1}x", level_marker(cpu)),
+            None => format!("{} cpu unavailable", level_marker(cpu)),
+        });
     }
     if parts.is_empty() {
         return None;
@@ -307,6 +333,7 @@ fn level_from_str(value: Option<&str>) -> Level {
     match value {
         Some("severe") => Level::Severe,
         Some("elevated") => Level::Elevated,
+        Some("unknown") => Level::Unknown,
         _ => Level::None,
     }
 }
@@ -377,7 +404,7 @@ pub fn save_pressure_state(home: &Path, state: &PressureState) -> std::io::Resul
 }
 
 fn next_since(level: Level, previous: Level, since: Option<String>, now: &str) -> Option<String> {
-    if level == Level::None {
+    if !is_raised(level) {
         return None;
     }
     if level == previous && since.is_some() {
@@ -461,7 +488,7 @@ pub fn severe_since_text(state: &PressureState, now_ms: i64) -> String {
             parts.push(format!("disk severe for {since}"));
         }
     }
-    if state.cpu != Level::None {
+    if is_raised(state.cpu) {
         if let Some(since) = state
             .cpu_since
             .as_deref()
@@ -487,49 +514,58 @@ pub fn describe_with_pressure(
     text
 }
 
+fn with_level(part: String, level: Level) -> String {
+    if level == Level::None {
+        part
+    } else {
+        format!("{part} ({})", level.as_str())
+    }
+}
+
 pub fn describe(resources: &HostResources) -> String {
     let mut parts = Vec::new();
     match (
         resources.memory_available_bytes,
         resources.memory_total_bytes,
     ) {
-        (Some(available), Some(total)) => {
-            let mut part = format!(
+        (Some(available), Some(total)) => parts.push(with_level(
+            format!(
                 "memory {} free of {}",
                 format_bytes(available),
                 format_bytes(total)
-            );
-            let level = resources.memory_level();
-            if level != Level::None {
-                part.push_str(&format!(" ({})", level.as_str()));
-            }
-            parts.push(part);
-        }
-        (Some(available), None) => parts.push(format!("memory {} free", format_bytes(available))),
+            ),
+            resources.memory_level(),
+        )),
+        (Some(available), None) => parts.push(with_level(
+            format!("memory {} free", format_bytes(available)),
+            resources.memory_level(),
+        )),
         _ => parts.push("memory unavailable".to_string()),
     }
     match (resources.disk_free_bytes, resources.disk_total_bytes) {
-        (Some(free), Some(total)) => {
-            let mut part = format!(
+        (Some(free), Some(total)) => parts.push(with_level(
+            format!(
                 "disk {} free of {}",
                 format_bytes(free),
                 format_bytes(total)
-            );
-            let level = resources.disk_level();
-            if level != Level::None {
-                part.push_str(&format!(" ({})", level.as_str()));
-            }
-            parts.push(part);
-        }
-        (Some(free), None) => parts.push(format!("disk {} free", format_bytes(free))),
+            ),
+            resources.disk_level(),
+        )),
+        (Some(free), None) => parts.push(with_level(
+            format!("disk {} free", format_bytes(free)),
+            resources.disk_level(),
+        )),
         _ => parts.push("disk unavailable".to_string()),
     }
     match (resources.load1, resources.cpu_count) {
-        (Some(load), Some(count)) if count > 0 => parts.push(format!(
-            "load {:.2} per cpu ({count} cpus)",
-            load / count as f64
+        (Some(load), Some(count)) if count > 0 => parts.push(with_level(
+            format!("load {:.2} per cpu ({count} cpus)", load / count as f64),
+            resources.cpu_level(),
         )),
-        (Some(load), _) => parts.push(format!("load {load:.2} total")),
+        (Some(load), _) => parts.push(with_level(
+            format!("load {load:.2} total"),
+            resources.cpu_level(),
+        )),
         _ => parts.push("load unavailable".to_string()),
     }
     parts.join(" | ")
@@ -606,6 +642,7 @@ pub fn to_json(resources: &HostResources) -> serde_json::Value {
         "disk_free_bytes": resources.disk_free_bytes,
         "memory_level": resources.memory_level().as_str(),
         "disk_level": resources.disk_level().as_str(),
+        "cpu_level": resources.cpu_level().as_str(),
         "worst_level": resources.worst_level().as_str(),
     })
 }
@@ -793,8 +830,8 @@ mod tests {
         assert_eq!(grade_memory(Some(50), Some(100)), Level::None);
         assert_eq!(grade_memory(Some(10), Some(100)), Level::Elevated);
         assert_eq!(grade_memory(Some(4), Some(100)), Level::Severe);
-        assert_eq!(grade_memory(None, Some(100)), Level::None);
-        assert_eq!(grade_memory(Some(4), Some(0)), Level::None);
+        assert_eq!(grade_memory(None, Some(100)), Level::Unknown);
+        assert_eq!(grade_memory(Some(4), Some(0)), Level::Unknown);
     }
 
     #[test]
@@ -808,7 +845,8 @@ mod tests {
         assert_eq!(grade_disk(Some(21 * GIB), Some(large)), Level::None);
         assert_eq!(grade_disk(Some(19 * GIB), Some(large)), Level::Elevated);
         assert_eq!(grade_disk(Some(4 * GIB), Some(large)), Level::Severe);
-        assert_eq!(grade_disk(None, Some(large)), Level::None);
+        assert_eq!(grade_disk(None, Some(large)), Level::Unknown);
+        assert_eq!(grade_disk(Some(4 * GIB), Some(0)), Level::Unknown);
     }
 
     #[test]
@@ -865,6 +903,27 @@ mod tests {
             line.contains("disk 4.0 GiB free of 100.0 GiB (severe)"),
             "{line}"
         );
+
+        let loaded = HostResources {
+            load1: Some(8.0),
+            ..resources()
+        };
+        assert!(
+            describe(&loaded).contains("load 1.00 per cpu (8 cpus) (elevated)"),
+            "{}",
+            describe(&loaded)
+        );
+
+        let partial = HostResources {
+            memory_total_bytes: None,
+            disk_total_bytes: None,
+            cpu_count: None,
+            ..resources()
+        };
+        let line = describe(&partial);
+        assert!(line.contains("memory 8.0 GiB free (unknown)"), "{line}");
+        assert!(line.contains("disk 40.0 GiB free (unknown)"), "{line}");
+        assert!(line.contains("load 2.00 total (unknown)"), "{line}");
     }
 
     #[test]
@@ -874,6 +933,27 @@ mod tests {
             line,
             "memory unavailable | disk unavailable | load unavailable"
         );
+    }
+
+    #[test]
+    fn unread_kinds_grade_unknown_not_calm() {
+        let unread = HostResources::default();
+        assert_eq!(unread.memory_level(), Level::Unknown);
+        assert_eq!(unread.disk_level(), Level::Unknown);
+        assert_eq!(unread.cpu_level(), Level::Unknown);
+        assert_eq!(unread.worst_level(), Level::Unknown);
+        assert_eq!(badge(&unread), None);
+        let value = to_json(&unread);
+        assert_eq!(value["memory_level"], "unknown");
+        assert_eq!(value["disk_level"], "unknown");
+        assert_eq!(value["cpu_level"], "unknown");
+        assert_eq!(value["worst_level"], "unknown");
+        let line = describe(&unread);
+        assert_eq!(
+            line,
+            "memory unavailable | disk unavailable | load unavailable"
+        );
+        assert!(!line.contains("none"), "{line}");
     }
 
     #[test]
@@ -907,7 +987,13 @@ mod tests {
         );
         assert_eq!(
             grade_memory_with_previous(Level::Elevated, None, Some(total)),
-            Level::None
+            Level::Elevated,
+            "an unreadable sample keeps a raised level"
+        );
+        assert_eq!(
+            grade_memory_with_previous(Level::None, None, Some(total)),
+            Level::Unknown,
+            "an unreadable sample never reads calm"
         );
     }
 
@@ -935,6 +1021,14 @@ mod tests {
             grade_disk_with_previous(Level::None, Some(4 * GIB), Some(total)),
             Level::Severe
         );
+        assert_eq!(
+            grade_disk_with_previous(Level::Elevated, None, Some(total)),
+            Level::Elevated
+        );
+        assert_eq!(
+            grade_disk_with_previous(Level::None, None, Some(total)),
+            Level::Unknown
+        );
     }
 
     #[test]
@@ -961,11 +1055,35 @@ mod tests {
         let combined = badge(&both).unwrap();
         assert_eq!(combined.text, "! mem 6% | !! disk 4.0G");
         assert_eq!(combined.level, Level::Severe);
+
+        assert_eq!(
+            badge_with_levels(&resources(), Level::Unknown, Level::Unknown, Level::Unknown),
+            None,
+            "an unread kind adds no badge part"
+        );
+    }
+
+    #[test]
+    fn a_held_raise_keeps_its_badge_part_without_a_reading() {
+        let unread = HostResources::default();
+        let memory = badge_with_levels(&unread, Level::Elevated, Level::None, Level::None).unwrap();
+        assert_eq!(memory.text, "! mem unavailable");
+        assert_eq!(memory.level, Level::Elevated);
+        let disk = badge_with_levels(&unread, Level::None, Level::Severe, Level::None).unwrap();
+        assert_eq!(disk.text, "!! disk unavailable");
+        assert_eq!(disk.level, Level::Severe);
+        let cpu = badge_with_levels(&unread, Level::None, Level::None, Level::Severe).unwrap();
+        assert_eq!(cpu.text, "!! cpu unavailable");
+        assert_eq!(cpu.level, Level::Severe);
+        assert_eq!(
+            badge_with_levels(&unread, Level::Unknown, Level::Unknown, Level::Unknown),
+            None
+        );
     }
 
     #[test]
     fn grade_cpu_uses_one_and_two_runnable_threads_per_cpu() {
-        assert_eq!(grade_cpu(None), Level::None);
+        assert_eq!(grade_cpu(None), Level::Unknown);
         assert_eq!(grade_cpu(Some(0.5)), Level::None);
         assert_eq!(grade_cpu(Some(1.0)), Level::Elevated);
         assert_eq!(grade_cpu(Some(2.0)), Level::Severe);
@@ -981,6 +1099,8 @@ mod tests {
             grade_cpu_with_previous(Level::Severe, Some(0.5)),
             Level::None
         );
+        assert_eq!(grade_cpu_with_previous(Level::None, None), Level::Unknown);
+        assert_eq!(grade_cpu_with_previous(Level::Severe, None), Level::Severe);
     }
 
     #[test]
@@ -1031,6 +1151,15 @@ mod tests {
         save_pressure_state(home.path(), &state).unwrap();
         assert_eq!(load_pressure_state(home.path()), state);
 
+        let unread = PressureState {
+            memory: Level::Unknown,
+            disk: Level::Unknown,
+            cpu: Level::Unknown,
+            ..PressureState::default()
+        };
+        save_pressure_state(home.path(), &unread).unwrap();
+        assert_eq!(load_pressure_state(home.path()), unread);
+
         std::fs::write(pressure_state_path(home.path()), "{not json").unwrap();
         assert_eq!(load_pressure_state(home.path()), PressureState::default());
     }
@@ -1052,6 +1181,13 @@ mod tests {
         let text = describe_with_pressure(&resources, &state, now);
         assert!(text.contains("memory severe for 12m"), "{text}");
         assert!(text.contains("cpu elevated for 5m"), "{text}");
+
+        let unknown_cpu = PressureState {
+            cpu: Level::Unknown,
+            cpu_since: Some("2026-12-02T10:07:00.000Z".into()),
+            ..PressureState::default()
+        };
+        assert_eq!(severe_since_text(&unknown_cpu, now), "");
     }
 
     #[cfg(unix)]
@@ -1085,7 +1221,24 @@ mod tests {
         assert_eq!(value["memory_share"], 0.25);
         assert_eq!(value["memory_level"], "none");
         assert_eq!(value["disk_level"], "none");
+        assert_eq!(value["cpu_level"], "none");
         assert_eq!(value["worst_level"], "none");
         assert!(value["disk_free_bytes"].as_u64().unwrap() > 0);
+
+        let busy = HostResources {
+            load1: Some(8.0),
+            ..resources()
+        };
+        let value = to_json(&busy);
+        assert_eq!(value["cpu_level"], "elevated");
+        assert_eq!(value["worst_level"], "elevated");
+
+        let unread_cpu = HostResources {
+            load1: None,
+            ..resources()
+        };
+        let value = to_json(&unread_cpu);
+        assert_eq!(value["cpu_level"], "unknown");
+        assert_eq!(value["worst_level"], "unknown");
     }
 }

@@ -853,18 +853,24 @@ import {
   type Worktree,
 } from "./catalog";
 import {
+  TAB_GROUP_COLORS,
   auditTabs,
   closeTab as closeTabAction,
+  closeTabGroup as closeTabGroupAction,
   closeTabs as closeTabsAction,
   closeTabsMatching,
   discardTab as discardTabAction,
   duplicateTab as duplicateTabAction,
   focusTab as focusTabAction,
   grantOrigin,
+  groupSelectedTabs as groupSelectedTabsAction,
   groupTabs as groupTabsAction,
   hasSessionsPermission,
+  hasTabGroupsPermission,
   listGrants,
   moveTab as moveTabAction,
+  moveTabToWindow as moveTabToWindowAction,
+  moveTabsToGroup as moveTabsToGroupAction,
   newTab as newTabAction,
   normalizeTabUrl,
   openSearch as openSearchAction,
@@ -872,18 +878,26 @@ import {
   originOf,
   readActiveTab,
   readTab,
+  readTabGroups,
   readTabs,
+  readWindows,
   reloadTab as reloadTabAction,
   renameTab as renameTabAction,
   requestSessionsPermission,
+  requestTabGroupsPermission,
   revokeOrigin,
   setMuted as setMutedAction,
   setPinned as setPinnedAction,
   undoTabAction,
+  ungroupTabs as ungroupTabsAction,
+  updateTabGroup as updateTabGroupAction,
   updateTabUrl as updateTabUrlAction,
   type Snapshot,
   type TabActionKind,
+  type TabGroupColor,
+  type TabGroupInfo,
   type TabInfo,
+  type TabWindowInfo,
 } from "./browser";
 import {
   TAB_ACTIVITY_STORAGE_KEY,
@@ -910,12 +924,22 @@ import {
   tabActionFailed,
   tabActionKey,
   tabActionView,
+  tabGroupKey,
   tabRowKey,
   revokeOriginKey,
   activityTabKey,
   type TabActionPayload,
   type TabActionState,
 } from "./tabAction";
+import {
+  TAB_GROUP_COLOR_HEX,
+  defaultGroupName,
+  groupChoicesForTabs,
+  groupNameError,
+  tabGroupTitle,
+  tabListSections,
+  windowNumber,
+} from "./tabGroupAction";
 import type { RichOpenUrlResult } from "./RichUiBlock";
 import {
   TAB_MENTION_BLOCK_BYTES,
@@ -3355,9 +3379,14 @@ export function App() {
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [tabs, setTabs] = useState<TabInfo[]>([]);
   const [tabActivity, setTabActivity] = useState<TabActivityEntry[]>([]);
-  const [tabsLoaded, setTabsLoaded] = useState(false);
+  const tabList = useListLoadController();
+  const tabListView = listLoadView(tabList.state);
   const tabActions = useTabActionController();
-  const tabListSeq = useRef(0);
+  const [tabGroups, setTabGroups] = useState<TabGroupInfo[]>([]);
+  const [tabWindows, setTabWindows] = useState<TabWindowInfo[]>([]);
+  const [tabGroupsAvailable, setTabGroupsAvailable] = useState(false);
+  const [tabQuery, setTabQuery] = useState("");
+  const [tabNotice, setTabNotice] = useState<string | null>(null);
   const [grants, setGrants] = useState<string[]>([]);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [openUrlValue, setOpenUrlValue] = useState("");
@@ -3365,6 +3394,18 @@ export function App() {
   const [pendingCloseOrigin, setPendingCloseOrigin] = useState<string | null>(null);
   const [selectedTabs, setSelectedTabs] = useState<number[]>([]);
   const [pendingCloseSelected, setPendingCloseSelected] = useState(false);
+  const [pendingGroupCreate, setPendingGroupCreate] = useState<{
+    tabIds: number[];
+    name: string;
+    color: TabGroupColor;
+  } | null>(null);
+  const [pendingGroupRename, setPendingGroupRename] = useState<{
+    groupId: number;
+    value: string;
+  } | null>(null);
+  const [pendingCloseGroup, setPendingCloseGroup] = useState<{ groupId: number } | null>(
+    null,
+  );
   const [pendingRename, setPendingRename] = useState<{ id: number; value: string } | null>(
     null,
   );
@@ -9116,6 +9157,7 @@ export function App() {
   function startTabAction(payload: TabActionPayload): number | null {
     const requestId = tabActions.begin(payload);
     if (requestId === null) return null;
+    setTabNotice(null);
     void runTabActionPayload(payload, requestId);
     return requestId;
   }
@@ -9451,6 +9493,130 @@ export function App() {
           await refreshTabList();
           break;
         }
+        case "move-to-window": {
+          const result = await moveTabToWindowAction(
+            payload.tab,
+            payload.windowId,
+            "Move tab to window",
+          );
+          if (!tabActions.isCurrent(key, requestId)) return true;
+          setLastAction({
+            id: result.actionId,
+            kind: "move_tab",
+            label: `Moved ${payload.tab.title || payload.tab.url} to window ${windowNumber(
+              tabWindows,
+              payload.windowId,
+            )}`,
+          });
+          await refreshTabList();
+          break;
+        }
+        case "move-to-group": {
+          const result = await moveTabsToGroupAction(
+            [payload.tab],
+            payload.group,
+            "Move tab to group",
+          );
+          if (!tabActions.isCurrent(key, requestId)) return true;
+          setLastAction({
+            id: result.actionId,
+            kind: "move_to_group",
+            label: `Moved ${payload.tab.title || payload.tab.url} to ${tabGroupTitle(
+              payload.group,
+            )}`,
+          });
+          await refreshTabList();
+          break;
+        }
+        case "ungroup-tab": {
+          const result = await ungroupTabsAction([payload.tab], null, "Ungroup tab");
+          if (!tabActions.isCurrent(key, requestId)) return true;
+          setLastAction({
+            id: result.actionId,
+            kind: "ungroup_tabs",
+            label: `Ungrouped ${payload.tab.title || payload.tab.url}`,
+          });
+          await refreshTabList();
+          break;
+        }
+        case "enable-groups": {
+          const granted = await requestTabGroupsPermission();
+          if (!tabActions.isCurrent(key, requestId)) return true;
+          if (!granted) throw new Error("Tab grouping permission was not granted");
+          await refreshTabList();
+          break;
+        }
+        case "group-selected": {
+          const result = await groupSelectedTabsAction(
+            payload.tabs,
+            payload.name,
+            payload.color,
+            "Group tabs",
+          );
+          if (!tabActions.isCurrent(key, requestId)) return true;
+          setLastAction({
+            id: result.actionId,
+            kind: "group_selected",
+            label: `Grouped ${countLabel(result.count, "tab")}`,
+          });
+          setPendingGroupCreate(null);
+          setSelectedTabs([]);
+          await refreshTabList();
+          break;
+        }
+        case "update-group": {
+          const result = await updateTabGroupAction(
+            payload.group,
+            payload.changes,
+            "Update group",
+          );
+          if (!tabActions.isCurrent(key, requestId)) return true;
+          const label =
+            payload.changes.title !== undefined
+              ? `Renamed group to ${payload.changes.title}`
+              : payload.changes.color !== undefined
+                ? "Changed group color"
+                : payload.changes.collapsed
+                  ? "Collapsed group"
+                  : "Expanded group";
+          setLastAction({ id: result.actionId, kind: "update_group", label });
+          if (payload.changes.title !== undefined) setPendingGroupRename(null);
+          await refreshTabList();
+          break;
+        }
+        case "ungroup-group": {
+          const result = await ungroupTabsAction(
+            payload.tabs,
+            payload.group,
+            "Ungroup tabs",
+          );
+          if (!tabActions.isCurrent(key, requestId)) return true;
+          setLastAction({
+            id: result.actionId,
+            kind: "ungroup_tabs",
+            label: `Ungrouped ${countLabel(result.count, "tab")}`,
+          });
+          await refreshTabList();
+          break;
+        }
+        case "close-group": {
+          const result = await closeTabGroupAction(
+            payload.group,
+            payload.tabs,
+            "Close group",
+          );
+          if (!tabActions.isCurrent(key, requestId)) return true;
+          setLastAction({
+            id: result.actionId,
+            kind: "close_tabs",
+            label: `Closed ${countLabel(result.count, "tab")} in ${tabGroupTitle(
+              payload.group,
+            )}`,
+          });
+          setPendingCloseGroup(null);
+          await refreshTabList();
+          break;
+        }
       }
       if (tabActions.isCurrent(key, requestId)) tabActions.done(key, requestId);
       return true;
@@ -9462,40 +9628,71 @@ export function App() {
     }
   }
 
-  /// Reads the tab list and everything derived from it. A newer read
-  /// supersedes an older reply, so an older list never rewinds the panel.
-  async function loadTabList(): Promise<void> {
-    const seq = ++tabListSeq.current;
-    const found = await readTabs();
-    if (seq !== tabListSeq.current) return;
-    setTabs(found);
-    setTabsLoaded(true);
-    setSelectedTabs((current) =>
-      current.filter((id) => found.some((tab) => tab.id === id)),
-    );
-    setPendingRename((current) =>
-      current && found.some((tab) => tab.id === current.id) ? current : null,
-    );
-    setPendingNavigate((current) =>
-      current && found.some((tab) => tab.id === current.id) ? current : null,
-    );
-    setPendingClose((current) =>
-      current !== null && found.some((tab) => tab.id === current) ? current : null,
-    );
-    await auditTabs(found);
-    await refreshGrants();
-    const granted = await hasSessionsPermission();
-    if (seq === tabListSeq.current) setSessionsGranted(granted);
+  /// Reads the tab list, groups, windows, and grants. The newest read wins:
+  /// an older reply never paints rows, groups, or the inline failure.
+  async function loadTabList(): Promise<boolean> {
+    const requestId = tabList.begin();
+    try {
+      const [found, groupsAvailable, granted] = await Promise.all([
+        readTabs(),
+        hasTabGroupsPermission(),
+        hasSessionsPermission(),
+      ]);
+      if (!tabList.isCurrent(requestId)) return false;
+      const [groups, windows] = await Promise.all([
+        groupsAvailable ? readTabGroups().catch(() => []) : Promise.resolve([]),
+        readWindows().catch(() => []),
+      ]);
+      if (!tabList.isCurrent(requestId)) return false;
+      setTabs(found);
+      setTabGroups(groups);
+      setTabGroupsAvailable(groupsAvailable);
+      setTabWindows(windows);
+      setSessionsGranted(granted);
+      setSelectedTabs((current) =>
+        current.filter((id) => found.some((tab) => tab.id === id)),
+      );
+      setPendingRename((current) =>
+        current && found.some((tab) => tab.id === current.id) ? current : null,
+      );
+      setPendingNavigate((current) =>
+        current && found.some((tab) => tab.id === current.id) ? current : null,
+      );
+      setPendingClose((current) =>
+        current !== null && found.some((tab) => tab.id === current) ? current : null,
+      );
+      setPendingGroupCreate((current) => {
+        if (!current) return null;
+        const tabIds = current.tabIds.filter((id) =>
+          found.some((tab) => tab.id === id),
+        );
+        return tabIds.length > 0 ? { ...current, tabIds } : null;
+      });
+      setPendingGroupRename((current) =>
+        current && groups.some((group) => group.id === current.groupId)
+          ? current
+          : null,
+      );
+      setPendingCloseGroup((current) =>
+        current && groups.some((group) => group.id === current.groupId)
+          ? current
+          : null,
+      );
+      tabList.ok(requestId);
+      void auditTabs(found).catch(() => undefined);
+      void refreshGrants();
+      return true;
+    } catch (caught) {
+      if (!tabList.isCurrent(requestId)) return false;
+      tabList.fail(requestId, String(caught));
+      return false;
+    }
   }
 
-  /// Reloads the tab list after a settled action. A list failure is a notice,
-  /// not a failure of the action that already succeeded.
+  /// Reloads the tab list after a settled action. A list failure shows the
+  /// list's own inline error with Try again, not the workspace banner.
   async function refreshTabList(): Promise<void> {
-    try {
-      await loadTabList();
-    } catch (caught) {
-      setBrowserError(String(caught));
-    }
+    await loadTabList();
   }
 
   function newTabNow() {
@@ -9588,6 +9785,36 @@ export function App() {
       if (origin) setPendingCloseOrigin(origin);
       return;
     }
+    if (action === "copy-url") {
+      copyTabUrl(tab);
+      return;
+    }
+    if (action === "new-group") {
+      setPendingGroupRename(null);
+      setPendingGroupCreate({
+        tabIds: [tab.id],
+        name: defaultGroupName(1),
+        color: "blue",
+      });
+      return;
+    }
+    if (action.startsWith("window:")) {
+      const windowId = Number(action.slice("window:".length));
+      if (Number.isInteger(windowId)) {
+        startTabAction({ kind: "move-to-window", tab, windowId });
+      }
+      return;
+    }
+    if (action.startsWith("group:")) {
+      const groupId = Number(action.slice("group:".length));
+      const group = tabGroups.find((entry) => entry.id === groupId);
+      if (group) startTabAction({ kind: "move-to-group", tab, group });
+      return;
+    }
+    if (action === "ungroup-tab") {
+      startTabAction({ kind: "ungroup-tab", tab });
+      return;
+    }
     if (action === "focus") {
       startTabAction({ kind: "focus", tab });
     } else if (action === "pin") {
@@ -9675,6 +9902,105 @@ export function App() {
 
   function enableSessions() {
     startTabAction({ kind: "enable-sessions" });
+  }
+
+  function copyTabUrl(tab: TabInfo) {
+    if (!tab.url) return;
+    setTabNotice(null);
+    void navigator.clipboard
+      .writeText(tab.url)
+      .then(() => setTabNotice("Copied URL"))
+      .catch(() => setBrowserError("Could not copy the URL"));
+  }
+
+  function openGroupCreate(tabIds: number[]) {
+    if (tabIds.length === 0) return;
+    setPendingCloseSelected(false);
+    setPendingGroupRename(null);
+    setPendingGroupCreate({
+      tabIds,
+      name: defaultGroupName(tabIds.length),
+      color: "blue",
+    });
+  }
+
+  function confirmGroupCreate() {
+    const draft = pendingGroupCreate;
+    if (!draft) return;
+    if (groupNameError(draft.name) !== null) return;
+    const targets = tabs.filter((tab) => draft.tabIds.includes(tab.id));
+    if (targets.length === 0) {
+      setPendingGroupCreate(null);
+      return;
+    }
+    startTabAction({
+      kind: "group-selected",
+      tabs: targets,
+      name: draft.name.trim(),
+      color: draft.color,
+    });
+  }
+
+  function confirmGroupRename(group: TabGroupInfo) {
+    const draft = pendingGroupRename;
+    if (!draft || draft.groupId !== group.id) return;
+    if (groupNameError(draft.value) !== null) return;
+    startTabAction({
+      kind: "update-group",
+      group,
+      changes: { title: draft.value.trim() },
+    });
+  }
+
+  function setGroupColor(group: TabGroupInfo, color: TabGroupColor) {
+    if (color === group.color) return;
+    startTabAction({ kind: "update-group", group, changes: { color } });
+  }
+
+  function runGroupAction(group: TabGroupInfo, action: string) {
+    if (action === "rename") {
+      setPendingCloseGroup(null);
+      setPendingGroupRename({ groupId: group.id, value: group.title });
+      return;
+    }
+    if (action === "ungroup") {
+      ungroupGroup(group);
+      return;
+    }
+    if (action === "close") {
+      setPendingGroupRename(null);
+      setPendingCloseGroup({ groupId: group.id });
+    }
+  }
+
+  function toggleGroupCollapsed(group: TabGroupInfo) {
+    startTabAction({
+      kind: "update-group",
+      group,
+      changes: { collapsed: !group.collapsed },
+    });
+  }
+
+  function ungroupGroup(group: TabGroupInfo) {
+    const members = tabs.filter((tab) => tab.groupId === group.id);
+    if (members.length === 0) return;
+    startTabAction({ kind: "ungroup-group", group, tabs: members });
+  }
+
+  function confirmCloseGroup() {
+    const pending = pendingCloseGroup;
+    if (!pending) return;
+    const group = tabGroups.find((entry) => entry.id === pending.groupId);
+    if (!group) {
+      setPendingCloseGroup(null);
+      return;
+    }
+    const members = tabs.filter((tab) => tab.groupId === group.id);
+    if (members.length === 0) {
+      setPendingCloseGroup(null);
+      return;
+    }
+    startTabAction({ kind: "close-group", group, tabs: members });
   }
 
   function allowAndRead(tab: TabInfo) {
@@ -10084,7 +10410,14 @@ export function App() {
   useEffect(() => {
     if (workspaceSection === "browser") return;
     tabActions.reset();
+    tabList.reset();
   }, [workspaceSection]);
+
+  useEffect(() => {
+    if (!workspaceReady || workspaceSection !== "browser" || chooseProjectView) return;
+    if (tabList.state.phase !== "idle") return;
+    void loadTabList();
+  }, [workspaceReady, workspaceSection, chooseProjectView, tabList.state.phase]);
 
   const fileFilterActive = fileQuery.trim().length > 0;
   const fileTree = useMemo(() => {
@@ -12685,6 +13018,275 @@ export function App() {
   const enableSessionsView = tabActionView(tabActions.state, "enable-sessions");
   const closeOriginView = tabActionView(tabActions.state, "close-origin");
   const closeSelectedView = tabActionView(tabActions.state, "close-selected");
+  const enableGroupsView = tabActionView(tabActions.state, "enable-groups");
+  const groupSelectedView = tabActionView(tabActions.state, "group-selected");
+  const tabSections = useMemo(
+    () => tabListSections(tabs, tabGroups, tabQuery, tabGroupsAvailable),
+    [tabs, tabGroups, tabQuery, tabGroupsAvailable],
+  );
+  const visibleTabIds = tabSections.flatMap((section) =>
+    section.tabs.map((tab) => tab.id),
+  );
+
+  /// One tab row, shared by the grouped and ungrouped sections. Every row
+  /// keeps its own `tab:<id>` spinner, failure, and exact-payload retry.
+  function renderTabRow(tab: TabInfo) {
+              const origin = originOf(tab.url);
+              const granted = origin !== null && grants.includes(origin);
+              const rowKey = tabRowKey(tab.id);
+              const rowView = tabActionView(tabActions.state, rowKey);
+              const rowBusy = rowView.busy;
+              const renameBusy =
+                rowBusy &&
+                (rowView.action === "rename" || rowView.action === "grant-rename");
+              const navigateBusy = rowBusy && rowView.action === "navigate";
+              const readBusy =
+                rowBusy && (rowView.action === "read" || rowView.action === "allow-read");
+              const closeBusy = rowBusy && rowView.action === "close";
+              const focusBusy = rowBusy && rowView.action === "focus";
+              const groupChoices = groupChoicesForTabs(tabGroups, [tab]);
+              const otherWindows = tabWindows.filter((window) => window.id !== tab.windowId);
+              return (
+                <li
+                  key={tab.id}
+                  className="tab-row"
+                  data-tab-id={tab.id}
+                  aria-busy={rowBusy || undefined}
+                >
+                  <input
+                    type="checkbox"
+                    className="tab-row__select"
+                    data-action="select-tab"
+                    aria-label={`Select ${tab.title || "tab"}`}
+                    checked={selectedTabs.includes(tab.id)}
+                    onChange={() => toggleTabSelected(tab.id)}
+                  />
+                  {pendingRename?.id === tab.id ? (
+                    <div className="tab-edit">
+                      <input
+                        name="renameTab"
+                        type="text"
+                        aria-label="Tab name"
+                        value={pendingRename.value}
+                        onChange={(event) => {
+                          setPendingRename({ id: tab.id, value: event.target.value });
+                          tabActions.clearFailure(rowKey);
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") {
+                            event.preventDefault();
+                            void confirmRename(tab);
+                          } else if (event.key === "Escape") {
+                            setPendingRename(null);
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        data-action="confirm-rename"
+                        onClick={() => void confirmRename(tab)}
+                        disabled={renameBusy}
+                        aria-busy={renameBusy || undefined}
+                      >
+                        {renameBusy ? <BusyLabel>Saving...</BusyLabel> : "Save"}
+                      </button>
+                      {origin && !granted ? (
+                        <button
+                          type="button"
+                          data-action="grant-rename-tab"
+                          onClick={() => void grantAndRename(tab)}
+                          disabled={renameBusy}
+                          aria-busy={renameBusy || undefined}
+                        >
+                          {renameBusy ? (
+                            <BusyLabel>Allowing...</BusyLabel>
+                          ) : (
+                            "Allow and rename"
+                          )}
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        data-action="cancel-rename"
+                        onClick={() => setPendingRename(null)}
+                        disabled={renameBusy}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : pendingNavigate?.id === tab.id ? (
+                    <div className="tab-edit">
+                      <input
+                        name="navigateTab"
+                        type="text"
+                        aria-label="Tab URL"
+                        value={pendingNavigate.value}
+                        onChange={(event) => {
+                          setPendingNavigate({ id: tab.id, value: event.target.value });
+                          tabActions.clearFailure(rowKey);
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") {
+                            event.preventDefault();
+                            void confirmNavigate(tab);
+                          } else if (event.key === "Escape") {
+                            setPendingNavigate(null);
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        data-action="confirm-navigate"
+                        onClick={() => void confirmNavigate(tab)}
+                        disabled={navigateBusy}
+                        aria-busy={navigateBusy || undefined}
+                      >
+                        {navigateBusy ? <BusyLabel>Opening...</BusyLabel> : "Go"}
+                      </button>
+                      <button
+                        type="button"
+                        data-action="cancel-navigate"
+                        onClick={() => setPendingNavigate(null)}
+                        disabled={navigateBusy}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="tab-title"
+                        data-action="focus-tab"
+                        title="Switch to this tab"
+                        onClick={() => void runRowAction(tab, "focus")}
+                        disabled={rowBusy}
+                        aria-busy={focusBusy || undefined}
+                      >
+                        {focusBusy ? (
+                          <Spinner />
+                        ) : (
+                          <GlobeIcon aria-hidden width={13} height={13} />
+                        )}
+                        <span>{tab.title || "Untitled"}</span>
+                      </button>
+                      <span className="tab-origin">{origin ?? "Unsupported page"}</span>
+                      {origin ? (
+                        granted ? (
+                          <button
+                            type="button"
+                            data-action="read-tab"
+                            onClick={() => void readGranted(tab)}
+                            disabled={rowBusy}
+                            aria-busy={readBusy || undefined}
+                          >
+                            {readBusy ? <BusyLabel>Reading...</BusyLabel> : "Read page"}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            data-action="grant-read-tab"
+                            onClick={() => void allowAndRead(tab)}
+                            disabled={rowBusy}
+                            aria-busy={readBusy || undefined}
+                          >
+                            {readBusy ? (
+                              <BusyLabel>Reading...</BusyLabel>
+                            ) : (
+                              "Allow and read"
+                            )}
+                          </button>
+                        )
+                      ) : null}
+                      {pendingClose === tab.id ? (
+                        <>
+                          <button
+                            type="button"
+                            data-action="confirm-close"
+                            onClick={() => void confirmClose(tab)}
+                            disabled={closeBusy}
+                            aria-busy={closeBusy || undefined}
+                          >
+                            {closeBusy ? <BusyLabel>Closing...</BusyLabel> : "Confirm close"}
+                          </button>
+                          <button
+                            type="button"
+                            data-action="cancel-close"
+                            onClick={() => setPendingClose(null)}
+                            disabled={closeBusy}
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          data-action="close-tab"
+                          onClick={() => setPendingClose(tab.id)}
+                        >
+                          Close
+                        </button>
+                      )}
+                      {rowBusy ? <Spinner label="Working on tab" /> : null}
+                      <select
+                        data-action="tab-more"
+                        aria-label={`Actions for ${tab.title || "tab"}`}
+                        defaultValue=""
+                        disabled={rowBusy}
+                        onChange={(event) => {
+                          const action = event.target.value;
+                          event.target.value = "";
+                          void runRowAction(tab, action);
+                        }}
+                      >
+                        <option value="" disabled>
+                          More
+                        </option>
+                        <option value="focus">Switch to tab</option>
+                        <option value="navigate">Change URL</option>
+                        <option value="rename">Rename</option>
+                        <option value="pin">{tab.pinned ? "Unpin" : "Pin"}</option>
+                        <option value="mute">{tab.muted ? "Unmute" : "Mute"}</option>
+                        <option value="reload">Reload</option>
+                        <option value="duplicate">Duplicate</option>
+                        <option value="copy-url">Copy URL</option>
+                        <option value="move">Move to new window</option>
+                        {otherWindows.map((window) => (
+                          <option key={window.id} value={`window:${window.id}`}>
+                            Move to window {windowNumber(tabWindows, window.id)}
+                          </option>
+                        ))}
+                        {!tab.discarded ? (
+                          <option value="discard">Discard</option>
+                        ) : null}
+                        {groupChoices.map((group) => (
+                          <option key={group.id} value={`group:${group.id}`}>
+                            Move to {tabGroupTitle(group)}
+                          </option>
+                        ))}
+                        {tabGroupsAvailable ? (
+                          <option value="new-group">New group</option>
+                        ) : null}
+                        {tab.groupId >= 0 ? (
+                          <option value="ungroup-tab">Ungroup</option>
+                        ) : null}
+                        {origin && tab.groupId === -1 ? (
+                          <option value="group">Group with same origin</option>
+                        ) : null}
+                        {origin ? (
+                          <option value="close-origin">Close all from this origin</option>
+                        ) : null}
+                      </select>
+                    </>
+                  )}
+                  <TabActionError
+                    actionKey={rowKey}
+                    message={rowView.error}
+                    onRetry={() => retryTabActionKey(rowKey)}
+                  />
+                </li>
+              );
+  }
 
   return (
     <div
@@ -15958,6 +16560,11 @@ export function App() {
             {transportDetailMessage(browserError)}
           </p>
         ) : null}
+        {tabNotice ? (
+          <p className="workspace__detail" role="status" data-tab-notice>
+            {tabNotice}
+          </p>
+        ) : null}
         {grants.length > 0 ? (
           <ul className="grant-list">
             {grants.map((origin) => {
@@ -16117,20 +16724,50 @@ export function App() {
             />
           </>
         ) : null}
-        {tabsLoaded && tabs.length === 0 ? <p>No tabs found.</p> : null}
+        {tabListView.error ? (
+          <div className="session-error tab-action-error" role="alert" data-tab-list-error>
+            <span>{transportDetailMessage(tabListView.error)}</span>
+            <button
+              type="button"
+              className="session-error__retry"
+              data-action="retry-tab-list"
+              onClick={() => void loadTabList()}
+              disabled={tabListView.busy}
+              aria-busy={tabListView.busy || undefined}
+            >
+              {tabListView.busy ? <BusyLabel>Loading...</BusyLabel> : "Try again"}
+            </button>
+          </div>
+        ) : null}
+        {tabListView.busy ? <LoadingLine>Loading tabs...</LoadingLine> : null}
+        {tabListView.loaded && tabs.length === 0 && !tabListView.error ? (
+          <p>No tabs found.</p>
+        ) : null}
         {tabs.length > 0 ? (
           <div className="tab-select-bar">
             <label className="tab-select-bar__all">
               <input
                 type="checkbox"
                 data-action="select-all-tabs"
-                checked={selectedTabs.length > 0 && tabs.every((tab) => selectedTabs.includes(tab.id))}
+                checked={
+                  visibleTabIds.length > 0 &&
+                  visibleTabIds.every((id) => selectedTabs.includes(id))
+                }
                 onChange={(event) =>
-                  setSelectedTabs(event.target.checked ? tabs.map((tab) => tab.id) : [])
+                  setSelectedTabs(event.target.checked ? visibleTabIds : [])
                 }
               />
               Select all
             </label>
+            <input
+              type="search"
+              className="tab-filter"
+              name="tabQuery"
+              aria-label="Filter tabs"
+              placeholder="Filter tabs"
+              value={tabQuery}
+              onChange={(event) => setTabQuery(event.target.value)}
+            />
             {selectedTabs.length > 0 ? (
               <>
                 <span className="tab-select-bar__count" role="status">
@@ -16145,10 +16782,39 @@ export function App() {
                     Close selected
                   </button>
                 )}
+                {tabGroupsAvailable && !pendingCloseSelected ? (
+                  <button
+                    type="button"
+                    data-action="group-selected"
+                    onClick={() => openGroupCreate(selectedTabs)}
+                  >
+                    Group selected
+                  </button>
+                ) : null}
               </>
+            ) : null}
+            {!tabGroupsAvailable ? (
+              <button
+                type="button"
+                data-action="enable-groups"
+                onClick={() => startTabAction({ kind: "enable-groups" })}
+                disabled={enableGroupsView.busy}
+                aria-busy={enableGroupsView.busy || undefined}
+              >
+                {enableGroupsView.busy ? (
+                  <BusyLabel>Enabling...</BusyLabel>
+                ) : (
+                  "Enable groups"
+                )}
+              </button>
             ) : null}
           </div>
         ) : null}
+        <TabActionError
+          actionKey="enable-groups"
+          message={enableGroupsView.error}
+          onRetry={() => retryTabActionKey("enable-groups")}
+        />
         {pendingCloseSelected ? (
           <>
             <div className="undo-bar" role="alert">
@@ -16184,248 +16850,278 @@ export function App() {
             />
           </>
         ) : null}
-        {tabs.length > 0 ? (
-          <ul className="tab-list">
-            {tabs.map((tab) => {
-              const origin = originOf(tab.url);
-              const granted = origin !== null && grants.includes(origin);
-              const rowKey = tabRowKey(tab.id);
-              const rowView = tabActionView(tabActions.state, rowKey);
-              const rowBusy = rowView.busy;
-              const renameBusy =
-                rowBusy &&
-                (rowView.action === "rename" || rowView.action === "grant-rename");
-              const navigateBusy = rowBusy && rowView.action === "navigate";
-              const readBusy =
-                rowBusy && (rowView.action === "read" || rowView.action === "allow-read");
-              const closeBusy = rowBusy && rowView.action === "close";
-              const focusBusy = rowBusy && rowView.action === "focus";
+        {pendingGroupCreate ? (
+          <>
+            <div
+              className="tab-edit tab-group-create"
+              role="group"
+              aria-label="New group"
+            >
+              <input
+                name="groupName"
+                type="text"
+                aria-label="Group name"
+                value={pendingGroupCreate.name}
+                onChange={(event) => {
+                  setPendingGroupCreate({
+                    ...pendingGroupCreate,
+                    name: event.target.value,
+                  });
+                  tabActions.clearFailure("group-selected");
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    confirmGroupCreate();
+                  } else if (event.key === "Escape") {
+                    setPendingGroupCreate(null);
+                  }
+                }}
+              />
+              <select
+                name="groupColor"
+                aria-label="Group color"
+                value={pendingGroupCreate.color}
+                onChange={(event) =>
+                  setPendingGroupCreate({
+                    ...pendingGroupCreate,
+                    color: event.target.value as TabGroupColor,
+                  })
+                }
+              >
+                {TAB_GROUP_COLORS.map((color) => (
+                  <option key={color} value={color}>
+                    {color}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                data-action="confirm-group-create"
+                onClick={() => confirmGroupCreate()}
+                disabled={
+                  groupSelectedView.busy ||
+                  groupNameError(pendingGroupCreate.name) !== null
+                }
+                aria-busy={groupSelectedView.busy || undefined}
+              >
+                {groupSelectedView.busy ? (
+                  <BusyLabel>Grouping...</BusyLabel>
+                ) : (
+                  "Group tabs"
+                )}
+              </button>
+              <button
+                type="button"
+                data-action="cancel-group-create"
+                onClick={() => setPendingGroupCreate(null)}
+                disabled={groupSelectedView.busy}
+              >
+                Cancel
+              </button>
+            </div>
+            <TabActionError
+              actionKey="group-selected"
+              message={groupSelectedView.error}
+              onRetry={() => retryTabActionKey("group-selected")}
+            />
+          </>
+        ) : null}
+        {pendingCloseGroup
+          ? (() => {
+              const group = tabGroups.find(
+                (entry) => entry.id === pendingCloseGroup.groupId,
+              );
+              if (!group) return null;
+              const members = tabs.filter((tab) => tab.groupId === group.id);
+              const closeView = tabActionView(tabActions.state, tabGroupKey(group.id));
+              const names = members
+                .slice(0, 3)
+                .map((tab) => tab.title || tab.url || "Untitled");
+              const rest = members.length - names.length;
               return (
-                <li
-                  key={tab.id}
-                  className="tab-row"
-                  data-tab-id={tab.id}
-                  aria-busy={rowBusy || undefined}
-                >
-                  <input
-                    type="checkbox"
-                    className="tab-row__select"
-                    data-action="select-tab"
-                    aria-label={`Select ${tab.title || "tab"}`}
-                    checked={selectedTabs.includes(tab.id)}
-                    onChange={() => toggleTabSelected(tab.id)}
-                  />
-                  {pendingRename?.id === tab.id ? (
-                    <div className="tab-edit">
-                      <input
-                        name="renameTab"
-                        type="text"
-                        aria-label="Tab name"
-                        value={pendingRename.value}
-                        onChange={(event) => {
-                          setPendingRename({ id: tab.id, value: event.target.value });
-                          tabActions.clearFailure(rowKey);
-                        }}
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter") {
-                            event.preventDefault();
-                            void confirmRename(tab);
-                          } else if (event.key === "Escape") {
-                            setPendingRename(null);
-                          }
-                        }}
+                <div className="undo-bar" role="alert">
+                  <span>
+                    Close {countLabel(members.length, "tab")} in {tabGroupTitle(group)}:{" "}
+                    {names.join(", ")}
+                    {rest > 0 ? `, and ${rest} more` : ""}
+                  </span>
+                  <button
+                    type="button"
+                    data-action="confirm-close-group"
+                    onClick={() => confirmCloseGroup()}
+                    disabled={closeView.busy}
+                    aria-busy={closeView.busy || undefined}
+                  >
+                    {closeView.busy ? <BusyLabel>Closing...</BusyLabel> : "Confirm close"}
+                  </button>
+                  <button
+                    type="button"
+                    data-action="cancel-close-group"
+                    onClick={() => setPendingCloseGroup(null)}
+                    disabled={closeView.busy}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              );
+            })()
+          : null}
+        {tabs.length > 0 && tabSections.length === 0 ? <p>No tabs match.</p> : null}
+        {tabSections.map((section) =>
+          section.kind === "group"
+            ? (() => {
+                const groupView = tabActionView(
+                  tabActions.state,
+                  tabGroupKey(section.group.id),
+                );
+                const groupBusy = groupView.busy;
+                return (
+                  <section
+                    key={section.key}
+                    className="tab-group"
+                    data-tab-group-id={section.group.id}
+                  >
+                    <div className="tab-group__header">
+                      <span
+                        className="tab-group__color"
+                        style={{ backgroundColor: TAB_GROUP_COLOR_HEX[section.group.color] }}
+                        aria-hidden="true"
                       />
-                      <button
-                        type="button"
-                        data-action="confirm-rename"
-                        onClick={() => void confirmRename(tab)}
-                        disabled={renameBusy}
-                        aria-busy={renameBusy || undefined}
-                      >
-                        {renameBusy ? <BusyLabel>Saving...</BusyLabel> : "Save"}
-                      </button>
-                      {origin && !granted ? (
-                        <button
-                          type="button"
-                          data-action="grant-rename-tab"
-                          onClick={() => void grantAndRename(tab)}
-                          disabled={renameBusy}
-                          aria-busy={renameBusy || undefined}
-                        >
-                          {renameBusy ? (
-                            <BusyLabel>Allowing...</BusyLabel>
-                          ) : (
-                            "Allow and rename"
-                          )}
-                        </button>
-                      ) : null}
-                      <button
-                        type="button"
-                        data-action="cancel-rename"
-                        onClick={() => setPendingRename(null)}
-                        disabled={renameBusy}
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  ) : pendingNavigate?.id === tab.id ? (
-                    <div className="tab-edit">
-                      <input
-                        name="navigateTab"
-                        type="text"
-                        aria-label="Tab URL"
-                        value={pendingNavigate.value}
-                        onChange={(event) => {
-                          setPendingNavigate({ id: tab.id, value: event.target.value });
-                          tabActions.clearFailure(rowKey);
-                        }}
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter") {
-                            event.preventDefault();
-                            void confirmNavigate(tab);
-                          } else if (event.key === "Escape") {
-                            setPendingNavigate(null);
-                          }
-                        }}
-                      />
-                      <button
-                        type="button"
-                        data-action="confirm-navigate"
-                        onClick={() => void confirmNavigate(tab)}
-                        disabled={navigateBusy}
-                        aria-busy={navigateBusy || undefined}
-                      >
-                        {navigateBusy ? <BusyLabel>Opening...</BusyLabel> : "Go"}
-                      </button>
-                      <button
-                        type="button"
-                        data-action="cancel-navigate"
-                        onClick={() => setPendingNavigate(null)}
-                        disabled={navigateBusy}
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  ) : (
-                    <>
-                      <button
-                        type="button"
-                        className="tab-title"
-                        data-action="focus-tab"
-                        title="Switch to this tab"
-                        onClick={() => void runRowAction(tab, "focus")}
-                        disabled={rowBusy}
-                        aria-busy={focusBusy || undefined}
-                      >
-                        {focusBusy ? (
-                          <Spinner />
-                        ) : (
-                          <GlobeIcon aria-hidden width={13} height={13} />
-                        )}
-                        <span>{tab.title || "Untitled"}</span>
-                      </button>
-                      <span className="tab-origin">{origin ?? "Unsupported page"}</span>
-                      {origin ? (
-                        granted ? (
+                      {pendingGroupRename?.groupId === section.group.id ? (
+                        <div className="tab-edit">
+                          <input
+                            name="renameGroup"
+                            type="text"
+                            aria-label="Group name"
+                            value={pendingGroupRename.value}
+                            onChange={(event) => {
+                              setPendingGroupRename({
+                                groupId: section.group.id,
+                                value: event.target.value,
+                              });
+                              tabActions.clearFailure(tabGroupKey(section.group.id));
+                            }}
+                            onKeyDown={(event) => {
+                              if (event.key === "Enter") {
+                                event.preventDefault();
+                                confirmGroupRename(section.group);
+                              } else if (event.key === "Escape") {
+                                setPendingGroupRename(null);
+                              }
+                            }}
+                          />
                           <button
                             type="button"
-                            data-action="read-tab"
-                            onClick={() => void readGranted(tab)}
-                            disabled={rowBusy}
-                            aria-busy={readBusy || undefined}
+                            data-action="confirm-group-rename"
+                            onClick={() => confirmGroupRename(section.group)}
+                            disabled={
+                              groupBusy ||
+                              groupNameError(pendingGroupRename.value) !== null
+                            }
+                            aria-busy={groupBusy || undefined}
                           >
-                            {readBusy ? <BusyLabel>Reading...</BusyLabel> : "Read page"}
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            data-action="grant-read-tab"
-                            onClick={() => void allowAndRead(tab)}
-                            disabled={rowBusy}
-                            aria-busy={readBusy || undefined}
-                          >
-                            {readBusy ? (
-                              <BusyLabel>Reading...</BusyLabel>
-                            ) : (
-                              "Allow and read"
-                            )}
-                          </button>
-                        )
-                      ) : null}
-                      {pendingClose === tab.id ? (
-                        <>
-                          <button
-                            type="button"
-                            data-action="confirm-close"
-                            onClick={() => void confirmClose(tab)}
-                            disabled={closeBusy}
-                            aria-busy={closeBusy || undefined}
-                          >
-                            {closeBusy ? <BusyLabel>Closing...</BusyLabel> : "Confirm close"}
+                            {groupBusy ? <BusyLabel>Saving...</BusyLabel> : "Save"}
                           </button>
                           <button
                             type="button"
-                            data-action="cancel-close"
-                            onClick={() => setPendingClose(null)}
-                            disabled={closeBusy}
+                            data-action="cancel-group-rename"
+                            onClick={() => setPendingGroupRename(null)}
+                            disabled={groupBusy}
                           >
                             Cancel
                           </button>
-                        </>
+                        </div>
                       ) : (
-                        <button
-                          type="button"
-                          data-action="close-tab"
-                          onClick={() => setPendingClose(tab.id)}
-                        >
-                          Close
-                        </button>
+                        <>
+                          <span className="tab-group__title">
+                            {tabGroupTitle(section.group)}
+                          </span>
+                          <span className="tab-group__count">
+                            {countLabel(section.tabs.length, "tab")}
+                          </span>
+                          <button
+                            type="button"
+                            data-action="toggle-group-collapsed"
+                            onClick={() => toggleGroupCollapsed(section.group)}
+                            disabled={groupBusy}
+                            aria-busy={groupBusy || undefined}
+                            aria-expanded={!section.group.collapsed}
+                          >
+                            {groupBusy ? (
+                              <Spinner />
+                            ) : section.group.collapsed ? (
+                              "Expand"
+                            ) : (
+                              "Collapse"
+                            )}
+                          </button>
+                          <select
+                            data-action="group-color"
+                            aria-label={`Color for ${tabGroupTitle(section.group)}`}
+                            value={section.group.color}
+                            disabled={groupBusy}
+                            onChange={(event) =>
+                              setGroupColor(
+                                section.group,
+                                event.target.value as TabGroupColor,
+                              )
+                            }
+                          >
+                            {TAB_GROUP_COLORS.map((color) => (
+                              <option key={color} value={color}>
+                                {color}
+                              </option>
+                            ))}
+                          </select>
+                          <select
+                            data-action="group-more"
+                            aria-label={`Actions for ${tabGroupTitle(section.group)}`}
+                            defaultValue=""
+                            disabled={groupBusy}
+                            onChange={(event) => {
+                              const action = event.target.value;
+                              event.target.value = "";
+                              runGroupAction(section.group, action);
+                            }}
+                          >
+                            <option value="" disabled>
+                              More
+                            </option>
+                            <option value="rename">Rename group</option>
+                            <option value="ungroup">Ungroup tabs</option>
+                            <option value="close">Close group</option>
+                          </select>
+                          {groupBusy ? <Spinner label="Working on group" /> : null}
+                        </>
                       )}
-                      {rowBusy ? <Spinner label="Working on tab" /> : null}
-                      <select
-                        data-action="tab-more"
-                        aria-label={`Actions for ${tab.title || "tab"}`}
-                        defaultValue=""
-                        disabled={rowBusy}
-                        onChange={(event) => {
-                          const action = event.target.value;
-                          event.target.value = "";
-                          void runRowAction(tab, action);
-                        }}
-                      >
-                        <option value="" disabled>
-                          More
-                        </option>
-                        <option value="focus">Switch to tab</option>
-                        <option value="navigate">Change URL</option>
-                        <option value="rename">Rename</option>
-                        <option value="pin">{tab.pinned ? "Unpin" : "Pin"}</option>
-                        <option value="mute">{tab.muted ? "Unmute" : "Mute"}</option>
-                        <option value="reload">Reload</option>
-                        <option value="duplicate">Duplicate</option>
-                        <option value="move">Move to new window</option>
-                        {!tab.discarded ? (
-                          <option value="discard">Discard</option>
-                        ) : null}
-                        {origin && tab.groupId === -1 ? (
-                          <option value="group">Group with same origin</option>
-                        ) : null}
-                        {origin ? (
-                          <option value="close-origin">Close all from this origin</option>
-                        ) : null}
-                      </select>
-                    </>
-                  )}
-                  <TabActionError
-                    actionKey={rowKey}
-                    message={rowView.error}
-                    onRetry={() => retryTabActionKey(rowKey)}
-                  />
-                </li>
-              );
-            })}
-          </ul>
-        ) : null}
+                    </div>
+                    <TabActionError
+                      actionKey={tabGroupKey(section.group.id)}
+                      message={groupView.error}
+                      onRetry={() => retryTabActionKey(tabGroupKey(section.group.id))}
+                    />
+                    {section.collapsed ? null : (
+                      <ul className="tab-list">
+                        {section.tabs.map((tab) => renderTabRow(tab))}
+                      </ul>
+                    )}
+                  </section>
+                );
+              })()
+            : (
+                <div key={section.key} className="tab-window-group">
+                  {tabWindows.length > 1 ? (
+                    <p className="tab-window-label" role="heading" aria-level={3}>
+                      Window {windowNumber(tabWindows, section.windowId)}
+                    </p>
+                  ) : null}
+                  <ul className="tab-list">
+                    {section.tabs.map((tab) => renderTabRow(tab))}
+                  </ul>
+                </div>
+              ),
+        )}
         {snapshot ? (
           <article className="snapshot">
             <h3>{snapshot.title || snapshot.origin}</h3>

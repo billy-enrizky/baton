@@ -4025,6 +4025,10 @@ fn handle_socket_line_with_pty(
                 | "discard_tab"
                 | "duplicate_tab"
                 | "group_tabs"
+                | "group_selected"
+                | "update_group"
+                | "move_to_group"
+                | "ungroup_tabs"
                 | "restore_closed_tab"
         ) {
             return error_response(id, "malformed_line", "unsupported tab action");
@@ -15671,6 +15675,30 @@ exit 1
                 json!({"tabId": 7, "url": "https://example.com/next"}),
             ),
             (26, "rename_tab", json!({"tabId": 7, "title": "Renamed"})),
+            (
+                27,
+                "group_selected",
+                json!({"tabIds": [7, 8], "title": "Research", "color": "blue"}),
+            ),
+            (
+                28,
+                "update_group",
+                json!({
+                    "groupId": 3,
+                    "title": "Renamed",
+                    "previous": {"title": "Research", "color": "blue", "collapsed": false},
+                }),
+            ),
+            (
+                29,
+                "move_to_group",
+                json!({"tabIds": [9], "groupId": 3, "previousGroups": [{"tabId": 9, "groupId": -1}]}),
+            ),
+            (
+                30,
+                "ungroup_tabs",
+                json!({"tabIds": [7, 8], "previousGroups": [{"tabId": 7, "groupId": 3}, {"tabId": 8, "groupId": 3}]}),
+            ),
         ] {
             let accepted = call(
                 "tab-action",
@@ -15694,6 +15722,42 @@ exit 1
             json!({"kind": "group_tabs", "target": {"tabIds": [7, 8]}, "reason": "group", "approved": true}),
         );
         assert!(group["result"]["actionId"].as_str().is_some());
+        let update = call(
+            "tab-action",
+            31,
+            json!({
+                "kind": "update_group",
+                "target": {
+                    "groupId": 3,
+                    "title": "Renamed",
+                    "previous": {"title": "Research", "color": "blue", "collapsed": false}
+                },
+                "reason": "rename",
+                "approved": true
+            }),
+        );
+        let update_id = update["result"]["actionId"].as_str().unwrap().to_string();
+        let update_done = call(
+            "tab-action-complete",
+            32,
+            json!({
+                "actionId": update_id,
+                "result": {"updated": true, "groupId": 3},
+                "undo": {
+                    "groupId": 3,
+                    "previous": {"title": "Research", "color": "blue", "collapsed": false}
+                }
+            }),
+        );
+        assert_eq!(update_done["result"]["ok"], true);
+        let update_undo = call("tab-action-undo", 33, json!({"actionId": update_id}));
+        assert_eq!(update_undo["result"]["kind"], "update_group");
+        assert_eq!(update_undo["result"]["undo"]["previous"]["title"], "Research");
+        assert_eq!(update_undo["result"]["undo"]["previous"]["color"], "blue");
+        assert_eq!(
+            update_undo["result"]["undo"]["previous"]["collapsed"],
+            false
+        );
 
         let opened = call(
             "tab-action",

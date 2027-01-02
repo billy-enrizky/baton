@@ -2567,6 +2567,87 @@ body {
   color: var(--canvas-text);
 }
 
+.tab-group {
+  display: grid;
+  gap: 4px;
+}
+
+.tab-group__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 6px 0 2px;
+  font-size: 12px;
+}
+
+.tab-group__color {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  flex: 0 0 auto;
+}
+
+.tab-group__title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.tab-group__count {
+  opacity: 0.65;
+}
+
+.tab-group__header button,
+.tab-group__header select {
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 25%, transparent);
+  border-radius: 6px;
+  background: var(--canvas);
+  color: var(--canvas-text);
+  padding: 4px 8px;
+  font: inherit;
+  cursor: pointer;
+}
+
+.tab-group__header button:hover:not(:disabled),
+.tab-group__header select:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
+}
+
+.tab-group__header .tab-edit {
+  flex: 1 1 240px;
+}
+
+.tab-window-group {
+  display: grid;
+  gap: 4px;
+}
+
+.tab-window-label {
+  margin: 6px 0 0;
+  font-size: 12px;
+  opacity: 0.65;
+}
+
+.tab-filter {
+  flex: 1 1 160px;
+  max-width: 260px;
+  min-width: 0;
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 25%, transparent);
+  border-radius: 6px;
+  background: var(--canvas);
+  color: var(--canvas-text);
+  padding: 4px 8px;
+  font: inherit;
+}
+
+.tab-group-create {
+  margin-bottom: 8px;
+}
+
 .tab-row__select {
   margin: 0;
   accent-color: var(--accent);

@@ -1462,6 +1462,91 @@ async function removeTabActionGate(page: import("playwright").Page) {
   });
 }
 
+/// Holds or fails the next `chrome.tabs.query` so the Browser list auto-load
+/// spinner, stale reply guard, and inline Try again can be proven in Chrome.
+async function installTabListGate(page: import("playwright").Page) {
+  await page.evaluate(() => {
+    const tabsApi = chrome.tabs as unknown as {
+      query: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = tabsApi.query.bind(chrome.tabs);
+    const gate = {
+      original,
+      mode: "pass" as "pass" | "hold" | "fail",
+      held: [] as Array<{
+        resolve: (value: unknown) => void;
+        reject: (error: unknown) => void;
+      }>,
+    };
+    (window as unknown as { __batonTabListGate?: typeof gate }).__batonTabListGate =
+      gate;
+    tabsApi.query = (async (...args: unknown[]) => {
+      if (gate.mode === "pass") return original(...args);
+      const mode = gate.mode;
+      gate.mode = "pass";
+      if (mode === "fail") throw new Error("native host timed out (tabs)");
+      return await new Promise((resolve, reject) => {
+        gate.held.push({ resolve, reject });
+      });
+    }) as typeof tabsApi.query;
+  });
+}
+
+function setTabListGateMode(
+  page: import("playwright").Page,
+  mode: "pass" | "hold" | "fail",
+) {
+  return page.evaluate((next) => {
+    const gate = (
+      window as unknown as {
+        __batonTabListGate?: { mode: "pass" | "hold" | "fail" };
+      }
+    ).__batonTabListGate;
+    if (!gate) throw new Error("tab list gate missing");
+    gate.mode = next;
+  }, mode);
+}
+
+function releaseTabListGate(
+  page: import("playwright").Page,
+  kind: "fresh" | "empty",
+) {
+  return page.evaluate(async (releaseKind) => {
+    const gate = (
+      window as unknown as {
+        __batonTabListGate?: {
+          original: (...args: unknown[]) => Promise<unknown>;
+          held: Array<{
+            resolve: (value: unknown) => void;
+            reject: (error: unknown) => void;
+          }>;
+        };
+      }
+    ).__batonTabListGate;
+    const held = gate?.held.shift();
+    if (!gate || !held) throw new Error("no held tab list query");
+    if (releaseKind === "empty") held.resolve([]);
+    else held.resolve(await gate.original({}));
+  }, kind);
+}
+
+async function removeTabListGate(page: import("playwright").Page) {
+  await page.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonTabListGate?: { original: (...args: unknown[]) => Promise<unknown> };
+      }
+    ).__batonTabListGate;
+    if (!gate) return;
+    (
+      chrome.tabs as unknown as {
+        query: (...args: unknown[]) => Promise<unknown>;
+      }
+    ).query = gate.original;
+    delete (window as unknown as { __batonTabListGate?: unknown }).__batonTabListGate;
+  });
+}
+
 /// Records every host command the workspace sends so a file save can prove it
 /// calls `file-write` directly without an approval request.
 async function installFileSaveRecorder(page: import("playwright").Page) {
@@ -5408,6 +5493,352 @@ if (
 await removeTabActionGate(workspace);
 await raceA.close();
 await raceB.close();
+}
+
+/// Browser tab groups: auto-load with a spinner, stale reply guard, inline
+/// list failure with Try again, filter, group the selection, rename, color,
+/// collapse, move into the group, ungroup with undo, close the group with a
+/// preview and undo, and Copy URL, all in a real Chrome window.
+async function proveTabGroupLifecycle(
+  workspace: import("playwright").Page,
+  context: import("playwright").BrowserContext,
+  tabUrl: string,
+) {
+  const g1 = await context.newPage();
+  const g1Url = `${tabUrl}?tg=a`;
+  await g1.goto(g1Url);
+  const g2 = await context.newPage();
+  const g2Url = `${tabUrl}?tg=b`;
+  await g2.goto(g2Url);
+  const g3 = await context.newPage();
+  const g3Url = `${tabUrl}?tg=c`;
+  await g3.goto(g3Url);
+  await workspace.bringToFront();
+
+  // Opening Browser auto-lists the tabs: the spinner shows while the list
+  // query is held, without any click.
+  await workspace.locator('[data-rail="threads"]').click();
+  await installTabListGate(workspace);
+  await setTabListGateMode(workspace, "hold");
+  await workspace.locator('[data-rail="browser"]').click();
+  await workspace.waitForFunction(
+    () => {
+      const line = document.querySelector<HTMLElement>(
+        ".browser-tabs .loading-line",
+      );
+      return (
+        line !== null &&
+        line.textContent?.includes("Loading tabs...") === true &&
+        line.querySelector("[data-spinner]") !== null &&
+        line.getAttribute("aria-busy") === "true"
+      );
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  await releaseTabListGate(workspace, "fresh");
+  await workspace.waitForFunction(
+    () => document.querySelector(".browser-tabs .loading-line") === null,
+    undefined,
+    { timeout: 15000 },
+  );
+  const groupIds = await workspace.evaluate(async (urls) => {
+    const tabs = await chrome.tabs.query({});
+    return urls.map((url) => tabs.find((tab) => tab.url === url)?.id ?? null);
+  }, [g1Url, g2Url, g3Url]);
+  const g1Id = groupIds[0];
+  const g2Id = groupIds[1];
+  const g3Id = groupIds[2];
+  if (
+    typeof g1Id !== "number" ||
+    typeof g2Id !== "number" ||
+    typeof g3Id !== "number"
+  ) {
+    throw new Error(`tab group fixtures were not listed: ${JSON.stringify(groupIds)}`);
+  }
+  await workspace.locator(`[data-tab-id="${g1Id}"]`).waitFor({ timeout: 15000 });
+  await workspace.locator(`[data-tab-id="${g3Id}"]`).waitFor({ timeout: 15000 });
+
+  // A newer list read supersedes a held one: the held reply is dropped before
+  // it can paint an empty list over the rows that already landed.
+  await setTabListGateMode(workspace, "hold");
+  await workspace.locator('[data-rail="threads"]').click();
+  await workspace.locator('[data-rail="browser"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector(".browser-tabs .loading-line")
+        ?.textContent?.includes("Loading tabs...") === true,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator('[data-rail="threads"]').click();
+  await workspace.locator('[data-rail="browser"]').click();
+  await workspace.locator(`[data-tab-id="${g1Id}"]`).waitFor({ timeout: 15000 });
+  await releaseTabListGate(workspace, "empty");
+  await settleTransitions(workspace);
+  const staleList = await workspace.evaluate((id) => ({
+    row: document.querySelector(`[data-tab-id="${id}"]`) !== null,
+    loading:
+      document
+        .querySelector(".browser-tabs .loading-line")
+        ?.textContent?.includes("Loading tabs...") ?? false,
+    errors: document.querySelectorAll("[data-tab-list-error]").length,
+  }), g1Id);
+  if (!staleList.row || staleList.loading || staleList.errors !== 0) {
+    throw new Error(`a stale tab list reply painted: ${JSON.stringify(staleList)}`);
+  }
+
+  // A failed list read keeps the rows, shows the plain inline error with Try
+  // again, never the workspace banner, and the retry clears it.
+  await setTabListGateMode(workspace, "fail");
+  await workspace.locator('[data-action="read-tabs"]').click();
+  const listError = workspace.locator("[data-tab-list-error]");
+  await listError.waitFor({ timeout: 15000 });
+  const listErrorState = await workspace.evaluate((id) => ({
+    text: document.querySelector("[data-tab-list-error]")?.textContent ?? "",
+    row: document.querySelector(`[data-tab-id="${id}"]`) !== null,
+    banner: document.querySelector(".workspace__error")?.textContent?.trim() ?? "",
+  }), g1Id);
+  if (
+    !listErrorState.text.includes("Baton Helper is not responding.") ||
+    !listErrorState.row ||
+    listErrorState.banner !== ""
+  ) {
+    throw new Error(`tab list failure state is wrong: ${JSON.stringify(listErrorState)}`);
+  }
+  if (process.env.BATON_E2E_TAB_GROUPS_ERROR_SCREENSHOT) {
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_TAB_GROUPS_ERROR_SCREENSHOT,
+    });
+  }
+  await workspace.locator('[data-action="retry-tab-list"]').click();
+  await workspace.waitForFunction(
+    () => document.querySelector("[data-tab-list-error]") === null,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator(`[data-tab-id="${g1Id}"]`).waitFor({ timeout: 15000 });
+
+  // Filter narrows the list to the matching tabs and clears back.
+  await workspace.locator('input[name="tabQuery"]').fill("tg=a");
+  await workspace.waitForFunction(
+    (id) => {
+      const rows = Array.from(document.querySelectorAll<HTMLElement>("[data-tab-id]"));
+      return rows.length === 1 && rows[0]?.dataset.tabId === String(id);
+    },
+    g1Id,
+    { timeout: 15000 },
+  );
+  await workspace.locator('input[name="tabQuery"]').fill("");
+  await workspace.locator(`[data-tab-id="${g2Id}"]`).waitFor({ timeout: 15000 });
+
+  // Group the selection with a name and color.
+  await workspace.locator(`[data-tab-id="${g1Id}"] [data-action="select-tab"]`).check();
+  await workspace.locator(`[data-tab-id="${g2Id}"] [data-action="select-tab"]`).check();
+  await workspace.locator('[data-action="group-selected"]').click();
+  const groupName = workspace.locator('input[name="groupName"]');
+  await groupName.waitFor({ timeout: 15000 });
+  const defaultGroupName = await groupName.inputValue();
+  if (defaultGroupName !== "Group 2 tabs") {
+    throw new Error(`group name did not default from the selection: ${defaultGroupName}`);
+  }
+  await groupName.fill("Research");
+  await workspace.locator('select[name="groupColor"]').selectOption("red");
+  await workspace.locator('[data-action="confirm-group-create"]').click();
+  await waitForAsyncCondition(
+    workspace,
+    async (ids) => {
+      const [first, second] = await Promise.all(ids.map((id) => chrome.tabs.get(id)));
+      if (
+        first?.groupId === undefined ||
+        first.groupId === -1 ||
+        first.groupId !== second?.groupId
+      ) {
+        return false;
+      }
+      const group = await chrome.tabGroups.get(first.groupId);
+      return group.title === "Research" && group.color === "red";
+    },
+    [g1Id, g2Id],
+    "group selected to create the Research group",
+  );
+  const groupId = await workspace.evaluate(async (id) => (await chrome.tabs.get(id)).groupId, g1Id);
+  if (groupId === undefined || groupId === -1) throw new Error("group id missing after grouping");
+  const header = workspace.locator(`[data-tab-group-id="${groupId}"]`);
+  await header.waitFor({ timeout: 15000 });
+  const headerCopy = (await header.locator(".tab-group__header").textContent()) ?? "";
+  if (!headerCopy.includes("Research") || !headerCopy.includes("2 tabs")) {
+    throw new Error(`group header copy is wrong: ${headerCopy}`);
+  }
+  if (await workspace.locator('[data-action="group-selected"]').count() !== 0) {
+    throw new Error("the selection was kept after grouping");
+  }
+
+  // Rename the group inline.
+  await header.locator('[data-action="group-more"]').selectOption("rename");
+  const groupRename = header.locator('input[name="renameGroup"]');
+  await groupRename.waitFor({ timeout: 15000 });
+  await groupRename.fill("Reading");
+  await header.locator('[data-action="confirm-group-rename"]').click();
+  await waitForAsyncCondition(
+    workspace,
+    async (id) => (await chrome.tabGroups.get(id)).title === "Reading",
+    groupId,
+    "group rename",
+  );
+  await workspace.waitForFunction(
+    (id) =>
+      document
+        .querySelector(`[data-tab-group-id="${id}"] .tab-group__header`)
+        ?.textContent?.includes("Reading") === true,
+    groupId,
+    { timeout: 15000 },
+  );
+
+  // Change the color and collapse then expand the group.
+  await header.locator('[data-action="group-color"]').selectOption("green");
+  await waitForAsyncCondition(
+    workspace,
+    async (id) => (await chrome.tabGroups.get(id)).color === "green",
+    groupId,
+    "group color",
+  );
+  await header.locator('[data-action="toggle-group-collapsed"]').click();
+  await waitForAsyncCondition(
+    workspace,
+    async (id) => (await chrome.tabGroups.get(id)).collapsed === true,
+    groupId,
+    "group collapse",
+  );
+  await workspace.waitForFunction(
+    (id) => document.querySelector(`[data-tab-id="${id}"]`) === null,
+    g1Id,
+    { timeout: 15000 },
+  );
+  await header.locator('[data-action="toggle-group-collapsed"]').click();
+  await waitForAsyncCondition(
+    workspace,
+    async (id) => (await chrome.tabGroups.get(id)).collapsed === false,
+    groupId,
+    "group expand",
+  );
+  await workspace.locator(`[data-tab-group-id="${groupId}"] [data-tab-id="${g1Id}"]`).waitFor({
+    timeout: 15000,
+  });
+
+  // Move the third tab into the group from its row menu.
+  await workspace
+    .locator(`[data-tab-id="${g3Id}"] [data-action="tab-more"]`)
+    .selectOption(`group:${groupId}`);
+  await waitForAsyncCondition(
+    workspace,
+    async (id) => (await chrome.tabs.get(id)).groupId === groupId,
+    g3Id,
+    "tab move to group",
+  );
+  await workspace.locator(`[data-tab-group-id="${groupId}"] [data-tab-id="${g3Id}"]`).waitFor({
+    timeout: 15000,
+  });
+  if (process.env.BATON_E2E_TAB_GROUPS_SCREENSHOT) {
+    await workspace.screenshot({ path: process.env.BATON_E2E_TAB_GROUPS_SCREENSHOT });
+  }
+
+  // Ungroup one tab, then Undo puts it back into the same group.
+  await workspace
+    .locator(`[data-tab-id="${g3Id}"] [data-action="tab-more"]`)
+    .selectOption("ungroup-tab");
+  await waitForAsyncCondition(
+    workspace,
+    async (id) => (await chrome.tabs.get(id)).groupId === -1,
+    g3Id,
+    "tab ungroup",
+  );
+  await workspace.waitForFunction(
+    () => document.querySelector(".undo-bar")?.textContent?.includes("Ungrouped") === true,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator('[data-action="undo-tab-action"]').click();
+  await waitForUndoClear(workspace);
+  await waitForAsyncCondition(
+    workspace,
+    async (id) => (await chrome.tabs.get(id)).groupId === groupId,
+    g3Id,
+    "ungroup undo back into the group",
+  );
+
+  // Close the whole group with a preview, then Undo restores the tabs as the
+  // same named, colored group.
+  await workspace
+    .locator(`[data-tab-group-id="${groupId}"] [data-action="group-more"]`)
+    .selectOption("close");
+  const closePreview = workspace.locator(".undo-bar", { hasText: "Close 3 tabs in Reading" });
+  await closePreview.waitFor({ timeout: 15000 });
+  await workspace.locator('[data-action="confirm-close-group"]').click();
+  await waitForAsyncCondition(
+    workspace,
+    async (ids) => {
+      const tabs = await chrome.tabs.query({});
+      return ids.every((id) => !tabs.some((tab) => tab.id === id));
+    },
+    [g1Id, g2Id, g3Id],
+    "close group removal",
+  );
+  await workspace.waitForFunction(
+    () => document.querySelector(".undo-bar")?.textContent?.includes("Closed 3 tabs in Reading") === true,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator('[data-action="undo-tab-action"]').click();
+  await waitForUndoClear(workspace);
+  await waitForAsyncCondition(
+    workspace,
+    async (urls) => {
+      const tabs = await chrome.tabs.query({});
+      const restored = tabs.filter((tab) => tab.url && urls.includes(tab.url));
+      if (restored.length !== urls.length) return false;
+      const restoredGroupId = restored[0]?.groupId;
+      if (restoredGroupId === undefined || restoredGroupId === -1) return false;
+      if (!restored.every((tab) => tab.groupId === restoredGroupId)) return false;
+      const group = await chrome.tabGroups.get(restoredGroupId);
+      return group.title === "Reading" && group.color === "green";
+    },
+    [g1Url, g2Url, g3Url],
+    "close group undo restore",
+  );
+  const restoredIds = await workspace.evaluate(async (urls) => {
+    const tabs = await chrome.tabs.query({});
+    return urls.map((url) => tabs.find((tab) => tab.url === url)?.id ?? null);
+  }, [g1Url, g2Url, g3Url]);
+  const firstRestoredId = restoredIds[0];
+  if (typeof firstRestoredId !== "number") {
+    throw new Error(`restored group tabs were not found: ${JSON.stringify(restoredIds)}`);
+  }
+  await workspace.locator(`[data-tab-id="${firstRestoredId}"]`).waitFor({ timeout: 15000 });
+
+  // Copy URL writes the tab's URL to the clipboard and shows a status line.
+  await workspace
+    .locator(`[data-tab-id="${firstRestoredId}"] [data-action="tab-more"]`)
+    .selectOption("copy-url");
+  await workspace.waitForFunction(
+    () => document.querySelector("[data-tab-notice]")?.textContent?.includes("Copied URL") === true,
+    undefined,
+    { timeout: 15000 },
+  );
+  const copiedUrl = await workspace.evaluate(() => navigator.clipboard.readText());
+  if (copiedUrl !== g1Url) {
+    throw new Error(`Copy URL wrote the wrong clipboard text: ${copiedUrl}`);
+  }
+
+  await removeTabListGate(workspace);
+  await workspace.evaluate(async (urls) => {
+    const tabs = await chrome.tabs.query({});
+    const ids = tabs.flatMap((tab) =>
+      tab.id !== undefined && tab.url && urls.includes(tab.url) ? [tab.id] : [],
+    );
+    if (ids.length > 0) await chrome.tabs.remove(ids).catch(() => undefined);
+  }, [g1Url, g2Url, g3Url]);
 }
 
 async function assertStaticStatusMark(
@@ -18763,6 +19194,7 @@ try {
   }, multiUrls);
 
   await proveTabActionLifecycle(workspace, context, tabUrl);
+  await proveTabGroupLifecycle(workspace, context, tabUrl);
 
   // Composer @ tab mention: a fresh thread lists tabs for `@tab:`, picking one
   // grants its origin when missing, inserts @tab:<id>, and the sent prompt

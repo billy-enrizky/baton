@@ -1538,7 +1538,7 @@ resources::tests::memory_levels_use_the_available_share	0.004
 resources::tests::observe_levels_sets_keeps_and_clears_since	0.005
 resources::tests::pressure_state_survives_a_reload_and_malformed_files_start_calm	0.005
 resources::tests::rank_agents_samples_a_live_process_and_describes_it	0.010
-resources::tests::vm_stat_sums_free_inactive_and_speculative_pages	0.005
+resources::tests::vm_stat_sums_free_purgeable_and_file_backed_pages	0.005
 resume::tests::claude_resume_and_fork	0.005
 resume::tests::codex_resume_and_fork_carry_profile_flags	0.005
 resume::tests::codex_resume_pins_the_current_working_directory	0.005

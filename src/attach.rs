@@ -578,7 +578,7 @@ impl AttachQuestions {
                         max_selections: prompt
                             .get("max_selections")
                             .and_then(Value::as_u64)
-                            .map(|value| value as usize),
+                            .and_then(|value| usize::try_from(value).ok()),
                         secret: prompt
                             .get("secret")
                             .and_then(Value::as_bool)
@@ -673,13 +673,16 @@ impl AttachQuestions {
                 }
                 let mut flags = Vec::new();
                 if prompt.multi_select {
-                    flags.push("multi-select");
+                    flags.push("multi-select".to_string());
+                }
+                if let Some(max) = prompt.max_selections {
+                    flags.push(format!("up to {max}"));
                 }
                 if prompt.allow_custom {
-                    flags.push("custom");
+                    flags.push("custom".to_string());
                 }
                 if prompt.secret {
-                    flags.push("secret");
+                    flags.push("secret".to_string());
                 }
                 if !flags.is_empty() {
                     out.push_str(&format!(
@@ -1568,6 +1571,17 @@ mod tests {
             1
         );
         assert!(rendered["questions"][0]["questions"][1]["max_selections"].is_null());
+
+        let text = parsed.text();
+        assert!(
+            text.contains("flags: multi-select, up to 1"),
+            "the text output names the cap: {text}"
+        );
+        assert!(
+            text.contains("flags: custom"),
+            "an uncapped prompt has no limit flag: {text}"
+        );
+        assert_eq!(parsed.questions[0].questions[0].max_selections, Some(1));
     }
 
     #[test]

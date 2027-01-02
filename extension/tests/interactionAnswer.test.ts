@@ -168,6 +168,17 @@ describe("question answer drafts", () => {
     expect(questionDraftWithinSelections(cappedMulti, draft(["alpha", "beta"]))).toBe(false);
     expect(questionDraftWithinSelections(cappedMulti, draft(["alpha"]))).toBe(true);
     expect(questionDraftWithinSelections(cappedMulti, draft([], "own path"))).toBe(true);
+    expect(questionDraftSelectionCount(cappedMulti, draft(["alpha"], "Beta"))).toBe(2);
+    expect(questionDraftWithinSelections(cappedMulti, draft(["alpha"], "Beta"))).toBe(false);
+    expect(questionDraftWithinSelections(cappedMulti, draft(["alpha"], "beta"))).toBe(false);
+    expect(
+      questionAnswerPayload(
+        { ...QUESTION, questions: [cappedMulti] },
+        { c: draft(["alpha"], "Beta") },
+        "key-cap-label",
+      ),
+    ).toBeNull();
+    expect(questionDraftWithinSelections(cappedMulti, draft(["alpha"], "own path"))).toBe(true);
     expect(
       questionDraftReady(
         { ...QUESTION, questions: [cappedMulti] },

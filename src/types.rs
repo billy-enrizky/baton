@@ -711,19 +711,36 @@ impl QuestionPrompt {
     }
 
     /// The option an answer value names, by stable id or by its raw label.
-    /// A custom answer names no option.
+    /// A custom answer names no option. An empty value and an unassigned
+    /// empty option id never match, an exact id outranks a label, and an
+    /// `option-N` value keeps its index meaning.
     pub fn option_for_answer(&self, value: &str) -> Option<&QuestionOption> {
+        if value.is_empty() {
+            return None;
+        }
         if let Some(option) = self
             .options
             .iter()
-            .find(|option| option.id == value || option.label == value)
+            .find(|option| !option.id.is_empty() && option.id == value)
         {
             return Some(option);
         }
-        let index = value
+        if let Some(index) = value
             .strip_prefix("option-")
-            .and_then(|value| value.parse::<usize>().ok())?;
-        self.options.get(index)
+            .and_then(|value| value.parse::<usize>().ok())
+        {
+            return self.options.get(index);
+        }
+        self.options.iter().find(|option| option.label == value)
+    }
+
+    /// How many answer values name a listed option. Custom text that does not
+    /// name one rides beside the selection cap instead of counting toward it.
+    pub fn listed_answer_count(&self, answers: &[String]) -> usize {
+        answers
+            .iter()
+            .filter(|value| self.option_for_answer(value).is_some())
+            .count()
     }
 
     /// The provider label for one answer value. A custom value is returned
@@ -752,11 +769,10 @@ impl QuestionPrompt {
         if !self.multi_select && answers.len() > 1 {
             return false;
         }
-        let selected = answers
-            .iter()
-            .filter(|value| self.option_for_answer(value).is_some())
-            .count();
-        if self.max_selections.is_some_and(|max| selected > max) {
+        if self
+            .max_selections
+            .is_some_and(|max| self.listed_answer_count(answers) > max)
+        {
             return false;
         }
         answers
@@ -968,10 +984,65 @@ mod tests {
         );
         assert!(
             prompt.accepts(&["a".into(), "b".into(), "another".into()]),
-            "custom text rides beside the listed cap instead of counting as an option"
+            "custom text that names no option rides beside the listed cap"
+        );
+        assert!(
+            !prompt.accepts(&["a".into(), "b".into(), "Gamma".into()]),
+            "custom text that names an offered option counts toward the cap"
         );
         assert!(prompt.accepts(&["Alpha".into(), "Beta".into()]));
         assert!(prompt.accepts(&[]));
+    }
+
+    #[test]
+    fn option_for_answer_prefers_an_exact_id_and_ignores_empty_values() {
+        let prompt = QuestionPrompt {
+            id: "pick".into(),
+            header: "Pick".into(),
+            question: "Pick one".into(),
+            options: vec![
+                QuestionOption::with_id("", "option-1", ""),
+                QuestionOption::with_id("option-1", "Mirror", ""),
+            ],
+            allow_custom: true,
+            multi_select: false,
+            max_selections: None,
+            secret: false,
+            single_line: false,
+        };
+        assert_eq!(
+            prompt
+                .option_for_answer("option-1")
+                .map(|option| option.label.as_str()),
+            Some("Mirror"),
+            "an earlier label does not shadow an exact option id"
+        );
+        assert!(
+            prompt.option_for_answer("").is_none(),
+            "an empty value names no option"
+        );
+
+        let unassigned = QuestionPrompt {
+            options: vec![QuestionOption::with_id("", "Rust", "")],
+            ..prompt.clone()
+        };
+        assert!(
+            unassigned.option_for_answer("").is_none(),
+            "an empty value never matches an unassigned empty option id"
+        );
+        assert_eq!(
+            unassigned
+                .option_for_answer("option-0")
+                .map(|option| option.label.as_str()),
+            Some("Rust"),
+            "an option-N value keeps its index meaning"
+        );
+        assert_eq!(
+            unassigned
+                .option_for_answer("Rust")
+                .map(|option| option.label.as_str()),
+            Some("Rust")
+        );
     }
 
     #[test]

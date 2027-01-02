@@ -82,14 +82,37 @@ function questionSelectionLimit(prompt: QuestionPrompt): number | null {
   return prompt.multi_select && typeof limit === "number" && limit >= 0 ? limit : null;
 }
 
-/// How many offered options the draft currently picks. Unknown ids do not
-/// count because they never reach the answer payload.
+/// Whether an answer value names an offered option under the host's
+/// `option_for_answer` rule: a non-empty exact id, then an `option-N` index,
+/// then a label. Empty values and unknown ids name no option.
+function answerNamesListedOption(prompt: QuestionPrompt, value: string): boolean {
+  if (value === "") return false;
+  if (
+    prompt.options.some((option) => option.id !== "" && option.id === value)
+  ) {
+    return true;
+  }
+  if (value.startsWith("option-")) {
+    const digits = value.slice("option-".length);
+    if (/^\+?\d+$/.test(digits)) {
+      const index = Number(digits);
+      if (Number.isSafeInteger(index)) return index < prompt.options.length;
+    }
+  }
+  return prompt.options.some((option) => option.label === value);
+}
+
+/// How many offered options the draft would send: its picks plus any custom
+/// text that names an offered option, so the client and the host count the
+/// same listed answers. Custom text that names no option stays outside the
+/// cap.
 export function questionDraftSelectionCount(
   prompt: QuestionPrompt,
   draft: QuestionDraft | undefined,
 ): number {
-  const picked = new Set(draft?.selected ?? []);
-  return prompt.options.filter((option) => picked.has(option.id)).length;
+  return questionDraftAnswers(prompt, draft).filter((value) =>
+    answerNamesListedOption(prompt, value),
+  ).length;
 }
 
 /// True when the draft picks no more listed options than the prompt allows.

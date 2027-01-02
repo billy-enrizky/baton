@@ -3637,10 +3637,12 @@ export function App() {
     const reducedMotion =
       typeof window.matchMedia === "function" &&
       window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    // A capped option button can be disabled, and a disabled control cannot
+    // take focus; keep the focus target on a control that can receive it.
     const control = card.querySelector<HTMLElement>(
       ask.kind === "approval"
-        ? '[data-action="approval-choice"]'
-        : '[data-action="question-option"], [data-action="question-custom"]',
+        ? '[data-action="approval-choice"]:not(:disabled)'
+        : '[data-action="question-option"]:not(:disabled), [data-action="question-custom"]:not(:disabled)',
     );
     // A tall question section can leave its first choice above the viewport
     // when the whole section is centered.

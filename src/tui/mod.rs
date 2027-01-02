@@ -50331,6 +50331,13 @@ fn question_key(question: &mut QuestionState, key: KeyEvent) -> QuestionKey {
                     Vec::new()
                 };
                 answers.push(answer);
+                // Custom text that names another listed option counts toward
+                // the cap, so a capped prompt refuses it instead of sending an
+                // answer the host would reject.
+                if let Some(notice) = selection_cap_refusal(prompt, &answers) {
+                    question.custom = Some(custom);
+                    return QuestionKey::Notice(notice);
+                }
                 return QuestionKey::Answer(answers);
             }
             KeyCode::Backspace => {
@@ -50392,10 +50399,7 @@ fn question_key(question: &mut QuestionState, key: KeyEvent) -> QuestionKey {
                 .max_selections
                 .filter(|max| question.toggled.len() >= *max)
             {
-                return QuestionKey::Notice(format!(
-                    "choose at most {max} option{}",
-                    if max == 1 { "" } else { "s" }
-                ));
+                return QuestionKey::Notice(selection_cap_notice(max));
             } else {
                 question.toggled.push(question.selected);
             }
@@ -50431,6 +50435,20 @@ fn question_key(question: &mut QuestionState, key: KeyEvent) -> QuestionKey {
         _ => {}
     }
     QuestionKey::None
+}
+
+fn selection_cap_notice(max: usize) -> String {
+    format!(
+        "choose at most {max} option{}",
+        if max == 1 { "" } else { "s" }
+    )
+}
+
+/// The refusal when an answer names more listed options than the prompt's
+/// selection cap allows; `None` when the answer stays inside its cap.
+fn selection_cap_refusal(prompt: &QuestionPrompt, answers: &[String]) -> Option<String> {
+    let max = prompt.max_selections?;
+    (prompt.listed_answer_count(answers) > max).then(|| selection_cap_notice(max))
 }
 
 fn question_selected_answers(question: &QuestionState) -> Vec<String> {
@@ -61717,9 +61735,9 @@ mod tests {
         assert!(state.questions.is_empty());
     }
 
-    fn multi_select_question_state(
+    fn question_state(
         state: &mut TuiState,
-        max_selections: Option<usize>,
+        prompt: QuestionPrompt,
     ) -> tokio::sync::oneshot::Receiver<Vec<QuestionAnswer>> {
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let thread_id = state.thread.id.clone();
@@ -61728,38 +61746,52 @@ mod tests {
             thread_id,
             TurnEvent::QuestionRequest {
                 id: "capped-question".into(),
-                questions: vec![QuestionPrompt {
-                    id: "files".into(),
-                    header: "Files".into(),
-                    question: "Which files?".into(),
-                    options: vec![
-                        QuestionOption {
-                            id: String::new(),
-                            label: "Readme".into(),
-                            description: String::new(),
-                        },
-                        QuestionOption {
-                            id: String::new(),
-                            label: "CI".into(),
-                            description: String::new(),
-                        },
-                        QuestionOption {
-                            id: String::new(),
-                            label: "Installer".into(),
-                            description: String::new(),
-                        },
-                    ],
-                    allow_custom: false,
-                    multi_select: true,
-                    max_selections,
-                    secret: false,
-                    single_line: false,
-                }],
+                questions: vec![prompt],
                 source: None,
                 respond: sender,
             },
         );
         receiver
+    }
+
+    fn capped_multi_select_prompt(
+        max_selections: Option<usize>,
+        allow_custom: bool,
+    ) -> QuestionPrompt {
+        QuestionPrompt {
+            id: "files".into(),
+            header: "Files".into(),
+            question: "Which files?".into(),
+            options: vec![
+                QuestionOption {
+                    id: String::new(),
+                    label: "Readme".into(),
+                    description: String::new(),
+                },
+                QuestionOption {
+                    id: String::new(),
+                    label: "CI".into(),
+                    description: String::new(),
+                },
+                QuestionOption {
+                    id: String::new(),
+                    label: "Installer".into(),
+                    description: String::new(),
+                },
+            ],
+            allow_custom,
+            multi_select: true,
+            max_selections,
+            secret: false,
+            single_line: false,
+        }
+    }
+
+    fn multi_select_question_state(
+        state: &mut TuiState,
+        max_selections: Option<usize>,
+    ) -> tokio::sync::oneshot::Receiver<Vec<QuestionAnswer>> {
+        question_state(state, capped_multi_select_prompt(max_selections, false))
     }
 
     #[test]
@@ -61839,6 +61871,57 @@ mod tests {
         let answers = receiver.try_recv().unwrap();
         assert_eq!(answers.len(), 1);
         assert_eq!(answers[0].answers, vec!["CI".to_string()]);
+    }
+
+    #[test]
+    fn a_capped_multi_select_refuses_custom_text_that_names_another_option() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut receiver = question_state(&mut state, capped_multi_select_prompt(Some(1), true));
+        let key = |code| KeyEvent {
+            code,
+            modifiers: KeyModifiers::empty(),
+            kind: KeyEventKind::Press,
+            state: crossterm::event::KeyEventState::empty(),
+        };
+        let press = |state: &mut TuiState, code| {
+            handle_key(state, &store, &engine_command_sender, key(code));
+        };
+
+        press(&mut state, KeyCode::Char(' '));
+        press(&mut state, KeyCode::Esc);
+        press(&mut state, KeyCode::Char('C'));
+        press(&mut state, KeyCode::Char('I'));
+        press(&mut state, KeyCode::Enter);
+        assert_eq!(state.notice.as_deref(), Some("choose at most 1 option"));
+        assert!(
+            receiver.try_recv().is_err(),
+            "the over-cap answer is not sent"
+        );
+        assert_eq!(
+            state
+                .questions
+                .last()
+                .and_then(|question| question.custom.as_deref()),
+            Some("CI"),
+            "the refused custom draft stays editable"
+        );
+
+        press(&mut state, KeyCode::Backspace);
+        press(&mut state, KeyCode::Backspace);
+        for character in "notes".chars() {
+            press(&mut state, KeyCode::Char(character));
+        }
+        press(&mut state, KeyCode::Enter);
+        let answers = receiver.try_recv().unwrap();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(
+            answers[0].answers,
+            vec!["Readme".to_string(), "notes".to_string()],
+            "custom text that names no option rides beside the cap"
+        );
     }
 
     #[test]

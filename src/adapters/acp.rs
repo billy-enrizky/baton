@@ -1626,7 +1626,7 @@ fn antigravity_elicitation_form(params: &Value) -> Option<ElicitationForm> {
         let max_items = field
             .get("maxItems")
             .and_then(Value::as_u64)
-            .map(|value| value as usize);
+            .and_then(|value| usize::try_from(value).ok());
         if multi && max_items == Some(0) {
             return None;
         }

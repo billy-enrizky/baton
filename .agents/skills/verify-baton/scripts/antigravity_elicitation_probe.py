@@ -66,7 +66,13 @@ for line in sys.stdin:
     request_id = frame.get("id")
     if isinstance(request_id, str) and request_id.startswith("elicit-") and method is None:
         record({"id": request_id, "response": frame.get("result")})
-        marker = "ELICITATION_ONE_DONE" if request_id == "elicit-1" else "ELICITATION_CAP_DONE"
+        marker = (
+            "ELICITATION_ONE_DONE"
+            if request_id == "elicit-1"
+            else "ELICITATION_CAP_DONE"
+            if request_id == "elicit-2"
+            else "ELICITATION_CUSTOM_DONE"
+        )
         update({
             "sessionUpdate": "agent_message_chunk",
             "content": {"type": "text", "text": marker},
@@ -115,7 +121,7 @@ for line in sys.stdin:
                     }
                 }
             })
-        else:
+        elif prompt_count == 2:
             send({
                 "jsonrpc": "2.0",
                 "id": "elicit-2",
@@ -137,6 +143,33 @@ for line in sys.stdin:
                                     ]
                                 }
                             }
+                        }
+                    }
+                }
+            })
+        else:
+            send({
+                "jsonrpc": "2.0",
+                "id": "elicit-3",
+                "method": "elicitation/create",
+                "params": {
+                    "mode": "form",
+                    "message": "Pick one doc",
+                    "requestedSchema": {
+                        "properties": {
+                            "q1": {
+                                "type": "array",
+                                "title": "Which docs?",
+                                "maxItems": 1,
+                                "items": {
+                                    "anyOf": [
+                                        {"const": "a", "title": "Alpha"},
+                                        {"const": "b", "title": "Beta"},
+                                        {"const": "c", "title": "Gamma"}
+                                    ]
+                                }
+                            },
+                            "q1_other": {"type": "string", "title": "Other"}
                         }
                     }
                 }
@@ -282,6 +315,37 @@ def main() -> int:
         checks["cap accept sent"] = cap_response.get("action") == "accept"
         checks["cap sends one const"] = content.get("q1") == ["a"]
         checks["cap never sends two options"] = isinstance(content.get("q1"), list) and len(content["q1"]) == 1
+
+        os.write(master, b"ask custom\r")
+        checks["custom question shown"] = wait_for_screen("Which docs?", args.timeout)
+        checks["custom cap footer shown"] = wait_for_screen(
+            "space toggle (up to 1), enter submit, esc type an answer", args.timeout
+        )
+        os.write(master, b" ")
+        pump(master, 0.2, transcript)
+        os.write(master, b"\x1b")
+        pump(master, 0.2, transcript)
+        os.write(master, b"Beta")
+        pump(master, 0.2, transcript)
+        os.write(master, b"\r")
+        checks["custom cap refusal notice"] = wait_for_screen(
+            "choose at most 1 option", args.timeout
+        )
+        checks["custom cap keeps draft"] = wait_for_screen("answer: Beta_", args.timeout)
+        pump(master, 0.3, transcript)
+        checks["custom cap sends nothing yet"] = read_recorded(log, "elicit-3") == {}
+        screens["question-custom-refused"] = "\n".join(read_available_lines())
+        os.write(master, b"\x7f\x7f\x7f\x7f")
+        pump(master, 0.2, transcript)
+        os.write(master, b"notes")
+        pump(master, 0.2, transcript)
+        os.write(master, b"\r")
+        checks["custom turn completed"] = wait_for_screen("ELICITATION_CUSTOM_DONE", args.timeout)
+        custom_response = read_recorded(log, "elicit-3")
+        custom_content = custom_response.get("content", {})
+        checks["custom accept sent"] = custom_response.get("action") == "accept"
+        checks["custom sends picked const"] = custom_content.get("q1") == ["a"]
+        checks["custom rides beside cap"] = custom_content.get("q1_other") == "notes"
     finally:
         try:
             os.write(master, b"\x03")

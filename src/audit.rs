@@ -118,6 +118,7 @@ pub enum AuditAction {
     FileDelete,
     RemotePair,
     RemoteRevoke,
+    SpeechTranscribe,
 }
 
 impl AuditAction {
@@ -207,6 +208,7 @@ impl AuditAction {
             AuditAction::FileDelete => "file.delete",
             AuditAction::RemotePair => "remote.pair",
             AuditAction::RemoteRevoke => "remote.revoke",
+            AuditAction::SpeechTranscribe => "speech.transcribe",
         }
     }
 
@@ -294,7 +296,8 @@ impl AuditAction {
             | AuditAction::HarnessInstall
             | AuditAction::FileWrite
             | AuditAction::FileCreate
-            | AuditAction::FileDelete => OPERATE_SCOPE,
+            | AuditAction::FileDelete
+            | AuditAction::SpeechTranscribe => OPERATE_SCOPE,
         }
     }
 }

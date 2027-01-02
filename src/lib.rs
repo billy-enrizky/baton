@@ -88,6 +88,7 @@ pub mod skill_dispatch;
 pub mod skills;
 pub mod skills_registry;
 pub mod snooze;
+pub mod speech;
 pub mod ssh_exec;
 pub mod status;
 pub mod store;

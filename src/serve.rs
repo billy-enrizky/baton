@@ -2470,6 +2470,7 @@ where
                     | "openbrowser-status"
                     | "openbrowser-ensure"
                     | "openbrowser-install"
+                    | "speech-transcribe"
             )
         ) {
             // Installer planning probes the local binary, provider tests and
@@ -2721,7 +2722,8 @@ fn socket_command_scope(command: &str) -> &'static str {
         | "schedule-trigger"
         | "schedule-pause"
         | "schedule-resume"
-        | "schedule-remove" => "operate",
+        | "schedule-remove"
+        | "speech-transcribe" => "operate",
         "respond" | "answer" => "approve",
         "trust" => "trust",
         "auth-api-key"
@@ -2961,6 +2963,34 @@ fn record_openbrowser_install_audit(
     }
 }
 
+/// Records one speech transcription request: the backend, the decoded size,
+/// and the duration, never the audio or the recognized text.
+fn record_speech_transcribe_audit(
+    store: &crate::store::BatonStore,
+    engine: Option<&EnginePool>,
+    grant: &crate::store::GrantSummary,
+    audit: &crate::speech::SpeechAudit,
+) {
+    let environment = engine
+        .map(EnginePool::environment)
+        .unwrap_or_else(|| "unclaimed".into());
+    if let Ok(event) = crate::audit::grant_event(
+        &grant.grant_id,
+        &environment,
+        Some("speech"),
+        None,
+        crate::audit::AuditAction::SpeechTranscribe,
+        &json!({
+            "backend": audit.backend,
+            "bytes": audit.bytes,
+            "duration_ms": audit.duration_ms,
+            "ok": audit.ok,
+        }),
+    ) {
+        let _ = store.append_audit_event(&event);
+    }
+}
+
 /// Runs install planning, provider connection probes, OpenBrowser setup, and
 /// helper update checks off the socket loop without holding the store lock
 /// during executable discovery, installer waits, version probes, or network
@@ -3000,6 +3030,13 @@ fn handle_unlocked_onboarding_shared(
     }
     if command == "openbrowser-status" {
         return openbrowser_status_response(home, id, &value);
+    }
+    if command == "speech-transcribe" {
+        let (response, audit) = crate::host_commands::speech_transcribe(home, id, &value);
+        with_host_store(store, host_target, |store| {
+            record_speech_transcribe_audit(store, engine, &grant, &audit);
+        });
+        return response;
     }
     if command == "openbrowser-ensure" {
         let result = run_openbrowser_ensure(&value);

@@ -1533,6 +1533,80 @@ pub fn gateway_models_fetch(home: &Path, id: Value, value: &Value) -> Value {
     }
 }
 
+/// Runs the shared speech backend for a socket request and returns the
+/// response with its audit summary. The audio and the recognized text never
+/// enter the audit row.
+pub fn speech_transcribe(
+    home: &Path,
+    id: Value,
+    value: &Value,
+) -> (Value, crate::speech::SpeechAudit) {
+    let started = std::time::Instant::now();
+    let args = match command_args(&id, value) {
+        Ok(args) => args,
+        Err(response) => {
+            return (
+                response,
+                crate::speech::SpeechAudit {
+                    backend: "none".to_string(),
+                    bytes: 0,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    ok: false,
+                },
+            )
+        }
+    };
+    let audio = match args.get("audio_base64").and_then(Value::as_str) {
+        Some(audio) if !audio.trim().is_empty() => audio,
+        _ => {
+            return (
+                crate::serve::error_response(
+                    id,
+                    "malformed_line",
+                    "args.audio_base64 is required",
+                ),
+                crate::speech::SpeechAudit {
+                    backend: "none".to_string(),
+                    bytes: 0,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    ok: false,
+                },
+            )
+        }
+    };
+    let mime = match args.get("mime").and_then(Value::as_str) {
+        Some(mime) if !mime.trim().is_empty() => mime,
+        _ => {
+            return (
+                crate::serve::error_response(id, "malformed_line", "args.mime is required"),
+                crate::speech::SpeechAudit {
+                    backend: "none".to_string(),
+                    bytes: 0,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    ok: false,
+                },
+            )
+        }
+    };
+    let language = args
+        .get("language")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|language| !language.is_empty());
+    let (result, audit) = crate::speech::transcribe(home, audio, mime, language);
+    let response = match result {
+        Ok(transcription) => crate::serve::response(id, transcription.to_json()),
+        Err(error) => {
+            let mut response = crate::serve::error_response(id, error.code, error.message);
+            if let Some(hint) = error.hint {
+                response["error"]["hint"] = json!(hint);
+            }
+            response
+        }
+    };
+    (response, audit)
+}
+
 pub fn set_api_key(
     home: &Path,
     store: &BatonStore,

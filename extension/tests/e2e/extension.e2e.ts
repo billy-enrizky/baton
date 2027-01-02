@@ -5419,24 +5419,48 @@ async function proveDictationLifecycle(workspace: import("playwright").Page) {
   await waitVoiceState("idle");
 
   // A denied microphone keeps no audio: the error names the permission and
-  // Try again asks for the microphone again instead of replaying a clip.
+  // Try again asks for the microphone again instead of replaying a clip. Once
+  // allowed, a real Web Audio tone stream stands in for the microphone so the
+  // whole recording path (MediaStream source, ScriptProcessor, WAV encode)
+  // runs in any Chrome without depending on the host audio device.
   await workspace.evaluate(() => {
     const media = navigator.mediaDevices as unknown as {
       getUserMedia: (...args: unknown[]) => Promise<MediaStream>;
     };
     const original = media.getUserMedia.bind(navigator.mediaDevices);
-    const gate = { original, denied: true };
+    const gate = {
+      original,
+      denied: true,
+      synth: null as {
+        context: AudioContext;
+        oscillator: OscillatorNode;
+        stream: MediaStream;
+      } | null,
+    };
     (
       window as unknown as {
-        __batonMicGate?: { original: typeof original; denied: boolean };
+        __batonMicGate?: typeof gate;
       }
     ).__batonMicGate = gate;
-    media.getUserMedia = (async (...args: unknown[]) => {
+    media.getUserMedia = (async (..._args: unknown[]) => {
       if (gate.denied) {
         gate.denied = false;
         throw new DOMException("Permission denied", "NotAllowedError");
       }
-      return original(...args);
+      if (gate.synth === null) {
+        const context = new AudioContext();
+        await context.resume().catch(() => undefined);
+        const oscillator = context.createOscillator();
+        oscillator.frequency.value = 440;
+        const gain = context.createGain();
+        gain.gain.value = 0.05;
+        const destination = context.createMediaStreamDestination();
+        oscillator.connect(gain);
+        gain.connect(destination);
+        oscillator.start();
+        gate.synth = { context, oscillator, stream: destination.stream };
+      }
+      return gate.synth.stream.clone();
     }) as typeof media.getUserMedia;
   });
   await dictateButton.click();
@@ -5495,21 +5519,6 @@ async function proveDictationLifecycle(workspace: import("playwright").Page) {
       `cancel dictation left state behind: ${JSON.stringify(canceled)}`,
     );
   }
-  await workspace.evaluate(() => {
-    const media = navigator.mediaDevices as unknown as {
-      getUserMedia: (...args: unknown[]) => Promise<MediaStream>;
-    };
-    const gate = (
-      window as unknown as {
-        __batonMicGate?: {
-          original: (...args: unknown[]) => Promise<MediaStream>;
-        };
-      }
-    ).__batonMicGate;
-    if (gate) media.getUserMedia = gate.original;
-    delete (window as unknown as { __batonMicGate?: unknown }).__batonMicGate;
-  });
-
   // Recording shows a Stop control, never a spinner; stopping holds the host
   // request with the shared spinner and aria-busy, then inserts the
   // transcript at the caret and refocuses the composer.
@@ -5744,6 +5753,25 @@ async function proveDictationLifecycle(workspace: import("playwright").Page) {
     { timeout: 15000 },
   );
   await removeSpeechGate(workspace);
+  await workspace.evaluate(() => {
+    const media = navigator.mediaDevices as unknown as {
+      getUserMedia: (...args: unknown[]) => Promise<MediaStream>;
+    };
+    const gate = (
+      window as unknown as {
+        __batonMicGate?: {
+          original: (...args: unknown[]) => Promise<MediaStream>;
+          synth: { context: AudioContext; oscillator: OscillatorNode } | null;
+        };
+      }
+    ).__batonMicGate;
+    if (gate) {
+      media.getUserMedia = gate.original;
+      gate.synth?.oscillator.stop();
+      void gate.synth?.context.close().catch(() => undefined);
+    }
+    delete (window as unknown as { __batonMicGate?: unknown }).__batonMicGate;
+  });
 }
 
 async function proveTabActionLifecycle(
@@ -12572,6 +12600,10 @@ try {
     }
   }
   if (process.env.BATON_E2E_RICH_SCREENSHOT) {
+    // Wait for the previous demo turn to settle so the screenshot prompt
+    // submits directly instead of racing the still-running reply into the
+    // queue.
+    await waitForSendState(workspace, "ready");
     await workspace.locator('textarea[name="prompt"]').fill("rich sample");
     await workspace.locator('[data-action="send"]').click();
     await workspace.locator(".transcript").getByText("Queue first").waitFor({ timeout: 30000 });

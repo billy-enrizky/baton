@@ -711,8 +711,9 @@ fn darwin_total_memory() -> Option<u64> {
     (result == 0 && value > 0).then_some(value)
 }
 
-/// `vm_stat` excludes speculative pages from free; add them once, without
-/// overlapping purgeable pages.
+/// `vm_stat` leaves speculative pages out of free, while File-backed pages
+/// already includes them; Pages inactive also counts anonymous pages macOS
+/// must compress or swap before reuse. Sum free, purgeable, and file-backed.
 pub fn parse_vm_stat(text: &str) -> Option<u64> {
     let page_size = text
         .lines()
@@ -733,8 +734,13 @@ pub fn parse_vm_stat(text: &str) -> Option<u64> {
             .parse()
             .ok()
     };
-    let total_pages = pages("Pages free")? + pages("Pages inactive")? + pages("Pages speculative")?;
-    (page_size > 0).then(|| total_pages * page_size)
+    let total_pages = pages("Pages free")?
+        .checked_add(pages("Pages purgeable")?)?
+        .checked_add(pages("File-backed pages")?)?;
+    if page_size == 0 {
+        return None;
+    }
+    total_pages.checked_mul(page_size)
 }
 
 #[cfg(unix)]
@@ -821,9 +827,13 @@ mod tests {
     }
 
     #[test]
-    fn vm_stat_sums_free_inactive_and_speculative_pages() {
-        let text = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:                                1234.\nPages active:                              5000.\nPages inactive:                            2000.\nPages speculative:                          10.\n";
-        assert_eq!(parse_vm_stat(text), Some((1234 + 2000 + 10) * 16384));
+    fn vm_stat_sums_free_purgeable_and_file_backed_pages() {
+        let text = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:                                1234.\nPages active:                              5000.\nPages inactive:                            2000.\nPages speculative:                          10.\nPages purgeable:                            100.\nFile-backed pages:                         2500.\n";
+        assert_eq!(parse_vm_stat(text), Some((1234 + 100 + 2500) * 16384));
+        let missing_purgeable = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 1234.\nFile-backed pages: 2500.\n";
+        assert_eq!(parse_vm_stat(missing_purgeable), None);
+        let missing_file_backed = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 1234.\nPages purgeable: 100.\n";
+        assert_eq!(parse_vm_stat(missing_file_backed), None);
         assert_eq!(parse_vm_stat("no page size"), None);
     }
 

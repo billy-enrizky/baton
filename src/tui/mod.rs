@@ -11805,6 +11805,7 @@ fn is_complete_command(input: &str) -> bool {
         (Some("/git"), Some("review" | "merge"), None) => true,
         (Some("/pane"), Some("close" | "focus"), None) => true,
         (Some("/pane"), Some("open"), Some(_)) => true,
+        (Some("/voice"), Some(value), None) => value.parse::<u64>().is_ok(),
         _ => false,
     }
 }
@@ -25332,14 +25333,18 @@ fn handle_voice_command(state: &mut TuiState, args: &[String]) {
 
 fn transcribe_voice_path(state: &mut TuiState, raw: &str) {
     if state.voice_phase.is_some() {
-        state.notice = Some("voice input is busy | finish the current recording or transcription".into());
+        state.notice =
+            Some("voice input is busy | finish the current recording or transcription".into());
         return;
     }
     let path = resolve_move_path(&state.thread.cwd, raw);
     let metadata = match std::fs::metadata(&path) {
         Ok(metadata) if metadata.is_file() => metadata,
         Ok(_) => {
-            state.notice = Some(format!("voice input needs an audio file: {}", path.display()));
+            state.notice = Some(format!(
+                "voice input needs an audio file: {}",
+                path.display()
+            ));
             return;
         }
         Err(error) => {
@@ -25376,8 +25381,7 @@ fn transcribe_voice_path(state: &mut TuiState, raw: &str) {
     let sender = state.voice_sender.clone();
     let home = state.home.clone();
     std::thread::spawn(move || {
-        let (result, audit) =
-            crate::speech::transcribe_bytes_audited(&home, &bytes, mime, None);
+        let (result, audit) = crate::speech::transcribe_bytes_audited(&home, &bytes, mime, None);
         let _ = sender.send(voice::VoiceEvent::Done {
             request,
             thread_id,
@@ -25404,11 +25408,15 @@ fn voice_recording_path() -> std::io::Result<std::path::PathBuf> {
 
 fn start_voice_recording(state: &mut TuiState, seconds: Option<u64>) {
     if state.voice_phase.is_some() {
-        state.notice = Some("voice input is busy | finish the current recording or transcription".into());
+        state.notice =
+            Some("voice input is busy | finish the current recording or transcription".into());
         return;
     }
     let Some(plan) = voice::current_recorder_plan() else {
-        state.notice = Some(format!("no audio recorder found | {}", voice::NO_RECORDER_HINT));
+        state.notice = Some(format!(
+            "no audio recorder found | {}",
+            voice::NO_RECORDER_HINT
+        ));
         return;
     };
     start_voice_recording_with_plan(state, &plan, seconds);
@@ -25636,8 +25644,10 @@ fn apply_voice_event(
                         return;
                     }
                     if thread_id != expected_thread || thread_id != state.thread.id {
-                        state.notice =
-                            Some("voice transcription finished in another thread; nothing inserted".into());
+                        state.notice = Some(
+                            "voice transcription finished in another thread; nothing inserted"
+                                .into(),
+                        );
                         return;
                     }
                     let length = state.input.chars().count();
@@ -52979,11 +52989,7 @@ fn composer_meta_lines(state: &TuiState, width: usize) -> Vec<Line<'static>> {
     markdown::wrap_spans_with_indent(spans, width.max(1), 0)
 }
 
-fn composer_hint_lines(
-    state: &TuiState,
-    width: usize,
-    spinner_frame: usize,
-) -> Vec<Line<'static>> {
+fn composer_hint_lines(state: &TuiState, width: usize, spinner_frame: usize) -> Vec<Line<'static>> {
     let voice_hint = matches!(
         state.voice_phase,
         Some(voice::VoicePhase::Transcribing { .. })
@@ -56169,6 +56175,9 @@ mod tests {
             "/git",
             "/git review",
             "/git merge",
+            "/voice 1",
+            "/voice 10",
+            "/voice 30",
         ] {
             assert!(is_complete_command(input), "{input:?} must run on Enter");
         }
@@ -118057,7 +118066,6 @@ exit 1
         );
     }
 
-
     fn fake_voice_recorder(root: &std::path::Path) -> std::path::PathBuf {
         let script = root.join("fake-voice-recorder");
         crate::test_support::write_executable(
@@ -118239,10 +118247,7 @@ printf 'hello from voice\n' > "$input.txt"
         assert_eq!(speech.actor, crate::audit::TUI_ACTOR);
         assert_eq!(speech.scope, crate::audit::OPERATE_SCOPE);
         assert_eq!(speech.target.as_deref(), Some("speech"));
-        assert_eq!(
-            speech.thread_id.as_deref(),
-            Some(state.thread.id.as_str())
-        );
+        assert_eq!(speech.thread_id.as_deref(), Some(state.thread.id.as_str()));
     }
 
     #[cfg(unix)]
@@ -118369,11 +118374,7 @@ printf 'hello from voice\n' > "$input.txt"
         };
         start_voice_recording_with_plan(&mut state, &plan, None);
         assert!(state.voice_phase.is_none());
-        assert!(state
-            .notice
-            .as_deref()
-            .unwrap()
-            .contains("cannot start"));
+        assert!(state.notice.as_deref().unwrap().contains("cannot start"));
     }
 
     #[test]
@@ -118387,25 +118388,29 @@ printf 'hello from voice\n' > "$input.txt"
             request,
             thread_id: thread_id.to_string(),
         };
-        let done = |request: u64, thread_id: &str, cursor: usize, text: &str| voice::VoiceEvent::Done {
-            request,
-            thread_id: thread_id.to_string(),
-            cursor,
-            result: Ok(crate::speech::Transcription {
-                text: text.to_string(),
+        let done =
+            |request: u64, thread_id: &str, cursor: usize, text: &str| voice::VoiceEvent::Done {
+                request,
+                thread_id: thread_id.to_string(),
+                cursor,
+                result: Ok(crate::speech::Transcription {
+                    text: text.to_string(),
+                    backend: "whisper".to_string(),
+                    model: None,
+                }),
+                audio_bytes: 4,
+                duration_ms: 5,
                 backend: "whisper".to_string(),
-                model: None,
-            }),
-            audio_bytes: 4,
-            duration_ms: 5,
-            backend: "whisper".to_string(),
-            ok: true,
-        };
+                ok: true,
+            };
 
         state.voice_phase = Some(transcribing(7, &thread_id));
         apply_voice_event(&mut state, &store, done(6, &thread_id, 9, "stale"));
         assert_eq!(state.input, "hi  there");
-        assert!(state.voice_phase.is_some(), "a stale request keeps the phase");
+        assert!(
+            state.voice_phase.is_some(),
+            "a stale request keeps the phase"
+        );
 
         apply_voice_event(&mut state, &store, done(7, &thread_id, 3, "voice"));
         assert_eq!(state.input, "hi voice there");
@@ -118430,13 +118435,12 @@ printf 'hello from voice\n' > "$input.txt"
         state.voice_phase = Some(transcribing(8, &thread_id));
         state.thread.id = "another-thread".to_string();
         apply_voice_event(&mut state, &store, done(8, &thread_id, 0, "left behind"));
-        assert_eq!(state.input, "hi  there", "a clip for another thread is not inserted");
+        assert_eq!(
+            state.input, "hi  there",
+            "a clip for another thread is not inserted"
+        );
         assert!(state.voice_phase.is_none());
-        assert!(state
-            .notice
-            .as_deref()
-            .unwrap()
-            .contains("another thread"));
+        assert!(state.notice.as_deref().unwrap().contains("another thread"));
 
         // A backend failure names the reason and the hint, and keeps the draft.
         state.thread.id = thread_id.clone();

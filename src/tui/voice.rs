@@ -120,7 +120,13 @@ pub(crate) fn recorder_plan(
     if let Some(rec) = find("rec") {
         return Some(RecorderPlan {
             program: rec,
-            args: vec!["-q".into(), "-r".into(), "16000".into(), "-c".into(), "1".into()],
+            args: vec![
+                "-q".into(),
+                "-r".into(),
+                "16000".into(),
+                "-c".into(),
+                "1".into(),
+            ],
         });
     }
     find("sox").map(|sox| RecorderPlan {
@@ -147,7 +153,10 @@ pub(crate) fn current_recorder_plan() -> Option<RecorderPlan> {
 /// Starts a recorder with its output path as the last argument. The child
 /// leads its own process group on Unix so stopping it also reaches any shell
 /// children `BATON_VOICE_RECORDER` started.
-pub(crate) fn spawn_recorder(plan: &RecorderPlan, output: &std::path::Path) -> std::io::Result<Child> {
+pub(crate) fn spawn_recorder(
+    plan: &RecorderPlan,
+    output: &std::path::Path,
+) -> std::io::Result<Child> {
     let mut command = std::process::Command::new(&plan.program);
     command
         .args(&plan.args)
@@ -244,10 +253,7 @@ pub(crate) struct VoiceRecording {
 
 pub(crate) enum VoicePhase {
     Recording(VoiceRecording),
-    Transcribing {
-        request: u64,
-        thread_id: String,
-    },
+    Transcribing { request: u64, thread_id: String },
 }
 
 impl VoicePhase {
@@ -290,11 +296,7 @@ pub(crate) enum VoiceEvent {
 mod tests {
     use super::*;
 
-    fn plan(
-        env: &[(&str, &str)],
-        found: &[(&str, &str)],
-        os: &str,
-    ) -> Option<RecorderPlan> {
+    fn plan(env: &[(&str, &str)], found: &[(&str, &str)], os: &str) -> Option<RecorderPlan> {
         let env_map: std::collections::HashMap<String, String> = env
             .iter()
             .map(|(name, value)| (name.to_string(), value.to_string()))
@@ -370,11 +372,26 @@ mod tests {
 
     #[test]
     fn mime_for_path_maps_the_audio_extensions() {
-        assert_eq!(mime_for_path(std::path::Path::new("a.wav")), Some("audio/wav"));
-        assert_eq!(mime_for_path(std::path::Path::new("a.WEBM")), Some("audio/webm"));
-        assert_eq!(mime_for_path(std::path::Path::new("a.ogg")), Some("audio/ogg"));
-        assert_eq!(mime_for_path(std::path::Path::new("a.m4a")), Some("audio/mp4"));
-        assert_eq!(mime_for_path(std::path::Path::new("a.mp3")), Some("audio/mpeg"));
+        assert_eq!(
+            mime_for_path(std::path::Path::new("a.wav")),
+            Some("audio/wav")
+        );
+        assert_eq!(
+            mime_for_path(std::path::Path::new("a.WEBM")),
+            Some("audio/webm")
+        );
+        assert_eq!(
+            mime_for_path(std::path::Path::new("a.ogg")),
+            Some("audio/ogg")
+        );
+        assert_eq!(
+            mime_for_path(std::path::Path::new("a.m4a")),
+            Some("audio/mp4")
+        );
+        assert_eq!(
+            mime_for_path(std::path::Path::new("a.mp3")),
+            Some("audio/mpeg")
+        );
         assert_eq!(mime_for_path(std::path::Path::new("a.txt")), None);
         assert_eq!(mime_for_path(std::path::Path::new("audio")), None);
     }

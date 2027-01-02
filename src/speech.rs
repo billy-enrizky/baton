@@ -141,11 +141,8 @@ fn transcribe_bytes_with_backend(
 ) -> Result<(Transcription, String), (SpeechError, String)> {
     let mime = normalized_mime(mime).ok_or_else(|| {
         (
-            SpeechError::new(
-                "unsupported_audio",
-                "That audio format is not supported.",
-            )
-            .with_hint("Use wav, webm, ogg, mp4, or mp3 audio."),
+            SpeechError::new("unsupported_audio", "That audio format is not supported.")
+                .with_hint("Use wav, webm, ogg, mp4, or mp3 audio."),
             "none".to_string(),
         )
     })?;
@@ -163,10 +160,9 @@ fn transcribe_bytes_with_backend(
             "none".to_string(),
         ));
     }
-    if let Some(plan) = whisper_plan_from(
-        &|name| std::env::var(name).ok(),
-        &crate::paths::user_home(),
-    ) {
+    if let Some(plan) =
+        whisper_plan_from(&|name| std::env::var(name).ok(), &crate::paths::user_home())
+    {
         return match run_whisper_plan(&plan, bytes, mime, language) {
             Ok(transcription) => Ok((transcription, "whisper".to_string())),
             Err(error) => Err((error, "whisper".to_string())),
@@ -194,11 +190,10 @@ fn decode_audio_with_limit(
     limit: usize,
 ) -> Result<Vec<u8>, SpeechError> {
     if normalized_mime(mime).is_none() {
-        return Err(SpeechError::new(
-            "unsupported_audio",
-            "That audio format is not supported.",
-        )
-        .with_hint("Use wav, webm, ogg, mp4, or mp3 audio."));
+        return Err(
+            SpeechError::new("unsupported_audio", "That audio format is not supported.")
+                .with_hint("Use wav, webm, ogg, mp4, or mp3 audio."),
+        );
     }
     let trimmed = audio_base64.trim();
     if trimmed.is_empty() {
@@ -261,10 +256,7 @@ struct WhisperPlan {
     model: PathBuf,
 }
 
-fn whisper_plan_from(
-    env: &dyn Fn(&str) -> Option<String>,
-    home: &Path,
-) -> Option<WhisperPlan> {
+fn whisper_plan_from(env: &dyn Fn(&str) -> Option<String>, home: &Path) -> Option<WhisperPlan> {
     let configured = env("BATON_WHISPER_BIN")
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
@@ -380,12 +372,10 @@ fn run_whisper_in(
     write_private(&input, bytes)?;
     let stdout_path = dir.join("stdout.log");
     let stderr_path = dir.join("stderr.log");
-    let stdout = std::fs::File::create(&stdout_path).map_err(|_| {
-        SpeechError::new("internal", "Could not prepare the whisper output.")
-    })?;
-    let stderr = std::fs::File::create(&stderr_path).map_err(|_| {
-        SpeechError::new("internal", "Could not prepare the whisper output.")
-    })?;
+    let stdout = std::fs::File::create(&stdout_path)
+        .map_err(|_| SpeechError::new("internal", "Could not prepare the whisper output."))?;
+    let stderr = std::fs::File::create(&stderr_path)
+        .map_err(|_| SpeechError::new("internal", "Could not prepare the whisper output."))?;
     let mut child = std::process::Command::new(&plan.program)
         .args(whisper_args(&plan.model, &input, language))
         .stdin(Stdio::null())
@@ -434,10 +424,7 @@ fn run_whisper_in(
         .unwrap_or_default();
     let text = bounded_text(&text);
     if text.is_empty() {
-        return Err(SpeechError::new(
-            "no_speech",
-            "No speech was recognized.",
-        ));
+        return Err(SpeechError::new("no_speech", "No speech was recognized."));
     }
     Ok(Transcription {
         text,
@@ -506,12 +493,7 @@ fn openai_plan(home: &Path) -> Option<OpenAiPlan> {
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| DEFAULT_SPEECH_MODEL.to_string());
-    let url = openai_transcription_url(
-        endpoint.as_deref(),
-        &model,
-        azure,
-    )
-    .ok()?;
+    let url = openai_transcription_url(endpoint.as_deref(), &model, azure).ok()?;
     Some(OpenAiPlan {
         url,
         key,
@@ -610,17 +592,14 @@ fn run_openai_plan(
     let bytes = bytes.to_vec();
     let mime = mime.to_string();
     let language = language.map(str::to_string);
-    std::thread::spawn(move || {
-        run_openai_on_thread(&plan, &bytes, &mime, language.as_deref())
-    })
-    .join()
-    .unwrap_or_else(|_| {
-        Err(SpeechError::new(
-            "internal",
-            "The transcription stopped unexpectedly.",
-        )
-        .with_hint("Try again."))
-    })
+    std::thread::spawn(move || run_openai_on_thread(&plan, &bytes, &mime, language.as_deref()))
+        .join()
+        .unwrap_or_else(|_| {
+            Err(
+                SpeechError::new("internal", "The transcription stopped unexpectedly.")
+                    .with_hint("Try again."),
+            )
+        })
 }
 
 fn run_openai_on_thread(
@@ -656,11 +635,10 @@ fn run_openai_on_thread(
     let response = match request.send() {
         Ok(response) => response,
         Err(error) if error.is_timeout() => {
-            return Err(SpeechError::new(
-                "openai_timeout",
-                "The transcription request timed out.",
+            return Err(
+                SpeechError::new("openai_timeout", "The transcription request timed out.")
+                    .with_hint("Check that the server is reachable and try again."),
             )
-            .with_hint("Check that the server is reachable and try again."))
         }
         Err(_) => {
             return Err(SpeechError::new(
@@ -722,10 +700,7 @@ fn run_openai_on_thread(
         .unwrap_or_default()
         .to_string();
     if text.is_empty() {
-        return Err(SpeechError::new(
-            "no_speech",
-            "No speech was recognized.",
-        ));
+        return Err(SpeechError::new("no_speech", "No speech was recognized."));
     }
     Ok(Transcription {
         text,
@@ -797,15 +772,15 @@ mod tests {
         headers: Vec<(String, String)>,
     }
 
-    /// Accepts one HTTP request, captures its head and body, and answers with
-    /// the fixed response.
-    fn mock_http(
-        response: MockResponse,
-    ) -> (
+    type MockHttp = (
         String,
         Arc<AtomicBool>,
         std::thread::JoinHandle<(String, Vec<u8>)>,
-    ) {
+    );
+
+    /// Accepts one HTTP request, captures its head and body, and answers with
+    /// the fixed response.
+    fn mock_http(response: MockResponse) -> MockHttp {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let redirected = Arc::new(AtomicBool::new(false));
@@ -916,7 +891,8 @@ mod tests {
 
     #[test]
     fn decode_audio_rejects_bad_base64_empty_audio_and_oversized_audio() {
-        let bad = decode_audio_with_limit("not base64!!", "audio/wav", MAX_AUDIO_BYTES).unwrap_err();
+        let bad =
+            decode_audio_with_limit("not base64!!", "audio/wav", MAX_AUDIO_BYTES).unwrap_err();
         assert_eq!(bad.code, "invalid_audio");
         let empty = decode_audio_with_limit("  ", "audio/wav", MAX_AUDIO_BYTES).unwrap_err();
         assert_eq!(empty.code, "no_audio");
@@ -986,15 +962,21 @@ mod tests {
             .expect("openai transcription");
         assert_eq!(transcription.text, "hello from the endpoint");
         assert_eq!(transcription.backend, "openai");
-        assert_eq!(
-            transcription.model.as_deref(),
-            Some(DEFAULT_SPEECH_MODEL)
-        );
+        assert_eq!(transcription.model.as_deref(), Some(DEFAULT_SPEECH_MODEL));
         let (head, body) = handle.join().unwrap();
-        assert!(head.starts_with("POST /v1/audio/transcriptions HTTP/1.1"), "{head}");
+        assert!(
+            head.starts_with("POST /v1/audio/transcriptions HTTP/1.1"),
+            "{head}"
+        );
         let lower = head.to_ascii_lowercase();
-        assert!(lower.contains("authorization: bearer sk-speech-secret"), "{head}");
-        assert!(lower.contains("content-type: multipart/form-data; boundary="), "{head}");
+        assert!(
+            lower.contains("authorization: bearer sk-speech-secret"),
+            "{head}"
+        );
+        assert!(
+            lower.contains("content-type: multipart/form-data; boundary="),
+            "{head}"
+        );
         let body_text = String::from_utf8_lossy(&body);
         assert!(body_text.contains("name=\"model\"\r\n\r\ngpt-4o-mini-transcribe"));
         assert!(body_text.contains("name=\"language\"\r\n\r\nen"));
@@ -1021,7 +1003,10 @@ mod tests {
         let (endpoint, _, handle) = mock_http(MockResponse {
             status: 302,
             body: Vec::new(),
-            headers: vec![("Location".to_string(), "http://127.0.0.1:1/other".to_string())],
+            headers: vec![(
+                "Location".to_string(),
+                "http://127.0.0.1:1/other".to_string(),
+            )],
         });
         let home = openai_home(&endpoint, "sk-redirect");
         let error = transcribe_bytes(home.path(), b"RIFF", "audio/wav", None).unwrap_err();
@@ -1083,13 +1068,11 @@ printf 'model=%s lang=%s\n' "$model" "${lang:-none}" >&2
             model: model.clone(),
         };
         let dir = private_temp_dir("whisper-test").unwrap();
-        let transcription = run_whisper_in(&plan, b"RIFFdata", "audio/wav", Some("en"), &dir).unwrap();
+        let transcription =
+            run_whisper_in(&plan, b"RIFFdata", "audio/wav", Some("en"), &dir).unwrap();
         assert_eq!(transcription.text, "local whisper words");
         assert_eq!(transcription.backend, "whisper");
-        assert_eq!(
-            transcription.model.as_deref(),
-            Some("ggml-base.en.bin")
-        );
+        assert_eq!(transcription.model.as_deref(), Some("ggml-base.en.bin"));
         let args = whisper_args(&plan.model, &dir.join("audio.wav"), Some("en"));
         assert_eq!(
             args,

@@ -16050,7 +16050,12 @@ exit 1
         let missing = handle_socket_line_with_pty(
             &store,
             home.path(),
-            &request(&operate, "speech-transcribe", 2, json!({"mime": "audio/wav"})),
+            &request(
+                &operate,
+                "speech-transcribe",
+                2,
+                json!({"mime": "audio/wav"}),
+            ),
             None,
             &pty,
         );

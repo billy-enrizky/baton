@@ -1560,11 +1560,7 @@ pub fn speech_transcribe(
         Some(audio) if !audio.trim().is_empty() => audio,
         _ => {
             return (
-                crate::serve::error_response(
-                    id,
-                    "malformed_line",
-                    "args.audio_base64 is required",
-                ),
+                crate::serve::error_response(id, "malformed_line", "args.audio_base64 is required"),
                 crate::speech::SpeechAudit {
                     backend: "none".to_string(),
                     bytes: 0,

@@ -107,6 +107,12 @@ def recorder_stops(log: Path) -> int:
     )
 
 
+def recorder_starts(log: Path) -> int:
+    if not log.is_file():
+        return 0
+    return sum(1 for line in log.read_text().splitlines() if line == "start")
+
+
 def recorder_descendants_stopped(log: Path) -> int:
     if not log.is_file():
         return 0
@@ -283,6 +289,7 @@ def main() -> int:
 
         # 3. `/voice <path>` transcribes an existing clip without a recorder.
         before_path = len(transcript)
+        starts_before_path = recorder_starts(recorder_log)
         os.write(master, b"/voice clip.wav\r")
         checks.append(
             (
@@ -301,7 +308,9 @@ def main() -> int:
         checks.append(
             (
                 "audio path starts no recorder",
-                recorder_stops(recorder_log) == 1 and len(transcript) > before_path,
+                recorder_stops(recorder_log) == 1
+                and recorder_starts(recorder_log) == starts_before_path
+                and len(transcript) > before_path,
             )
         )
         clear_composer()

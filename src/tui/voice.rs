@@ -150,13 +150,31 @@ pub(crate) fn current_recorder_plan() -> Option<RecorderPlan> {
     )
 }
 
+/// An owned recorder process. On Unix the process group it leads is saved at
+/// spawn, because once the leader is reaped `getpgid(pid)` can no longer find
+/// the group its descendants still hold open.
+pub(crate) struct RecorderChild {
+    child: Child,
+    #[cfg(unix)]
+    group: Option<i32>,
+}
+
+impl RecorderChild {
+    /// Adopts a child this process did not start in its own group, such as a
+    /// test's direct spawn; only the child itself is signalled.
+    #[cfg(all(test, unix))]
+    fn adopted(child: Child) -> Self {
+        Self { child, group: None }
+    }
+}
+
 /// Starts a recorder with its output path as the last argument. The child
 /// leads its own process group on Unix so stopping it also reaches any shell
 /// children `BATON_VOICE_RECORDER` started.
 pub(crate) fn spawn_recorder(
     plan: &RecorderPlan,
     output: &std::path::Path,
-) -> std::io::Result<Child> {
+) -> std::io::Result<RecorderChild> {
     let mut command = std::process::Command::new(&plan.program);
     command
         .args(&plan.args)
@@ -169,49 +187,91 @@ pub(crate) fn spawn_recorder(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    command.spawn()
+    let child = command.spawn()?;
+    #[cfg(unix)]
+    let group = Some(child.id() as i32);
+    Ok(RecorderChild {
+        child,
+        #[cfg(unix)]
+        group,
+    })
 }
 
-/// Asks the recorder to finish, then stops only the child this process owns.
-pub(crate) fn stop_recorder(child: &mut Child) {
+/// Asks the recorder to finish, then stops the recorder this process owns and
+/// every descendant that stayed in its process group, including when the
+/// leader already exited on `q` or on the first signal.
+pub(crate) fn stop_recorder(recorder: &mut RecorderChild) {
+    let child = &mut recorder.child;
     if let Some(stdin) = child.stdin.as_mut() {
         let _ = stdin.write_all(b"q\n");
         let _ = stdin.flush();
     }
     let _ = child.stdin.take();
     if wait_for_exit(child, Duration::from_millis(2500)) {
+        recorder.stop_remaining_group();
         return;
     }
     #[cfg(unix)]
     {
-        let pid = child.id() as i32;
-        if pid > 0 {
-            if leads_process_group(pid) {
-                unsafe {
-                    libc::kill(-pid, libc::SIGINT);
-                }
-            } else {
+        if let Some(pgid) = recorder.group {
+            unsafe {
+                libc::kill(-pgid, libc::SIGINT);
+            }
+        } else {
+            let pid = child.id() as i32;
+            if pid > 0 {
                 unsafe {
                     libc::kill(pid, libc::SIGINT);
                 }
             }
         }
         if wait_for_exit(child, Duration::from_millis(1500)) {
+            recorder.stop_remaining_group();
             return;
         }
-        if pid > 0 && leads_process_group(pid) {
+        if let Some(pgid) = recorder.group {
             unsafe {
-                libc::kill(-pid, libc::SIGKILL);
+                libc::kill(-pgid, libc::SIGKILL);
             }
         }
     }
     let _ = child.kill();
     let _ = child.wait();
+    recorder.stop_remaining_group();
+}
+
+impl RecorderChild {
+    /// Signals whatever is left in the recorder's process group after the
+    /// leader is gone: SIGTERM first so a shell child can exit cleanly, then
+    /// SIGKILL when the group is still alive.
+    fn stop_remaining_group(&self) {
+        #[cfg(unix)]
+        {
+            let Some(pgid) = self.group else {
+                return;
+            };
+            if pgid <= 0 {
+                return;
+            }
+            unsafe {
+                libc::kill(-pgid, libc::SIGTERM);
+            }
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while group_alive(pgid) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if group_alive(pgid) {
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
-fn leads_process_group(pid: i32) -> bool {
-    unsafe { libc::getpgid(pid) == pid }
+fn group_alive(pgid: i32) -> bool {
+    pgid > 0 && unsafe { libc::kill(-pgid, 0) } == 0
 }
 
 fn wait_for_exit(child: &mut Child, wait: Duration) -> bool {
@@ -247,8 +307,7 @@ pub(crate) struct VoiceRecording {
     pub thread_id: String,
     pub cursor: usize,
     pub path: PathBuf,
-    pub child: Arc<Mutex<Option<Child>>>,
-    pub started: Instant,
+    pub child: Arc<Mutex<Option<RecorderChild>>>,
 }
 
 pub(crate) enum VoicePhase {
@@ -285,10 +344,6 @@ pub(crate) enum VoiceEvent {
         thread_id: String,
         cursor: usize,
         result: Result<Transcription, SpeechError>,
-        audio_bytes: usize,
-        duration_ms: u64,
-        backend: String,
-        ok: bool,
     },
 }
 
@@ -413,16 +468,67 @@ done
 exit 0
 "#,
         );
-        let mut child = Command::new(&script)
+        let child = Command::new(&script)
             .arg(&output)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        stop_recorder(&mut child);
-        let status = child.try_wait().unwrap();
-        assert!(status.is_some(), "the recorder stopped after q");
+        let mut recorder = RecorderChild::adopted(child);
+        stop_recorder(&mut recorder);
+        assert!(
+            recorder.child.try_wait().unwrap().is_some(),
+            "the recorder stopped after q"
+        );
         assert_eq!(std::fs::read(&output).unwrap(), b"RIFF");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_recorder_stops_a_descendant_after_the_wrapper_exits() {
+        let root = tempfile::tempdir().unwrap();
+        let output = root.path().join("out.wav");
+        let started = root.path().join("descendant-started");
+        let marker = root.path().join("descendant-stopped");
+        let script = root.path().join("fake-recorder-wrapper");
+        crate::test_support::write_executable(
+            &script,
+            &format!(
+                r#"#!/bin/sh
+printf 'RIFF' > "$1"
+(
+  trap 'printf stopped > "{marker}"; exit 0' TERM
+  printf started > "{started}"
+  while :; do sleep 1; done
+) </dev/null >/dev/null 2>&1 &
+while IFS= read -r line; do
+  [ "$line" = "q" ] && exit 0
+done
+exit 0
+"#,
+                marker = marker.display(),
+                started = started.display()
+            ),
+        );
+        let plan = RecorderPlan {
+            program: script,
+            args: Vec::new(),
+        };
+        let mut recorder = spawn_recorder(&plan, &output).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !started.is_file() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(started.is_file(), "the wrapper started its descendant");
+        stop_recorder(&mut recorder);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !marker.is_file() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            marker.is_file(),
+            "the recorder descendant was not stopped when the wrapper exited"
+        );
     }
 }

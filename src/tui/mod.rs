@@ -242,7 +242,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/sessions", "browse stored sessions by directory and status; name a harness to import a local session"),
     ("/import", "import local sessions, MCP servers, skills, and harness settings"),
     ("/resume", "browse stored sessions by directory and status; name a harness to import a local session"),
-    ("/remote", "read a paired host's threads and a thread transcript"),
+    ("/remote", "pair a phone, list paired devices, or read a paired host's threads"),
     ("/projects", "recent projects across the local store"),
     ("/pane", "show another open tab in a second pane"),
     (
@@ -1368,6 +1368,19 @@ enum RemoteEvent {
     SubmitDone {
         result: Result<crate::attach::AttachSubmit, String>,
     },
+    Host {
+        request: u64,
+        action: RemoteHostAction,
+        result: Result<serde_json::Value, String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RemoteHostAction {
+    Pair,
+    Status,
+    Off,
+    Revoke(String),
 }
 
 enum FileRefEvent {
@@ -11924,7 +11937,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
             "import (no arguments; imports local sessions, MCP servers, skills, and harness settings)",
         ),
         ("/resume", _) => Some("resume [claude|codex|cursor|grok|antigravity|opencode]"),
-        ("/remote", _) => Some("remote <pairing-url>"),
+        ("/remote", _) => Some("remote pair | status | off | revoke <id> | <pairing-url>"),
         ("/review", _) => Some("review [turn]"),
         ("/diff", _) => Some("diff [turn]"),
         ("/rewind", _) => Some("rewind [--native]"),
@@ -12112,6 +12125,32 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                 };
                 push_suggestion(&mut suggestions, command, &name, description);
             }
+        }
+        "/remote" => {
+            push_suggestion(
+                &mut suggestions,
+                command,
+                "pair",
+                "turn on remote access and show a one-time pairing link",
+            );
+            push_suggestion(
+                &mut suggestions,
+                command,
+                "status",
+                "list the phones paired with this host",
+            );
+            push_suggestion(
+                &mut suggestions,
+                command,
+                "off",
+                "turn off remote access and disconnect paired phones",
+            );
+            push_suggestion(
+                &mut suggestions,
+                command,
+                "revoke",
+                "revoke one paired device by id",
+            );
         }
         "/snippets" => {
             push_suggestion(
@@ -25888,6 +25927,75 @@ fn remote_label(grant: &str) -> String {
     grant.chars().take(8).collect()
 }
 
+fn request_remote_host(state: &mut TuiState, action: RemoteHostAction) {
+    state.remote_request += 1;
+    let request = state.remote_request;
+    let home = state.home.clone();
+    let sender = state.remote_sender.clone();
+    state.notice = Some(match action {
+        RemoteHostAction::Pair => "remote: turning remote access on".into(),
+        RemoteHostAction::Status => "remote: reading paired devices".into(),
+        RemoteHostAction::Off => "remote: turning remote access off".into(),
+        RemoteHostAction::Revoke(_) => "remote: revoking device".into(),
+    });
+    std::thread::spawn(move || {
+        let (command, args) = match &action {
+            RemoteHostAction::Pair => ("remote-enable", serde_json::json!({})),
+            RemoteHostAction::Status => ("remote-status", serde_json::json!({})),
+            RemoteHostAction::Off => ("remote-disable", serde_json::json!({})),
+            RemoteHostAction::Revoke(id) => ("remote-revoke", serde_json::json!({ "id": id })),
+        };
+        let result = crate::remote::local_host_rpc(
+            &home,
+            command,
+            args,
+            std::time::Duration::from_secs(5),
+        )
+        .map_err(|error| error.to_string());
+        let _ = sender.send(RemoteEvent::Host {
+            request,
+            action,
+            result,
+        });
+    });
+}
+
+fn remote_host_notice(action: &RemoteHostAction, result: &serde_json::Value) -> String {
+    match action {
+        RemoteHostAction::Pair => {
+            let code = result["code"].as_str().unwrap_or_default();
+            let url = result["pairing_url"].as_str().unwrap_or_default();
+            if url.is_empty() {
+                "remote: on".to_string()
+            } else {
+                format!("remote: code {code}, link {url}")
+            }
+        }
+        RemoteHostAction::Status => {
+            if result["enabled"].as_bool() != Some(true) {
+                return "remote: off".to_string();
+            }
+            let port = result["port"].as_u64().unwrap_or(0);
+            let names: Vec<&str> = result["devices"]
+                .as_array()
+                .map(|devices| {
+                    devices
+                        .iter()
+                        .filter_map(|device| device["device"].as_str())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if names.is_empty() {
+                format!("remote: on, port {port}, no paired devices")
+            } else {
+                format!("remote: on, port {port}, devices: {}", names.join(", "))
+            }
+        }
+        RemoteHostAction::Off => "remote: off".to_string(),
+        RemoteHostAction::Revoke(id) => format!("remote: revoked {}", remote_label(id)),
+    }
+}
+
 fn request_remote_threads(state: &mut TuiState, url: &str) {
     let credential = match crate::attach::parse_pairing_url(url) {
         Ok(credential) => credential,
@@ -26420,6 +26528,30 @@ fn apply_remote_event(state: &mut TuiState, event: RemoteEvent) {
                 state.notice = Some(format!("question {request_id} failed: {error}"));
             }
         },
+        RemoteEvent::Host {
+            request,
+            action,
+            result,
+        } => {
+            if request != state.remote_request {
+                return;
+            }
+            let value = match result {
+                Ok(value) => value,
+                Err(error) => {
+                    state.notice = Some(format!("remote: {error}"));
+                    return;
+                }
+            };
+            if value["ok"].as_bool() != Some(true) {
+                let message = value["error"]["message"]
+                    .as_str()
+                    .unwrap_or("the host refused the remote request");
+                state.notice = Some(format!("remote: {message}"));
+                return;
+            }
+            state.notice = Some(remote_host_notice(&action, &value["result"]));
+        }
         RemoteEvent::SubmitDone { result } => match result {
             Ok(accepted) => {
                 let verb = if accepted.answered {
@@ -33592,9 +33724,20 @@ fn handle_command(
             };
             open_local_sessions(state, store, Some(provider));
         }
-        "/remote" => match (args.first(), args.len()) {
+        "/remote" => match (args.first().map(String::as_str), args.len()) {
+            (Some("pair"), 1) => request_remote_host(state, RemoteHostAction::Pair),
+            (Some("status"), 1) => request_remote_host(state, RemoteHostAction::Status),
+            (Some("off"), 1) => request_remote_host(state, RemoteHostAction::Off),
+            (Some("revoke"), 2) => {
+                request_remote_host(state, RemoteHostAction::Revoke(args[1].clone()))
+            }
             (Some(url), 1) => request_remote_threads(state, url),
-            _ => state.notice = Some("use /remote <pairing url>".into()),
+            _ => {
+                state.notice = Some(
+                    "use /remote pair, /remote status, /remote off, /remote revoke <id>, or /remote <pairing url>"
+                        .into(),
+                )
+            }
         },
         "/pin" => {
             if args.first().is_some_and(|arg| arg == "move") {
@@ -70989,6 +71132,108 @@ mod tests {
             "{notice}"
         );
         assert!(matches!(state.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn remote_host_events_describe_pairing_devices_and_errors() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.remote_request = 1;
+        apply_remote_event(
+            &mut state,
+            RemoteEvent::Host {
+                request: 1,
+                action: RemoteHostAction::Pair,
+                result: Ok(serde_json::json!({
+                    "ok": true,
+                    "result": {
+                        "pairing_url": "baton://connect?url=http%3A%2F%2F192.168.1.5%3A7788&code=ABCD2345",
+                        "code": "ABCD2345",
+                    }
+                })),
+            },
+        );
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("code ABCD2345"), "{notice}");
+        assert!(notice.contains("baton://connect?"), "{notice}");
+
+        state.remote_request = 2;
+        apply_remote_event(
+            &mut state,
+            RemoteEvent::Host {
+                request: 2,
+                action: RemoteHostAction::Status,
+                result: Ok(serde_json::json!({
+                    "ok": true,
+                    "result": {
+                        "enabled": true,
+                        "port": 7788,
+                        "devices": [{"device": "Pixel 9"}, {"device": "iPad"}]
+                    }
+                })),
+            },
+        );
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("remote: on, port 7788, devices: Pixel 9, iPad")
+        );
+
+        state.remote_request = 3;
+        apply_remote_event(
+            &mut state,
+            RemoteEvent::Host {
+                request: 3,
+                action: RemoteHostAction::Pair,
+                result: Ok(serde_json::json!({
+                    "ok": false,
+                    "error": {
+                        "code": "remote_off",
+                        "message": "Remote access is off. Turn it on before showing a pairing code."
+                    }
+                })),
+            },
+        );
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("remote: Remote access is off. Turn it on before showing a pairing code.")
+        );
+
+        state.remote_request = 4;
+        apply_remote_event(
+            &mut state,
+            RemoteEvent::Host {
+                request: 4,
+                action: RemoteHostAction::Status,
+                result: Ok(serde_json::json!({
+                    "ok": true,
+                    "result": {"enabled": false, "devices": []}
+                })),
+            },
+        );
+        assert_eq!(state.notice.as_deref(), Some("remote: off"));
+    }
+
+    #[test]
+    fn remote_command_accepts_pair_status_off_and_revoke_arguments() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        for input in ["/remote pair", "/remote status", "/remote off"] {
+            state.notice = None;
+            handle_command(&mut state, &store, &sender, input);
+            let notice = state.notice.clone().unwrap_or_default();
+            assert!(notice.starts_with("remote: "), "{input}: {notice}");
+        }
+        state.notice = None;
+        handle_command(&mut state, &store, &sender, "/remote revoke abc12345");
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("revoking"), "{notice}");
+        state.notice = None;
+        handle_command(&mut state, &store, &sender, "/remote");
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("/remote pair"), "{notice}");
     }
 
     #[test]

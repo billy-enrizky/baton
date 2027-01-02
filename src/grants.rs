@@ -336,8 +336,26 @@ pub fn revoke(store: &BatonStore, home: &Path, grant_id: &str) -> Result<bool> {
         crate::audit::AuditAction::GrantRevoke,
         &serde_json::json!({ "grant_id": grant_id }),
     )?;
+    revoke_with_event(store, home, grant_id, &audit)
+}
+
+/// Revokes one grant and commits the supplied audit event instead of the
+/// local CLI's generic `grant.revoke` row. A missing grant writes no event.
+pub fn revoke_with_event(
+    store: &BatonStore,
+    home: &Path,
+    grant_id: &str,
+    audit: &crate::store::NewAuditEvent,
+) -> Result<bool> {
+    let Some(path) = secret_path(home, grant_id) else {
+        anyhow::bail!("grant id must be a lowercase UUID: {grant_id}");
+    };
+    if store.find_grant_row(grant_id)?.is_none() {
+        remove_secret_file(&path)?;
+        return Ok(false);
+    }
     let existed = store
-        .revoke_grant_row_with_audit(grant_id, &audit)?
+        .revoke_grant_row_with_audit(grant_id, audit)?
         .is_some();
     remove_secret_file(&path)?;
     Ok(existed)

@@ -7219,6 +7219,66 @@ impl BatonStore {
         )?)
     }
 
+    /// A small revision token for the remote event long-poll. It reads only
+    /// aggregate values, so a poll never loads a thread's transcript.
+    pub fn remote_event_state(&self, thread: Option<&str>) -> Result<(i64, String)> {
+        if let Some(thread_id) = thread {
+            let max_id: i64 = self.db.query_row(
+                "SELECT COALESCE(MAX(id), 0) FROM messages WHERE thread_id = ?",
+                params![thread_id],
+                |row| row.get(0),
+            )?;
+            let count: i64 = self.db.query_row(
+                "SELECT COUNT(*) FROM messages WHERE thread_id = ?",
+                params![thread_id],
+                |row| row.get(0),
+            )?;
+            let thread_state: Option<(String, String, Option<String>, String)> = self
+                .db
+                .query_row(
+                    "SELECT updated_at, current_provider, current_model, title FROM threads WHERE id = ?",
+                    params![thread_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?;
+            let latest_turn: Option<(i64, String, Option<String>)> = self
+                .db
+                .query_row(
+                    "SELECT turn, phase, ended_at FROM turns WHERE thread_id = ? ORDER BY turn DESC LIMIT 1",
+                    params![thread_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            return Ok((max_id, format!("{count}|{thread_state:?}|{latest_turn:?}")));
+        }
+        let thread_count: i64 = self
+            .db
+            .query_row("SELECT COUNT(*) FROM threads", [], |row| row.get(0))?;
+        let latest_thread: Option<String> =
+            self.db
+                .query_row("SELECT MAX(updated_at) FROM threads", [], |row| row.get(0))?;
+        let message_count: i64 = self
+            .db
+            .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))?;
+        let max_message: i64 =
+            self.db
+                .query_row("SELECT COALESCE(MAX(id), 0) FROM messages", [], |row| {
+                    row.get(0)
+                })?;
+        let turn_count: i64 = self
+            .db
+            .query_row("SELECT COUNT(*) FROM turns", [], |row| row.get(0))?;
+        let latest_turn_end: Option<String> =
+            self.db
+                .query_row("SELECT MAX(ended_at) FROM turns", [], |row| row.get(0))?;
+        Ok((
+            max_message,
+            format!(
+                "{thread_count}|{latest_thread:?}|{message_count}|{turn_count}|{latest_turn_end:?}"
+            ),
+        ))
+    }
+
     pub fn list_audit_events(&self, limit: usize) -> Result<Vec<AuditEventRow>> {
         let limit = limit.min(i64::MAX as usize) as i64;
         let mut statement = self.db.prepare(

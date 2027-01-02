@@ -15,6 +15,8 @@ pub const MCP_STDIO_ACTOR: &str = "mcp_stdio";
 pub const MCP_STDIO_CONFIRMATION: &str = "stdio_spawner";
 pub const MCP_HTTP_ACTOR: &str = "mcp_http";
 pub const MCP_HTTP_CONFIRMATION: &str = "http_bearer";
+pub const REMOTE_ACTOR: &str = "remote_bridge";
+pub const REMOTE_CONFIRMATION: &str = "remote_pair";
 pub const HOST_ENGINE_ACTOR: &str = "host_engine";
 pub const SCHEDULER_ACTOR: &str = "scheduler";
 pub const TUI_ACTOR: &str = "tui";
@@ -114,6 +116,8 @@ pub enum AuditAction {
     FileWrite,
     FileCreate,
     FileDelete,
+    RemotePair,
+    RemoteRevoke,
 }
 
 impl AuditAction {
@@ -201,6 +205,8 @@ impl AuditAction {
             AuditAction::FileWrite => "file.write",
             AuditAction::FileCreate => "file.create",
             AuditAction::FileDelete => "file.delete",
+            AuditAction::RemotePair => "remote.pair",
+            AuditAction::RemoteRevoke => "remote.revoke",
         }
     }
 
@@ -243,6 +249,7 @@ impl AuditAction {
             | AuditAction::GitMerge
             | AuditAction::GitSwitch => GIT_SCOPE,
             AuditAction::SettingsWrite | AuditAction::HarnessLogin => SETTINGS_SCOPE,
+            AuditAction::RemotePair | AuditAction::RemoteRevoke => SETTINGS_SCOPE,
             AuditAction::OrchestrationStart | AuditAction::OrchestrationStartRequest => {
                 ORCHESTRATE_SCOPE
             }
@@ -301,6 +308,7 @@ pub fn confirmation_for(actor: &str) -> &'static str {
         LOCAL_CLI_ACTOR => LOCAL_CLI_CONFIRMATION,
         MCP_STDIO_ACTOR => MCP_STDIO_CONFIRMATION,
         MCP_HTTP_ACTOR => MCP_HTTP_CONFIRMATION,
+        REMOTE_ACTOR => REMOTE_CONFIRMATION,
         SCHEDULER_ACTOR => SCHEDULER_CONFIRMATION,
         _ => HOST_SESSION_CONFIRMATION,
     }
@@ -614,6 +622,11 @@ mod tests {
             "project.terminal_untrust"
         );
         assert_eq!(AuditAction::ProjectSetup.scope(), ADMIN_SCOPE);
+        assert_eq!(AuditAction::RemotePair.scope(), SETTINGS_SCOPE);
+        assert_eq!(AuditAction::RemotePair.as_str(), "remote.pair");
+        assert_eq!(AuditAction::RemoteRevoke.scope(), SETTINGS_SCOPE);
+        assert_eq!(AuditAction::RemoteRevoke.as_str(), "remote.revoke");
+        assert_eq!(confirmation_for(REMOTE_ACTOR), REMOTE_CONFIRMATION);
     }
 
     #[test]

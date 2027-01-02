@@ -70,6 +70,7 @@ pub mod pty;
 pub mod pty_host;
 pub mod question_reply;
 pub mod redact;
+pub mod remote;
 pub mod resources;
 pub mod resume;
 pub mod retention;

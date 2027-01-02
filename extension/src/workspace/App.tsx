@@ -9512,20 +9512,24 @@ export function App() {
   ) {
     if (owned && owned.draft) {
       clearDraftIf(owned.draftKey, owned.draft);
-      clearDeliveredPrompt(owned);
+      clearDeliveredPrompt(owned, delivery.sourceKey);
     }
     if (delivery.reply) clearReplyTarget(delivery.reply.scope, delivery.reply.id, delivery.reply.claim);
   }
 
-  /// Clears the composer text a successful delivery consumed, whether the run
-  /// is still on screen or the user reopened its thread (or New thread) before
-  /// the reply landed: the host took the prompt, so the composer must not keep
-  /// it. A newer draft the user typed meanwhile survives, and so does the next
-  /// thread's text.
-  function clearDeliveredPrompt(owned: { draftKey: string; draft: string }) {
+  /// Clears the composer text a successful delivery consumed: only the draft
+  /// slot the send came from still holds it. That slot is the created thread,
+  /// the thread the send went to, or the New thread draft row ("new" or an
+  /// unsent row) the user reopened before the reply landed. A newer draft, a
+  /// different New thread draft row, or another thread's text survives even
+  /// when it happens to read the same.
+  function clearDeliveredPrompt(
+    owned: { draftKey: string; draft: string },
+    sourceKey: string,
+  ) {
     if (promptLatest.current !== owned.draft) return;
-    const activeThreadId = activeThreadIdRef.current;
-    if (activeThreadId !== null && activeThreadId !== owned.draftKey) return;
+    const activeSlot = composerDraftKey();
+    if (activeSlot !== owned.draftKey && activeSlot !== sourceKey) return;
     setPrompt("");
     setComposerExpanded(false);
   }
@@ -9592,11 +9596,11 @@ export function App() {
     reply: ComposerSendReply | null,
   ) {
     const live = () => composerSend.isCurrent(requestId);
+    // The draft slot this send came from: the thread's draft, or the New
+    // thread draft row ("new" or an unsent row) that will create a thread.
+    const source = composerSend.draftOf(requestId);
     let target = thread;
     if (!target) {
-      // The New thread draft slot this send came from: "new" or the unsent
-      // row the user opened. A created thread takes that slot's prompt.
-      const source = composerSend.draftOf(requestId);
       const created = await request<{ thread: Thread }>("thread-create", {
         cwd: cwd || undefined,
         provider: selected,
@@ -9636,6 +9640,7 @@ export function App() {
       skipHandoff,
       idempotencyKey: crypto.randomUUID(),
       reply,
+      sourceKey: source?.draftKey ?? target.id,
     };
     composerSend.delivery(requestId, delivery);
     if (live()) {
@@ -10445,6 +10450,11 @@ export function App() {
   async function insertTabMention(tab: TabInfo) {
     const origin = originOf(tab.url);
     if (origin && !grants.includes(origin)) {
+      // Granting page access waits on the host while the user can edit the
+      // prompt or move to another draft slot, so the mention applies only
+      // while the composer it was picked from is still on screen unchanged.
+      const slot = composerDraftKey();
+      const draft = prompt;
       setTurnNotice(null);
       try {
         await grantOrigin(origin);
@@ -10453,6 +10463,7 @@ export function App() {
         setTurnNotice(`Page access was not granted for ${origin}; the tab mention was cancelled.`);
         return;
       }
+      if (composerDraftKey() !== slot || promptLatest.current !== draft) return;
     }
     insertMentionValue(tabMentionValue(tab));
   }

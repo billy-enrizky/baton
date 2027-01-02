@@ -1015,6 +1015,7 @@ const COMPOSER_SEND_GATE_COMMANDS = [
   "submit",
   "queue-add",
   "thread-create",
+  "tab-grant-create",
 ];
 
 /// Wraps chrome.runtime.sendMessage so one composer Send request can be held
@@ -3696,6 +3697,58 @@ async function proveComposerSendLifecycle(workspace: import("playwright").Page) 
     );
   }
 
+  // A held thread send whose text matches what the user typed in New thread
+  // while it was in flight: the late success clears only the thread's own
+  // draft slot, so the same text in the New thread composer and its saved
+  // draft survive (the old cleanup treated a New thread composer as the
+  // sender because no thread was on screen, and wiped its prompt).
+  await workspace.locator(`.sidebar [data-thread-id="${threadA}"]`).first().click();
+  await workspace.waitForFunction(
+    (id) =>
+      document
+        .querySelector('.sidebar .thread-row[aria-current="true"]')
+        ?.getAttribute("data-thread-id") === id,
+    threadA,
+    { timeout: 15000 },
+  );
+  await workspace.locator('textarea[name="prompt"]').fill("continue");
+  // The thread's earlier real reply may still be streaming, and a running
+  // turn queues the Send instead of submitting it: wait until the thread is
+  // idle so this send takes the direct submit path the gate holds.
+  await waitForSendState(workspace, "ready");
+  await holdComposerSendGate(workspace, "submit");
+  await workspace.locator('[data-action="send"]').click();
+  await waitComposerSendGateHeld(workspace, 1);
+  await waitComposerSendState(workspace, "sending");
+  await startNewThreadThroughModal(workspace);
+  await workspace.locator('textarea[name="prompt"]').fill("continue");
+  await workspace.evaluate(
+    () =>
+      new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve(null))),
+      ),
+  );
+  await resolveComposerSendGateHeld(workspace, {
+    ok: true,
+    response: { ok: true, result: null },
+  });
+  await settleTransitions(workspace);
+  await Bun.sleep(150);
+  const sameTextNew = await readDraftState(workspace);
+  if (
+    sameTextNew.prompt !== "continue" ||
+    sameTextNew.drafts.new !== "continue" ||
+    sameTextNew.drafts[threadA] !== undefined
+  ) {
+    throw new Error(
+      `a held thread send cleared the New thread prompt: ${JSON.stringify(sameTextNew)}`,
+    );
+  }
+  await workspace.locator('textarea[name="prompt"]').fill("");
+  await workspace
+    .locator('[data-drafts] [data-draft-id="new"]')
+    .waitFor({ state: "detached", timeout: 15000 });
+
   // A parked New thread send whose thread create fails after a newer New
   // thread draft took drafts.new keeps its text in its own unsent row. The
   // row belongs to the New thread composer: opening it switches away from an
@@ -3856,6 +3909,93 @@ async function proveComposerSendLifecycle(workspace: import("playwright").Page) 
       `clearing the New thread composer kept its draft: ${JSON.stringify(clearedNew)}`,
     );
   }
+
+  // A tab mention that waits on page access must apply only while the
+  // composer slot and draft it was picked from are still on screen: switching
+  // to another thread (or editing) while the grant waits leaves that thread's
+  // prompt and saved draft untouched.
+  const staleMentionUrl = `${tabUrl}?mention-stale=1`;
+  const staleMentionTabId = await workspace.evaluate(async (url) => {
+    const tab = await chrome.tabs.create({ url, active: false });
+    return tab.id ?? null;
+  }, staleMentionUrl);
+  if (staleMentionTabId === null) {
+    throw new Error("stale mention fixture tab was not created");
+  }
+  await waitForAsyncCondition(
+    workspace,
+    async ({ id, url }) => {
+      const tab = await chrome.tabs.get(id);
+      return tab.url === url;
+    },
+    { id: staleMentionTabId, url: staleMentionUrl },
+    "stale mention fixture tab load",
+  );
+  await workspace.locator(`.sidebar [data-thread-id="${threadA}"]`).first().click();
+  await workspace.waitForFunction(
+    (id) =>
+      document
+        .querySelector('.sidebar .thread-row[aria-current="true"]')
+        ?.getAttribute("data-thread-id") === id,
+    threadA,
+    { timeout: 15000 },
+  );
+  await holdComposerSendGate(workspace, "tab-grant-create");
+  await workspace.locator('textarea[name="prompt"]').fill("@tab:mention-stale");
+  const staleMentionRow = workspace.locator(
+    `[data-mention-tab="${staleMentionTabId}"]`,
+  );
+  await staleMentionRow.waitFor({ timeout: 15000 });
+  await staleMentionRow.click();
+  await waitComposerSendGateHeld(workspace, 1);
+  const grantCalls = await composerSendGateCalls(workspace, "tab-grant-create");
+  const grantCall = grantCalls[grantCalls.length - 1];
+  const staleOrigin = new URL(staleMentionUrl).origin;
+  if (grantCall?.args.origin !== staleOrigin) {
+    throw new Error(
+      `the tab mention did not ask to grant its origin: ${JSON.stringify(grantCalls)}`,
+    );
+  }
+  await workspace.locator(`.sidebar [data-thread-id="${otherId}"]`).first().click();
+  await workspace.waitForFunction(
+    (id) =>
+      document
+        .querySelector('.sidebar .thread-row[aria-current="true"]')
+        ?.getAttribute("data-thread-id") === id,
+    otherId,
+    { timeout: 15000 },
+  );
+  await workspace.locator('textarea[name="prompt"]').fill("other keeps its draft");
+  await releaseComposerSendGateHeld(workspace);
+  await settleTransitions(workspace);
+  await Bun.sleep(150);
+  const staleMention = await readDraftState(workspace);
+  if (
+    staleMention.prompt !== "other keeps its draft" ||
+    staleMention.drafts[otherId] !== "other keeps its draft" ||
+    staleMention.drafts[threadA] !== "@tab:mention-stale"
+  ) {
+    throw new Error(
+      `a stale tab mention changed another thread's draft: ${JSON.stringify(staleMention)}`,
+    );
+  }
+  await workspace.evaluate(async (origin) => {
+    const reply = await chrome.runtime.sendMessage({
+      type: "baton-request",
+      request: {
+        v: 1,
+        kind: "request",
+        id: 4291,
+        command: "tab-grant-revoke",
+        args: { origin },
+      },
+    });
+    if (!reply?.ok || !reply.response?.ok) throw new Error(JSON.stringify(reply));
+  }, staleOrigin);
+  await workspace.evaluate(async (id) => {
+    await chrome.tabs.remove(id).catch(() => undefined);
+  }, staleMentionTabId);
+
   await removeComposerSendGate(workspace);
 }
 

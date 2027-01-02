@@ -11,6 +11,7 @@
 /// in its own thread and a late success drops it, so the message is never
 /// lost and the thread on screen never changes.
 
+import { isNewThreadDraftKey } from "./drafts";
 import type { ReplyClaim } from "./replyQuote";
 
 export type ComposerSendPhase =
@@ -35,6 +36,10 @@ export type ComposerHandoff = {
 /// The exact host write a run sent. A failure keeps it so Try again replays
 /// the same payload and idempotency key. `reply` is the reply target the
 /// prompt quoted, kept so a successful replay clears exactly that target.
+/// `sourceKey` is the draft slot the send came from (a thread id, or the New
+/// thread draft row that created the thread), kept because a created thread
+/// takes the draft owner id over and the source row can no longer be read
+/// from the draft key alone.
 export type ComposerSendDelivery = {
   command: "submit" | "queue-add";
   threadId: string;
@@ -42,6 +47,7 @@ export type ComposerSendDelivery = {
   skipHandoff: boolean;
   idempotencyKey: string;
   reply: ComposerSendReply | null;
+  sourceKey: string;
 };
 
 /// A delivering run that a thread switch took off screen. Its host write is
@@ -117,13 +123,12 @@ export function beginComposerSend(
       delivery: null,
       error: null,
       // A new run on the same thread supersedes that thread's parked draft. A
-      // New thread run has not created its thread yet, so it leaves another
-      // New thread run's parked draft alone: that text belongs to its own
-      // future thread.
-      detached:
-        draftKey === "new"
-          ? state.detached
-          : state.detached.filter((entry) => entry.draftKey !== draftKey),
+      // New thread run (the "new" slot or an unsent draft row) has not
+      // created its thread yet, so it leaves other New thread runs' parked
+      // drafts alone: that text belongs to its own future thread.
+      detached: isNewThreadDraftKey(draftKey)
+        ? state.detached
+        : state.detached.filter((entry) => entry.draftKey !== draftKey),
     },
   };
 }

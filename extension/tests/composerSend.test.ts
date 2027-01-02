@@ -41,6 +41,7 @@ function delivery(overrides: Partial<ComposerSendDelivery> = {}): ComposerSendDe
     skipHandoff: false,
     idempotencyKey: "key-1",
     reply: null,
+    sourceKey: overrides.threadId ?? "thread-a",
     ...overrides,
   };
 }
@@ -493,7 +494,7 @@ describe("composer send state machine", () => {
     ]);
   });
 
-  test("a New thread send opened from an unsent slot is its own slot", () => {
+  test("an unsent slot send is a New thread send, not one thread", () => {
     const began = beginComposerSend(INITIAL_COMPOSER_SEND, "unsent:1", "parked");
     const parked = resetComposerSend(
       composerSendDelivering(began.state, 1),
@@ -501,18 +502,27 @@ describe("composer send state machine", () => {
     expect(parked.detached).toEqual([
       { requestId: 1, draftKey: "unsent:1", draft: "parked" },
     ]);
-    // A newer send on the slot the row opened supersedes its parked draft,
-    // while a send from the plain New thread slot leaves it alone.
-    expect(beginComposerSend(parked, "unsent:1", "edited").state.detached).toEqual([]);
-    const plainNew = beginComposerSend(parked, "new", "fresh");
-    expect(plainNew.state.detached).toEqual([
+    // A second send from that same unsent row still creates its own thread,
+    // so it leaves the first run's parked draft alone; a concrete thread send
+    // still supersedes its own parked draft.
+    const again = beginComposerSend(parked, "unsent:1", "edited");
+    expect(again.started).toBe(true);
+    expect(again.state.detached).toEqual([
       { requestId: 1, draftKey: "unsent:1", draft: "parked" },
     ]);
-    // The thread the late create makes still takes the parked draft over.
-    const renamed = composerSendThread(plainNew.state, 1, "thread-created");
+    // The thread the late create makes still takes the parked draft over, so
+    // its late failure hands the text back to that created thread.
+    const renamed = composerSendThread(again.state, 1, "thread-created");
     expect(renamed.detached).toEqual([
       { requestId: 1, draftKey: "thread-created", draft: "parked" },
     ]);
+    const late = composerSendFailed(
+      renamed,
+      1,
+      "Error: native host timed out (submit)",
+    );
+    expect(late.painted).toBe(false);
+    expect(late.draft).toEqual({ draftKey: "thread-created", draft: "parked" });
   });
 
   test("editing the prompt closes an awaiting preview and clears a failure", () => {

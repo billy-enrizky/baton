@@ -1190,7 +1190,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 43;
+pub const SCHEMA_VERSION: i64 = 44;
 const SCHEMA_UPGRADE_STEP: &str = concat!(
     "Another Baton release upgraded this store. Check `baton --version`. If it is older, ",
     "upgrade with `brew upgrade billy-enrizky/baton/baton` or ",
@@ -11574,6 +11574,53 @@ mod tests {
     fn schema_cookie(db: &Connection) -> i64 {
         db.query_row("PRAGMA schema_version", [], |row| row.get(0))
             .unwrap()
+    }
+
+    #[test]
+    fn a_sealed_schema_43_store_gains_the_audit_metadata_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        {
+            BatonStore::open(&path).unwrap();
+        }
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch("ALTER TABLE audit_events DROP COLUMN metadata;")
+                .unwrap();
+            let cookie = schema_cookie(&db);
+            db.execute(
+                "UPDATE schema_seal SET seal_version = 43, schema_version = ?1 WHERE singleton = 1",
+                params![cookie],
+            )
+            .unwrap();
+            db.pragma_update(None, "user_version", 43).unwrap();
+        }
+        let store = BatonStore::open(&path).unwrap();
+        let version: i64 = store
+            .db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert!(schema_is_sealed(&store.db));
+        let event = crate::audit::event_with_result_and_metadata(
+            "host_terminal",
+            "installation",
+            None,
+            None,
+            crate::audit::AuditAction::SpeechTranscribe,
+            &serde_json::json!({ "ok": true }),
+            "ok",
+            Some(&serde_json::json!({ "backend": "whisper", "bytes": 4, "duration_ms": 2 })),
+        )
+        .unwrap();
+        let row = store.append_audit_event(&event).unwrap();
+        assert_eq!(
+            row.metadata.as_deref(),
+            Some(r#"{"backend":"whisper","bytes":4,"duration_ms":2}"#)
+        );
+        let listed = store.list_audit_events(10).unwrap();
+        assert_eq!(listed[0].id, row.id);
+        assert_eq!(listed[0].metadata.as_deref(), row.metadata.as_deref());
     }
 
     #[test]

@@ -3386,8 +3386,9 @@ export function App() {
   const [mcpRestoreTargets, setMcpRestoreTargets] = useState<McpSyncHarnessId[]>(() =>
     defaultMcpSyncHarnesses(),
   );
-  const [skillTargets, setSkillTargets] = useState<SkillTarget[] | null>(null);
-  const [skillTargetsLoading, setSkillTargetsLoading] = useState(false);
+  const [skillTargets, setSkillTargets] = useState<SkillTarget[]>([]);
+  const skillTargetsLoad = useListLoadController();
+  const skillTargetsView = listLoadView(skillTargetsLoad.state);
   const [schedules, setSchedules] = useState<ScheduleRow[]>([]);
   const [schedulesLoaded, setSchedulesLoaded] = useState(false);
   const [scheduleQuery, setScheduleQuery] = useState("");
@@ -4966,10 +4967,9 @@ export function App() {
 
   useEffect(() => {
     if (!workspaceReady || workspaceSection !== "skills") return;
-    if (skillTargets === null) {
-      void refreshSkillTargets();
-    }
-  }, [workspaceReady, workspaceSection, skillTargets]);
+    if (skillTargetsLoad.state.phase !== "idle") return;
+    void refreshSkillTargets();
+  }, [workspaceReady, workspaceSection, skillTargetsLoad.state.phase]);
 
   function applyProfiles(catalog: ProfileCatalog) {
     setProfileCatalog(catalog);
@@ -5563,15 +5563,15 @@ export function App() {
   }
 
   async function refreshSkillTargets() {
-    setSkillTargetsLoading(true);
+    const requestId = skillTargetsLoad.begin();
     try {
       const page = await request<SkillTargetsPage>("skill-targets", {});
+      if (!skillTargetsLoad.isCurrent(requestId)) return;
       setSkillTargets(page.targets);
+      skillTargetsLoad.ok(requestId);
     } catch (caught) {
-      setSkillTargets([]);
-      setError(String(caught));
-    } finally {
-      setSkillTargetsLoading(false);
+      if (!skillTargetsLoad.isCurrent(requestId)) return;
+      skillTargetsLoad.fail(requestId, String(caught));
     }
   }
 
@@ -5583,7 +5583,7 @@ export function App() {
     const key = skillPublishKey(skill.source, skill.name);
     skillPublishActions.open(
       key,
-      defaultSkillPublishTarget(skill.source, skillTargets ?? []),
+      defaultSkillPublishTarget(skill.source, skillTargets),
     );
   }
 
@@ -13964,7 +13964,23 @@ export function App() {
           <div><strong>{localCounts.configuredHarnesses}/{localCounts.harnesses}</strong><span>Harness configs</span></div>
           <div><strong>{localCounts.diagnostics}</strong><span>File issues</span></div>
         </div>
-        {skillTargetsLoading ? (
+        {skillTargetsView.error ? (
+          <div
+            className="session-error skills-mcp__error"
+            role="alert"
+            data-skill-targets-error
+          >
+            <span>{transportDetailMessage(skillTargetsView.error)}</span>
+            <button
+              type="button"
+              className="session-error__retry"
+              data-action="retry-skill-targets"
+              onClick={() => void refreshSkillTargets()}
+            >
+              Try again
+            </button>
+          </div>
+        ) : skillTargetsView.busy ? (
           <LoadingLine className="workspace__detail">
             Loading publish targets...
           </LoadingLine>
@@ -14041,7 +14057,7 @@ export function App() {
                               >
                                 <label>
                                   <span>Publish to</span>
-                                  {skillTargetsLoading ? (
+                                  {skillTargetsView.busy ? (
                                     <LoadingLine className="workspace__detail">
                                       Loading targets...
                                     </LoadingLine>
@@ -14054,7 +14070,7 @@ export function App() {
                                       }
                                       disabled={row.busy}
                                     >
-                                      {(skillTargets ?? []).map((target) => (
+                                      {skillTargets.map((target) => (
                                         <option key={target.id} value={target.id}>
                                           {skillTargetLabel(target.id)}
                                         </option>
@@ -14102,7 +14118,7 @@ export function App() {
                                 data-action="open-skill-publish"
                                 data-skill-publish={skill.name}
                                 onClick={() => beginSkillPublishForm(skill)}
-                                disabled={(skillTargets?.length ?? 0) === 0}
+                                disabled={skillTargets.length === 0}
                                 title="Copy this skill into another harness global skills root. An existing copy is left untouched."
                               >
                                 <DownloadIcon aria-hidden width={13} height={13} />

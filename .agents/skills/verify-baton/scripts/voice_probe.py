@@ -42,6 +42,10 @@ out="$1"
 log="$(dirname "$0")/recorder.log"
 printf 'RIFFfake-voice-audio' > "$out"
 printf 'start\\n' >> "$log"
+(
+  trap 'printf "descendant-stopped\\n" >> "$log"; exit 0' TERM
+  while :; do sleep 1; done
+) </dev/null >/dev/null 2>&1 &
 while IFS= read -r line; do
   if [ "$line" = "q" ]; then
     printf 'stop-q\\n' >> "$log"
@@ -100,7 +104,15 @@ def recorder_stops(log: Path) -> int:
     )
 
 
-def audit_actions(home: Path) -> list[tuple[str, str]]:
+def recorder_descendants_stopped(log: Path) -> int:
+    if not log.is_file():
+        return 0
+    return sum(
+        1 for line in log.read_text().splitlines() if line == "descendant-stopped"
+    )
+
+
+def speech_audit_rows(home: Path) -> list[tuple[str, str, str]]:
     import sqlite3
 
     database = home / "baton.sqlite"
@@ -109,12 +121,24 @@ def audit_actions(home: Path) -> list[tuple[str, str]]:
     connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
     try:
         rows = connection.execute(
-            "SELECT action, payload_digest FROM audit_events WHERE action = ?",
+            "SELECT payload_digest, result, metadata FROM audit_events WHERE action = ?",
             ("speech.transcribe",),
         ).fetchall()
-        return [(row[0], row[1]) for row in rows]
+        return [(row[0], row[1], row[2] or "") for row in rows]
     finally:
         connection.close()
+
+
+def metadata_names_counts(metadata: str) -> bool:
+    try:
+        data = json.loads(metadata)
+    except ValueError:
+        return False
+    return (
+        isinstance(data.get("backend"), str)
+        and isinstance(data.get("bytes"), int)
+        and isinstance(data.get("duration_ms"), int)
+    )
 
 
 def main() -> int:
@@ -214,6 +238,12 @@ def main() -> int:
         checks.append(
             ("enter stopped the recorder child", recorder_stops(recorder_log) >= 1)
         )
+        checks.append(
+            (
+                "enter stopped the descendant left in the recorder group",
+                recorder_descendants_stopped(recorder_log) >= 1,
+            )
+        )
         clear_composer()
 
         # 3. `/voice <path>` transcribes an existing clip without a recorder.
@@ -293,7 +323,7 @@ def main() -> int:
         checks.append(
             (
                 "zero seconds is refused",
-                wait_screen("voice records for 1 to 300 seconds", 6.0),
+                wait_screen("voice records for 1 to 240 seconds", 6.0),
             )
         )
         probe.pump(master, 0.3, transcript)
@@ -329,12 +359,34 @@ def main() -> int:
         except OSError:
             pass
         exit_code = probe.reap(pid, 5)
-        rows = audit_actions(home)
+        rows = speech_audit_rows(home)
         checks.append(("speech.transcribe rows were audited", len(rows) >= 3))
         checks.append(
             (
                 "audit row stores a digest, not the transcript",
-                all(len(digest) == 64 for _, digest in rows),
+                all(len(digest) == 64 for digest, _, _ in rows),
+            )
+        )
+        checks.append(
+            (
+                "audit rows record the real result",
+                all(result in {"ok", "error"} for _, result, _ in rows)
+                and any(result == "ok" for _, result, _ in rows),
+            )
+        )
+        checks.append(
+            (
+                "audit metadata names backend, bytes, and duration",
+                len(rows) > 0 and all(metadata_names_counts(metadata) for _, _, metadata in rows),
+            )
+        )
+        checks.append(
+            (
+                "audit rows never store the transcript or the audio",
+                all(
+                    TRANSCRIPT not in metadata and "RIFFfake" not in metadata
+                    for _, _, metadata in rows
+                ),
             )
         )
         for path in (home, cwd):

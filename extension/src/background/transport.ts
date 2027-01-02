@@ -20,6 +20,9 @@ export const DEFAULT_TIMEOUT_MS = 15_000;
 export const LONG_TIMEOUT_MS = 120_000;
 export const TASKS_TIMEOUT_MS = 180_000;
 export const GIT_TIMEOUT_MS = 180_000;
+/// The host allows a local Whisper run 120 seconds and an endpoint request 60
+/// seconds; the transport waits past the slowest backend plus reply overhead.
+export const SPEECH_TIMEOUT_MS = 180_000;
 export const PING_RETRY_ATTEMPTS = 1;
 
 /// The native host can wait up to 15s for `baton serve`, spend 5s on its
@@ -50,6 +53,9 @@ const GIT_MUTATION_COMMANDS = new Set([
 export function timeoutForCommand(command: string, portWarmed: boolean): number {
   if (command === "tasks-list" || command === "task-start") {
     return TASKS_TIMEOUT_MS;
+  }
+  if (command === "speech-transcribe") {
+    return SPEECH_TIMEOUT_MS;
   }
   if (LONG_COMMANDS.has(command)) {
     return LONG_TIMEOUT_MS;

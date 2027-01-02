@@ -18568,6 +18568,19 @@ export function App() {
                     <DictateGlyph />
                   )}
                 </button>
+                {voice.phase === "requesting" ||
+                voice.phase === "recording" ||
+                voice.phase === "transcribing" ? (
+                  <button
+                    type="button"
+                    className="composer__voice-cancel"
+                    data-action="cancel-dictate"
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => cancelDictation()}
+                  >
+                    Cancel
+                  </button>
+                ) : null}
                 {voice.phase === "recording" ? (
                   <span className="composer__voice-clock" data-voice-clock aria-live="off">
                     {voiceElapsedText(

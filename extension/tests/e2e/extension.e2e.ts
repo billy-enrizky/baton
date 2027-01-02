@@ -5388,6 +5388,9 @@ async function proveDictationLifecycle(workspace: import("playwright").Page) {
         errorRole: error?.getAttribute("role") ?? null,
         retry: error?.querySelector('[data-action="retry-dictate"]') !== null,
         cancel: error?.querySelector('[data-action="cancel-dictate"]') !== null,
+        activeCancel: Array.from(
+          document.querySelectorAll('[data-action="cancel-dictate"]'),
+        ).some((node) => node.closest("[data-voice-error]") === null),
         prompt: textarea?.value ?? "",
         focused: document.activeElement === textarea,
         selectionStart: textarea?.selectionStart ?? null,
@@ -5477,7 +5480,8 @@ async function proveDictationLifecycle(workspace: import("playwright").Page) {
     denied.banner !== "" ||
     denied.busy !== null ||
     denied.buttonSpinner ||
-    denied.disabled
+    denied.disabled ||
+    denied.activeCancel
   ) {
     throw new Error(
       `a denied microphone lost its retry: ${JSON.stringify(denied)}`,
@@ -5519,6 +5523,67 @@ async function proveDictationLifecycle(workspace: import("playwright").Page) {
       `cancel dictation left state behind: ${JSON.stringify(canceled)}`,
     );
   }
+  // Cancel is available during active dictation: cancelling a recording
+  // discards the clip without a transcription request, and cancelling a
+  // pending transcription drops the late reply.
+  await promptBox.fill("Keep this");
+  const callsBeforeCancel = (await speechGateCalls(workspace)).length;
+  await dictateButton.click();
+  await waitVoiceState("recording");
+  const recordingCancel = await readVoiceState();
+  if (!recordingCancel.activeCancel) {
+    throw new Error(
+      `recording has no Cancel control: ${JSON.stringify(recordingCancel)}`,
+    );
+  }
+  await workspace.locator('[data-action="cancel-dictate"]').click();
+  await waitVoiceState("idle");
+  const cancelledRecording = await readVoiceState();
+  if (
+    cancelledRecording.prompt !== "Keep this" ||
+    cancelledRecording.errorText !== null ||
+    cancelledRecording.statusText !== null ||
+    cancelledRecording.activeCancel ||
+    (await speechGateCalls(workspace)).length !== callsBeforeCancel
+  ) {
+    throw new Error(
+      `cancel recording left state behind: ${JSON.stringify(cancelledRecording)}`,
+    );
+  }
+  await promptBox.fill("Hold on");
+  await dictateButton.click();
+  await waitVoiceState("recording");
+  await Bun.sleep(350);
+  await holdSpeechGate(workspace);
+  await dictateButton.click();
+  await waitVoiceState("transcribing");
+  await waitSpeechGateHeld(workspace, 1);
+  const transcribingCancel = await readVoiceState();
+  if (!transcribingCancel.activeCancel) {
+    throw new Error(
+      `transcribing has no Cancel control: ${JSON.stringify(transcribingCancel)}`,
+    );
+  }
+  await workspace.locator('[data-action="cancel-dictate"]').click();
+  await waitVoiceState("idle");
+  await resolveSpeechGateHeld(workspace, {
+    ok: true,
+    response: { ok: true, result: { text: "late words" } },
+  });
+  await Bun.sleep(100);
+  const cancelledTranscription = await readVoiceState();
+  if (
+    cancelledTranscription.prompt !== "Hold on" ||
+    cancelledTranscription.errorText !== null ||
+    cancelledTranscription.statusText !== null ||
+    cancelledTranscription.banner !== ""
+  ) {
+    throw new Error(
+      `a cancelled transcription changed the draft: ${JSON.stringify(cancelledTranscription)}`,
+    );
+  }
+  await promptBox.fill("");
+
   // Recording shows a Stop control, never a spinner; stopping holds the host
   // request with the shared spinner and aria-busy, then inserts the
   // transcript at the caret and refocuses the composer.
@@ -5544,6 +5609,7 @@ async function proveDictationLifecycle(workspace: import("playwright").Page) {
     recording.clock === null ||
     !/^0:0\d$/.test(recording.clock) ||
     recording.statusText !== null ||
+    !recording.activeCancel ||
     recording.banner !== ""
   ) {
     throw new Error(
@@ -5563,6 +5629,7 @@ async function proveDictationLifecycle(workspace: import("playwright").Page) {
     !transcribing.buttonSpinner ||
     transcribing.statusText !== "Transcribing..." ||
     !transcribing.statusSpinner ||
+    !transcribing.activeCancel ||
     transcribing.clock !== null ||
     transcribing.banner !== ""
   ) {

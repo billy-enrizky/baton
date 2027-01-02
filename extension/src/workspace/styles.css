@@ -7844,6 +7844,23 @@ details[open] > summary > .disclosure-chevron {
   line-height: 16px;
 }
 
+.composer__voice-cancel {
+  flex: 0 0 auto;
+  height: 26px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--surface-raised);
+  color: var(--canvas-text);
+  padding: 0 10px;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.composer__voice-cancel:hover {
+  background: var(--surface-hover);
+}
+
 .workspace-shell[data-choose-project="false"][data-section="threads"] .composer__controls {
   display: flex;
   flex: 0 1 auto;

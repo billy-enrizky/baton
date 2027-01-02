@@ -33,63 +33,73 @@ export async function startVoiceCapture(options: {
       noiseSuppression: true,
     },
   });
-  const Context = audioContextCtor();
-  const context = new Context();
-  const source = context.createMediaStreamSource(stream);
-  const processor = context.createScriptProcessor(4096, 1, 1);
-  const sink = context.createGain();
-  sink.gain.value = 0;
-  const chunks: Float32Array[] = [];
-  let released = false;
-  let limitFired = false;
-  let limitTimer: ReturnType<typeof setTimeout> | null = null;
+  // Anything that throws after the microphone grant must release it here:
+  // the caller never receives a capture handle that could stop the tracks.
+  let context: AudioContext | null = null;
+  try {
+    const Context = audioContextCtor();
+    const audioContext = new Context();
+    context = audioContext;
+    const source = audioContext.createMediaStreamSource(stream);
+    const processor = audioContext.createScriptProcessor(4096, 1, 1);
+    const sink = audioContext.createGain();
+    sink.gain.value = 0;
+    const chunks: Float32Array[] = [];
+    let released = false;
+    let limitFired = false;
+    let limitTimer: ReturnType<typeof setTimeout> | null = null;
 
-  const release = () => {
-    if (released) return;
-    released = true;
-    if (limitTimer !== null) {
-      clearTimeout(limitTimer);
-      limitTimer = null;
+    const release = () => {
+      if (released) return;
+      released = true;
+      if (limitTimer !== null) {
+        clearTimeout(limitTimer);
+        limitTimer = null;
+      }
+      processor.onaudioprocess = null;
+      try {
+        source.disconnect();
+        processor.disconnect();
+        sink.disconnect();
+      } catch {
+        // Already disconnected by the browser.
+      }
+      for (const track of stream.getTracks()) track.stop();
+      void audioContext.close().catch(() => undefined);
+    };
+
+    processor.onaudioprocess = (event) => {
+      if (released) return;
+      const input = event.inputBuffer.getChannelData(0);
+      chunks.push(new Float32Array(input));
+    };
+    source.connect(processor);
+    processor.connect(sink);
+    sink.connect(audioContext.destination);
+    if (audioContext.state === "suspended") {
+      await audioContext.resume().catch(() => undefined);
     }
-    processor.onaudioprocess = null;
-    try {
-      source.disconnect();
-      processor.disconnect();
-      sink.disconnect();
-    } catch {
-      // Already disconnected by the browser.
-    }
+    limitTimer = setTimeout(() => {
+      if (limitFired || released) return;
+      limitFired = true;
+      options.onLimit?.();
+    }, VOICE_MAX_MS);
+
+    const sampleRate = audioContext.sampleRate;
+    return {
+      stop() {
+        if (released) return null;
+        release();
+        return encodeVoiceClip(chunks, sampleRate);
+      },
+      cancel() {
+        release();
+        chunks.length = 0;
+      },
+    };
+  } catch (error) {
     for (const track of stream.getTracks()) track.stop();
-    void context.close().catch(() => undefined);
-  };
-
-  processor.onaudioprocess = (event) => {
-    if (released) return;
-    const input = event.inputBuffer.getChannelData(0);
-    chunks.push(new Float32Array(input));
-  };
-  source.connect(processor);
-  processor.connect(sink);
-  sink.connect(context.destination);
-  if (context.state === "suspended") {
-    await context.resume().catch(() => undefined);
+    if (context) void context.close().catch(() => undefined);
+    throw error;
   }
-  limitTimer = setTimeout(() => {
-    if (limitFired || released) return;
-    limitFired = true;
-    options.onLimit?.();
-  }, VOICE_MAX_MS);
-
-  const sampleRate = context.sampleRate;
-  return {
-    stop() {
-      if (released) return null;
-      release();
-      return encodeVoiceClip(chunks, sampleRate);
-    },
-    cancel() {
-      release();
-      chunks.length = 0;
-    },
-  };
 }

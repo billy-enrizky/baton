@@ -5,6 +5,7 @@ import {
   GIT_TIMEOUT_MS,
   NATIVE_HOST_UNAVAILABLE,
   PING_TIMEOUT_MS,
+  SPEECH_TIMEOUT_MS,
   createNativeTransport,
   timeoutForCommand,
   timeoutResetDisposition,
@@ -101,6 +102,15 @@ describe("native transport timing", () => {
     expect(timeoutForCommand("ping", false)).toBe(COLD_START_TIMEOUT_MS);
     expect(timeoutForCommand("ping", true)).toBe(PING_TIMEOUT_MS);
     expect(timeoutForCommand("git-push", true)).toBe(GIT_TIMEOUT_MS);
+    expect(timeoutForCommand("threads", true)).toBe(DEFAULT_TIMEOUT_MS);
+  });
+
+  it("waits past the slowest speech backend for a transcription reply", () => {
+    // The host allows Whisper 120s and the OpenAI endpoint 60s; a warmed port
+    // must not cut the request off at the 15s default.
+    expect(SPEECH_TIMEOUT_MS).toBeGreaterThan(120_000);
+    expect(timeoutForCommand("speech-transcribe", true)).toBe(SPEECH_TIMEOUT_MS);
+    expect(timeoutForCommand("speech-transcribe", false)).toBe(SPEECH_TIMEOUT_MS);
     expect(timeoutForCommand("threads", true)).toBe(DEFAULT_TIMEOUT_MS);
   });
 

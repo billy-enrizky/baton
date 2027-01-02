@@ -118,6 +118,7 @@ pub enum AuditAction {
     FileDelete,
     RemotePair,
     RemoteRevoke,
+    SpeechTranscribe,
 }
 
 impl AuditAction {
@@ -207,6 +208,7 @@ impl AuditAction {
             AuditAction::FileDelete => "file.delete",
             AuditAction::RemotePair => "remote.pair",
             AuditAction::RemoteRevoke => "remote.revoke",
+            AuditAction::SpeechTranscribe => "speech.transcribe",
         }
     }
 
@@ -233,9 +235,9 @@ impl AuditAction {
             | AuditAction::ProjectTerminalUntrust
             | AuditAction::ProjectSetup
             | AuditAction::ProjectTeardown => ADMIN_SCOPE,
-            AuditAction::ProjectCreate
-            | AuditAction::WorktreeCreate
-            | AuditAction::FolderPick => OPERATE_SCOPE,
+            AuditAction::ProjectCreate | AuditAction::WorktreeCreate | AuditAction::FolderPick => {
+                OPERATE_SCOPE
+            }
             AuditAction::TurnSubmit | AuditAction::ScheduleTrigger | AuditAction::LimitResume => {
                 OPERATE_SCOPE
             }
@@ -294,7 +296,8 @@ impl AuditAction {
             | AuditAction::HarnessInstall
             | AuditAction::FileWrite
             | AuditAction::FileCreate
-            | AuditAction::FileDelete => OPERATE_SCOPE,
+            | AuditAction::FileDelete
+            | AuditAction::SpeechTranscribe => OPERATE_SCOPE,
         }
     }
 }
@@ -340,6 +343,32 @@ pub fn event_with_result(
     payload: &Value,
     result: &str,
 ) -> Result<NewAuditEvent> {
+    event_with_result_and_metadata(
+        actor,
+        environment,
+        target,
+        thread_id,
+        action,
+        payload,
+        result,
+        None,
+    )
+}
+
+/// An event with a readable result and a readable metadata document stored
+/// beside the payload digest. Metadata holds only non-sensitive fields the
+/// operator may read back; the payload itself stays digested.
+#[allow(clippy::too_many_arguments)]
+pub fn event_with_result_and_metadata(
+    actor: &str,
+    environment: &str,
+    target: Option<&str>,
+    thread_id: Option<&str>,
+    action: AuditAction,
+    payload: &Value,
+    result: &str,
+    metadata: Option<&Value>,
+) -> Result<NewAuditEvent> {
     Ok(NewAuditEvent {
         actor: actor.to_string(),
         environment: environment.to_string(),
@@ -351,6 +380,7 @@ pub fn event_with_result(
         payload_digest: payload_digest(payload)?,
         result: result.to_string(),
         retention: DURABLE_RETENTION.to_string(),
+        metadata: metadata.map(serde_json::to_string).transpose()?,
     })
 }
 
@@ -380,7 +410,7 @@ pub fn grant_event_with_result(
     payload: &Value,
     result: &str,
 ) -> Result<NewAuditEvent> {
-    let mut event = event_with_result(
+    grant_event_with_result_and_metadata(
         actor,
         environment,
         target,
@@ -388,6 +418,32 @@ pub fn grant_event_with_result(
         action,
         payload,
         result,
+        None,
+    )
+}
+
+/// A grant event whose readable result and metadata describe the operation
+/// outcome rather than a flat `ok` and a digest alone.
+#[allow(clippy::too_many_arguments)]
+pub fn grant_event_with_result_and_metadata(
+    actor: &str,
+    environment: &str,
+    target: Option<&str>,
+    thread_id: Option<&str>,
+    action: AuditAction,
+    payload: &Value,
+    result: &str,
+    metadata: Option<&Value>,
+) -> Result<NewAuditEvent> {
+    let mut event = event_with_result_and_metadata(
+        actor,
+        environment,
+        target,
+        thread_id,
+        action,
+        payload,
+        result,
+        metadata,
     )?;
     event.confirmation = SOCKET_GRANT_CONFIRMATION.to_string();
     Ok(event)
@@ -694,5 +750,11 @@ mod tests {
         );
         assert_eq!(AuditAction::QueueClear.as_str(), "queue.clear");
         assert_eq!(AuditAction::ThreadFork.as_str(), "thread.fork");
+    }
+
+    #[test]
+    fn speech_transcribe_maps_to_the_operate_scope() {
+        assert_eq!(AuditAction::SpeechTranscribe.as_str(), "speech.transcribe");
+        assert_eq!(AuditAction::SpeechTranscribe.scope(), OPERATE_SCOPE);
     }
 }

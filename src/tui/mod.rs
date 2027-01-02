@@ -59,6 +59,7 @@ pub(crate) mod diff_render;
 mod file_preview;
 mod image_preview;
 mod markdown;
+mod voice;
 
 use viewport::wrapped_rows;
 
@@ -344,6 +345,10 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ),
     ("/git", "inspect, commit, or push the repository"),
     ("/compact", "compact the conversation to free context"),
+    (
+        "/voice",
+        "dictate a prompt or transcribe an audio file: /voice, /voice 30, or /voice <path>",
+    ),
     ("/context", "show context usage"),
     ("/init", "create a CLAUDE.md memory file"),
     ("/export", "export the conversation"),
@@ -3466,6 +3471,20 @@ pub struct TuiState {
     compact_receiver: std::sync::mpsc::Receiver<CompactEvent>,
     compact_request: u64,
     compact_running: bool,
+    voice_sender: std::sync::mpsc::Sender<voice::VoiceEvent>,
+    voice_receiver: std::sync::mpsc::Receiver<voice::VoiceEvent>,
+    voice_request: u64,
+    voice_phase: Option<voice::VoicePhase>,
+    /// The recorder child shared with the worker stopping it. It stays here
+    /// until cleanup finishes so quitting can still end the recorder.
+    voice_recorder: Option<Arc<Mutex<Option<voice::RecorderChild>>>>,
+    /// The temporary clip directory removed when the request settles or the
+    /// TUI exits.
+    voice_temp: Option<std::path::PathBuf>,
+    /// Cooperative cancel for the transcription worker in flight.
+    voice_cancel: Option<crate::speech::SpeechCancel>,
+    /// Recorder cleanup and transcription workers joined during shutdown.
+    voice_workers: Vec<std::thread::JoinHandle<()>>,
     /// A compaction chosen during a running turn, by thread, to run when that
     /// thread's turn finishes.
     pending_compacts: std::collections::HashMap<String, PendingCompact>,
@@ -3732,6 +3751,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
     let (orchestration_sender, orchestration_receiver) = std::sync::mpsc::channel();
     let (native_rewind_sender, native_rewind_receiver) = std::sync::mpsc::channel();
     let (compact_sender, compact_receiver) = std::sync::mpsc::channel();
+    let (voice_sender, voice_receiver) = std::sync::mpsc::channel();
     let (files_picker_sender, files_picker_receiver) = std::sync::mpsc::channel();
     let (worktree_picker_sender, worktree_picker_receiver) = std::sync::mpsc::channel();
     let (doctor_sender, doctor_receiver) = std::sync::mpsc::channel();
@@ -3980,6 +4000,14 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         compact_receiver,
         compact_request: 0,
         compact_running: false,
+        voice_sender,
+        voice_receiver,
+        voice_request: 0,
+        voice_phase: None,
+        voice_recorder: None,
+        voice_temp: None,
+        voice_cancel: None,
+        voice_workers: Vec::new(),
         pending_compacts: std::collections::HashMap::new(),
         pending_commands: std::collections::HashMap::new(),
         native_rewind_request: 0,
@@ -4316,437 +4344,450 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
     )?;
     frames_drawn += 1;
     let mut last_terminal_draw = Instant::now();
-    while !state.quit {
-        // Engine lifecycle first. A TurnStarted applied after a provider
-        // question would clear the freshly queued overlay before it renders.
-        while let Ok(event) = engine_event_receiver.try_recv() {
-            apply_engine_event(&mut state, &store, event, &engine_command_sender);
-            redraw = true;
-        }
-        while let Ok((event_thread, event)) = turn_event_receiver.try_recv() {
-            apply_turn_event_for_thread(&mut state, event_thread, event);
-            redraw = true;
-        }
-        while let Ok(event) = orchestration_receiver.try_recv() {
-            apply_orchestration_event(&mut state, &store, event);
-            redraw = true;
-        }
-        while let Ok(event) = native_rewind_receiver.try_recv() {
-            apply_native_rewind_event(&mut state, &store, event);
-            redraw = true;
-        }
-        if expire_native_rewind(&mut state) {
-            redraw = true;
-        }
-        while let Ok(event) = state.compact_receiver.try_recv() {
-            apply_compact_event(&mut state, event);
-            redraw = true;
-        }
-        while let Ok(event) = state.local_import_receiver.try_recv() {
-            apply_local_import_event(&mut state, event);
-            redraw = true;
-        }
-        let mut files_events = Vec::new();
-        while let Ok(event) = state.files_picker_receiver.try_recv() {
-            files_events.push(event);
-        }
-        if !files_events.is_empty() {
-            redraw = true;
-        }
-        for event in files_events {
-            apply_files_picker_event(&mut state, event);
-        }
-        let mut worktree_loaded = false;
-        while let Ok(event) = state.worktree_picker_receiver.try_recv() {
-            apply_worktree_picker_event(&mut state, event);
-            worktree_loaded = true;
-            redraw = true;
-        }
-        while let Ok(event) = state.doctor_receiver.try_recv() {
-            apply_doctor_report_event(&mut state, event);
-            redraw = true;
-        }
-        while let Ok(event) = state.doctor_update_receiver.try_recv() {
-            apply_doctor_update_event(&mut state, event);
-            redraw = true;
-        }
-        if worktree_loaded {
-            replay_pending_worktree_keys(&mut state, &store, &engine_command_sender);
-        }
-        while let Ok(event) = state.task_folder_receiver.try_recv() {
-            apply_task_folder_event(&mut state, &store, event);
-            redraw = true;
-        }
-        while let Ok(event) = state.sessions_picker_receiver.try_recv() {
-            apply_sessions_picker_event(&mut state, event);
-            redraw = true;
-        }
-        while let Ok(event) = state.registry_picker_receiver.try_recv() {
-            apply_registry_picker_event(&mut state, event);
-            redraw = true;
-        }
-        while let Ok(event) = state.skills_registry_receiver.try_recv() {
-            apply_skills_registry_picker_event(&mut state, &store, event);
-            redraw = true;
-        }
-        while let Ok(event) = state.file_ref_receiver.try_recv() {
-            apply_file_ref_event(&mut state, event);
-            redraw = true;
-        }
-        while let Ok(event) = state.issue_picker_receiver.try_recv() {
-            apply_issue_picker_event(&mut state, event);
-            redraw = true;
-        }
-        while let Ok(event) = state.remote_receiver.try_recv() {
-            apply_remote_event(&mut state, event);
-            redraw = true;
-        }
-        let mut grep_events = Vec::new();
-        while let Ok(event) = state.grep_picker_receiver.try_recv() {
-            grep_events.push(event);
-        }
-        if !grep_events.is_empty() {
-            redraw = true;
-        }
-        for event in grep_events {
-            apply_grep_picker_event(&mut state, event);
-        }
-        while let Ok(event) = state.shell_receiver.try_recv() {
-            apply_shell_event(&mut state, &store, event);
-            redraw = true;
-        }
-        while let Ok(event) = state.setup_receiver.try_recv() {
-            apply_setup_event(&mut state, event);
-            redraw = true;
-        }
-        while let Ok(event) = state.project_clone_receiver.try_recv() {
-            apply_project_clone_event(&mut state, &store, event);
-            redraw = true;
-        }
-        while let Ok(event) = state.worktree_cleanup_receiver.try_recv() {
-            apply_worktree_cleanup_event(&mut state, &store, event);
-            redraw = true;
-        }
-        while let Ok(event) = state.ship_receiver.try_recv() {
-            apply_ship_event(&mut state, event);
-            redraw = true;
-        }
-        if let Some(open) = state.pending_editor_open.take() {
-            redraw = true;
-            let cwd = std::path::PathBuf::from(&state.thread.cwd);
-            match suspend_tui(&mut terminal) {
-                Ok(()) => {
-                    let run_result = open.command.run(&cwd);
-                    resume_tui(&mut terminal)?;
-                    state.background_probe_at = Some(Instant::now() + BACKGROUND_RECHECK_DELAY);
-                    state.notice = Some(match run_result {
-                        Ok(()) => format!("opened {}", open.label),
-                        Err(error) => crate::sanitize::sanitize_terminal_text(&format!(
-                            "editor failed: {error}"
-                        ))
-                        .into_owned(),
-                    });
-                }
-                Err(error) => {
-                    let _ = resume_tui(&mut terminal);
-                    state.notice = Some(
-                        crate::sanitize::sanitize_terminal_text(&format!(
-                            "editor launch failed: {error}"
-                        ))
-                        .into_owned(),
-                    );
+    let loop_result: Result<()> = (|| {
+        while !state.quit {
+            // Engine lifecycle first. A TurnStarted applied after a provider
+            // question would clear the freshly queued overlay before it renders.
+            while let Ok(event) = engine_event_receiver.try_recv() {
+                apply_engine_event(&mut state, &store, event, &engine_command_sender);
+                redraw = true;
+            }
+            while let Ok((event_thread, event)) = turn_event_receiver.try_recv() {
+                apply_turn_event_for_thread(&mut state, event_thread, event);
+                redraw = true;
+            }
+            while let Ok(event) = orchestration_receiver.try_recv() {
+                apply_orchestration_event(&mut state, &store, event);
+                redraw = true;
+            }
+            while let Ok(event) = native_rewind_receiver.try_recv() {
+                apply_native_rewind_event(&mut state, &store, event);
+                redraw = true;
+            }
+            if expire_native_rewind(&mut state) {
+                redraw = true;
+            }
+            while let Ok(event) = state.compact_receiver.try_recv() {
+                apply_compact_event(&mut state, event);
+                redraw = true;
+            }
+            while let Ok(event) = state.voice_receiver.try_recv() {
+                apply_voice_event(&mut state, &store, event);
+                redraw = true;
+            }
+            while let Ok(event) = state.local_import_receiver.try_recv() {
+                apply_local_import_event(&mut state, event);
+                redraw = true;
+            }
+            let mut files_events = Vec::new();
+            while let Ok(event) = state.files_picker_receiver.try_recv() {
+                files_events.push(event);
+            }
+            if !files_events.is_empty() {
+                redraw = true;
+            }
+            for event in files_events {
+                apply_files_picker_event(&mut state, event);
+            }
+            let mut worktree_loaded = false;
+            while let Ok(event) = state.worktree_picker_receiver.try_recv() {
+                apply_worktree_picker_event(&mut state, event);
+                worktree_loaded = true;
+                redraw = true;
+            }
+            while let Ok(event) = state.doctor_receiver.try_recv() {
+                apply_doctor_report_event(&mut state, event);
+                redraw = true;
+            }
+            while let Ok(event) = state.doctor_update_receiver.try_recv() {
+                apply_doctor_update_event(&mut state, event);
+                redraw = true;
+            }
+            if worktree_loaded {
+                replay_pending_worktree_keys(&mut state, &store, &engine_command_sender);
+            }
+            while let Ok(event) = state.task_folder_receiver.try_recv() {
+                apply_task_folder_event(&mut state, &store, event);
+                redraw = true;
+            }
+            while let Ok(event) = state.sessions_picker_receiver.try_recv() {
+                apply_sessions_picker_event(&mut state, event);
+                redraw = true;
+            }
+            while let Ok(event) = state.registry_picker_receiver.try_recv() {
+                apply_registry_picker_event(&mut state, event);
+                redraw = true;
+            }
+            while let Ok(event) = state.skills_registry_receiver.try_recv() {
+                apply_skills_registry_picker_event(&mut state, &store, event);
+                redraw = true;
+            }
+            while let Ok(event) = state.file_ref_receiver.try_recv() {
+                apply_file_ref_event(&mut state, event);
+                redraw = true;
+            }
+            while let Ok(event) = state.issue_picker_receiver.try_recv() {
+                apply_issue_picker_event(&mut state, event);
+                redraw = true;
+            }
+            while let Ok(event) = state.remote_receiver.try_recv() {
+                apply_remote_event(&mut state, event);
+                redraw = true;
+            }
+            let mut grep_events = Vec::new();
+            while let Ok(event) = state.grep_picker_receiver.try_recv() {
+                grep_events.push(event);
+            }
+            if !grep_events.is_empty() {
+                redraw = true;
+            }
+            for event in grep_events {
+                apply_grep_picker_event(&mut state, event);
+            }
+            while let Ok(event) = state.shell_receiver.try_recv() {
+                apply_shell_event(&mut state, &store, event);
+                redraw = true;
+            }
+            while let Ok(event) = state.setup_receiver.try_recv() {
+                apply_setup_event(&mut state, event);
+                redraw = true;
+            }
+            while let Ok(event) = state.project_clone_receiver.try_recv() {
+                apply_project_clone_event(&mut state, &store, event);
+                redraw = true;
+            }
+            while let Ok(event) = state.worktree_cleanup_receiver.try_recv() {
+                apply_worktree_cleanup_event(&mut state, &store, event);
+                redraw = true;
+            }
+            while let Ok(event) = state.ship_receiver.try_recv() {
+                apply_ship_event(&mut state, event);
+                redraw = true;
+            }
+            if let Some(open) = state.pending_editor_open.take() {
+                redraw = true;
+                let cwd = std::path::PathBuf::from(&state.thread.cwd);
+                match suspend_tui(&mut terminal) {
+                    Ok(()) => {
+                        let run_result = open.command.run(&cwd);
+                        resume_tui(&mut terminal)?;
+                        state.background_probe_at = Some(Instant::now() + BACKGROUND_RECHECK_DELAY);
+                        state.notice = Some(match run_result {
+                            Ok(()) => format!("opened {}", open.label),
+                            Err(error) => crate::sanitize::sanitize_terminal_text(&format!(
+                                "editor failed: {error}"
+                            ))
+                            .into_owned(),
+                        });
+                    }
+                    Err(error) => {
+                        let _ = resume_tui(&mut terminal);
+                        state.notice = Some(
+                            crate::sanitize::sanitize_terminal_text(&format!(
+                                "editor launch failed: {error}"
+                            ))
+                            .into_owned(),
+                        );
+                    }
                 }
             }
-        }
-        if let Some(login) = state.pending_login.take() {
-            redraw = true;
-            match suspend_tui(&mut terminal) {
-                Ok(()) => {
-                    let notice = match login {
-                        PendingLogin::Command { provider, command } => {
-                            println!("running: {}", command.join(" "));
-                            let mut child = std::process::Command::new(command[0]);
-                            child.args(&command[1..]);
-                            for name in crate::cli::login_env_removals(provider) {
-                                child.env_remove(name);
-                            }
-                            let run_result = child.status();
-                            crate::sanitize::sanitize_terminal_text(&match run_result {
-                                Ok(status) if status.success() => {
-                                    format!("{provider} login finished")
+            if let Some(login) = state.pending_login.take() {
+                redraw = true;
+                match suspend_tui(&mut terminal) {
+                    Ok(()) => {
+                        let notice = match login {
+                            PendingLogin::Command { provider, command } => {
+                                println!("running: {}", command.join(" "));
+                                let mut child = std::process::Command::new(command[0]);
+                                child.args(&command[1..]);
+                                for name in crate::cli::login_env_removals(provider) {
+                                    child.env_remove(name);
                                 }
-                                Ok(status) => format!("{provider} login exited with {status}"),
-                                Err(error) => format!("cannot run {}: {error}", command.join(" ")),
-                            })
-                            .into_owned()
-                        }
-                        PendingLogin::Antigravity => {
-                            println!("opening Antigravity Google sign-in...");
-                            match crate::antigravity_profile::login(&state.home) {
-                                Ok(summary) => summary,
-                                Err(error) => crate::sanitize::sanitize_terminal_text(&format!(
-                                    "Antigravity login failed: {error}"
-                                ))
-                                .into_owned(),
+                                let run_result = child.status();
+                                crate::sanitize::sanitize_terminal_text(&match run_result {
+                                    Ok(status) if status.success() => {
+                                        format!("{provider} login finished")
+                                    }
+                                    Ok(status) => format!("{provider} login exited with {status}"),
+                                    Err(error) => {
+                                        format!("cannot run {}: {error}", command.join(" "))
+                                    }
+                                })
+                                .into_owned()
                             }
-                        }
-                        PendingLogin::Logout { provider, command } => {
-                            println!("running: {}", command.join(" "));
-                            let run_result = std::process::Command::new(command[0])
-                                .args(&command[1..])
-                                .status();
-                            crate::sanitize::sanitize_terminal_text(&match run_result {
-                                Ok(status) if status.success() => format!(
-                                    "{provider} logout finished{}",
-                                    clear_signed_out_provider_sessions(
-                                        &store.lock().unwrap(),
-                                        provider
+                            PendingLogin::Antigravity => {
+                                println!("opening Antigravity Google sign-in...");
+                                match crate::antigravity_profile::login(&state.home) {
+                                    Ok(summary) => summary,
+                                    Err(error) => crate::sanitize::sanitize_terminal_text(
+                                        &format!("Antigravity login failed: {error}"),
                                     )
-                                ),
-                                Ok(status) => format!("{provider} logout exited with {status}"),
-                                Err(error) => {
-                                    format!("cannot run {}: {error}", command.join(" "))
+                                    .into_owned(),
                                 }
-                            })
-                            .into_owned()
-                        }
-                        PendingLogin::McpCommand { server, command } => {
-                            println!("running: {}", command.join(" "));
-                            let run_result = std::process::Command::new(&command[0])
-                                .args(&command[1..])
-                                .status();
-                            crate::sanitize::sanitize_terminal_text(&match run_result {
-                                Ok(status) if status.success() => {
-                                    format!("MCP login for {server} finished")
-                                }
-                                Ok(status) => mcp_login_failure_notice(&server, status),
-                                Err(error) => {
-                                    format!("cannot run {}: {error}", command.join(" "))
-                                }
-                            })
-                            .into_owned()
-                        }
-                        PendingLogin::AntigravityLogout => {
-                            match crate::antigravity_profile::logout(&state.home) {
-                                Ok(summary) => format!(
-                                    "{summary}{}",
-                                    clear_signed_out_provider_sessions(
-                                        &store.lock().unwrap(),
-                                        ProviderId::Antigravity
-                                    )
-                                ),
-                                Err(error) => crate::sanitize::sanitize_terminal_text(&format!(
-                                    "Antigravity logout failed: {error}"
-                                ))
-                                .into_owned(),
                             }
-                        }
-                    };
-                    resume_tui(&mut terminal)?;
-                    state.background_probe_at = Some(Instant::now() + BACKGROUND_RECHECK_DELAY);
-                    state.invalidate_config();
-                    state.notice = Some(notice);
-                }
-                Err(error) => {
-                    let _ = resume_tui(&mut terminal);
-                    state.notice = Some(
-                        crate::sanitize::sanitize_terminal_text(&format!(
-                            "login launch failed: {error}"
-                        ))
-                        .into_owned(),
-                    );
+                            PendingLogin::Logout { provider, command } => {
+                                println!("running: {}", command.join(" "));
+                                let run_result = std::process::Command::new(command[0])
+                                    .args(&command[1..])
+                                    .status();
+                                crate::sanitize::sanitize_terminal_text(&match run_result {
+                                    Ok(status) if status.success() => format!(
+                                        "{provider} logout finished{}",
+                                        clear_signed_out_provider_sessions(
+                                            &store.lock().unwrap(),
+                                            provider
+                                        )
+                                    ),
+                                    Ok(status) => format!("{provider} logout exited with {status}"),
+                                    Err(error) => {
+                                        format!("cannot run {}: {error}", command.join(" "))
+                                    }
+                                })
+                                .into_owned()
+                            }
+                            PendingLogin::McpCommand { server, command } => {
+                                println!("running: {}", command.join(" "));
+                                let run_result = std::process::Command::new(&command[0])
+                                    .args(&command[1..])
+                                    .status();
+                                crate::sanitize::sanitize_terminal_text(&match run_result {
+                                    Ok(status) if status.success() => {
+                                        format!("MCP login for {server} finished")
+                                    }
+                                    Ok(status) => mcp_login_failure_notice(&server, status),
+                                    Err(error) => {
+                                        format!("cannot run {}: {error}", command.join(" "))
+                                    }
+                                })
+                                .into_owned()
+                            }
+                            PendingLogin::AntigravityLogout => {
+                                match crate::antigravity_profile::logout(&state.home) {
+                                    Ok(summary) => format!(
+                                        "{summary}{}",
+                                        clear_signed_out_provider_sessions(
+                                            &store.lock().unwrap(),
+                                            ProviderId::Antigravity
+                                        )
+                                    ),
+                                    Err(error) => crate::sanitize::sanitize_terminal_text(
+                                        &format!("Antigravity logout failed: {error}"),
+                                    )
+                                    .into_owned(),
+                                }
+                            }
+                        };
+                        resume_tui(&mut terminal)?;
+                        state.background_probe_at = Some(Instant::now() + BACKGROUND_RECHECK_DELAY);
+                        state.invalidate_config();
+                        state.notice = Some(notice);
+                    }
+                    Err(error) => {
+                        let _ = resume_tui(&mut terminal);
+                        state.notice = Some(
+                            crate::sanitize::sanitize_terminal_text(&format!(
+                                "login launch failed: {error}"
+                            ))
+                            .into_owned(),
+                        );
+                    }
                 }
             }
-        }
-        if fire_due_limit_resume(&mut state, &store, &engine_command_sender) {
-            redraw = true;
-        }
-        if state.needs_animation() {
-            redraw = true;
-        }
-        let overlay_notify = match &state.overlay {
-            Overlay::Terminal { pane } => Some(pane.output_notify()),
-            _ => None,
-        };
-        let secondary_notify = state
-            .secondary_terminal
-            .as_ref()
-            .map(|pane| pane.output_notify());
-        let wait_for_output = async {
-            if terminal_frame_pending {
-                // A frame is already queued. Let output accumulate until the
-                // frame deadline instead of parsing every reader chunk.
-                std::future::pending::<()>().await;
+            if fire_due_limit_resume(&mut state, &store, &engine_command_sender) {
+                redraw = true;
+            }
+            if state.needs_animation() {
+                redraw = true;
+            }
+            let overlay_notify = match &state.overlay {
+                Overlay::Terminal { pane } => Some(pane.output_notify()),
+                _ => None,
+            };
+            let secondary_notify = state
+                .secondary_terminal
+                .as_ref()
+                .map(|pane| pane.output_notify());
+            let wait_for_output = async {
+                if terminal_frame_pending {
+                    // A frame is already queued. Let output accumulate until the
+                    // frame deadline instead of parsing every reader chunk.
+                    std::future::pending::<()>().await;
+                } else {
+                    match (overlay_notify, secondary_notify) {
+                        (Some(first), Some(second)) => {
+                            tokio::select! {
+                                _ = first.notified() => {}
+                                _ = second.notified() => {}
+                            }
+                        }
+                        (Some(only), None) | (None, Some(only)) => only.notified().await,
+                        (None, None) => std::future::pending::<()>().await,
+                    }
+                }
+            };
+            let interval = if terminal_frame_pending {
+                TERMINAL_FRAME_INTERVAL
+                    .saturating_sub(last_terminal_draw.elapsed())
+                    .max(Duration::from_millis(1))
             } else {
-                match (overlay_notify, secondary_notify) {
-                    (Some(first), Some(second)) => {
-                        tokio::select! {
-                            _ = first.notified() => {}
-                            _ = second.notified() => {}
+                state.poll_interval()
+            };
+            let wait = event_runtime.block_on(async {
+                tokio::select! {
+                    maybe = events.next() => TuiWait::Event(maybe),
+                    _ = wait_for_output => TuiWait::Output,
+                    _ = tokio::time::sleep(interval) => TuiWait::Timeout,
+                }
+            });
+            match wait {
+                TuiWait::Event(Some(Ok(event))) => {
+                    redraw = true;
+                    events_handled += 1;
+                    dispatch_terminal_event(&mut state, &store, &engine_command_sender, event);
+                    // A burst of keys or mouse motion should paint once. Drain the
+                    // events already queued, bounded so a continuous stream still
+                    // yields frames.
+                    let mut drained = 1;
+                    while drained < MAX_EVENTS_PER_FRAME {
+                        let next = event_runtime.block_on(async {
+                            tokio::time::timeout(EVENT_DRAIN_WAIT, events.next()).await
+                        });
+                        match next {
+                            Ok(Some(Ok(event))) => {
+                                drained += 1;
+                                events_handled += 1;
+                                dispatch_terminal_event(
+                                    &mut state,
+                                    &store,
+                                    &engine_command_sender,
+                                    event,
+                                );
+                            }
+                            _ => break,
                         }
                     }
-                    (Some(only), None) | (None, Some(only)) => only.notified().await,
-                    (None, None) => std::future::pending::<()>().await,
                 }
+                TuiWait::Event(Some(Err(error))) => return Err(error.into()),
+                TuiWait::Event(None) => std::thread::sleep(interval),
+                TuiWait::Output | TuiWait::Timeout => {}
             }
-        };
-        let interval = if terminal_frame_pending {
-            TERMINAL_FRAME_INTERVAL
-                .saturating_sub(last_terminal_draw.elapsed())
-                .max(Duration::from_millis(1))
-        } else {
-            state.poll_interval()
-        };
-        let wait = event_runtime.block_on(async {
-            tokio::select! {
-                maybe = events.next() => TuiWait::Event(maybe),
-                _ = wait_for_output => TuiWait::Output,
-                _ = tokio::time::sleep(interval) => TuiWait::Timeout,
-            }
-        });
-        match wait {
-            TuiWait::Event(Some(Ok(event))) => {
-                redraw = true;
-                events_handled += 1;
-                dispatch_terminal_event(&mut state, &store, &engine_command_sender, event);
-                // A burst of keys or mouse motion should paint once. Drain the
-                // events already queued, bounded so a continuous stream still
-                // yields frames.
-                let mut drained = 1;
-                while drained < MAX_EVENTS_PER_FRAME {
-                    let next = event_runtime.block_on(async {
-                        tokio::time::timeout(EVENT_DRAIN_WAIT, events.next()).await
-                    });
-                    match next {
-                        Ok(Some(Ok(event))) => {
-                            drained += 1;
-                            events_handled += 1;
-                            dispatch_terminal_event(
-                                &mut state,
-                                &store,
-                                &engine_command_sender,
-                                event,
-                            );
-                        }
-                        _ => break,
-                    }
-                }
-            }
-            TuiWait::Event(Some(Err(error))) => return Err(error.into()),
-            TuiWait::Event(None) => std::thread::sleep(interval),
-            TuiWait::Output | TuiWait::Timeout => {}
-        }
-        if refresh_workspace_warning(&mut state) {
-            redraw = true;
-        }
-        if state.trust_requests_checked_at.elapsed() >= TRUST_REQUEST_POLL_INTERVAL {
-            state.trust_requests_checked_at = Instant::now();
-            if refresh_trust_request_notice(&mut state, &store) {
+            if refresh_workspace_warning(&mut state) {
                 redraw = true;
             }
-        }
-        // The probe reads stdin itself, so it runs here, between waits, while
-        // no event-stream read is in flight. The idle gate makes a swallowed
-        // keystroke vanishingly unlikely.
-        if state
-            .background_probe_at
-            .is_some_and(|at| Instant::now() >= at)
-        {
-            state.background_probe_at = None;
-            if state.theme_choice == crate::config::ThemeChoice::Auto && !state.monochrome {
-                let detected = background::Probe::start().finish();
-                if apply_detected_background(&mut state, detected) {
+            if state.trust_requests_checked_at.elapsed() >= TRUST_REQUEST_POLL_INTERVAL {
+                state.trust_requests_checked_at = Instant::now();
+                if refresh_trust_request_notice(&mut state, &store) {
                     redraw = true;
                 }
             }
-        }
-        let mut terminal_changed = false;
-        if let Overlay::Terminal { pane } = &mut state.overlay {
-            let size = terminal.size()?;
-            let rows = size.height.saturating_sub(2).max(1);
-            match pane.resize(size.width.max(1), rows) {
-                Ok(changed) => terminal_changed |= changed,
-                Err(_) => terminal_changed = true,
+            // The probe reads stdin itself, so it runs here, between waits, while
+            // no event-stream read is in flight. The idle gate makes a swallowed
+            // keystroke vanishingly unlikely.
+            if state
+                .background_probe_at
+                .is_some_and(|at| Instant::now() >= at)
+            {
+                state.background_probe_at = None;
+                if state.theme_choice == crate::config::ThemeChoice::Auto && !state.monochrome {
+                    let detected = background::Probe::start().finish();
+                    if apply_detected_background(&mut state, detected) {
+                        redraw = true;
+                    }
+                }
             }
-            match pane.pump() {
-                Ok(changed) => terminal_changed |= changed,
-                Err(_) => terminal_changed = true,
-            }
-        }
-        if let Some(pane) = state.secondary_terminal.as_mut() {
-            let (width, height) = state.terminal_area.get();
-            if width > 0 && height > 2 {
-                match pane.resize(width, height - 2) {
+            let mut terminal_changed = false;
+            if let Overlay::Terminal { pane } = &mut state.overlay {
+                let size = terminal.size()?;
+                let rows = size.height.saturating_sub(2).max(1);
+                match pane.resize(size.width.max(1), rows) {
+                    Ok(changed) => terminal_changed |= changed,
+                    Err(_) => terminal_changed = true,
+                }
+                match pane.pump() {
                     Ok(changed) => terminal_changed |= changed,
                     Err(_) => terminal_changed = true,
                 }
             }
-            match pane.pump() {
-                Ok(changed) => terminal_changed |= changed,
-                Err(_) => terminal_changed = true,
+            if let Some(pane) = state.secondary_terminal.as_mut() {
+                let (width, height) = state.terminal_area.get();
+                if width > 0 && height > 2 {
+                    match pane.resize(width, height - 2) {
+                        Ok(changed) => terminal_changed |= changed,
+                        Err(_) => terminal_changed = true,
+                    }
+                }
+                match pane.pump() {
+                    Ok(changed) => terminal_changed |= changed,
+                    Err(_) => terminal_changed = true,
+                }
+            }
+            if terminal_changed {
+                terminal_frame_pending = true;
+            }
+            if terminal_frame_due(terminal_frame_pending, last_terminal_draw) {
+                redraw = true;
+            }
+            if state.background_repaint {
+                state.background_repaint = false;
+                // Swap the palette and clear the viewport the same way a focus
+                // gain does, so the next draw repaints every cell in the new
+                // background's colors instead of leaving stale ones behind.
+                terminal.backend_mut().set_background(state.background);
+                let size = terminal.size()?;
+                terminal.resize(Rect::new(0, 0, size.width, size.height))?;
+                redraw = true;
+            }
+            if state.focus_repaint {
+                state.focus_repaint = false;
+                // `Terminal::clear` reads the cursor position, which can race the
+                // event stream. A same-size resize clears the viewport and resets
+                // the buffers without that read, so the next draw repaints fully.
+                let size = terminal.size()?;
+                terminal.resize(Rect::new(0, 0, size.width, size.height))?;
+                redraw = true;
+            }
+            if redraw {
+                spinner_frame = (spinner_frame + 1) % SPINNER_FRAMES.len();
+                draw_tui_frame(
+                    &mut terminal,
+                    &state,
+                    spinner_frame,
+                    &mut previous_vs16_pairs,
+                )?;
+                frames_drawn += 1;
+                redraw = false;
+                last_terminal_draw = Instant::now();
+                terminal_frame_pending = false;
+            }
+            // Warm after the first frame and after any provider switch, so a
+            // harness bootstrap never delays the screen the user is looking at.
+            if state.client_refusal.is_none()
+                && state.warmed_provider.as_ref() != Some(&state.thread.provider_key)
+            {
+                state.warmed_provider = Some(state.thread.provider_key.clone());
+                let _ = engine_command_sender.send(EngineCommand::Warm {
+                    thread_id: state.thread.id.clone(),
+                    provider: state.thread.provider_key.clone(),
+                    cwd: state.thread.cwd.clone(),
+                });
+            }
+            if drop_hidden_terminal_focus(&mut state) {
+                redraw = true;
+            }
+            // Sample after the first draw so startup is never delayed by a sampler;
+            // the next frame shows the badge.
+            let previous_pressure = state.host_pressure.clone();
+            state.refresh_host_pressure();
+            if state.host_pressure != previous_pressure {
+                redraw = true;
             }
         }
-        if terminal_changed {
-            terminal_frame_pending = true;
-        }
-        if terminal_frame_due(terminal_frame_pending, last_terminal_draw) {
-            redraw = true;
-        }
-        if state.background_repaint {
-            state.background_repaint = false;
-            // Swap the palette and clear the viewport the same way a focus
-            // gain does, so the next draw repaints every cell in the new
-            // background's colors instead of leaving stale ones behind.
-            terminal.backend_mut().set_background(state.background);
-            let size = terminal.size()?;
-            terminal.resize(Rect::new(0, 0, size.width, size.height))?;
-            redraw = true;
-        }
-        if state.focus_repaint {
-            state.focus_repaint = false;
-            // `Terminal::clear` reads the cursor position, which can race the
-            // event stream. A same-size resize clears the viewport and resets
-            // the buffers without that read, so the next draw repaints fully.
-            let size = terminal.size()?;
-            terminal.resize(Rect::new(0, 0, size.width, size.height))?;
-            redraw = true;
-        }
-        if redraw {
-            spinner_frame = (spinner_frame + 1) % SPINNER_FRAMES.len();
-            draw_tui_frame(
-                &mut terminal,
-                &state,
-                spinner_frame,
-                &mut previous_vs16_pairs,
-            )?;
-            frames_drawn += 1;
-            redraw = false;
-            last_terminal_draw = Instant::now();
-            terminal_frame_pending = false;
-        }
-        // Warm after the first frame and after any provider switch, so a
-        // harness bootstrap never delays the screen the user is looking at.
-        if state.client_refusal.is_none()
-            && state.warmed_provider.as_ref() != Some(&state.thread.provider_key)
-        {
-            state.warmed_provider = Some(state.thread.provider_key.clone());
-            let _ = engine_command_sender.send(EngineCommand::Warm {
-                thread_id: state.thread.id.clone(),
-                provider: state.thread.provider_key.clone(),
-                cwd: state.thread.cwd.clone(),
-            });
-        }
-        if drop_hidden_terminal_focus(&mut state) {
-            redraw = true;
-        }
-        // Sample after the first draw so startup is never delayed by a sampler;
-        // the next frame shows the badge.
-        let previous_pressure = state.host_pressure.clone();
-        state.refresh_host_pressure();
-        if state.host_pressure != previous_pressure {
-            redraw = true;
-        }
-    }
+
+        Ok(())
+    })();
+
+    shutdown_voice_recording(&mut state);
+    loop_result?;
 
     if debug_frames {
         eprintln!("baton frames={frames_drawn} events={events_handled}");
@@ -10719,7 +10760,10 @@ fn restore_context(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, thread:
         return;
     }
     if let Some(window) = window {
-        state.context_windows.entry(thread.id.clone()).or_insert(window);
+        state
+            .context_windows
+            .entry(thread.id.clone())
+            .or_insert(window);
     }
     if let Some(used) = used {
         state.context_used.entry(thread.id.clone()).or_insert(used);
@@ -11785,6 +11829,7 @@ fn is_complete_command(input: &str) -> bool {
         (Some("/git"), Some("review" | "merge"), None) => true,
         (Some("/pane"), Some("close" | "focus"), None) => true,
         (Some("/pane"), Some("open"), Some(_)) => true,
+        (Some("/voice"), Some(value), None) => value.parse::<u64>().is_ok(),
         _ => false,
     }
 }
@@ -11985,6 +12030,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/turns", _) => Some("turns (no arguments)"),
         ("/memory", _) => Some("memory [--settings]"),
         ("/compact", _) => Some("compact (no arguments)"),
+        ("/voice", _) => Some("voice [seconds | <audio path>]"),
         ("/context", _) => Some("context (no arguments)"),
         ("/init", _) => Some("init (no arguments)"),
         ("/export", _) => Some("export (no arguments)"),
@@ -12097,6 +12143,15 @@ fn links_completion_rows(state: &TuiState) -> Vec<(String, String)> {
 fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestion> {
     let mut suggestions = Vec::new();
     match command {
+        "/voice" => {
+            for (seconds, description) in [
+                ("10", "record for 10 seconds"),
+                ("30", "record for 30 seconds"),
+                ("60", "record for 60 seconds"),
+            ] {
+                push_suggestion(&mut suggestions, command, seconds, description);
+            }
+        }
         "/skills" => {
             // The picker ranks rows by name, description, and source, so a
             // typed prefix narrows the names the completion offers and a
@@ -17126,6 +17181,28 @@ fn handle_key(
         && state.questions.is_empty()
     {
         paste_clipboard_image(state);
+        return;
+    }
+
+    // The recording hint names Enter and Esc, so those keys stay with the
+    // recorder even while an approval or question waits: Enter must never
+    // grant a tool request behind the recording controls.
+    let voice_recording = state
+        .voice_phase
+        .as_ref()
+        .is_some_and(voice::VoicePhase::is_recording);
+    if voice_recording && voice_stop_key(&key) {
+        stop_voice_recording(state, store);
+        return;
+    }
+    if (voice_recording
+        || matches!(
+            state.voice_phase,
+            Some(voice::VoicePhase::Transcribing { .. })
+        ))
+        && voice_cancel_key(&key)
+    {
+        cancel_voice(state);
         return;
     }
 
@@ -25262,6 +25339,490 @@ fn apply_compact_event(state: &mut TuiState, event: CompactEvent) {
     });
 }
 
+/// The longest a single `/voice` recording may run: 240 seconds of 16 kHz
+/// mono PCM16 (32,000 bytes per second) stays under the 8 MiB clip cap.
+const MAX_VOICE_SECONDS: u64 = 240;
+
+fn voice_usage_notice() -> String {
+    "usage: /voice, /voice <seconds>, or /voice <audio path>".to_string()
+}
+
+fn handle_voice_command(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    args: &[String],
+    raw_args: &str,
+) {
+    if args.is_empty() {
+        match &state.voice_phase {
+            Some(voice::VoicePhase::Recording(_)) => stop_voice_recording(state, store),
+            Some(voice::VoicePhase::Transcribing { .. }) => {
+                state.notice = Some("voice input is already transcribing".into());
+            }
+            None => start_voice_recording(state, None),
+        }
+        return;
+    }
+    if args.len() == 1 {
+        if let Ok(seconds) = args[0].parse::<u64>() {
+            if seconds == 0 || seconds > MAX_VOICE_SECONDS {
+                state.notice = Some(format!(
+                    "voice records for 1 to {MAX_VOICE_SECONDS} seconds | {}",
+                    voice_usage_notice()
+                ));
+            } else {
+                start_voice_recording(state, Some(seconds));
+            }
+            return;
+        }
+    }
+    let Some(raw) = voice_path_arg(raw_args) else {
+        state.notice = Some(voice_usage_notice());
+        return;
+    };
+    transcribe_voice_path(state, store, &raw);
+}
+
+/// Strips one pair of matching surrounding quotes from the raw `/voice`
+/// argument text without collapsing the whitespace inside it, so a quoted
+/// path such as `"/tmp/my  clip.wav"` keeps its double space.
+fn voice_path_arg(raw_args: &str) -> Option<String> {
+    let trimmed = raw_args.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let first = trimmed.chars().next()?;
+    let last = trimmed.chars().last()?;
+    if trimmed.len() >= 2 && ((first == '"' && last == '"') || (first == '\'' && last == '\'')) {
+        let inner = &trimmed[first.len_utf8()..trimmed.len() - last.len_utf8()];
+        return (!inner.is_empty()).then(|| inner.to_string());
+    }
+    Some(trimmed.to_string())
+}
+
+fn voice_audit_environment(state: &TuiState) -> String {
+    crate::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into())
+}
+
+/// Writes one `speech.transcribe` row from the worker that ran the request,
+/// so the row exists even when the UI exits before draining the result. The
+/// row keeps the real outcome and readable metadata, never the audio or the
+/// recognized text.
+fn write_voice_audit(
+    store: &Arc<Mutex<BatonStore>>,
+    environment: &str,
+    thread_id: &str,
+    audit: &crate::speech::SpeechAudit,
+) {
+    let metadata = audit.metadata_json();
+    let event = match crate::audit::event_with_result_and_metadata(
+        crate::audit::TUI_ACTOR,
+        environment,
+        Some("speech"),
+        Some(thread_id),
+        crate::audit::AuditAction::SpeechTranscribe,
+        &audit.payload_json(),
+        audit.result(),
+        Some(&metadata),
+    ) {
+        Ok(event) => event,
+        Err(error) => {
+            eprintln!("baton: speech transcription audit event not built: {error}");
+            return;
+        }
+    };
+    if let Err(error) = store.lock().unwrap().append_audit_event(&event) {
+        eprintln!("baton: speech transcription audit row not saved: {error}");
+    }
+}
+
+/// Stops the recorder and marks the shared handle spent so a later stop, or
+/// shutdown, sees that cleanup already ran.
+fn stop_shared_recorder(recorder: &Arc<Mutex<Option<voice::RecorderChild>>>) {
+    let mut guard = recorder.lock().unwrap();
+    if let Some(child) = guard.as_mut() {
+        voice::stop_recorder(child);
+    }
+    *guard = None;
+}
+
+/// Reaps finished voice workers so handles do not accumulate in a long
+/// session. Only a worker that already returned is joined, so this never
+/// blocks the UI.
+fn clear_finished_voice_workers(state: &mut TuiState) {
+    let mut index = 0;
+    while index < state.voice_workers.len() {
+        if state.voice_workers[index].is_finished() {
+            let handle = state.voice_workers.swap_remove(index);
+            let _ = handle.join();
+        } else {
+            index += 1;
+        }
+    }
+}
+
+fn transcribe_voice_path(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, raw: &str) {
+    if state.voice_phase.is_some() {
+        state.notice =
+            Some("voice input is busy | finish the current recording or transcription".into());
+        return;
+    }
+    let path = resolve_move_path(&state.thread.cwd, raw);
+    let metadata = match std::fs::metadata(&path) {
+        Ok(metadata) if metadata.is_file() => metadata,
+        Ok(_) => {
+            state.notice = Some(format!(
+                "voice input needs an audio file: {}",
+                path.display()
+            ));
+            return;
+        }
+        Err(error) => {
+            state.notice = Some(format!("cannot read {}: {error}", path.display()));
+            return;
+        }
+    };
+    if metadata.len() > crate::speech::MAX_AUDIO_BYTES as u64 {
+        state.notice = Some("that audio file is larger than 8 MB | record a shorter clip".into());
+        return;
+    }
+    let Some(mime) = voice::mime_for_path(&path) else {
+        state.notice = Some("unsupported audio file | use wav, webm, ogg, mp4, or mp3".into());
+        return;
+    };
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            state.notice = Some(format!("cannot read {}: {error}", path.display()));
+            return;
+        }
+    };
+    state.voice_request = state.voice_request.wrapping_add(1);
+    let request = state.voice_request;
+    let thread_id = state.thread.id.clone();
+    let cursor = state.input_cursor;
+    let cancel = crate::speech::SpeechCancel::new();
+    state.voice_cancel = Some(cancel.clone());
+    state.voice_phase = Some(voice::VoicePhase::Transcribing {
+        request,
+        thread_id: thread_id.clone(),
+    });
+    state.notice = Some("transcribing voice input...".into());
+    let sender = state.voice_sender.clone();
+    let home = state.home.clone();
+    let store = Arc::clone(store);
+    let environment = voice_audit_environment(state);
+    let audit_thread = thread_id.clone();
+    let handle = std::thread::spawn(move || {
+        let (result, audit) =
+            crate::speech::transcribe_bytes_audited_cancellable(&home, &bytes, mime, None, &cancel);
+        write_voice_audit(&store, &environment, &audit_thread, &audit);
+        let _ = sender.send(voice::VoiceEvent::Done {
+            request,
+            thread_id,
+            cursor,
+            result,
+        });
+    });
+    state.voice_workers.push(handle);
+}
+
+fn voice_recording_path() -> std::io::Result<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join(format!("baton-voice-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(dir.join("audio.wav"))
+}
+
+fn start_voice_recording(state: &mut TuiState, seconds: Option<u64>) {
+    if state.voice_phase.is_some() {
+        state.notice =
+            Some("voice input is busy | finish the current recording or transcription".into());
+        return;
+    }
+    let plans = voice::current_recorder_plans();
+    if plans.is_empty() {
+        state.notice = Some(format!(
+            "no audio recorder found | {}",
+            voice::NO_RECORDER_HINT
+        ));
+        return;
+    }
+    start_voice_recording_with_plans(state, &plans, seconds);
+}
+
+#[cfg(test)]
+fn start_voice_recording_with_plan(
+    state: &mut TuiState,
+    plan: &voice::RecorderPlan,
+    seconds: Option<u64>,
+) {
+    start_voice_recording_with_plans(state, std::slice::from_ref(plan), seconds);
+}
+
+fn start_voice_recording_with_plans(
+    state: &mut TuiState,
+    plans: &[voice::RecorderPlan],
+    seconds: Option<u64>,
+) {
+    let path = match voice_recording_path() {
+        Ok(path) => path,
+        Err(error) => {
+            state.notice = Some(format!("cannot prepare a voice recording: {error}"));
+            return;
+        }
+    };
+    let child = match voice::spawn_recorder_with_fallback(plans, &path) {
+        Ok(child) => child,
+        Err(error) => {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            let program = plans
+                .first()
+                .map(|plan| plan.program.display().to_string())
+                .unwrap_or_else(|| "audio recorder".to_string());
+            state.notice = Some(format!(
+                "cannot start {program} | {error} | {}",
+                voice::NO_RECORDER_HINT
+            ));
+            return;
+        }
+    };
+    let recorder: Arc<Mutex<Option<voice::RecorderChild>>> = Arc::new(Mutex::new(Some(child)));
+    state.voice_request = state.voice_request.wrapping_add(1);
+    let request = state.voice_request;
+    state.voice_phase = Some(voice::VoicePhase::Recording(voice::VoiceRecording {
+        request,
+        thread_id: state.thread.id.clone(),
+        cursor: state.input_cursor,
+        path: path.clone(),
+        child: Arc::clone(&recorder),
+    }));
+    state.voice_recorder = Some(Arc::clone(&recorder));
+    state.voice_temp = path.parent().map(std::path::Path::to_path_buf);
+    state.voice_cancel = None;
+    state.notice = Some(match seconds {
+        Some(seconds) => format!("recording voice input for {seconds}s | enter stops, esc cancels"),
+        None => "recording voice input | enter stops, esc cancels".to_string(),
+    });
+    // Every recording stops itself at its limit, so a plain `/voice` clip can
+    // never grow past the 8 MiB audio cap. The deadline stops the recorder
+    // itself before it queues the event: a UI blocked on an editor or a long
+    // paste must not let the microphone run past the limit.
+    let limit = seconds.unwrap_or(MAX_VOICE_SECONDS);
+    let sender = state.voice_sender.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(limit));
+        stop_shared_recorder(&recorder);
+        let _ = sender.send(voice::VoiceEvent::AutoStop { request });
+    });
+}
+
+/// Stops the owned recorder, then transcribes the clip off the UI thread. The
+/// worker writes the audit row, removes the clip, and hands the result back
+/// through the voice channel.
+fn stop_voice_recording(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
+    let Some(phase) = state.voice_phase.take() else {
+        return;
+    };
+    let voice::VoicePhase::Recording(recording) = phase else {
+        state.voice_phase = Some(phase);
+        return;
+    };
+    let request = recording.request;
+    state.voice_phase = Some(voice::VoicePhase::Transcribing {
+        request,
+        thread_id: recording.thread_id.clone(),
+    });
+    state.notice = Some("transcribing voice input...".into());
+    let sender = state.voice_sender.clone();
+    let home = state.home.clone();
+    let cancel = crate::speech::SpeechCancel::new();
+    state.voice_cancel = Some(cancel.clone());
+    let store = Arc::clone(store);
+    let environment = voice_audit_environment(state);
+    let audit_thread = recording.thread_id.clone();
+    let handle = std::thread::spawn(move || {
+        stop_shared_recorder(&recording.child);
+        let bytes = std::fs::read(&recording.path).unwrap_or_default();
+        let (result, audit) = crate::speech::transcribe_bytes_audited_cancellable(
+            &home,
+            &bytes,
+            "audio/wav",
+            None,
+            &cancel,
+        );
+        if let Some(dir) = recording.path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        write_voice_audit(&store, &environment, &audit_thread, &audit);
+        let _ = sender.send(voice::VoiceEvent::Done {
+            request,
+            thread_id: recording.thread_id,
+            cursor: recording.cursor,
+            result,
+        });
+    });
+    state.voice_workers.push(handle);
+}
+
+fn cancel_voice(state: &mut TuiState) {
+    let Some(phase) = state.voice_phase.take() else {
+        return;
+    };
+    state.voice_request = state.voice_request.wrapping_add(1);
+    match phase {
+        voice::VoicePhase::Recording(recording) => {
+            // The cleanup worker now owns the recorder and the temp clip until
+            // it has stopped and removed them; shutdown joins this worker.
+            state.voice_recorder = None;
+            state.voice_temp = None;
+            state.voice_cancel = None;
+            let child = Arc::clone(&recording.child);
+            let path = recording.path.clone();
+            let handle = std::thread::spawn(move || {
+                stop_shared_recorder(&child);
+                if let Some(dir) = path.parent() {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            });
+            state.voice_workers.push(handle);
+            state.notice = Some("voice recording cancelled".into());
+        }
+        voice::VoicePhase::Transcribing { .. } => {
+            state.voice_recorder = None;
+            state.voice_temp = None;
+            if let Some(cancel) = state.voice_cancel.take() {
+                cancel.cancel();
+            }
+            state.notice = Some("voice transcription cancelled".into());
+        }
+    }
+}
+
+/// Stops an active recorder, cancels the transcription in flight, and joins
+/// every voice worker when the TUI exits, so no recorder child or temporary
+/// clip outlives the process.
+fn shutdown_voice_recording(state: &mut TuiState) {
+    if let Some(cancel) = state.voice_cancel.take() {
+        cancel.cancel();
+    }
+    if let Some(voice::VoicePhase::Recording(recording)) = state.voice_phase.take() {
+        stop_shared_recorder(&recording.child);
+        if let Some(dir) = recording.path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+    if let Some(recorder) = state.voice_recorder.take() {
+        stop_shared_recorder(&recorder);
+    }
+    if let Some(dir) = state.voice_temp.take() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    for handle in state.voice_workers.drain(..) {
+        let _ = handle.join();
+    }
+}
+
+fn apply_voice_event(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    event: voice::VoiceEvent,
+) {
+    clear_finished_voice_workers(state);
+    match event {
+        voice::VoiceEvent::AutoStop { request } => {
+            let current = state.voice_phase.as_ref().map(voice::VoicePhase::request);
+            if current == Some(request)
+                && state
+                    .voice_phase
+                    .as_ref()
+                    .is_some_and(voice::VoicePhase::is_recording)
+            {
+                stop_voice_recording(state, store);
+            }
+        }
+        voice::VoiceEvent::Done {
+            request,
+            thread_id,
+            cursor,
+            result,
+        } => {
+            let Some(phase) = state.voice_phase.take() else {
+                return;
+            };
+            if phase.request() != request {
+                state.voice_phase = Some(phase);
+                return;
+            }
+            let expected_thread = phase.thread_id().to_string();
+            state.voice_phase = None;
+            state.voice_recorder = None;
+            state.voice_temp = None;
+            state.voice_cancel = None;
+            match result {
+                Ok(transcription) => {
+                    let text = transcription.text.trim();
+                    if text.is_empty() {
+                        state.notice = Some("no speech was recognized".into());
+                        return;
+                    }
+                    if thread_id != expected_thread || thread_id != state.thread.id {
+                        state.notice = Some(
+                            "voice transcription finished in another thread; nothing inserted"
+                                .into(),
+                        );
+                        return;
+                    }
+                    let length = state.input.chars().count();
+                    let cursor = cursor.min(length);
+                    let mut insertion = text.to_string();
+                    if cursor > 0
+                        && state
+                            .input
+                            .chars()
+                            .nth(cursor - 1)
+                            .is_some_and(|ch| !ch.is_whitespace())
+                    {
+                        insertion.insert(0, ' ');
+                    }
+                    if cursor < length
+                        && state
+                            .input
+                            .chars()
+                            .nth(cursor)
+                            .is_some_and(|ch| !ch.is_whitespace())
+                    {
+                        insertion.push(' ');
+                    }
+                    state.replace_input_range(cursor, cursor, &insertion);
+                    state.suggestion_index = 0;
+                    state.esc_primed = false;
+                    state.prompt_history_index = None;
+                    state.notice = Some(format!(
+                        "voice input added ({} chars, {})",
+                        text.chars().count(),
+                        transcription.backend
+                    ));
+                }
+                Err(error) => {
+                    state.notice = Some(match error.hint {
+                        Some(hint) => {
+                            format!("voice transcription failed: {} | {hint}", error.message)
+                        }
+                        None => format!("voice transcription failed: {}", error.message),
+                    });
+                }
+            }
+        }
+    }
+}
+
 fn native_rewind_timeout() -> std::time::Duration {
     std::env::var("BATON_NATIVE_REWIND_TIMEOUT_SECS")
         .ok()
@@ -25945,13 +26506,9 @@ fn request_remote_host(state: &mut TuiState, action: RemoteHostAction) {
             RemoteHostAction::Off => ("remote-disable", serde_json::json!({})),
             RemoteHostAction::Revoke(id) => ("remote-revoke", serde_json::json!({ "id": id })),
         };
-        let result = crate::remote::local_host_rpc(
-            &home,
-            command,
-            args,
-            std::time::Duration::from_secs(5),
-        )
-        .map_err(|error| error.to_string());
+        let result =
+            crate::remote::local_host_rpc(&home, command, args, std::time::Duration::from_secs(5))
+                .map_err(|error| error.to_string());
         let _ = sender.send(RemoteEvent::Host {
             request,
             action,
@@ -28683,12 +29240,47 @@ fn newline_chord_label(shortcut: SendShortcut) -> &'static str {
     }
 }
 
+/// A plain Enter, with no modifier, stops a live recording: the composer
+/// hint names it, so it must never fall through to an approval or a question.
+fn voice_stop_key(key: &KeyEvent) -> bool {
+    key.code == KeyCode::Enter
+        && !key.modifiers.intersects(
+            KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT | KeyModifiers::SUPER,
+        )
+}
+
+/// A bare Escape cancels a live recording or a transcription in flight.
+fn voice_cancel_key(key: &KeyEvent) -> bool {
+    key.code == KeyCode::Esc && key.modifiers.is_empty()
+}
+
 fn handle_composer_key_inner(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
     engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
     key: KeyEvent,
 ) {
+    // While a recorder is live, a plain Enter stops it and transcribes the
+    // clip, and Escape cancels without transcribing. While a transcription is
+    // in flight Escape cancels it too, so the key never falls through to the
+    // composer and clears the draft. Both keys would otherwise edit the empty
+    // composer that /voice just cleared.
+    let voice_recording = state
+        .voice_phase
+        .as_ref()
+        .is_some_and(voice::VoicePhase::is_recording);
+    let voice_transcribing = matches!(
+        state.voice_phase,
+        Some(voice::VoicePhase::Transcribing { .. })
+    );
+    if voice_recording && voice_stop_key(&key) {
+        stop_voice_recording(state, store);
+        return;
+    }
+    if (voice_recording || voice_transcribing) && voice_cancel_key(&key) {
+        cancel_voice(state);
+        return;
+    }
     // Vim mode owns the plain composer keys while it is on: Escape leaves
     // insert mode for normal-mode motions, and normal-mode keys that the map
     // does not claim fall through so sending, history, and switching keep
@@ -31355,9 +31947,14 @@ fn handle_command(
     engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
     raw: &str,
 ) {
-    let mut parts = raw.split_whitespace();
-    let command = parts.next().unwrap_or("");
-    let args: Vec<String> = parts.map(str::to_string).collect();
+    let trimmed_raw = raw.trim_start();
+    let command = trimmed_raw.split_whitespace().next().unwrap_or("");
+    let args: Vec<String> = trimmed_raw
+        .split_whitespace()
+        .skip(1)
+        .map(str::to_string)
+        .collect();
+    let raw_args = trimmed_raw[command.len()..].trim();
     if state.client_refusal.is_some()
         && !matches!(command, "/quit" | "/exit" | "/help" | "/clear" | "/remote")
     {
@@ -32250,6 +32847,7 @@ fn handle_command(
             }
             state.overlay = Overlay::CompactPicker { selected: 0 };
         }
+        "/voice" => handle_voice_command(state, store, &args, raw_args),
         "/context" => {
             // The transcript may hold only the newest page; the context total
             // must still cover every stored message.
@@ -35641,7 +36239,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
     let suggestions = suggestions_for(state);
     let composer_width = (area.width.saturating_sub(2)).max(10) as usize;
     let meta_lines = composer_meta_lines(state, composer_width);
-    let hint_lines = composer_hint_lines(state, composer_width);
+    let hint_lines = composer_hint_lines(state, composer_width, spinner_frame);
     let composer_rows = 2u16
         + state.composer_input_rows() as u16
         + meta_lines.len() as u16
@@ -42744,8 +43342,8 @@ fn apply_profile(state: &mut TuiState, provider: ProviderId, name: &str) -> bool
     }
     // The model the thread used before the switch, so a default model can
     // follow the new profile while an explicit thread model stays put.
-    let before_effective = (state.thread.current_provider == provider)
-        .then(|| effective_thread_model(state));
+    let before_effective =
+        (state.thread.current_provider == provider).then(|| effective_thread_model(state));
     let before_model = if state.thread.current_provider == provider {
         Some(thread_provider_config(state, provider).model)
     } else {
@@ -43243,8 +43841,8 @@ fn set_profile_mode(
     if profile_change_blocked(state) {
         return Err("wait for the current work to finish before editing a profile".into());
     }
-    let before_effective = (state.thread.current_provider == provider)
-        .then(|| effective_thread_model(state));
+    let before_effective =
+        (state.thread.current_provider == provider).then(|| effective_thread_model(state));
     let mut transaction = crate::config::ConfigTransaction::begin(&state.home, true)
         .map_err(|error| format!("cannot read config: {error}"))?;
     if name != "default"
@@ -52147,6 +52745,14 @@ fn composer_hint(state: &TuiState) -> Option<String> {
             select.line + 1
         ));
     }
+    if let Some(phase) = &state.voice_phase {
+        return Some(match phase {
+            voice::VoicePhase::Recording(_) => {
+                "recording voice input | enter stops, esc cancels".to_string()
+            }
+            voice::VoicePhase::Transcribing { .. } => "transcribing voice input...".to_string(),
+        });
+    }
     let command = state.input.split_whitespace().next().unwrap_or_default();
     if shell_mode_input(&state.input) {
         return Some(if state.shell_running {
@@ -52524,8 +53130,19 @@ fn composer_meta_lines(state: &TuiState, width: usize) -> Vec<Line<'static>> {
     markdown::wrap_spans_with_indent(spans, width.max(1), 0)
 }
 
-fn composer_hint_lines(state: &TuiState, width: usize) -> Vec<Line<'static>> {
-    composer_hint(state)
+fn composer_hint_lines(state: &TuiState, width: usize, spinner_frame: usize) -> Vec<Line<'static>> {
+    let voice_hint = matches!(
+        state.voice_phase,
+        Some(voice::VoicePhase::Transcribing { .. })
+    )
+    .then(|| {
+        format!(
+            "{} transcribing voice input...",
+            SPINNER_FRAMES[spinner_frame % SPINNER_FRAMES.len()]
+        )
+    });
+    voice_hint
+        .or_else(|| composer_hint(state))
         .map(|hint| {
             markdown::wrap_spans_with_indent(
                 vec![Span::styled(hint, Style::default().fg(COLORS.accent))],
@@ -53795,7 +54412,15 @@ impl TuiState {
             self.overlay,
             Overlay::FilesPicker { loading: true, .. } | Overlay::GrepPicker { loading: true, .. }
         );
-        turn_spinner || background_spinner || self.orchestration_pending || loading_picker
+        let voice_transcribing = matches!(
+            self.voice_phase,
+            Some(voice::VoicePhase::Transcribing { .. })
+        );
+        turn_spinner
+            || background_spinner
+            || self.orchestration_pending
+            || loading_picker
+            || voice_transcribing
     }
 
     /// Fast polling is only for animation or work that can produce an event
@@ -55224,6 +55849,7 @@ mod tests {
         let (project_clone_sender, project_clone_receiver) = std::sync::mpsc::channel();
         let (worktree_cleanup_sender, worktree_cleanup_receiver) = std::sync::mpsc::channel();
         let (ship_sender, ship_receiver) = std::sync::mpsc::channel();
+        let (voice_sender, voice_receiver) = std::sync::mpsc::channel();
         let slash_usage = store
             .lock()
             .unwrap()
@@ -55439,6 +56065,14 @@ mod tests {
             compact_receiver: std::sync::mpsc::channel().1,
             compact_request: 0,
             compact_running: false,
+            voice_sender,
+            voice_receiver,
+            voice_request: 0,
+            voice_phase: None,
+            voice_recorder: None,
+            voice_temp: None,
+            voice_cancel: None,
+            voice_workers: Vec::new(),
             pending_compacts: std::collections::HashMap::new(),
             pending_commands: std::collections::HashMap::new(),
             native_rewind_request: 0,
@@ -55686,6 +56320,9 @@ mod tests {
             "/git",
             "/git review",
             "/git merge",
+            "/voice 1",
+            "/voice 10",
+            "/voice 30",
         ] {
             assert!(is_complete_command(input), "{input:?} must run on Enter");
         }
@@ -59475,7 +60112,7 @@ mod tests {
         );
 
         state.input = "/grep ".to_string();
-        let lines = composer_hint_lines(&state, 50);
+        let lines = composer_hint_lines(&state, 50, 0);
         let first = lines
             .first()
             .map(|line| {
@@ -82281,12 +82918,7 @@ exit 1
         store
             .lock()
             .unwrap()
-            .set_thread_context(
-                &thread.id,
-                Some(200_000),
-                Some(85_000),
-                Some(&model),
-            )
+            .set_thread_context(&thread.id, Some(200_000), Some(85_000), Some(&model))
             .unwrap();
         restore_context(&mut state, &store, &thread);
         assert_eq!(state.context_windows.get(&thread.id), Some(&200_000));
@@ -82386,12 +83018,7 @@ exit 1
         store
             .lock()
             .unwrap()
-            .set_thread_context(
-                &first.id,
-                Some(200_000),
-                Some(100),
-                Some(&model),
-            )
+            .set_thread_context(&first.id, Some(200_000), Some(100), Some(&model))
             .unwrap();
         let other = store
             .lock()
@@ -117571,6 +118198,797 @@ exit 1
         assert!(
             !state.prompt_suggestions.contains_key(&thread_id),
             "the withdrawn thread keeps no stale suggestion"
+        );
+    }
+
+    #[cfg(unix)]
+    fn fake_voice_recorder(root: &std::path::Path) -> std::path::PathBuf {
+        let script = root.join("fake-voice-recorder");
+        crate::test_support::write_executable(
+            &script,
+            r#"#!/bin/sh
+[ "$1" = "baton-readiness-probe" ] && exit 0
+printf 'RIFF-voice-audio' > "$1"
+while IFS= read -r line; do
+  [ "$line" = "q" ] && exit 0
+done
+exit 0
+"#,
+        );
+        script
+    }
+
+    #[cfg(unix)]
+    fn fake_voice_whisper(root: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let model = root.join("ggml-voice-test.bin");
+        std::fs::write(&model, b"model").unwrap();
+        let script = root.join("fake-voice-whisper");
+        crate::test_support::write_executable(
+            &script,
+            r#"#!/bin/sh
+[ "$1" = "baton-readiness-probe" ] && exit 0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -f) input="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf 'hello from voice\n' > "$input.txt"
+"#,
+        );
+        (script, model)
+    }
+
+    struct VoiceEnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl VoiceEnvGuard {
+        #[cfg(unix)]
+        fn set(pairs: &[(&'static str, std::path::PathBuf)]) -> Self {
+            let owned: Vec<(&'static str, Option<std::ffi::OsString>)> = pairs
+                .iter()
+                .map(|(name, value)| (*name, Some(value.clone().into_os_string())))
+                .collect();
+            Self::apply(&owned)
+        }
+
+        fn apply(pairs: &[(&'static str, Option<std::ffi::OsString>)]) -> Self {
+            let mut saved = Vec::new();
+            for (name, value) in pairs {
+                saved.push((*name, std::env::var_os(name)));
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+            Self(saved)
+        }
+    }
+
+    impl Drop for VoiceEnvGuard {
+        fn drop(&mut self) {
+            for (name, value) in self.0.drain(..) {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn voice_command_offers_choices_usage_and_rejects_bad_arguments() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_sender, _engine_receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        state.input = "/voice ".to_string();
+        state.input_cursor = state.input.chars().count();
+        assert_eq!(
+            first_args(&suggestions_for(&state), "/voice"),
+            vec!["10", "30", "60"]
+        );
+        assert_eq!(
+            command_usage("/voice "),
+            Some("voice [seconds | <audio path>]")
+        );
+        let hint = composer_hint(&state).expect("voice usage hint");
+        assert!(hint.contains("/voice [seconds, <audio path>]"), "{hint}");
+
+        handle_command(&mut state, &store, &engine_sender, "/voice 0");
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap()
+                .contains("1 to 240 seconds"),
+            "{:?}",
+            state.notice
+        );
+        assert!(state.voice_phase.is_none());
+
+        handle_command(&mut state, &store, &engine_sender, "/voice 241");
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("1 to 240 seconds"));
+        assert!(state.voice_phase.is_none());
+
+        handle_command(
+            &mut state,
+            &store,
+            &engine_sender,
+            "/voice /nonexistent-baton-voice.wav",
+        );
+        assert!(
+            state.notice.as_deref().unwrap().contains("cannot read"),
+            "{:?}",
+            state.notice
+        );
+        assert!(state.voice_phase.is_none());
+
+        let notes = home.path().join("notes.txt");
+        std::fs::write(&notes, b"plain text").unwrap();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_sender,
+            &format!("/voice {}", notes.display()),
+        );
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("unsupported audio file"));
+        assert!(state.voice_phase.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn voice_command_records_and_transcribes_through_the_env_recorder() {
+        let _env = EDITOR_ENV_LOCK.lock().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_sender, _engine_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let recorder = fake_voice_recorder(home.path());
+        let (whisper, model) = fake_voice_whisper(home.path());
+        let _guard = VoiceEnvGuard::set(&[
+            ("BATON_VOICE_RECORDER", recorder),
+            ("BATON_WHISPER_BIN", whisper),
+            ("BATON_WHISPER_MODEL", model),
+        ]);
+
+        handle_command(&mut state, &store, &engine_sender, "/voice");
+        assert!(
+            matches!(state.voice_phase, Some(voice::VoicePhase::Recording(_))),
+            "{:?}",
+            state.notice
+        );
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("recording voice input"));
+
+        // A second /voice while recording stops it, like pressing Enter.
+        handle_command(&mut state, &store, &engine_sender, "/voice");
+        assert!(matches!(
+            state.voice_phase,
+            Some(voice::VoicePhase::Transcribing { .. })
+        ));
+        let event = state
+            .voice_receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("transcription event");
+        apply_voice_event(&mut state, &store, event);
+        assert!(state.voice_phase.is_none());
+        assert_eq!(state.input, "hello from voice");
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("voice input added"));
+        let events = store.lock().unwrap().list_audit_events(10).unwrap();
+        let speech = events
+            .iter()
+            .find(|event| event.action == "speech.transcribe")
+            .expect("speech audit row");
+        assert_eq!(speech.actor, crate::audit::TUI_ACTOR);
+        assert_eq!(speech.scope, crate::audit::OPERATE_SCOPE);
+        assert_eq!(speech.target.as_deref(), Some("speech"));
+        assert_eq!(speech.thread_id.as_deref(), Some(state.thread.id.as_str()));
+        assert_eq!(speech.result, "ok");
+        let metadata: serde_json::Value =
+            serde_json::from_str(speech.metadata.as_deref().expect("readable metadata")).unwrap();
+        assert_eq!(metadata["backend"], "whisper");
+        assert!(metadata["bytes"].as_u64().unwrap() > 0);
+        assert!(metadata["duration_ms"].as_u64().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn voice_recording_stops_on_enter_and_esc_cancels() {
+        let _env = EDITOR_ENV_LOCK.lock().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_sender, _engine_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let recorder = fake_voice_recorder(home.path());
+        let (whisper, model) = fake_voice_whisper(home.path());
+        let _guard = VoiceEnvGuard::set(&[
+            ("BATON_WHISPER_BIN", whisper),
+            ("BATON_WHISPER_MODEL", model),
+        ]);
+        let plan = voice::RecorderPlan {
+            program: recorder.clone(),
+            args: Vec::new(),
+            stop: voice::RecorderStop::StdinQuit,
+        };
+
+        start_voice_recording_with_plan(&mut state, &plan, None);
+        assert!(matches!(
+            state.voice_phase,
+            Some(voice::VoicePhase::Recording(_))
+        ));
+        let hint = composer_hint(&state).unwrap();
+        assert!(hint.contains("recording voice input"), "{hint}");
+        assert!(hint.contains("enter stops"), "{hint}");
+
+        // A plain Enter stops the recorder instead of sending an empty draft.
+        handle_composer_key(&mut state, &store, &engine_sender, key(KeyCode::Enter));
+        assert!(matches!(
+            state.voice_phase,
+            Some(voice::VoicePhase::Transcribing { .. })
+        ));
+        assert!(composer_hint(&state)
+            .unwrap()
+            .contains("transcribing voice input"));
+        let event = state
+            .voice_receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("transcription event");
+        apply_voice_event(&mut state, &store, event);
+        assert_eq!(state.input, "hello from voice");
+
+        // Escape cancels a live recording without transcribing.
+        state.set_input(String::new());
+        start_voice_recording_with_plan(&mut state, &plan, None);
+        handle_composer_key(&mut state, &store, &engine_sender, key(KeyCode::Esc));
+        assert!(state.voice_phase.is_none());
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("voice recording cancelled"));
+        assert!(
+            state
+                .voice_receiver
+                .recv_timeout(Duration::from_millis(300))
+                .is_err(),
+            "cancel sends no transcription event"
+        );
+        assert_eq!(state.input, "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn voice_autostop_only_stops_its_own_recording() {
+        let _env = EDITOR_ENV_LOCK.lock().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let recorder = fake_voice_recorder(home.path());
+        let (whisper, model) = fake_voice_whisper(home.path());
+        let _guard = VoiceEnvGuard::set(&[
+            ("BATON_WHISPER_BIN", whisper),
+            ("BATON_WHISPER_MODEL", model),
+        ]);
+        let plan = voice::RecorderPlan {
+            program: recorder,
+            args: Vec::new(),
+            stop: voice::RecorderStop::StdinQuit,
+        };
+        start_voice_recording_with_plan(&mut state, &plan, None);
+        let request = state
+            .voice_phase
+            .as_ref()
+            .map(voice::VoicePhase::request)
+            .unwrap();
+
+        apply_voice_event(
+            &mut state,
+            &store,
+            voice::VoiceEvent::AutoStop {
+                request: request + 1,
+            },
+        );
+        assert!(
+            matches!(state.voice_phase, Some(voice::VoicePhase::Recording(_))),
+            "a stale auto stop is ignored"
+        );
+
+        apply_voice_event(&mut state, &store, voice::VoiceEvent::AutoStop { request });
+        assert!(matches!(
+            state.voice_phase,
+            Some(voice::VoicePhase::Transcribing { .. })
+        ));
+        let event = state
+            .voice_receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("transcription event");
+        apply_voice_event(&mut state, &store, event);
+        assert_eq!(state.input, "hello from voice");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn voice_enter_stops_recording_before_a_pending_approval() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_sender, _engine_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let recorder = fake_voice_recorder(home.path());
+        let plan = voice::RecorderPlan {
+            program: recorder,
+            args: Vec::new(),
+            stop: voice::RecorderStop::StdinQuit,
+        };
+        start_voice_recording_with_plan(&mut state, &plan, None);
+        let (respond, mut decision) = tokio::sync::oneshot::channel();
+        state.approvals.push(ApprovalState {
+            thread_id: state.thread.id.clone(),
+            id: "approval-voice".into(),
+            kind: "permissions".into(),
+            summary: "run command".into(),
+            choices: Vec::new(),
+            selected: 0,
+            respond,
+        });
+        handle_key(&mut state, &store, &engine_sender, key(KeyCode::Enter));
+        assert!(
+            matches!(
+                state.voice_phase,
+                Some(voice::VoicePhase::Transcribing { .. })
+            ),
+            "enter stops the recording instead of answering the approval"
+        );
+        assert_eq!(state.approvals.len(), 1, "the approval is still waiting");
+        assert!(
+            decision.try_recv().is_err(),
+            "the approval received no decision"
+        );
+        shutdown_voice_recording(&mut state);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn voice_escape_cancels_before_a_pending_approval() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_sender, _engine_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let recorder = fake_voice_recorder(home.path());
+        let plan = voice::RecorderPlan {
+            program: recorder,
+            args: Vec::new(),
+            stop: voice::RecorderStop::StdinQuit,
+        };
+        start_voice_recording_with_plan(&mut state, &plan, None);
+        let (respond, _) = tokio::sync::oneshot::channel();
+        state.approvals.push(ApprovalState {
+            thread_id: state.thread.id.clone(),
+            id: "approval-voice".into(),
+            kind: "permissions".into(),
+            summary: "run command".into(),
+            choices: Vec::new(),
+            selected: 0,
+            respond,
+        });
+        handle_key(&mut state, &store, &engine_sender, key(KeyCode::Esc));
+        assert!(state.voice_phase.is_none(), "escape cancels the recording");
+        assert_eq!(state.approvals.len(), 1, "the approval is still waiting");
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or_default()
+            .contains("voice recording cancelled"));
+        shutdown_voice_recording(&mut state);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn voice_deadline_stops_the_recorder_without_the_ui() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let recorder = fake_voice_recorder(home.path());
+        let plan = voice::RecorderPlan {
+            program: recorder,
+            args: Vec::new(),
+            stop: voice::RecorderStop::StdinQuit,
+        };
+        start_voice_recording_with_plan(&mut state, &plan, Some(1));
+        let handle = state.voice_recorder.clone().expect("shared recorder");
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            if handle.lock().unwrap().is_none() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the deadline thread never stopped the recorder"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            matches!(state.voice_phase, Some(voice::VoicePhase::Recording(_))),
+            "the recorder stopped before the UI applied the auto stop"
+        );
+        shutdown_voice_recording(&mut state);
+    }
+
+    #[test]
+    fn voice_start_failure_names_the_recorder() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let plan = voice::RecorderPlan {
+            program: std::path::PathBuf::from("/nonexistent/baton-voice-recorder"),
+            args: Vec::new(),
+            stop: voice::RecorderStop::StdinQuit,
+        };
+        start_voice_recording_with_plan(&mut state, &plan, None);
+        assert!(state.voice_phase.is_none());
+        assert!(state.notice.as_deref().unwrap().contains("cannot start"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn voice_escape_cancels_a_transcription_and_keeps_the_draft() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_sender, _engine_receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.set_input("keep  this draft".to_string());
+        state.input_cursor = state.input.chars().count();
+        let cancel = crate::speech::SpeechCancel::new();
+        state.voice_cancel = Some(cancel.clone());
+        state.voice_phase = Some(voice::VoicePhase::Transcribing {
+            request: 3,
+            thread_id: state.thread.id.clone(),
+        });
+
+        handle_composer_key(&mut state, &store, &engine_sender, key(KeyCode::Esc));
+        assert!(state.voice_phase.is_none());
+        assert!(cancel.is_cancelled());
+        assert_eq!(state.input, "keep  this draft");
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("voice transcription cancelled"));
+    }
+
+    #[test]
+    fn voice_done_event_respects_request_cursor_and_thread_guards() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        state.set_input("hi  there".to_string());
+        let transcribing = |request: u64, thread_id: &str| voice::VoicePhase::Transcribing {
+            request,
+            thread_id: thread_id.to_string(),
+        };
+        let done =
+            |request: u64, thread_id: &str, cursor: usize, text: &str| voice::VoiceEvent::Done {
+                request,
+                thread_id: thread_id.to_string(),
+                cursor,
+                result: Ok(crate::speech::Transcription {
+                    text: text.to_string(),
+                    backend: "whisper".to_string(),
+                    model: None,
+                }),
+            };
+
+        state.voice_phase = Some(transcribing(7, &thread_id));
+        apply_voice_event(&mut state, &store, done(6, &thread_id, 9, "stale"));
+        assert_eq!(state.input, "hi  there");
+        assert!(
+            state.voice_phase.is_some(),
+            "a stale request keeps the phase"
+        );
+
+        apply_voice_event(&mut state, &store, done(7, &thread_id, 3, "voice"));
+        assert_eq!(state.input, "hi voice there");
+        assert!(state.voice_phase.is_none());
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("voice input added"));
+
+        apply_voice_event(&mut state, &store, done(7, &thread_id, 0, "late"));
+        assert_eq!(state.input, "hi voice there", "a duplicate is ignored");
+
+        // Inserting next to a word keeps one space on each side.
+        state.set_input("say ".to_string());
+        state.voice_phase = Some(transcribing(10, &thread_id));
+        apply_voice_event(&mut state, &store, done(10, &thread_id, 0, "hello"));
+        assert_eq!(state.input, "hello say ");
+        state.set_input("hi  there".to_string());
+
+        // The user switched threads before the clip finished.
+        state.voice_phase = Some(transcribing(8, &thread_id));
+        state.thread.id = "another-thread".to_string();
+        apply_voice_event(&mut state, &store, done(8, &thread_id, 0, "left behind"));
+        assert_eq!(
+            state.input, "hi  there",
+            "a clip for another thread is not inserted"
+        );
+        assert!(state.voice_phase.is_none());
+        assert!(state.notice.as_deref().unwrap().contains("another thread"));
+
+        // A backend failure names the reason and the hint, and keeps the draft.
+        state.thread.id = thread_id.clone();
+        state.voice_phase = Some(transcribing(9, &thread_id));
+        apply_voice_event(
+            &mut state,
+            &store,
+            voice::VoiceEvent::Done {
+                request: 9,
+                thread_id: thread_id.clone(),
+                cursor: 0,
+                result: Err(crate::speech::SpeechError {
+                    code: "no_speech_backend",
+                    message: "Speech to text needs an OpenAI API key or a local Whisper install."
+                        .to_string(),
+                    hint: Some("Add an OpenAI API key in Settings, or install whisper.cpp.".into()),
+                }),
+            },
+        );
+        let notice = state.notice.clone().unwrap();
+        assert!(notice.contains("voice transcription failed"), "{notice}");
+        assert!(notice.contains("install whisper.cpp"), "{notice}");
+        assert_eq!(state.input, "hi  there");
+        assert!(state.voice_phase.is_none());
+    }
+
+    #[test]
+    fn voice_done_event_with_empty_text_keeps_the_draft() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        state.set_input("keep me".to_string());
+        state.voice_phase = Some(voice::VoicePhase::Transcribing {
+            request: 3,
+            thread_id: thread_id.clone(),
+        });
+        apply_voice_event(
+            &mut state,
+            &store,
+            voice::VoiceEvent::Done {
+                request: 3,
+                thread_id,
+                cursor: 0,
+                result: Ok(crate::speech::Transcription {
+                    text: "   ".to_string(),
+                    backend: "whisper".to_string(),
+                    model: None,
+                }),
+            },
+        );
+        assert_eq!(state.input, "keep me");
+        assert_eq!(state.notice.as_deref(), Some("no speech was recognized"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn voice_path_quotes_keep_the_whitespace_inside_the_path() {
+        let _env = EDITOR_ENV_LOCK.lock().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_sender, _engine_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (whisper, model) = fake_voice_whisper(home.path());
+        let _guard = VoiceEnvGuard::set(&[
+            ("BATON_WHISPER_BIN", whisper),
+            ("BATON_WHISPER_MODEL", model),
+        ]);
+        let clip = home.path().join("my  clip.wav");
+        std::fs::write(&clip, b"RIFF-voice-audio").unwrap();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_sender,
+            &format!("/voice \"{}\"", clip.display()),
+        );
+        assert!(
+            matches!(
+                state.voice_phase,
+                Some(voice::VoicePhase::Transcribing { .. })
+            ),
+            "{:?}",
+            state.notice
+        );
+        let event = state
+            .voice_receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("transcription event");
+        apply_voice_event(&mut state, &store, event);
+        assert_eq!(state.input, "hello from voice");
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("voice input added"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn voice_worker_audits_the_request_without_a_ui_done() {
+        let _env = EDITOR_ENV_LOCK.lock().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_sender, _engine_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let recorder = fake_voice_recorder(home.path());
+        let (whisper, model) = fake_voice_whisper(home.path());
+        let _guard = VoiceEnvGuard::set(&[
+            ("BATON_VOICE_RECORDER", recorder),
+            ("BATON_WHISPER_BIN", whisper),
+            ("BATON_WHISPER_MODEL", model),
+        ]);
+        handle_command(&mut state, &store, &engine_sender, "/voice");
+        handle_command(&mut state, &store, &engine_sender, "/voice");
+        assert!(matches!(
+            state.voice_phase,
+            Some(voice::VoicePhase::Transcribing { .. })
+        ));
+        let event = state
+            .voice_receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("transcription event");
+        // The worker persists the row before it sends Done, so quitting
+        // before the UI drains the event cannot lose the audit row.
+        let rows = store.lock().unwrap().list_audit_events(10).unwrap();
+        let speech = rows
+            .iter()
+            .find(|row| row.action == "speech.transcribe")
+            .expect("worker audit row");
+        assert_eq!(speech.result, "ok");
+        let metadata: serde_json::Value =
+            serde_json::from_str(speech.metadata.as_deref().expect("metadata")).unwrap();
+        assert_eq!(metadata["backend"], "whisper");
+        assert!(metadata["bytes"].as_u64().unwrap() > 0);
+        assert_eq!(state.input, "", "the UI has not drained the Done event yet");
+        apply_voice_event(&mut state, &store, event);
+        assert_eq!(state.input, "hello from voice");
+    }
+
+    #[test]
+    fn voice_path_failure_audits_the_error_result() {
+        let _env = EDITOR_ENV_LOCK.lock().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_sender, _engine_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let _guard = VoiceEnvGuard::apply(&[
+            (
+                "BATON_WHISPER_BIN",
+                Some(home.path().join("no-whisper").into_os_string()),
+            ),
+            (
+                "BATON_WHISPER_MODEL",
+                Some(home.path().join("no-model").into_os_string()),
+            ),
+            ("OPENAI_API_KEY", None),
+            ("OPENAI_BASE_URL", None),
+            ("AZURE_OPENAI_API_KEY", None),
+            ("AZURE_OPENAI_ENDPOINT", None),
+            (
+                "CODEX_HOME",
+                Some(home.path().to_path_buf().into_os_string()),
+            ),
+        ]);
+        let clip = home.path().join("clip.wav");
+        std::fs::write(&clip, b"RIFF-voice-audio").unwrap();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_sender,
+            &format!("/voice {}", clip.display()),
+        );
+        let event = state
+            .voice_receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("failure event");
+        let rows = store.lock().unwrap().list_audit_events(10).unwrap();
+        let speech = rows
+            .iter()
+            .find(|row| row.action == "speech.transcribe")
+            .expect("audit row");
+        assert_eq!(speech.result, "error");
+        let metadata: serde_json::Value =
+            serde_json::from_str(speech.metadata.as_deref().expect("metadata")).unwrap();
+        assert_eq!(metadata["backend"], "none");
+        apply_voice_event(&mut state, &store, event);
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("voice transcription failed"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn voice_shutdown_stops_the_recorder_and_removes_the_clip_during_cleanup() {
+        let _env = EDITOR_ENV_LOCK.lock().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_sender, _engine_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (whisper, model) = fake_voice_whisper(home.path());
+        let _guard = VoiceEnvGuard::apply(&[
+            ("BATON_WHISPER_BIN", Some(whisper.into_os_string())),
+            ("BATON_WHISPER_MODEL", Some(model.into_os_string())),
+            ("OPENAI_API_KEY", None),
+            ("OPENAI_BASE_URL", None),
+        ]);
+        let pid_file = home.path().join("recorder.pid");
+        let recorder = home.path().join("stubborn-recorder");
+        crate::test_support::write_executable(
+            &recorder,
+            &format!(
+                "#!/bin/sh\n[ \"$1\" = \"baton-readiness-probe\" ] && exit 0\nprintf '%s' \"$$\" > \"{}\"\nprintf 'RIFF-voice-audio' > \"$1\"\nwhile :; do sleep 0.2; done\n",
+                pid_file.display()
+            ),
+        );
+        let plan = voice::RecorderPlan {
+            program: recorder,
+            args: Vec::new(),
+            stop: voice::RecorderStop::StdinQuit,
+        };
+        start_voice_recording_with_plan(&mut state, &plan, None);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !pid_file.is_file() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(pid_file.is_file(), "the recorder started");
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let temp = state.voice_temp.clone().expect("temp clip dir");
+        // Enter hands the recorder to the stop worker; quitting right away
+        // must still end the recorder and delete the clip.
+        handle_composer_key(&mut state, &store, &engine_sender, key(KeyCode::Enter));
+        assert!(matches!(
+            state.voice_phase,
+            Some(voice::VoicePhase::Transcribing { .. })
+        ));
+        shutdown_voice_recording(&mut state);
+        assert!(
+            !temp.exists(),
+            "the temporary clip directory survived shutdown"
+        );
+        let mut gone = false;
+        for _ in 0..100 {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(gone, "the recorder survived shutdown during cleanup");
+        assert!(
+            state.voice_workers.is_empty(),
+            "shutdown joined every voice worker"
         );
     }
 }

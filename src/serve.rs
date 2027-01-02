@@ -171,10 +171,7 @@ pub fn socket_path(home: &Path) -> PathBuf {
 /// Names the per-user host pipe for one Windows user and home label.
 #[cfg(any(windows, test))]
 fn windows_pipe_name(user: &str, label: &str) -> String {
-    format!(
-        r"\\.\pipe\baton-serve-{:016x}",
-        pipe_name_hash(user, label)
-    )
+    format!(r"\\.\pipe\baton-serve-{:016x}", pipe_name_hash(user, label))
 }
 
 /// Resolves a host socket argument to a Windows pipe name. A value that is
@@ -2278,9 +2275,7 @@ fn ping_line_response(line: &str) -> Value {
 
 /// One client connection to the host. Unix streams verify the peer uid;
 /// Windows named pipes rely on the default per-user pipe ACL.
-trait HostClientStream:
-    tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static
-{
+trait HostClientStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static {
     fn check_peer(&self) -> std::result::Result<(), &'static str>;
 }
 
@@ -2470,6 +2465,7 @@ where
                     | "openbrowser-status"
                     | "openbrowser-ensure"
                     | "openbrowser-install"
+                    | "speech-transcribe"
             )
         ) {
             // Installer planning probes the local binary, provider tests and
@@ -2721,7 +2717,8 @@ fn socket_command_scope(command: &str) -> &'static str {
         | "schedule-trigger"
         | "schedule-pause"
         | "schedule-resume"
-        | "schedule-remove" => "operate",
+        | "schedule-remove"
+        | "speech-transcribe" => "operate",
         "respond" | "answer" => "approve",
         "trust" => "trust",
         "auth-api-key"
@@ -2928,7 +2925,10 @@ fn run_openbrowser_install(
             crate::openbrowser::install_mcp(&cwd, target).map_err(internal)
         }
         "skills" => crate::openbrowser::install_skills(&cwd).map_err(internal),
-        _ => Err(("malformed_line", "unknown OpenBrowser install kind".to_string())),
+        _ => Err((
+            "malformed_line",
+            "unknown OpenBrowser install kind".to_string(),
+        )),
     }
 }
 
@@ -2958,6 +2958,40 @@ fn record_openbrowser_install_audit(
         &json!({"kind": kind, "target": target, "ok": ok}),
     ) {
         let _ = store.append_audit_event(&event);
+    }
+}
+
+/// Records one speech transcription request: the backend, the decoded size,
+/// and the duration in readable metadata, the real outcome in the result
+/// column, and never the audio or the recognized text.
+fn record_speech_transcribe_audit(
+    store: &crate::store::BatonStore,
+    engine: Option<&EnginePool>,
+    grant: &crate::store::GrantSummary,
+    audit: &crate::speech::SpeechAudit,
+) {
+    let environment = engine
+        .map(EnginePool::environment)
+        .unwrap_or_else(|| "unclaimed".into());
+    let metadata = audit.metadata_json();
+    let event = match crate::audit::grant_event_with_result_and_metadata(
+        &grant.grant_id,
+        &environment,
+        Some("speech"),
+        None,
+        crate::audit::AuditAction::SpeechTranscribe,
+        &audit.payload_json(),
+        audit.result(),
+        Some(&metadata),
+    ) {
+        Ok(event) => event,
+        Err(error) => {
+            eprintln!("baton: speech transcription audit event not built: {error}");
+            return;
+        }
+    };
+    if let Err(error) = store.append_audit_event(&event) {
+        eprintln!("baton: speech transcription audit row not saved: {error}");
     }
 }
 
@@ -3000,6 +3034,13 @@ fn handle_unlocked_onboarding_shared(
     }
     if command == "openbrowser-status" {
         return openbrowser_status_response(home, id, &value);
+    }
+    if command == "speech-transcribe" {
+        let (response, audit) = crate::host_commands::speech_transcribe(home, id, &value);
+        with_host_store(store, host_target, |store| {
+            record_speech_transcribe_audit(store, engine, &grant, &audit);
+        });
+        return response;
     }
     if command == "openbrowser-ensure" {
         let result = run_openbrowser_ensure(&value);
@@ -3354,7 +3395,11 @@ fn handle_socket_line_full(
             .and_then(|args| args.get("pick_id"))
             .and_then(Value::as_str)
         else {
-            return error_response(id, "malformed_line", "project-pick-status args.pick_id is required");
+            return error_response(
+                id,
+                "malformed_line",
+                "project-pick-status args.pick_id is required",
+            );
         };
         return match crate::folder_picker::poll(pick_id) {
             Some(crate::folder_picker::PickOutcome::Pending) => {
@@ -4677,10 +4722,7 @@ fn handle_socket_line_full(
         let args = value.get("args").and_then(Value::as_object);
         let port = match args.and_then(|args| args.get("port")) {
             None | Some(Value::Null) => None,
-            Some(value) => match value
-                .as_u64()
-                .filter(|port| *port <= u16::MAX as u64)
-            {
+            Some(value) => match value.as_u64().filter(|port| *port <= u16::MAX as u64) {
                 Some(port) => Some(port as u16),
                 None => {
                     return error_response(
@@ -4833,6 +4875,12 @@ fn handle_socket_line_full(
     }
     if command == "gateway-models-fetch" {
         return crate::host_commands::gateway_models_fetch(home, id, &value);
+    }
+    if command == "speech-transcribe" {
+        let grant = grant.expect("speech-transcribe requires a verified grant");
+        let (response, audit) = crate::host_commands::speech_transcribe(home, id, &value);
+        record_speech_transcribe_audit(store, engine, &grant, &audit);
+        return response;
     }
     if command == "auth-login" {
         let grant = grant.expect("auth-login requires a verified grant");
@@ -5085,7 +5133,11 @@ fn handle_socket_line_full(
             .map(str::trim)
             .filter(|value| !value.is_empty())
         else {
-            return error_response(id, "malformed_line", "thread-delete args.thread is required");
+            return error_response(
+                id,
+                "malformed_line",
+                "thread-delete args.thread is required",
+            );
         };
         let thread = match store.get_thread(thread_id) {
             Ok(Some(thread)) => thread,
@@ -9517,21 +9569,19 @@ fn file_read_request(
                 Ok(file) => file,
                 Err(error) => return error_response(id, "internal", error.to_string()),
             };
-            let (width, height) = match image::ImageReader::with_format(
-                std::io::BufReader::new(file),
-                format,
-            )
-            .into_dimensions()
-            {
-                Ok(size) => size,
-                Err(error) => {
-                    return error_response(
-                        id,
-                        "malformed_line",
-                        format!("this image could not be read: {error}"),
-                    )
-                }
-            };
+            let (width, height) =
+                match image::ImageReader::with_format(std::io::BufReader::new(file), format)
+                    .into_dimensions()
+                {
+                    Ok(size) => size,
+                    Err(error) => {
+                        return error_response(
+                            id,
+                            "malformed_line",
+                            format!("this image could not be read: {error}"),
+                        )
+                    }
+                };
             let pixels = u64::from(width).saturating_mul(u64::from(height));
             if metadata.len() > IMAGE_PREVIEW_BYTES || pixels > IMAGE_PREVIEW_PIXELS {
                 return response(
@@ -9751,18 +9801,17 @@ fn worktree_create_request(
     let root = match crate::worktree::project_identity_root(&cwd) {
         Some(root) => root,
         None => {
-            return error_response(
-                id,
-                "invalid_project",
-                "This folder is not a git repository",
-            )
+            return error_response(id, "invalid_project", "This folder is not a git repository")
         }
     };
     let created = match crate::worktree::create_named(home, &root, branch) {
         Ok(created) => created,
         Err(error) => {
             let message = error.to_string();
-            let message = message.trim().strip_prefix("fatal: ").unwrap_or(message.trim());
+            let message = message
+                .trim()
+                .strip_prefix("fatal: ")
+                .unwrap_or(message.trim());
             return error_response(id, "worktree_create_failed", message.to_string());
         }
     };
@@ -13533,7 +13582,10 @@ mod tests {
 
         let denied = request(&read, 1, "project-pick-folder", json!({}));
         let started = request(&operate, 2, "project-pick-folder", json!({}));
-        let pick_id = started["result"]["pick_id"].as_str().unwrap_or_default().to_string();
+        let pick_id = started["result"]["pick_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let outcome = loop {
             let polled = request(&read, 3, "project-pick-status", json!({"pick_id": pick_id}));
@@ -13542,7 +13594,12 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
-        let unknown = request(&read, 4, "project-pick-status", json!({"pick_id": "pick-nope"}));
+        let unknown = request(
+            &read,
+            4,
+            "project-pick-status",
+            json!({"pick_id": "pick-nope"}),
+        );
         match previous {
             Some(value) => std::env::set_var("BATON_FOLDER_PICKER_COMMAND", value),
             None => std::env::remove_var("BATON_FOLDER_PICKER_COMMAND"),
@@ -13635,7 +13692,11 @@ mod tests {
             .iter()
             .filter_map(|entry| entry["action"].as_str())
             .collect();
-        assert_eq!(actions, ["configured", "configured", "configured"], "{first}");
+        assert_eq!(
+            actions,
+            ["configured", "configured", "configured"],
+            "{first}"
+        );
         assert!(claude_state.contains("openbrowser-ai"), "{claude_state}");
         assert!(codex_toml.contains("openbrowser"), "{codex_toml}");
         assert!(opencode.contains("openbrowser-ai"), "{opencode}");
@@ -13645,7 +13706,11 @@ mod tests {
             .iter()
             .filter_map(|entry| entry["action"].as_str())
             .collect();
-        assert_eq!(second_actions, ["present", "present", "present"], "{second}");
+        assert_eq!(
+            second_actions,
+            ["present", "present", "present"],
+            "{second}"
+        );
         assert!(store
             .list_audit_events(20)
             .unwrap()
@@ -13808,12 +13873,7 @@ mod tests {
             "refused deletes record no audit row"
         );
         store
-            .finish_turn_record(
-                &thread.id,
-                1,
-                crate::types::TurnPhase::Completed,
-                None,
-            )
+            .finish_turn_record(&thread.id, 1, crate::types::TurnPhase::Completed, None)
             .unwrap();
 
         let deleted = request(&operate, 6, "thread-delete", json!({"thread": &thread.id}));
@@ -15964,6 +16024,108 @@ exit 1
 
     #[cfg(unix)]
     #[test]
+    fn speech_transcribe_requires_operate_scope_and_audits_without_the_audio() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let pty = crate::pty_host::PtyRegistry::default();
+        let request = |grant: &crate::grants::MintedGrant, command: &str, id: u64, args: Value| {
+            json!({
+                "v": 1,
+                "kind": "request",
+                "id": id,
+                "command": command,
+                "grant_id": grant.summary.grant_id,
+                "secret": grant.secret,
+                "args": args,
+            })
+            .to_string()
+        };
+
+        let denied = handle_socket_line_with_pty(
+            &store,
+            home.path(),
+            &request(
+                &read,
+                "speech-transcribe",
+                1,
+                json!({"audio_base64": "UklGRg==", "mime": "audio/wav"}),
+            ),
+            None,
+            &pty,
+        );
+        assert_eq!(denied["error"]["code"], "not_permitted", "{denied}");
+
+        let missing = handle_socket_line_with_pty(
+            &store,
+            home.path(),
+            &request(
+                &operate,
+                "speech-transcribe",
+                2,
+                json!({"mime": "audio/wav"}),
+            ),
+            None,
+            &pty,
+        );
+        assert_eq!(missing["error"]["code"], "malformed_line", "{missing}");
+
+        // Invalid base64 fails before a backend is chosen, so no audio leaves
+        // the host and the audit row carries only counts.
+        let invalid = handle_socket_line_with_pty(
+            &store,
+            home.path(),
+            &request(
+                &operate,
+                "speech-transcribe",
+                3,
+                json!({"audio_base64": "!!!not-base64!!!", "mime": "audio/wav"}),
+            ),
+            None,
+            &pty,
+        );
+        assert_eq!(invalid["error"]["code"], "invalid_audio", "{invalid}");
+        assert!(invalid["error"]["hint"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("base64"));
+
+        let events = store.list_audit_events(10).unwrap();
+        let row = events
+            .iter()
+            .find(|event| event.action == "speech.transcribe")
+            .expect("speech audit row");
+        assert_eq!(row.scope, crate::audit::OPERATE_SCOPE);
+        assert_eq!(row.target.as_deref(), Some("speech"));
+        assert_eq!(row.actor, operate.summary.grant_id);
+        assert_eq!(row.result, "error", "an invalid clip is a failed request");
+        let metadata: Value = serde_json::from_str(row.metadata.as_deref().unwrap()).unwrap();
+        assert_eq!(metadata["backend"], "none");
+        assert_eq!(metadata["bytes"], 0);
+        assert!(metadata["duration_ms"].as_u64().is_some());
+        assert!(!row.metadata.as_deref().unwrap().contains("not-base64"));
+        let success = crate::speech::SpeechAudit {
+            backend: "whisper".into(),
+            bytes: 12,
+            duration_ms: 7,
+            ok: true,
+        };
+        assert_eq!(success.result(), "ok");
+        let metadata = success.metadata_json();
+        assert_eq!(metadata["backend"], "whisper");
+        assert_eq!(metadata["bytes"], 12);
+        assert_eq!(metadata["duration_ms"], 7);
+    }
+
+    #[test]
     fn onboarding_rpcs_gate_login_and_install_scopes() {
         use crate::grants::{mint, GrantRequest, Scope};
 
@@ -16358,7 +16520,10 @@ exit 1
         assert_eq!(update_done["result"]["ok"], true);
         let update_undo = call("tab-action-undo", 33, json!({"actionId": update_id}));
         assert_eq!(update_undo["result"]["kind"], "update_group");
-        assert_eq!(update_undo["result"]["undo"]["previous"]["title"], "Research");
+        assert_eq!(
+            update_undo["result"]["undo"]["previous"]["title"],
+            "Research"
+        );
         assert_eq!(update_undo["result"]["undo"]["previous"]["color"], "blue");
         assert_eq!(
             update_undo["result"]["undo"]["previous"]["collapsed"],
@@ -18715,11 +18880,7 @@ exit 1
         assert!(large["result"].get("data_url").is_none());
         assert!(large["result"]["bytes"].as_u64().unwrap() > IMAGE_PREVIEW_BYTES);
 
-        std::fs::write(
-            dir.path().join("people.csv"),
-            "name,role\nAda,engineer\n",
-        )
-        .unwrap();
+        std::fs::write(dir.path().join("people.csv"), "name,role\nAda,engineer\n").unwrap();
         let csv = file_read_request(
             &store,
             &read.summary,
@@ -18829,10 +18990,22 @@ exit 1
         assert!(worst_case < crate::native_host::MAX_HOST_TO_CHROME_BYTES);
         let pdf_base64 = (PDF_PREVIEW_BYTES.div_ceil(3) * 4) as usize;
         assert!(pdf_base64 + 4096 + 512 < crate::native_host::MAX_HOST_TO_CHROME_BYTES);
-        assert_eq!(image_preview_mime(image::ImageFormat::Png), Some("image/png"));
-        assert_eq!(image_preview_mime(image::ImageFormat::Jpeg), Some("image/jpeg"));
-        assert_eq!(image_preview_mime(image::ImageFormat::Gif), Some("image/gif"));
-        assert_eq!(image_preview_mime(image::ImageFormat::WebP), Some("image/webp"));
+        assert_eq!(
+            image_preview_mime(image::ImageFormat::Png),
+            Some("image/png")
+        );
+        assert_eq!(
+            image_preview_mime(image::ImageFormat::Jpeg),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            image_preview_mime(image::ImageFormat::Gif),
+            Some("image/gif")
+        );
+        assert_eq!(
+            image_preview_mime(image::ImageFormat::WebP),
+            Some("image/webp")
+        );
         assert_eq!(image_preview_mime(image::ImageFormat::Bmp), None);
     }
 
@@ -21187,7 +21360,11 @@ exit 1
             );
             let mut ids: Vec<u64> = [&first, &second]
                 .iter()
-                .map(|line| serde_json::from_str::<Value>(line).unwrap()["id"].as_u64().unwrap())
+                .map(|line| {
+                    serde_json::from_str::<Value>(line).unwrap()["id"]
+                        .as_u64()
+                        .unwrap()
+                })
                 .collect();
             ids.sort_unstable();
             assert_eq!(ids, vec![2, 3], "{first} {second}");
@@ -21467,11 +21644,7 @@ exit 1
             ));
             let (read, mut write) = client.into_split();
             let mut reader = BufReader::new(read);
-            for (id, command) in [
-                (1u64, "openbrowser-install"),
-                (2, "ping"),
-                (3, "status"),
-            ] {
+            for (id, command) in [(1u64, "openbrowser-install"), (2, "ping"), (3, "status")] {
                 let line = json!({
                     "v": 1,
                     "kind": "request",
@@ -21525,7 +21698,12 @@ exit 1
                 .unwrap()
                 .iter()
                 .any(|event| event.action == "openbrowser.install");
-            (ids == vec![2, 3] && answered, install_reply, task_finished, audited)
+            (
+                ids == vec![2, 3] && answered,
+                install_reply,
+                task_finished,
+                audited,
+            )
         });
 
         match previous {
@@ -21541,7 +21719,10 @@ exit 1
         let install_reply = install_reply.expect("openbrowser-install answered after release");
         assert_eq!(install_reply["id"], 1, "{install_reply}");
         assert_eq!(install_reply["ok"], true, "{install_reply}");
-        assert!(task_finished, "socket client should finish after the client closes");
+        assert!(
+            task_finished,
+            "socket client should finish after the client closes"
+        );
         assert!(audited, "openbrowser install should append an audit row");
     }
 

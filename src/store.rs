@@ -250,6 +250,9 @@ pub struct NewAuditEvent {
     pub payload_digest: String,
     pub result: String,
     pub retention: String,
+    /// Optional readable JSON document with non-sensitive outcome fields that
+    /// would otherwise exist only inside the payload digest.
+    pub metadata: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -275,6 +278,7 @@ pub struct AuditEventRow {
     pub result: String,
     pub created_at: String,
     pub retention: String,
+    pub metadata: Option<String>,
 }
 
 /// One completed renewal: the window before the change, the resulting row, and
@@ -1186,7 +1190,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 43;
+pub const SCHEMA_VERSION: i64 = 44;
 const SCHEMA_UPGRADE_STEP: &str = concat!(
     "Another Baton release upgraded this store. Check `baton --version`. If it is older, ",
     "upgrade with `brew upgrade billy-enrizky/baton/baton` or ",
@@ -1597,7 +1601,8 @@ CREATE TABLE IF NOT EXISTS audit_events (
   payload_digest TEXT NOT NULL CHECK (length(payload_digest) = 64),
   result TEXT NOT NULL CHECK (length(result) > 0),
   created_at TEXT NOT NULL CHECK (length(created_at) > 0),
-  retention TEXT NOT NULL CHECK (length(retention) > 0)
+  retention TEXT NOT NULL CHECK (length(retention) > 0),
+  metadata TEXT
 );
 CREATE TRIGGER IF NOT EXISTS audit_events_no_update
 BEFORE UPDATE ON audit_events
@@ -1733,6 +1738,7 @@ SELECT
     provider_processes.owner_start,
     provider_processes.host_id,
     audit_events.target,
+    audit_events.metadata,
     profile_cooldowns.provider,
     profile_cooldowns.profile,
     profile_cooldowns.until,
@@ -1857,6 +1863,7 @@ const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("provider_processes", "owner_start"),
     ("provider_processes", "host_id"),
     ("audit_events", "target"),
+    ("audit_events", "metadata"),
     ("pending_resumes", "thread_id"),
     ("turn_auto_continuations", "created_at"),
     ("threads", "role"),
@@ -2031,6 +2038,7 @@ fn apply_schema(db: &Connection) -> Result<()> {
     ensure_column(db, "provider_processes", "owner_start", "TEXT")?;
     ensure_column(db, "provider_processes", "host_id", "TEXT")?;
     ensure_column(db, "audit_events", "target", "TEXT")?;
+    ensure_column(db, "audit_events", "metadata", "TEXT")?;
     ensure_column(db, "subagents", "effort", "TEXT")?;
     ensure_column(db, "schedules", "claimed_at", "TEXT")?;
     ensure_column(db, "usage", "cost_source", "TEXT")?;
@@ -7140,7 +7148,7 @@ impl BatonStore {
         created_at: &str,
     ) -> Result<i64> {
         db.execute(
-            "INSERT INTO audit_events (actor, environment, target, thread_id, action, scope, confirmation, payload_digest, result, created_at, retention) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO audit_events (actor, environment, target, thread_id, action, scope, confirmation, payload_digest, result, created_at, retention, metadata) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 event.actor,
                 event.environment,
@@ -7153,6 +7161,7 @@ impl BatonStore {
                 event.result,
                 created_at,
                 event.retention,
+                event.metadata,
             ],
         )?;
         Ok(db.last_insert_rowid())
@@ -7172,6 +7181,7 @@ impl BatonStore {
             result: event.result.clone(),
             created_at,
             retention: event.retention.clone(),
+            metadata: event.metadata.clone(),
         }
     }
 
@@ -7282,7 +7292,7 @@ impl BatonStore {
     pub fn list_audit_events(&self, limit: usize) -> Result<Vec<AuditEventRow>> {
         let limit = limit.min(i64::MAX as usize) as i64;
         let mut statement = self.db.prepare(
-            "SELECT id, actor, environment, target, thread_id, action, scope, confirmation, payload_digest, result, created_at, retention FROM audit_events ORDER BY id DESC LIMIT ?",
+            "SELECT id, actor, environment, target, thread_id, action, scope, confirmation, payload_digest, result, created_at, retention, metadata FROM audit_events ORDER BY id DESC LIMIT ?",
         )?;
         let rows = statement
             .query_map(params![limit], Self::map_audit_event)?
@@ -7651,6 +7661,7 @@ impl BatonStore {
             result: row.get(9)?,
             created_at: row.get(10)?,
             retention: row.get(11)?,
+            metadata: row.get(12)?,
         })
     }
 
@@ -9974,6 +9985,7 @@ mod tests {
             payload_digest: "a".repeat(64),
             result: "ok".into(),
             retention: "durable".into(),
+            metadata: None,
         }
     }
 
@@ -11562,6 +11574,53 @@ mod tests {
     fn schema_cookie(db: &Connection) -> i64 {
         db.query_row("PRAGMA schema_version", [], |row| row.get(0))
             .unwrap()
+    }
+
+    #[test]
+    fn a_sealed_schema_43_store_gains_the_audit_metadata_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        {
+            BatonStore::open(&path).unwrap();
+        }
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch("ALTER TABLE audit_events DROP COLUMN metadata;")
+                .unwrap();
+            let cookie = schema_cookie(&db);
+            db.execute(
+                "UPDATE schema_seal SET seal_version = 43, schema_version = ?1 WHERE singleton = 1",
+                params![cookie],
+            )
+            .unwrap();
+            db.pragma_update(None, "user_version", 43).unwrap();
+        }
+        let store = BatonStore::open(&path).unwrap();
+        let version: i64 = store
+            .db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert!(schema_is_sealed(&store.db));
+        let event = crate::audit::event_with_result_and_metadata(
+            "host_terminal",
+            "installation",
+            None,
+            None,
+            crate::audit::AuditAction::SpeechTranscribe,
+            &serde_json::json!({ "ok": true }),
+            "ok",
+            Some(&serde_json::json!({ "backend": "whisper", "bytes": 4, "duration_ms": 2 })),
+        )
+        .unwrap();
+        let row = store.append_audit_event(&event).unwrap();
+        assert_eq!(
+            row.metadata.as_deref(),
+            Some(r#"{"backend":"whisper","bytes":4,"duration_ms":2}"#)
+        );
+        let listed = store.list_audit_events(10).unwrap();
+        assert_eq!(listed[0].id, row.id);
+        assert_eq!(listed[0].metadata.as_deref(), row.metadata.as_deref());
     }
 
     #[test]

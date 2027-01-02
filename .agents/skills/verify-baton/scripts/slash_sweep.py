@@ -127,6 +127,7 @@ COMMANDS = [
     # unavailable, so Enter leaves the picker with the reason instead of
     # running the stored summary.
     ("/compact", ["Native Claude compaction", "Baton stored summary", "native unavailable"]),
+    ("/voice /nonexistent-baton-voice.wav", ["cannot read /nonexistent-baton-voice.wav"]),
     ("/init", ["created"]),
     ("/export", ["nothing to export"]),
     ("/copy", ["no assistant replies to copy yet"]),

@@ -8004,6 +8004,46 @@ details[open] > summary > .disclosure-chevron {
   color: var(--canvas-text);
 }
 
+.composer .composer__dictate[data-voice-state="recording"] {
+  color: var(--diff-del);
+}
+
+.composer__voice-clock {
+  display: inline-flex;
+  align-items: center;
+  min-width: 36px;
+  color: var(--canvas-text);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 16px;
+}
+
+.composer__voice-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.composer__voice-cancel {
+  flex: 0 0 auto;
+  height: 26px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--surface-raised);
+  color: var(--canvas-text);
+  padding: 0 10px;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.composer__voice-cancel:hover {
+  background: var(--surface-hover);
+}
+
 .workspace-shell[data-choose-project="false"][data-section="threads"] .composer__controls {
   display: flex;
   flex: 0 1 auto;

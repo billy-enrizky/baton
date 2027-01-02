@@ -75,6 +75,7 @@ Type `/` to see the commands. A leading space before `/` still opens the list. T
 | `/retry` | Retry a failed or unverified turn; another harness retries through the handoff preview |
 | `/queue` | Inspect, send, edit, delete, reorder, or clear queued follow-ups; an edit takes the composer, keeps the queued item it started on, and is restored after a restart |
 | `/compact` | Open a picker for native Codex or Claude compaction, or replace the transcript with a local summary; both keep the token usage and cost history, and a native Codex compaction names the context drop it observed, such as `175.0k -> 19.0k tokens` |
+| `/voice` | Dictate a prompt or transcribe an audio file: `/voice` records from the microphone until Enter (Esc cancels), `/voice 30` stops after the given number of seconds (1 to 240), and `/voice <path.wav>` transcribes an existing wav, webm, ogg, mp4, or mp3 file into the composer; local whisper.cpp handles wav, ogg, and mp3, while webm and mp4 need the configured OpenAI-compatible endpoint, and the audit row records the backend, audio size, and duration without the audio or the text |
 
 ## Orchestration
 

@@ -186,12 +186,12 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn reads_stats_from_the_command() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("opencode");
-        std::fs::write(&script, format!("#!/bin/sh\ncat <<'EOF'\n{SAMPLE}EOF\n")).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_executable(
+            &script,
+            &format!("#!/bin/sh\ncat <<'EOF'\n{SAMPLE}EOF\n"),
+        );
         let info = OpenCodeUsageProbe::new(script)
             .read(&[])
             .await
@@ -206,16 +206,12 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn leading_arguments_reach_the_stats_command() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("wrapper");
-        std::fs::write(
+        crate::test_support::write_executable(
             &script,
-            format!("#!/bin/sh\n[ \"$1\" = lead ] || exit 9\ncat <<'EOF'\n{SAMPLE}EOF\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\n[ \"$1\" = lead ] || exit 9\ncat <<'EOF'\n{SAMPLE}EOF\n"),
+        );
         let info = OpenCodeUsageProbe::new_with_argv(vec![script.into_os_string(), "lead".into()])
             .read(&[])
             .await

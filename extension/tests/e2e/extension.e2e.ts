@@ -800,6 +800,8 @@ const context = await chromium.launchPersistentContext(profile, {
     "--no-default-browser-check",
     "--use-mock-keychain",
     "--password-store=basic",
+    "--use-fake-device-for-media-stream",
+    "--use-fake-ui-for-media-stream",
   ],
   ignoreDefaultArgs: ["--disable-extensions"],
 });
@@ -1459,6 +1461,127 @@ async function removeTabActionGate(page: import("playwright").Page) {
       }
     ).sendMessage = gate.original;
     delete (window as unknown as { __batonTabGate?: unknown }).__batonTabGate;
+  });
+}
+
+/// Wraps chrome.runtime.sendMessage so one `speech-transcribe` host request
+/// can be held in flight while the test inspects the dictation spinner and
+/// resolves it with a transcript or a plain host error.
+async function installSpeechGate(page: import("playwright").Page) {
+  await page.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    const gate = {
+      original,
+      hold: 0,
+      calls: [] as Array<{ command: string; args: Record<string, unknown> }>,
+      held: [] as Array<{
+        command: string;
+        args: Record<string, unknown>;
+        resolve: (value: unknown) => void;
+      }>,
+    };
+    (window as unknown as { __batonSpeechGate?: typeof gate }).__batonSpeechGate =
+      gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const request = (
+        message as {
+          request?: { command?: string; args?: Record<string, unknown> };
+        } | null
+      )?.request;
+      const command = request?.command;
+      if (command === "speech-transcribe") {
+        const args = request?.args ?? {};
+        gate.calls.push({ command, args });
+        if (gate.hold > 0) {
+          gate.hold -= 1;
+          return await new Promise((resolve) => {
+            gate.held.push({ command, args, resolve });
+          });
+        }
+      }
+      return original(message);
+    }) as typeof runtime.sendMessage;
+  });
+}
+
+function holdSpeechGate(page: import("playwright").Page) {
+  return page.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonSpeechGate?: { hold: number } }
+    ).__batonSpeechGate;
+    if (!gate) throw new Error("speech gate missing");
+    gate.hold += 1;
+  });
+}
+
+function speechGateCalls(
+  page: import("playwright").Page,
+): Promise<Array<{ command: string; args: Record<string, unknown> }>> {
+  return page.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonSpeechGate?: {
+          calls: Array<{ command: string; args: Record<string, unknown> }>;
+        };
+      }
+    ).__batonSpeechGate;
+    return gate?.calls ?? [];
+  });
+}
+
+function waitSpeechGateHeld(page: import("playwright").Page, count: number) {
+  return page.waitForFunction(
+    (expected) =>
+      ((window as unknown as { __batonSpeechGate?: { held: unknown[] } })
+        .__batonSpeechGate?.held.length ?? 0) >= expected,
+    count,
+    { timeout: 15000 },
+  );
+}
+
+function resolveSpeechGateHeld(
+  page: import("playwright").Page,
+  reply: unknown,
+): Promise<{ command: string; args: Record<string, unknown> }> {
+  return page.evaluate((value) => {
+    const gate = (
+      window as unknown as {
+        __batonSpeechGate?: {
+          held: Array<{
+            command: string;
+            args: Record<string, unknown>;
+            resolve: (reply: unknown) => void;
+          }>;
+        };
+      }
+    ).__batonSpeechGate;
+    const held = gate?.held.shift();
+    if (!held) throw new Error("missing held speech request");
+    held.resolve(value);
+    return { command: held.command, args: held.args };
+  }, reply);
+}
+
+async function removeSpeechGate(page: import("playwright").Page) {
+  await page.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonSpeechGate?: {
+          original: (...args: unknown[]) => Promise<unknown>;
+        };
+      }
+    ).__batonSpeechGate;
+    if (!gate) return;
+    (
+      chrome.runtime as unknown as {
+        sendMessage: (...args: unknown[]) => Promise<unknown>;
+      }
+    ).sendMessage = gate.original;
+    delete (window as unknown as { __batonSpeechGate?: unknown })
+      .__batonSpeechGate;
   });
 }
 
@@ -5781,6 +5904,552 @@ async function proveComposerSendLifecycle(workspace: import("playwright").Page) 
   }, staleMentionTabId);
 
   await removeComposerSendGate(workspace);
+}
+
+/// Composer dictation owns one explicit lifecycle: a denied microphone is a
+/// plain inline error whose Try again asks for the microphone again; a
+/// recording shows a Stop control and elapsed clock; stopping shows the shared
+/// spinner with aria-busy while the host transcribes; the transcript inserts
+/// at the saved caret, refocuses the composer, and saves the draft; a host
+/// error stays inline (never the workspace banner) and Try again replays the
+/// exact clip; and a thread switch while the transcript waits drops the late
+/// reply without touching either thread's draft.
+async function proveDictationLifecycle(workspace: import("playwright").Page) {
+  await installSpeechGate(workspace);
+  const promptBox = workspace.locator('textarea[name="prompt"]');
+  const dictateButton = workspace.locator('[data-action="dictate"]');
+  const waitVoiceState = (expected: string) =>
+    workspace.waitForFunction(
+      (state) =>
+        document
+          .querySelector('[data-action="dictate"]')
+          ?.getAttribute("data-voice-state") === state,
+      expected,
+      { timeout: 15000 },
+    );
+  const readVoiceState = () =>
+    workspace.evaluate(() => {
+      const button = document.querySelector<HTMLButtonElement>(
+        '[data-action="dictate"]',
+      );
+      const status = document.querySelector<HTMLElement>("[data-voice-status]");
+      const error = document.querySelector<HTMLElement>("[data-voice-error]");
+      const textarea = document.querySelector<HTMLTextAreaElement>(
+        'textarea[name="prompt"]',
+      );
+      return {
+        phase: button?.getAttribute("data-voice-state") ?? null,
+        label: button?.getAttribute("aria-label") ?? null,
+        disabled: button?.disabled ?? false,
+        busy: button?.getAttribute("aria-busy") ?? null,
+        buttonSpinner: button?.querySelector("[data-spinner]") !== null,
+        clock:
+          document.querySelector("[data-voice-clock]")?.textContent?.trim() ??
+          null,
+        statusText: status?.textContent?.trim() ?? null,
+        statusSpinner: status?.querySelector("[data-spinner]") !== null,
+        errorText: error?.textContent?.trim() ?? null,
+        errorRole: error?.getAttribute("role") ?? null,
+        retry: error?.querySelector('[data-action="retry-dictate"]') !== null,
+        cancel: error?.querySelector('[data-action="cancel-dictate"]') !== null,
+        activeCancel: Array.from(
+          document.querySelectorAll('[data-action="cancel-dictate"]'),
+        ).some((node) => node.closest("[data-voice-error]") === null),
+        prompt: textarea?.value ?? "",
+        focused: document.activeElement === textarea,
+        selectionStart: textarea?.selectionStart ?? null,
+        banner:
+          document.querySelector(".workspace__error")?.textContent?.trim() ?? "",
+      };
+    });
+  const activeThread = await activeThreadId(workspace);
+  const otherThread = await workspace.evaluate((current) => {
+    const rows = Array.from(
+      document.querySelectorAll<HTMLElement>(
+        ".sidebar .thread-row[data-thread-id]",
+      ),
+    );
+    for (const row of rows) {
+      if (row.closest("[data-drafts]")) continue;
+      const id = row.getAttribute("data-thread-id") ?? "";
+      if (id === "" || id === current) continue;
+      const rect = row.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) continue;
+      return id;
+    }
+    return null;
+  }, activeThread);
+  if (!otherThread) throw new Error("dictation thread-switch fixture missing");
+
+  await promptBox.fill("");
+  await waitForSendState(workspace, "ready");
+  await waitVoiceState("idle");
+
+  // A denied microphone keeps no audio: the error names the permission and
+  // Try again asks for the microphone again instead of replaying a clip. Once
+  // allowed, a real Web Audio tone stream stands in for the microphone so the
+  // whole recording path (MediaStream source, ScriptProcessor, WAV encode)
+  // runs in any Chrome without depending on the host audio device.
+  await workspace.evaluate(() => {
+    const media = navigator.mediaDevices as unknown as {
+      getUserMedia: (...args: unknown[]) => Promise<MediaStream>;
+    };
+    const original = media.getUserMedia.bind(navigator.mediaDevices);
+    const gate = {
+      original,
+      denied: true,
+      synth: null as {
+        context: AudioContext;
+        oscillator: OscillatorNode;
+        stream: MediaStream;
+      } | null,
+      last: null as MediaStream | null,
+    };
+    (
+      window as unknown as {
+        __batonMicGate?: typeof gate;
+      }
+    ).__batonMicGate = gate;
+    media.getUserMedia = (async (..._args: unknown[]) => {
+      if (gate.denied) {
+        gate.denied = false;
+        throw new DOMException("Permission denied", "NotAllowedError");
+      }
+      if (gate.synth === null) {
+        const context = new AudioContext();
+        await context.resume().catch(() => undefined);
+        const oscillator = context.createOscillator();
+        oscillator.frequency.value = 440;
+        const gain = context.createGain();
+        gain.gain.value = 0.05;
+        const destination = context.createMediaStreamDestination();
+        oscillator.connect(gain);
+        gain.connect(destination);
+        oscillator.start();
+        gate.synth = { context, oscillator, stream: destination.stream };
+      }
+      const stream = gate.synth.stream.clone();
+      gate.last = stream;
+      return stream;
+    }) as typeof media.getUserMedia;
+  });
+  await dictateButton.click();
+  await waitVoiceState("error");
+  const denied = await readVoiceState();
+  if (
+    !denied.errorText?.includes(
+      "Microphone access is off. Allow it in Chrome and try again.",
+    ) ||
+    denied.errorRole !== "alert" ||
+    !denied.retry ||
+    !denied.cancel ||
+    denied.prompt !== "" ||
+    denied.banner !== "" ||
+    denied.busy !== null ||
+    denied.buttonSpinner ||
+    denied.disabled ||
+    denied.activeCancel
+  ) {
+    throw new Error(
+      `a denied microphone lost its retry: ${JSON.stringify(denied)}`,
+    );
+  }
+  await workspace.locator('[data-action="retry-dictate"]').click();
+  await waitVoiceState("recording");
+  await Bun.sleep(350);
+  await holdSpeechGate(workspace);
+  await dictateButton.click();
+  await waitVoiceState("transcribing");
+  await waitSpeechGateHeld(workspace, 1);
+  await resolveSpeechGateHeld(workspace, {
+    ok: true,
+    response: {
+      ok: false,
+      error: { message: "The microphone could not be transcribed." },
+    },
+  });
+  await waitVoiceState("error");
+  await workspace.locator('[data-action="cancel-dictate"]').click();
+  await waitVoiceState("idle");
+  const canceled = await workspace.evaluate(() => ({
+    error: document.querySelector("[data-voice-error]") !== null,
+    status: document.querySelector("[data-voice-status]") !== null,
+    prompt:
+      document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')
+        ?.value ?? "",
+    banner:
+      document.querySelector(".workspace__error")?.textContent?.trim() ?? "",
+  }));
+  if (
+    canceled.error ||
+    canceled.status ||
+    canceled.prompt !== "" ||
+    canceled.banner !== ""
+  ) {
+    throw new Error(
+      `cancel dictation left state behind: ${JSON.stringify(canceled)}`,
+    );
+  }
+  // Cancel is available during active dictation: cancelling a recording
+  // discards the clip without a transcription request, and cancelling a
+  // pending transcription drops the late reply.
+  await promptBox.fill("Keep this");
+  const callsBeforeCancel = (await speechGateCalls(workspace)).length;
+  await dictateButton.click();
+  await waitVoiceState("recording");
+  const recordingCancel = await readVoiceState();
+  if (!recordingCancel.activeCancel) {
+    throw new Error(
+      `recording has no Cancel control: ${JSON.stringify(recordingCancel)}`,
+    );
+  }
+  await workspace.locator('[data-action="cancel-dictate"]').click();
+  await waitVoiceState("idle");
+  const cancelledRecording = await readVoiceState();
+  if (
+    cancelledRecording.prompt !== "Keep this" ||
+    cancelledRecording.errorText !== null ||
+    cancelledRecording.statusText !== null ||
+    cancelledRecording.activeCancel ||
+    (await speechGateCalls(workspace)).length !== callsBeforeCancel
+  ) {
+    throw new Error(
+      `cancel recording left state behind: ${JSON.stringify(cancelledRecording)}`,
+    );
+  }
+  await promptBox.fill("Hold on");
+  await dictateButton.click();
+  await waitVoiceState("recording");
+  await Bun.sleep(350);
+  await holdSpeechGate(workspace);
+  await dictateButton.click();
+  await waitVoiceState("transcribing");
+  await waitSpeechGateHeld(workspace, 1);
+  const transcribingCancel = await readVoiceState();
+  if (!transcribingCancel.activeCancel) {
+    throw new Error(
+      `transcribing has no Cancel control: ${JSON.stringify(transcribingCancel)}`,
+    );
+  }
+  await workspace.locator('[data-action="cancel-dictate"]').click();
+  await waitVoiceState("idle");
+  await resolveSpeechGateHeld(workspace, {
+    ok: true,
+    response: { ok: true, result: { text: "late words" } },
+  });
+  await Bun.sleep(100);
+  const cancelledTranscription = await readVoiceState();
+  if (
+    cancelledTranscription.prompt !== "Hold on" ||
+    cancelledTranscription.errorText !== null ||
+    cancelledTranscription.statusText !== null ||
+    cancelledTranscription.banner !== ""
+  ) {
+    throw new Error(
+      `a cancelled transcription changed the draft: ${JSON.stringify(cancelledTranscription)}`,
+    );
+  }
+  await promptBox.fill("");
+
+  // Leaving the Threads section hides the composer, so a live recording
+  // releases its microphone, sends no transcription request, and keeps the
+  // draft for when the composer comes back.
+  const callsBeforeHide = (await speechGateCalls(workspace)).length;
+  await promptBox.fill("Stay in threads");
+  await dictateButton.click();
+  await waitVoiceState("recording");
+  await workspace.locator('[data-rail="settings"]').click();
+  await workspace.waitForSelector('[data-action="dictate"]', {
+    state: "detached",
+    timeout: 15000,
+  });
+  await workspace.locator('[data-rail="threads"]').click();
+  await workspace.waitForSelector('[data-action="dictate"]', {
+    state: "visible",
+    timeout: 15000,
+  });
+  await waitVoiceState("idle");
+  await Bun.sleep(200);
+  const hiddenComposer = await readVoiceState();
+  const hiddenMic = await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonMicGate?: { last: MediaStream | null } }
+    ).__batonMicGate;
+    return (
+      gate?.last?.getAudioTracks().map((track) => track.readyState) ?? []
+    );
+  });
+  if (
+    hiddenComposer.phase !== "idle" ||
+    hiddenComposer.prompt !== "Stay in threads" ||
+    hiddenComposer.activeCancel ||
+    hiddenComposer.statusText !== null ||
+    hiddenComposer.errorText !== null ||
+    hiddenMic.length === 0 ||
+    !hiddenMic.every((state) => state === "ended") ||
+    (await speechGateCalls(workspace)).length !== callsBeforeHide
+  ) {
+    throw new Error(
+      `leaving Threads kept the microphone: ${JSON.stringify({ hiddenComposer, hiddenMic })}`,
+    );
+  }
+  await promptBox.fill("");
+
+  // Recording shows a Stop control, never a spinner; stopping holds the host
+  // request with the shared spinner and aria-busy, then inserts the
+  // transcript at the caret and refocuses the composer.
+  await promptBox.fill("Hello world");
+  await promptBox.click();
+  await workspace.keyboard.press("Home");
+  for (let index = 0; index < 5; index += 1) {
+    await workspace.keyboard.press("ArrowRight");
+  }
+  const caret = await promptBox.evaluate(
+    (element) => (element as HTMLTextAreaElement).selectionStart,
+  );
+  if (caret !== 5) throw new Error(`dictation caret setup landed at ${caret}`);
+  await dictateButton.click();
+  await waitVoiceState("recording");
+  const recording = await readVoiceState();
+  if (
+    recording.phase !== "recording" ||
+    recording.label !== "Stop dictation" ||
+    recording.disabled ||
+    recording.busy !== null ||
+    recording.buttonSpinner ||
+    recording.clock === null ||
+    !/^0:0\d$/.test(recording.clock) ||
+    recording.statusText !== null ||
+    !recording.activeCancel ||
+    recording.banner !== ""
+  ) {
+    throw new Error(
+      `the recording state is not a Stop control: ${JSON.stringify(recording)}`,
+    );
+  }
+  await Bun.sleep(350);
+  await holdSpeechGate(workspace);
+  await dictateButton.click();
+  await waitVoiceState("transcribing");
+  await waitSpeechGateHeld(workspace, 1);
+  const transcribing = await readVoiceState();
+  if (
+    transcribing.phase !== "transcribing" ||
+    !transcribing.disabled ||
+    transcribing.busy !== "true" ||
+    !transcribing.buttonSpinner ||
+    transcribing.statusText !== "Transcribing..." ||
+    !transcribing.statusSpinner ||
+    !transcribing.activeCancel ||
+    transcribing.clock !== null ||
+    transcribing.banner !== ""
+  ) {
+    throw new Error(
+      `the transcribing state lost its spinner: ${JSON.stringify(transcribing)}`,
+    );
+  }
+  if (process.env.BATON_E2E_DICTATE_RACE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_DICTATE_RACE_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  const spokenCall = (await speechGateCalls(workspace)).at(-1);
+  if (
+    spokenCall?.command !== "speech-transcribe" ||
+    spokenCall.args.mime !== "audio/wav" ||
+    typeof spokenCall.args.audio_base64 !== "string" ||
+    !spokenCall.args.audio_base64.startsWith("UklGR") ||
+    spokenCall.args.audio_base64.length < 100
+  ) {
+    throw new Error(
+      `the dictation clip is not a WAV: ${JSON.stringify(spokenCall)}`,
+    );
+  }
+  await resolveSpeechGateHeld(workspace, {
+    ok: true,
+    response: { ok: true, result: { text: "spoken words" } },
+  });
+  await waitVoiceState("idle");
+  const inserted = await readVoiceState();
+  if (
+    inserted.prompt !== "Hello spoken words world" ||
+    !inserted.focused ||
+    inserted.selectionStart !== 18 ||
+    inserted.errorText !== null ||
+    inserted.statusText !== null ||
+    inserted.busy !== null ||
+    inserted.banner !== ""
+  ) {
+    throw new Error(
+      `the transcript did not insert at the caret: ${JSON.stringify(inserted)}`,
+    );
+  }
+  const insertedDraft = await readDraftState(workspace);
+  if (insertedDraft.drafts[activeThread] !== "Hello spoken words world") {
+    throw new Error(
+      `the dictation draft was not stored: ${JSON.stringify(insertedDraft)}`,
+    );
+  }
+
+  // A host error shows the plain message and hint inline; Try again replays
+  // the exact same audio clip and then lands the transcript.
+  await promptBox.fill("Draft:");
+  await dictateButton.click();
+  await waitVoiceState("recording");
+  await Bun.sleep(350);
+  await holdSpeechGate(workspace);
+  await dictateButton.click();
+  await waitVoiceState("transcribing");
+  await waitSpeechGateHeld(workspace, 1);
+  await resolveSpeechGateHeld(workspace, {
+    ok: true,
+    response: {
+      ok: false,
+      error: {
+        message:
+          "Speech to text needs an OpenAI API key or a local Whisper install.",
+        hint: "Add an OpenAI API key in Settings, or install whisper.cpp.",
+      },
+    },
+  });
+  await waitVoiceState("error");
+  const failed = await readVoiceState();
+  if (
+    !failed.errorText?.includes(
+      "Speech to text needs an OpenAI API key or a local Whisper install.",
+    ) ||
+    !failed.errorText.includes(
+      "Add an OpenAI API key in Settings, or install whisper.cpp.",
+    ) ||
+    failed.errorRole !== "alert" ||
+    !failed.retry ||
+    !failed.cancel ||
+    failed.prompt !== "Draft:" ||
+    failed.banner !== "" ||
+    failed.busy !== null ||
+    failed.buttonSpinner ||
+    failed.disabled
+  ) {
+    throw new Error(
+      `a failed transcription lost its inline retry: ${JSON.stringify(failed)}`,
+    );
+  }
+  const failedCall = (await speechGateCalls(workspace)).at(-1);
+  await holdSpeechGate(workspace);
+  await workspace.locator('[data-action="retry-dictate"]').click();
+  await waitVoiceState("transcribing");
+  await waitSpeechGateHeld(workspace, 1);
+  const retryCall = (await speechGateCalls(workspace)).at(-1);
+  if (
+    retryCall?.command !== "speech-transcribe" ||
+    JSON.stringify(retryCall?.args) !== JSON.stringify(failedCall?.args)
+  ) {
+    throw new Error(
+      `dictation Try again changed its audio: ${JSON.stringify(retryCall)}`,
+    );
+  }
+  await resolveSpeechGateHeld(workspace, {
+    ok: true,
+    response: { ok: true, result: { text: "replayed words" } },
+  });
+  await waitVoiceState("idle");
+  const replayed = await readVoiceState();
+  if (
+    replayed.prompt !== "Draft: replayed words" ||
+    !replayed.focused ||
+    replayed.selectionStart !== 21 ||
+    replayed.errorText !== null
+  ) {
+    throw new Error(
+      `dictation Try again lost its insertion: ${JSON.stringify(replayed)}`,
+    );
+  }
+
+  // A thread switch while the transcript waits drops the late reply and
+  // leaves both threads' own drafts untouched.
+  await promptBox.fill("Thread one draft");
+  await dictateButton.click();
+  await waitVoiceState("recording");
+  await Bun.sleep(350);
+  await holdSpeechGate(workspace);
+  await dictateButton.click();
+  await waitVoiceState("transcribing");
+  await waitSpeechGateHeld(workspace, 1);
+  await workspace
+    .locator(`.sidebar .thread-row[data-thread-id="${otherThread}"]`)
+    .first()
+    .click();
+  await workspace.waitForFunction(
+    (id) =>
+      document
+        .querySelector('.sidebar .thread-row[aria-current="true"]')
+        ?.getAttribute("data-thread-id") === id,
+    otherThread,
+    { timeout: 15000 },
+  );
+  await promptBox.fill("Other thread draft");
+  await resolveSpeechGateHeld(workspace, {
+    ok: true,
+    response: { ok: true, result: { text: "leaked transcript" } },
+  });
+  await waitVoiceState("idle");
+  const race = await readDraftState(workspace);
+  if (
+    race.prompt !== "Other thread draft" ||
+    race.drafts[otherThread] !== "Other thread draft" ||
+    race.drafts[activeThread] !== "Thread one draft" ||
+    JSON.stringify(race.drafts).includes("leaked transcript")
+  ) {
+    throw new Error(
+      `a late transcript leaked across threads: ${JSON.stringify(race)}`,
+    );
+  }
+  await workspace
+    .locator(`.sidebar .thread-row[data-thread-id="${activeThread}"]`)
+    .first()
+    .click();
+  await workspace.waitForFunction(
+    (id) =>
+      document
+        .querySelector('.sidebar .thread-row[aria-current="true"]')
+        ?.getAttribute("data-thread-id") === id,
+    activeThread,
+    { timeout: 15000 },
+  );
+  await promptBox.fill("");
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')
+        ?.value === "" &&
+      document
+        .querySelector('[data-action="dictate"]')
+        ?.getAttribute("data-voice-state") === "idle",
+    undefined,
+    { timeout: 15000 },
+  );
+  await removeSpeechGate(workspace);
+  await workspace.evaluate(() => {
+    const media = navigator.mediaDevices as unknown as {
+      getUserMedia: (...args: unknown[]) => Promise<MediaStream>;
+    };
+    const gate = (
+      window as unknown as {
+        __batonMicGate?: {
+          original: (...args: unknown[]) => Promise<MediaStream>;
+          synth: { context: AudioContext; oscillator: OscillatorNode } | null;
+        };
+      }
+    ).__batonMicGate;
+    if (gate) {
+      media.getUserMedia = gate.original;
+      gate.synth?.oscillator.stop();
+      void gate.synth?.context.close().catch(() => undefined);
+    }
+    delete (window as unknown as { __batonMicGate?: unknown }).__batonMicGate;
+  });
 }
 
 async function proveTabActionLifecycle(
@@ -12609,6 +13278,10 @@ try {
     }
   }
   if (process.env.BATON_E2E_RICH_SCREENSHOT) {
+    // Wait for the previous demo turn to settle so the screenshot prompt
+    // submits directly instead of racing the still-running reply into the
+    // queue.
+    await waitForSendState(workspace, "ready");
     await workspace.locator('textarea[name="prompt"]').fill("rich sample");
     await workspace.locator('[data-action="send"]').click();
     await workspace.locator(".transcript").getByText("Queue first").waitFor({ timeout: 30000 });
@@ -16350,6 +17023,7 @@ try {
   await selectHarness(workspace, "codex");
   await sendPromptAndWaitForReply(workspace, "composer send seed", "rewrote the file");
   await proveComposerSendLifecycle(workspace);
+  await proveDictationLifecycle(workspace);
 
   // Approvals and questions: the fake harness asks, and the workspace answers.
   await startNewThreadThroughModal(workspace);

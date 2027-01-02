@@ -118066,6 +118066,7 @@ exit 1
         );
     }
 
+    #[cfg(unix)]
     fn fake_voice_recorder(root: &std::path::Path) -> std::path::PathBuf {
         let script = root.join("fake-voice-recorder");
         crate::test_support::write_executable(
@@ -118081,6 +118082,7 @@ exit 0
         script
     }
 
+    #[cfg(unix)]
     fn fake_voice_whisper(root: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
         let model = root.join("ggml-voice-test.bin");
         std::fs::write(&model, b"model").unwrap();

@@ -5068,6 +5068,247 @@ async function openSessionSettings(page: import("playwright").Page) {
   await details.locator('input[name="cwd"]').waitFor({ timeout: 15000 });
 }
 
+type ApiKeySaveGate = {
+  original: typeof chrome.runtime.sendMessage;
+  hold: boolean;
+  held: Array<{ resolve: (value: unknown) => void }>;
+  seen: Array<{ provider: string | null; key: string | null }>;
+};
+
+/// Proves the Session settings API key save is one explicit lifecycle: the
+/// Save key button spins and disables, a repeat click sends nothing, a timeout
+/// shows the plain error and Try again inline (never the workspace banner)
+/// and keeps the typed key, Try again replays the exact provider and key,
+/// returns focus to the field, and the landed save clears the field and
+/// refreshes the harness auth line.
+async function proveApiKeySaveLifecycle(workspace: import("playwright").Page) {
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    const gate: ApiKeySaveGate = { original, hold: true, held: [], seen: [] };
+    (window as unknown as { __batonApiKeySaveGate?: ApiKeySaveGate }).__batonApiKeySaveGate =
+      gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const request = (
+        message as {
+          request?: { command?: string; args?: Record<string, unknown> };
+        } | null
+      )?.request;
+      if (request?.command === "auth-api-key") {
+        const args = request.args ?? {};
+        gate.seen.push({
+          provider: (args.provider as string | undefined) ?? null,
+          key: (args.key as string | undefined) ?? null,
+        });
+        if (gate.hold) {
+          return await new Promise((resolve) => {
+            gate.held.push({ resolve });
+          });
+        }
+      }
+      return original(message);
+    }) as typeof runtime.sendMessage;
+  });
+  await openSessionSettings(workspace);
+  const authBefore = (
+    await workspace.locator("[data-harness-auth]").textContent()
+  )?.trim() ?? "";
+  await workspace.locator('input[name="apiKey"]').fill("test-key");
+  await workspace.locator('[data-action="save-api-key"]').click();
+  await workspace.waitForFunction(
+    () =>
+      (
+        window as unknown as { __batonApiKeySaveGate?: ApiKeySaveGate }
+      ).__batonApiKeySaveGate?.held.length === 1,
+    undefined,
+    { timeout: 15000 },
+  );
+  // A click on the busy Save button while the save is held sends nothing.
+  await workspace.evaluate(() => {
+    document
+      .querySelector<HTMLButtonElement>('[data-action="save-api-key"]')
+      ?.click();
+  });
+  await Bun.sleep(200);
+  const busy = await workspace.evaluate(() => {
+    const button = document.querySelector<HTMLButtonElement>(
+      '[data-action="save-api-key"]',
+    );
+    const gate = (
+      window as unknown as { __batonApiKeySaveGate?: ApiKeySaveGate }
+    ).__batonApiKeySaveGate;
+    return {
+      disabled: button?.disabled ?? null,
+      ariaBusy: button?.getAttribute("aria-busy") ?? null,
+      spinner: button?.querySelector("[data-spinner]") !== null,
+      text: button?.textContent?.trim() ?? "",
+      seen: gate?.seen ?? [],
+    };
+  });
+  if (
+    busy.disabled !== true ||
+    busy.ariaBusy !== "true" ||
+    !busy.spinner ||
+    busy.text !== "Saving..." ||
+    busy.seen.length !== 1 ||
+    busy.seen[0]?.provider !== "codex" ||
+    busy.seen[0]?.key !== "test-key"
+  ) {
+    throw new Error(
+      `the API key save lost its busy spinner or sent a repeat: ${JSON.stringify(busy)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonApiKeySaveGate?: ApiKeySaveGate }
+    ).__batonApiKeySaveGate;
+    const item = gate?.held.shift();
+    if (!item) throw new Error("missing held auth-api-key request");
+    item.resolve({
+      ok: false,
+      error: "Error: native host timed out (auth-api-key)",
+    });
+  });
+  await workspace.locator("[data-api-key-error]").waitFor({ timeout: 15000 });
+  const failure = await workspace.evaluate(() => {
+    const block = document.querySelector("[data-api-key-error]");
+    const button = document.querySelector<HTMLButtonElement>(
+      '[data-action="save-api-key"]',
+    );
+    const input = document.querySelector<HTMLInputElement>(
+      'input[name="apiKey"]',
+    );
+    return {
+      text: block?.textContent?.trim() ?? "",
+      role: block?.getAttribute("role") ?? null,
+      retry: document.querySelector('[data-action="retry-api-key"]') !== null,
+      globalError:
+        document.querySelector("[data-global-error]")?.textContent ?? "",
+      value: input?.value ?? "",
+      disabled: button?.disabled ?? null,
+      ariaBusy: button?.getAttribute("aria-busy") ?? null,
+      spinner: button?.querySelector("[data-spinner]") !== null,
+    };
+  });
+  if (
+    !failure.text.includes("Baton Helper is not responding.") ||
+    failure.text.includes("native host timed out") ||
+    failure.role !== "alert" ||
+    !failure.retry ||
+    failure.globalError.includes("auth-api-key") ||
+    failure.value !== "test-key" ||
+    failure.disabled !== false ||
+    failure.ariaBusy !== null ||
+    failure.spinner
+  ) {
+    throw new Error(
+      `a failed API key save lost its plain error or Try again: ${JSON.stringify(failure)}`,
+    );
+  }
+  if (process.env.BATON_E2E_API_KEY_SAVE_RACE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_API_KEY_SAVE_RACE_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonApiKeySaveGate?: ApiKeySaveGate }
+    ).__batonApiKeySaveGate;
+    if (!gate) throw new Error("api key save gate missing");
+    gate.hold = false;
+  });
+  await workspace.locator('[data-action="retry-api-key"]').click();
+  await workspace.waitForFunction(
+    (before) => {
+      const auth =
+        document.querySelector("[data-harness-auth]")?.textContent ?? "";
+      return (
+        document.querySelector("[data-api-key-error]") === null &&
+        document.querySelector<HTMLInputElement>('input[name="apiKey"]')
+          ?.value === "" &&
+        auth !== before &&
+        auth.toLowerCase().includes("api")
+      );
+    },
+    authBefore,
+    { timeout: 15000 },
+  );
+  const retried = await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonApiKeySaveGate?: ApiKeySaveGate }
+    ).__batonApiKeySaveGate;
+    const button = document.querySelector<HTMLButtonElement>(
+      '[data-action="save-api-key"]',
+    );
+    const input = document.querySelector<HTMLInputElement>(
+      'input[name="apiKey"]',
+    );
+    return {
+      seen: gate?.seen ?? [],
+      ariaBusy: button?.getAttribute("aria-busy") ?? null,
+      spinner: button?.querySelector("[data-spinner]") !== null,
+      value: input?.value ?? "",
+      inputFocused: document.activeElement === input,
+    };
+  });
+  const retriedRequest = retried.seen[retried.seen.length - 1];
+  if (
+    retried.seen.length !== 2 ||
+    !retriedRequest ||
+    retriedRequest.provider !== "codex" ||
+    retriedRequest.key !== "test-key" ||
+    retried.value !== "" ||
+    retried.ariaBusy !== null ||
+    retried.spinner ||
+    !retried.inputFocused
+  ) {
+    throw new Error(
+      `Try again did not replay the API key save: ${JSON.stringify(retried)}`,
+    );
+  }
+  // The API key draft belongs to the harness it was typed for: switching the
+  // harness drops it so a key pasted for codex is never saved to claude.
+  await workspace.locator('input[name="apiKey"]').fill("draft-key");
+  await selectHarness(workspace, "claude");
+  const switched = await workspace.evaluate(() => ({
+    value:
+      document.querySelector<HTMLInputElement>('input[name="apiKey"]')
+        ?.value ?? null,
+    error: document.querySelector("[data-api-key-error]") !== null,
+  }));
+  if (switched.value !== "" || switched.error) {
+    throw new Error(
+      `the API key draft survived a harness switch: ${JSON.stringify(switched)}`,
+    );
+  }
+  await selectHarness(workspace, "codex");
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-action="open-composer-picker"]')
+        ?.getAttribute("data-harness") === "codex",
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonApiKeySaveGate?: ApiKeySaveGate }
+    ).__batonApiKeySaveGate;
+    if (gate?.original) {
+      chrome.runtime.sendMessage = gate.original as typeof chrome.runtime.sendMessage;
+    }
+    delete (
+      window as unknown as { __batonApiKeySaveGate?: ApiKeySaveGate }
+    ).__batonApiKeySaveGate;
+  });
+}
+
 async function assertFirstRunLanding(
   page: import("playwright").Page,
   expectedProject?: string,
@@ -9426,18 +9667,7 @@ try {
   await workspace
     .locator("[data-composer-picker]")
     .waitFor({ state: "detached", timeout: 15000 });
-  await openSessionSettings(workspace);
-  await workspace.locator('input[name="apiKey"]').fill("test-key");
-  await workspace.locator('[data-action="save-api-key"]').click();
-  await workspace.waitForFunction(
-    () =>
-      document
-        .querySelector("[data-harness-auth]")
-        ?.textContent?.toLowerCase()
-        .includes("api"),
-    undefined,
-    { timeout: 15000 },
-  );
+  await proveApiKeySaveLifecycle(workspace);
   await openSessionSettings(workspace);
   await workspace.locator('input[name="cwd"]').fill(projectDir);
   await workspace.locator('[data-rail="openbrowser"]').click();

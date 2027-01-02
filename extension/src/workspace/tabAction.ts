@@ -1,9 +1,11 @@
 /// One explicit lifecycle for every Browser tabs action: the page controls
 /// (new tab, read active page, read tabs, open URL, search web, undo, enable
-/// full undo, close origin, close selected, revoke a grant), every per-tab row
-/// action (focus, read, allow and read, pin, mute, reload, duplicate, move,
-/// discard, group, rename, allow and rename, navigate, close), the activity
-/// strip Switch, and opening a link from a message.
+/// full undo, close origin, close selected, revoke a grant, enable groups,
+/// group selected), every per-tab row action (focus, read, allow and read,
+/// pin, mute, reload, duplicate, move, move to window, move to group, ungroup,
+/// discard, group, rename, allow and rename, navigate, close), every group
+/// action (update, ungroup, close), the activity strip Switch, and opening a
+/// link from a message.
 ///
 /// Every control owns a key: at most one request is in flight per key, a
 /// repeat click on a working key is dropped, another key keeps its own spinner
@@ -12,7 +14,7 @@
 /// or action id, so a retry repeats what failed instead of whatever the form
 /// shows now).
 
-import type { TabInfo } from "./browser";
+import type { TabGroupColor, TabGroupInfo, TabInfo } from "./browser";
 
 export type TabRowActionPayload =
   | { kind: "focus"; tab: TabInfo }
@@ -28,7 +30,10 @@ export type TabRowActionPayload =
   | { kind: "rename"; tab: TabInfo; name: string }
   | { kind: "grant-rename"; tab: TabInfo; name: string }
   | { kind: "navigate"; tab: TabInfo; url: string }
-  | { kind: "close"; tab: TabInfo };
+  | { kind: "close"; tab: TabInfo }
+  | { kind: "move-to-window"; tab: TabInfo; windowId: number }
+  | { kind: "move-to-group"; tab: TabInfo; group: TabGroupInfo }
+  | { kind: "ungroup-tab"; tab: TabInfo; group: TabGroupInfo | null };
 
 export type TabActionPayload =
   | { kind: "new-tab" }
@@ -49,7 +54,16 @@ export type TabActionPayload =
       title: string;
       url: string;
     }
-  | TabRowActionPayload;
+  | TabRowActionPayload
+  | { kind: "enable-groups" }
+  | { kind: "group-selected"; tabs: TabInfo[]; name: string; color: TabGroupColor }
+  | {
+      kind: "update-group";
+      group: TabGroupInfo;
+      changes: { title?: string; color?: TabGroupColor; collapsed?: boolean };
+    }
+  | { kind: "ungroup-group"; group: TabGroupInfo; tabs: TabInfo[] }
+  | { kind: "close-group"; group: TabGroupInfo; tabs: TabInfo[] };
 
 export type TabActionPayloadKind = TabActionPayload["kind"];
 
@@ -68,10 +82,19 @@ const ROW_ACTIONS: ReadonlySet<TabActionPayloadKind> = new Set<TabActionPayloadK
   "grant-rename",
   "navigate",
   "close",
+  "move-to-window",
+  "move-to-group",
+  "ungroup-tab",
 ]);
 
 export function tabRowKey(tabId: number): string {
   return `tab:${tabId}`;
+}
+
+/// One key per tab group so rename, color, collapse, ungroup, and close on the
+/// same group never overlap, while another group keeps its own spinner.
+export function tabGroupKey(groupId: number): string {
+  return `group:${groupId}`;
 }
 
 export function revokeOriginKey(origin: string): string {
@@ -102,6 +125,10 @@ export function tabActionKey(payload: TabActionPayload): string {
       return activityTabKey(payload.tabId);
     case "message-open-url":
       return messageUrlKey(payload.messageId, payload.url);
+    case "update-group":
+    case "ungroup-group":
+    case "close-group":
+      return tabGroupKey(payload.group.id);
     default:
       return payload.kind;
   }

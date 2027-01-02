@@ -86,7 +86,8 @@ def main() -> int:
     available = None
     try:
         doctor = json.loads(result.stdout)
-        resources = doctor.get("resources")
+        if isinstance(doctor, dict):
+            resources = doctor.get("resources")
         available = resources.get("memory_available_bytes") if isinstance(resources, dict) else None
     except json.JSONDecodeError:
         pass

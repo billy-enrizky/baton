@@ -10,6 +10,7 @@ import {
   composerSendDelivery,
   composerSendDelivering,
   composerSendDone,
+  composerSendDraftOf,
   composerSendFailed,
   composerSendThread,
   composerSendView,
@@ -39,6 +40,7 @@ function delivery(overrides: Partial<ComposerSendDelivery> = {}): ComposerSendDe
     text: "continue",
     skipHandoff: false,
     idempotencyKey: "key-1",
+    reply: null,
     ...overrides,
   };
 }
@@ -474,6 +476,88 @@ describe("composer send state machine", () => {
     ]) {
       expect(editComposerSendPrompt(phase)).toBe(phase);
     }
+  });
+
+  test("a late thread create renames the parked draft to the created thread", () => {
+    const began = beginComposerSend(INITIAL_COMPOSER_SEND, "new", "hello");
+    const delivering = composerSendDelivery(
+      composerSendDelivering(began.state, 1),
+      1,
+      delivery({ threadId: "thread-created", text: "hello" }),
+    );
+    const parked = resetComposerSend(delivering);
+    expect(parked.detached).toEqual([
+      { requestId: 1, draftKey: "new", draft: "hello" },
+    ]);
+    const renamed = composerSendThread(parked, 1, "thread-created");
+    expect(renamed.detached).toEqual([
+      { requestId: 1, draftKey: "thread-created", draft: "hello" },
+    ]);
+    expect(composerSendThread(renamed, 1, "thread-created")).toBe(renamed);
+    expect(composerSendThread(parked, 2, "thread-created")).toBe(parked);
+    const late = composerSendFailed(
+      renamed,
+      1,
+      "Error: native host timed out (submit)",
+    );
+    expect(late.painted).toBe(false);
+    expect(late.draft).toEqual({ draftKey: "thread-created", draft: "hello" });
+    expect(late.state.detached).toEqual([]);
+  });
+
+  test("draftOf reads the on-screen run, the failed run, or its parked draft", () => {
+    expect(composerSendDraftOf(INITIAL_COMPOSER_SEND, 0)).toBeNull();
+    const delivering = deliveringState(1);
+    expect(composerSendDraftOf(delivering, 1)).toEqual({
+      draftKey: "thread-a",
+      draft: "continue",
+    });
+    expect(composerSendDraftOf(delivering, 2)).toBeNull();
+    const parked = resetComposerSend(delivering);
+    expect(composerSendDraftOf(parked, 1)).toEqual({
+      draftKey: "thread-a",
+      draft: "continue",
+    });
+    expect(composerSendDraftOf(parked, 2)).toBeNull();
+    const recorded = composerSendDelivery(delivering, 1, delivery());
+    const failed = composerSendFailed(
+      recorded,
+      1,
+      "Error: native host timed out (submit)",
+    ).state;
+    expect(composerSendDraftOf(failed, 1)).toEqual({
+      draftKey: "thread-a",
+      draft: "continue",
+    });
+    const retry = retryComposerSend(failed);
+    if (retry === null || retry.kind !== "delivery") {
+      throw new Error("expected delivery retry");
+    }
+    expect(composerSendDraftOf(retry.state, retry.requestId)).toEqual({
+      draftKey: "thread-a",
+      draft: "continue",
+    });
+    expect(composerSendDraftOf(retry.state, 1)).toBeNull();
+  });
+
+  test("a reply target stays on the delivery through failure and retry", () => {
+    const reply = { scope: "thread-a", id: "reply-1" };
+    const delivering = composerSendDelivery(
+      deliveringState(1),
+      1,
+      delivery({ reply }),
+    );
+    const failed = composerSendFailed(
+      delivering,
+      1,
+      "Error: native host timed out (submit)",
+    ).state;
+    expect(failed.delivery?.reply).toEqual(reply);
+    const retry = retryComposerSend(failed);
+    if (retry === null || retry.kind !== "delivery") {
+      throw new Error("expected delivery retry");
+    }
+    expect(retry.delivery.reply).toEqual(reply);
   });
 
   test("a failed run starts fresh from Send while its inline failure is up", () => {

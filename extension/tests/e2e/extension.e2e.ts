@@ -3086,6 +3086,167 @@ async function proveComposerSendLifecycle(workspace: import("playwright").Page) 
       `a retried composer send did not settle: ${JSON.stringify(settled)}`,
     );
   }
+
+  // The accepted delivery clears its saved draft, so reopening the thread
+  // never restores the prompt the host already took.
+  const draftsAfterRetry = await workspace.evaluate(async () => {
+    const stored = await chrome.storage.local.get("drafts");
+    return (stored.drafts ?? {}) as Record<string, string>;
+  });
+  if (draftsAfterRetry[threadA] !== undefined) {
+    throw new Error(
+      `a retried composer send kept its saved draft: ${JSON.stringify(draftsAfterRetry)}`,
+    );
+  }
+  await workspace.locator(`.sidebar [data-thread-id="${otherId}"]`).first().click();
+  await workspace.waitForFunction(
+    (id) =>
+      document
+        .querySelector('.sidebar .thread-row[aria-current="true"]')
+        ?.getAttribute("data-thread-id") === id,
+    otherId,
+    { timeout: 15000 },
+  );
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')
+        ?.value === "other thread draft",
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator(`.sidebar [data-thread-id="${threadA}"]`).first().click();
+  await workspace.waitForFunction(
+    (id) =>
+      document
+        .querySelector('.sidebar .thread-row[aria-current="true"]')
+        ?.getAttribute("data-thread-id") === id,
+    threadA,
+    { timeout: 15000 },
+  );
+  const reopened = await workspace.evaluate(() => ({
+    prompt:
+      document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')
+        ?.value ?? "",
+    sendError: document.querySelectorAll("[data-composer-send-error]").length,
+  }));
+  if (reopened.prompt !== "" || reopened.sendError !== 0) {
+    throw new Error(
+      `reopening a thread restored its delivered prompt: ${JSON.stringify(reopened)}`,
+    );
+  }
+
+  // A reply quoted in a failed send keeps its strip for Try again; the
+  // successful replay clears that exact reply target and lands the quote in
+  // the user bubble once.
+  const retryReplyTarget = workspace
+    .locator('.transcript article[data-role="assistant"]:not([data-live="true"])')
+    .last();
+  await retryReplyTarget
+    .locator('[data-action="reply-message"]')
+    .waitFor({ timeout: 15000 });
+  await retryReplyTarget.locator('[data-action="reply-message"]').click();
+  await workspace.locator("[data-reply-strip]").waitFor({ timeout: 15000 });
+  await workspace.locator('textarea[name="prompt"]').fill("reply after retry");
+  await holdComposerSendGate(workspace, "submit");
+  await workspace.locator('[data-action="send"]').click();
+  await waitComposerSendGateHeld(workspace, 1);
+  await waitComposerSendState(workspace, "sending");
+  await resolveComposerSendGateHeld(workspace, {
+    ok: false,
+    error: "Error: native host timed out (submit)",
+  });
+  await workspace.locator("[data-composer-send-error]").waitFor({ timeout: 15000 });
+  const replyFailed = await workspace.evaluate(() => ({
+    strip: document.querySelectorAll("[data-reply-strip]").length,
+    prompt:
+      document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')
+        ?.value ?? "",
+  }));
+  if (replyFailed.strip !== 1 || replyFailed.prompt !== "reply after retry") {
+    throw new Error(
+      `a failed reply send lost its reply target: ${JSON.stringify(replyFailed)}`,
+    );
+  }
+  const repliesBeforeReplyRetry = await workspace
+    .locator('.transcript article[data-role="assistant"]')
+    .count();
+  await holdComposerSendGate(workspace, "submit");
+  await workspace.locator('[data-action="retry-composer-send"]').click();
+  await waitComposerSendGateHeld(workspace, 1);
+  await waitComposerSendState(workspace, "sending");
+  await releaseComposerSendGateHeld(workspace);
+  try {
+    await workspace.waitForFunction(
+      (count) => {
+        const transcript = document.querySelector(".transcript");
+        if (!transcript) return false;
+        const added = Array.from(
+          transcript.querySelectorAll('article[data-role="assistant"]'),
+        ).slice(count);
+        return (
+          added.some((article) =>
+            (article.textContent ?? "").includes("rewrote the file"),
+          ) &&
+          document
+            .querySelector('[data-action="send"]')
+            ?.getAttribute("data-send-state") === "ready"
+        );
+      },
+      repliesBeforeReplyRetry,
+      { timeout: 30000 },
+    );
+  } catch (caught) {
+    const detail = await workspace.evaluate((count) => {
+      const transcript = document.querySelector(".transcript");
+      const articles = Array.from(
+        transcript?.querySelectorAll('article[data-role="assistant"]') ?? [],
+      );
+      return {
+        sendState:
+          document.querySelector('[data-action="send"]')?.getAttribute("data-send-state") ??
+          null,
+        prompt:
+          document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')?.value ?? "",
+        sendError:
+          document.querySelector("[data-composer-send-error]")?.textContent?.trim() ?? "",
+        strip: document.querySelectorAll("[data-reply-strip]").length,
+        articlesBefore: count,
+        articlesAfter: articles.length,
+      };
+    }, repliesBeforeReplyRetry);
+    throw new Error(
+      `a retried reply send did not settle: ${JSON.stringify(detail)} (${String(caught)})`,
+    );
+  }
+  await settleTransitions(workspace);
+  const replySettled = await workspace.evaluate(() => {
+    const users = Array.from(
+      document.querySelectorAll('.transcript article[data-role="user"]'),
+    );
+    const last = users[users.length - 1];
+    return {
+      prompt:
+        document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')
+          ?.value ?? "",
+      strip: document.querySelectorAll("[data-reply-strip]").length,
+      quotes: last?.querySelectorAll("[data-reply-quote]").length ?? 0,
+      quote: last?.querySelector("[data-reply-quote]")?.textContent ?? "",
+      sendError: document.querySelectorAll("[data-composer-send-error]").length,
+      banner: document.querySelector("[data-global-error]")?.textContent?.trim() ?? "",
+    };
+  });
+  if (
+    replySettled.prompt !== "" ||
+    replySettled.strip !== 0 ||
+    replySettled.quotes !== 1 ||
+    !replySettled.quote.includes("Replied to Codex") ||
+    replySettled.sendError !== 0 ||
+    replySettled.banner !== ""
+  ) {
+    throw new Error(
+      `a retried reply did not settle: ${JSON.stringify(replySettled)}`,
+    );
+  }
   await removeComposerSendGate(workspace);
 }
 

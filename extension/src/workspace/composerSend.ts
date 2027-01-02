@@ -19,21 +19,25 @@ export type ComposerSendPhase =
   | "delivering"
   | "failed";
 
+export type ComposerSendReply = { scope: string; id: string };
+
 export type ComposerHandoff = {
   payload: string;
   unseen: number;
   prompt: string;
-  reply: { scope: string; id: string } | null;
+  reply: ComposerSendReply | null;
 };
 
 /// The exact host write a run sent. A failure keeps it so Try again replays
-/// the same payload and idempotency key.
+/// the same payload and idempotency key. `reply` is the reply target the
+/// prompt quoted, kept so a successful replay clears exactly that target.
 export type ComposerSendDelivery = {
   command: "submit" | "queue-add";
   threadId: string;
   text: string;
   skipHandoff: boolean;
   idempotencyKey: string;
+  reply: ComposerSendReply | null;
 };
 
 /// A delivering run that a thread switch took off screen. Its host write is
@@ -119,9 +123,39 @@ export function composerSendThread(
   requestId: number,
   threadId: string,
 ): ComposerSendState {
-  if (state.phase !== "delivering" || state.requestId !== requestId) return state;
-  if (state.draftKey === threadId) return state;
-  return { ...state, draftKey: threadId };
+  if (state.phase === "delivering" && state.requestId === requestId) {
+    if (state.draftKey === threadId) return state;
+    return { ...state, draftKey: threadId };
+  }
+  // The run created its thread while the user was on another thread: the
+  // parked draft belongs to that created thread now, so a late failure puts
+  // the text back there and not under "new".
+  if (
+    !state.detached.some(
+      (entry) => entry.requestId === requestId && entry.draftKey !== threadId,
+    )
+  ) {
+    return state;
+  }
+  return {
+    ...state,
+    detached: state.detached.map((entry) =>
+      entry.requestId === requestId ? { ...entry, draftKey: threadId } : entry,
+    ),
+  };
+}
+
+/// The draft a run owns: the on-screen run's draft, or the parked draft of a
+/// run that left the screen while delivering.
+export function composerSendDraftOf(
+  state: ComposerSendState,
+  requestId: number,
+): { draftKey: string; draft: string } | null {
+  if (state.requestId === requestId && state.draftKey !== "") {
+    return { draftKey: state.draftKey, draft: state.draft };
+  }
+  const parked = state.detached.find((entry) => entry.requestId === requestId);
+  return parked ? { draftKey: parked.draftKey, draft: parked.draft } : null;
 }
 
 /// True while `requestId` is the run on screen, before it settles or fails.

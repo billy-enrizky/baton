@@ -497,7 +497,7 @@ Type `/` to see commands. Typing a command followed by a space always answers: i
 | `/retry` | Retry a failed or unverified turn on the same harness |
 | `/queue` | Inspect, send, edit, delete, reorder, or clear queued follow-ups; an in-progress edit is restored after a restart |
 | `/compact` | Compact the conversation; opens a picker for native Codex or Claude compaction, or a local stored summary |
-| `/voice` | Dictate a prompt or transcribe an audio file: `/voice` records from the microphone until Enter (Esc cancels), `/voice 30` stops after 30 seconds (1 to 240), and `/voice <path.wav>` transcribes an existing wav, webm, ogg, mp4, or mp3 file into the composer; transcription uses a configured OpenAI-compatible key or a local whisper.cpp install, and the audit row keeps the backend, audio size, and duration without the audio or the text |
+| `/voice` | Dictate a prompt or transcribe an audio file: `/voice` records from the microphone until Enter (Esc cancels), `/voice 30` stops after 30 seconds (1 to 240), and `/voice <path.wav>` transcribes an existing wav, webm, ogg, mp4, or mp3 file into the composer; local whisper.cpp handles wav, ogg, and mp3, while webm and mp4 need the configured OpenAI-compatible endpoint, and the audit row keeps the backend, audio size, and duration without the audio or the text |
 
 ### 7.5 Orchestration
 

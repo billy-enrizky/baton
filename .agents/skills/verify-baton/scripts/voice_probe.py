@@ -20,10 +20,12 @@ Checks:
 from __future__ import annotations
 
 import argparse
+import base64
 import importlib.util
 import json
 import os
 import pty
+import signal
 import sys
 import tempfile
 import time
@@ -40,6 +42,7 @@ WHISPER_TEXT = TRANSCRIPT + "\n"
 RECORDER = """#!/bin/sh
 out="$1"
 log="$(dirname "$0")/recorder.log"
+printf 'leader=%s\\n' "$$" >> "$log"
 printf 'RIFFfake-voice-audio' > "$out"
 printf 'start\\n' >> "$log"
 (
@@ -112,6 +115,34 @@ def recorder_descendants_stopped(log: Path) -> int:
     )
 
 
+def recorder_groups(log: Path) -> list[int]:
+    if not log.is_file():
+        return []
+    groups: set[int] = set()
+    for line in log.read_text().splitlines():
+        if not line.startswith("leader="):
+            continue
+        text = line.split("=", 1)[1].strip()
+        if text.isdigit() and int(text) > 0:
+            groups.add(int(text))
+    return sorted(groups)
+
+
+def reap_recorder_groups(groups: list[int]) -> None:
+    for group in groups:
+        try:
+            os.killpg(group, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+    if groups:
+        time.sleep(0.2)
+    for group in groups:
+        try:
+            os.killpg(group, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
 def speech_audit_rows(home: Path) -> list[tuple[str, str, str]]:
     import sqlite3
 
@@ -121,7 +152,7 @@ def speech_audit_rows(home: Path) -> list[tuple[str, str, str]]:
     connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
     try:
         rows = connection.execute(
-            "SELECT payload_digest, result, metadata FROM audit_events WHERE action = ?",
+            "SELECT payload_digest, result, metadata FROM audit_events WHERE action = ? ORDER BY id",
             ("speech.transcribe",),
         ).fetchall()
         return [(row[0], row[1], row[2] or "") for row in rows]
@@ -134,10 +165,14 @@ def metadata_names_counts(metadata: str) -> bool:
         data = json.loads(metadata)
     except ValueError:
         return False
+    if not isinstance(data, dict) or set(data) != {"backend", "bytes", "duration_ms"}:
+        return False
     return (
         isinstance(data.get("backend"), str)
         and isinstance(data.get("bytes"), int)
+        and not isinstance(data.get("bytes"), bool)
         and isinstance(data.get("duration_ms"), int)
+        and not isinstance(data.get("duration_ms"), bool)
     )
 
 
@@ -300,6 +335,7 @@ def main() -> int:
             )
         )
         probe.pump(master, 0.4, transcript)
+        escape_offset = len(transcript)
         os.write(master, b"\x1b")
         checks.append(
             (
@@ -308,10 +344,14 @@ def main() -> int:
             )
         )
         probe.pump(master, 0.8, transcript)
+        escape_suffix = bytes(transcript[escape_offset:]).decode("utf-8", "replace")
+        checks.append(
+            ("escape inserts no transcript", "voice input added" not in escape_suffix)
+        )
         checks.append(
             (
-                "escape inserts no transcript",
-                not probe.wait_for(master, "voice input added", 0.6, transcript),
+                "escape leaves the composer empty",
+                not any(TRANSCRIPT in line for line in screen()),
             )
         )
         checks.append(
@@ -359,8 +399,13 @@ def main() -> int:
         except OSError:
             pass
         exit_code = probe.reap(pid, 5)
+        reap_recorder_groups(recorder_groups(recorder_log))
         rows = speech_audit_rows(home)
-        checks.append(("speech.transcribe rows were audited", len(rows) >= 3))
+        # Three transcriptions completed (the plain /voice, the audio path, and
+        # the timed /voice 1); the cancelled recording, the refused `/voice 0`,
+        # and the missing file return before any backend call, so they write no
+        # row.
+        checks.append(("speech.transcribe rows were audited", len(rows) == 3))
         checks.append(
             (
                 "audit row stores a digest, not the transcript",
@@ -370,21 +415,27 @@ def main() -> int:
         checks.append(
             (
                 "audit rows record the real result",
-                all(result in {"ok", "error"} for _, result, _ in rows)
-                and any(result == "ok" for _, result, _ in rows),
+                [result for _, result, _ in rows] == ["ok", "ok", "ok"],
             )
         )
         checks.append(
             (
                 "audit metadata names backend, bytes, and duration",
-                len(rows) > 0 and all(metadata_names_counts(metadata) for _, _, metadata in rows),
+                len(rows) == 3 and all(metadata_names_counts(metadata) for _, _, metadata in rows),
             )
         )
+        encoded_audio = [
+            base64.b64encode(value).decode("ascii")
+            for value in (b"RIFFfake-voice-audio", b"RIFF-probe-audio")
+        ]
         checks.append(
             (
                 "audit rows never store the transcript or the audio",
                 all(
-                    TRANSCRIPT not in metadata and "RIFFfake" not in metadata
+                    TRANSCRIPT not in metadata
+                    and "RIFFfake" not in metadata
+                    and "RIFF-probe" not in metadata
+                    and not any(encoded in metadata for encoded in encoded_audio)
                     for _, _, metadata in rows
                 ),
             )

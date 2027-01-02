@@ -9761,7 +9761,7 @@ impl BatonStore {
                 created_at: message.created_at.clone(),
             })
             .collect();
-        self.import_thread(
+        let thread = self.import_thread(
             NewThread {
                 title: session.title.clone(),
                 cwd: session
@@ -9782,7 +9782,18 @@ impl BatonStore {
                 None
             },
             &messages,
-        )
+        )?;
+        // The transcript already knows how full its context was, so the
+        // imported thread shows that before its first turn in Baton.
+        if let Some(context_tokens) = session.context_tokens {
+            self.set_thread_context(
+                &thread.id,
+                None,
+                Some(context_tokens),
+                thread.current_model.as_deref(),
+            )?;
+        }
+        Ok(thread)
     }
 
     pub fn import_thread(
@@ -9927,6 +9938,45 @@ mod tests {
             .unwrap();
         assert_eq!(
             store.thread_context(&thread.id).unwrap(),
+            (None, None, None)
+        );
+    }
+
+    #[test]
+    fn an_imported_claude_session_keeps_its_context_usage() {
+        let store = BatonStore::memory().unwrap();
+        let session = crate::scanner::DiscoveredSession {
+            provider: ProviderId::Claude,
+            native_session_id: "claude-context".into(),
+            title: "Imported".into(),
+            model: Some("claude-sonnet-5".into()),
+            cwd: Some("/work".into()),
+            path: std::path::PathBuf::from("/tmp/claude.jsonl"),
+            last_active_ms: 0,
+            messages: vec![crate::scanner::DiscoveredMessage {
+                role: "user".into(),
+                text: "Fix it".into(),
+                created_at: "2026-12-01T10:00:00.000Z".into(),
+            }],
+            context_tokens: Some(300_502),
+            export: None,
+        };
+        let thread = store
+            .import_discovered_session(&session, "/fallback", "fallback-model")
+            .unwrap();
+        assert_eq!(
+            store.thread_context(&thread.id).unwrap(),
+            (None, Some(300_502), Some("claude-sonnet-5".to_string()))
+        );
+
+        let mut bare = session.clone();
+        bare.native_session_id = "claude-bare".into();
+        bare.context_tokens = None;
+        let bare_thread = store
+            .import_discovered_session(&bare, "/fallback", "fallback-model")
+            .unwrap();
+        assert_eq!(
+            store.thread_context(&bare_thread.id).unwrap(),
             (None, None, None)
         );
     }

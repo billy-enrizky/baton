@@ -15908,6 +15908,13 @@ fn activate_thread(
     state.thread = thread.clone();
     state.thread.permission_mode = state.permission_mode;
     refresh_rate_limits_for_thread(state, &store.lock().unwrap(), &thread);
+    // A background turn can hold a newer context sample than the stored row
+    // until it completes, so activation only fills a thread with no sample.
+    if !state.context_used.contains_key(&thread.id)
+        && !state.context_windows.contains_key(&thread.id)
+    {
+        restore_context(state, store, &thread);
+    }
     // Finish the archive write before taking the read guard. A lock taken in a
     // match or if-let scrutinee stays alive for the arm.
     let unarchived = unarchive
@@ -70802,6 +70809,7 @@ mod tests {
             cwd: Some("/tmp/project".into()),
             path: std::path::PathBuf::from("/tmp/session.jsonl"),
             last_active_ms: 0,
+            context_tokens: None,
             export: None,
             messages: vec![
                 crate::scanner::DiscoveredMessage {
@@ -81864,6 +81872,93 @@ exit 1
         restore_context(&mut state, &store, &thread);
         assert!(!state.context_windows.contains_key(&thread.id));
         assert!(!state.context_used.contains_key(&thread.id));
+    }
+
+    #[test]
+    fn opening_a_thread_restores_its_stored_context() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let first = state.thread.clone();
+        let other = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "imported".to_string(),
+                cwd: first.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Claude,
+                current_model: Some("claude-sonnet-5".to_string()),
+            })
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .set_thread_context(
+                &other.id,
+                None,
+                Some(300_502),
+                other.current_model.as_deref(),
+            )
+            .unwrap();
+        open_thread_by_id(&mut state, &store, &other.id);
+        assert_eq!(state.thread.id, other.id);
+        assert_eq!(state.context_used.get(&other.id), Some(&300_502));
+        assert_eq!(state.context_windows.get(&other.id), None);
+
+        let stale = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "stale model".to_string(),
+                cwd: first.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Claude,
+                current_model: Some("claude-sonnet-5".to_string()),
+            })
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .set_thread_context(&stale.id, None, Some(9), Some("other-model"))
+            .unwrap();
+        open_thread_by_id(&mut state, &store, &stale.id);
+        assert!(!state.context_used.contains_key(&stale.id));
+    }
+
+    #[test]
+    fn switching_tabs_keeps_a_live_context_sample_over_the_stored_one() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let first = state.thread.clone();
+        store
+            .lock()
+            .unwrap()
+            .set_thread_context(
+                &first.id,
+                Some(200_000),
+                Some(100),
+                first.current_model.as_deref(),
+            )
+            .unwrap();
+        let other = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "other".to_string(),
+                cwd: first.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Claude,
+                current_model: None,
+            })
+            .unwrap();
+        open_thread_by_id(&mut state, &store, &other.id);
+        state.context_windows.insert(first.id.clone(), 300_000);
+        state.context_used.insert(first.id.clone(), 55_000);
+        open_thread_by_id(&mut state, &store, &first.id);
+        assert_eq!(state.context_windows.get(&first.id), Some(&300_000));
+        assert_eq!(state.context_used.get(&first.id), Some(&55_000));
     }
 
     #[test]

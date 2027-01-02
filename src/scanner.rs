@@ -30,6 +30,9 @@ pub struct DiscoveredSession {
     pub path: PathBuf,
     pub last_active_ms: i64,
     pub messages: Vec<DiscoveredMessage>,
+    /// How full the context was after the last reply, in tokens, when the
+    /// transcript records it; `None` when the transcript does not say.
+    pub context_tokens: Option<i64>,
     /// Set for a session whose transcript is exported only when selected.
     pub export: Option<OpenCodeExport>,
 }
@@ -421,6 +424,7 @@ struct SessionMeta {
     title: Option<String>,
     model: Option<String>,
     cwd: Option<String>,
+    context_tokens: Option<i64>,
 }
 
 fn finish_session(
@@ -431,7 +435,12 @@ fn finish_session(
     path: PathBuf,
     last_active_ms: i64,
 ) -> Option<DiscoveredSession> {
-    let SessionMeta { title, model, cwd } = meta;
+    let SessionMeta {
+        title,
+        model,
+        cwd,
+        context_tokens,
+    } = meta;
     if provider_session_id.trim().is_empty() {
         return None;
     }
@@ -461,8 +470,45 @@ fn finish_session(
         path,
         last_active_ms,
         messages: visible,
+        context_tokens,
         export: None,
     })
+}
+
+/// The context size a Claude record reports. A compaction boundary gives its
+/// post-compaction token count (no count clears an earlier sample), and a
+/// reply gives the input it sent (fresh, cache write, cache read) plus the
+/// output it wrote. `None` means the record says nothing about context, such
+/// as a local error whose usage is zero, so the earlier sample stands.
+fn claude_context_tokens(record: &Value) -> Option<Option<i64>> {
+    if let Some(compact) = record.get("compactMetadata") {
+        return Some(compact.get("postTokens").and_then(Value::as_i64));
+    }
+    let usage = record
+        .get("message")
+        .and_then(|message| message.get("usage"))
+        .filter(|usage| usage.is_object())?;
+    // After an advisor call the usage totals can count the same context
+    // twice, so the last message iteration is the sample when there is one.
+    let sample = usage
+        .get("iterations")
+        .and_then(Value::as_array)
+        .and_then(|iterations| {
+            iterations
+                .iter()
+                .rev()
+                .find(|iteration| iteration.get("type").and_then(Value::as_str) == Some("message"))
+        })
+        .unwrap_or(usage);
+    let tokens = |key: &str| sample.get(key).and_then(Value::as_i64).unwrap_or(0);
+    let input = tokens("input_tokens")
+        .saturating_add(tokens("cache_creation_input_tokens"))
+        .saturating_add(tokens("cache_read_input_tokens"));
+    if input > 0 {
+        Some(Some(input.saturating_add(tokens("output_tokens"))))
+    } else {
+        None
+    }
 }
 
 pub fn parse_claude_transcript(contents: &str, path: &Path, last_active_ms: i64, fallback_session_id: &str) -> Option<DiscoveredSession> {
@@ -490,6 +536,7 @@ fn parse_claude_lines<'a>(
     let mut model: Option<String> = None;
     let mut cwd: Option<String> = None;
     let mut messages: Vec<(String, String, String, bool)> = Vec::new();
+    let mut context_tokens: Option<i64> = None;
 
     for line in lines {
         let record: Value = match serde_json::from_str(line) {
@@ -501,6 +548,9 @@ fn parse_claude_lines<'a>(
             || record.get("isCompactSummary").and_then(Value::as_bool) == Some(true)
         {
             continue;
+        }
+        if let Some(context) = claude_context_tokens(&record) {
+            context_tokens = context;
         }
         if let Some(session_id) = record.get("sessionId").and_then(Value::as_str) {
             let trimmed = session_id.trim();
@@ -546,7 +596,12 @@ fn parse_claude_lines<'a>(
     finish_session(
         ProviderId::Claude,
         provider_session_id,
-        SessionMeta { title, model, cwd },
+        SessionMeta {
+            title,
+            model,
+            cwd,
+            context_tokens,
+        },
         messages,
         path.to_path_buf(),
         last_active_ms,
@@ -743,6 +798,7 @@ fn parse_codex_records(
             title: None,
             model,
             cwd,
+            context_tokens: None,
         },
         messages,
         path.to_path_buf(),
@@ -864,6 +920,7 @@ fn parse_cursor_lines<'a>(
             title: None,
             model: None,
             cwd,
+            context_tokens: None,
         },
         messages,
         path.to_path_buf(),
@@ -1147,7 +1204,12 @@ pub fn parse_grok_updates(
     finish_session(
         ProviderId::Grok,
         session_id.to_string(),
-        SessionMeta { title, model, cwd },
+        SessionMeta {
+            title,
+            model,
+            cwd,
+            context_tokens: None,
+        },
         messages,
         path.to_path_buf(),
         last_active_ms,
@@ -1595,6 +1657,7 @@ fn parse_opencode_session(row: &Value, binary: &str) -> Option<DiscoveredSession
         path: PathBuf::from(format!("opencode:{id}")),
         last_active_ms,
         messages: Vec::new(),
+        context_tokens: None,
         export: Some(OpenCodeExport {
             binary: binary.to_string(),
             session_id: id,
@@ -2102,6 +2165,7 @@ fn parse_antigravity_transcript(
             title: None,
             model,
             cwd,
+            context_tokens: None,
         },
         messages,
         path.to_path_buf(),
@@ -2197,6 +2261,113 @@ mod tests {
         ]);
         let session = parse_claude_transcript(&contents, path, 1_000, "fallback").expect("session");
         assert_eq!(session.title, "Add the parser");
+    }
+
+    #[test]
+    fn a_claude_transcript_carries_its_context_size() {
+        let path = Path::new("/tmp/claude.jsonl");
+        let contents = claude_transcript(&[
+            json!({"type": "user", "sessionId": "s1", "message": {"content": "Fix the build"}}),
+            json!({
+                "type": "assistant",
+                "message": {
+                    "content": "Updated the login flow",
+                    "model": "claude-sonnet-5",
+                    "usage": {
+                        "input_tokens": 2,
+                        "cache_creation_input_tokens": null,
+                        "cache_read_input_tokens": 300_000,
+                        "output_tokens": 500
+                    }
+                }
+            }),
+            json!({
+                "type": "assistant",
+                "message": {
+                    "content": "The provider request failed",
+                    "model": "<synthetic>",
+                    "usage": {"input_tokens": 0, "output_tokens": 0}
+                }
+            }),
+            json!({
+                "type": "assistant",
+                "isMeta": true,
+                "message": {
+                    "content": "hidden",
+                    "usage": {"input_tokens": 9, "output_tokens": 1}
+                }
+            }),
+        ]);
+        let session = parse_claude_transcript(&contents, path, 1_000, "fallback").expect("session");
+        assert_eq!(session.context_tokens, Some(300_502));
+
+        // An advisor call's totals repeat the context, so the last message
+        // iteration is the sample.
+        let contents = claude_transcript(&[
+            json!({"type": "user", "sessionId": "s2", "message": {"content": "Ask the advisor"}}),
+            json!({
+                "type": "assistant",
+                "message": {
+                    "content": "Done",
+                    "usage": {
+                        "input_tokens": 999,
+                        "output_tokens": 999,
+                        "iterations": [
+                            {"type": "advisor", "input_tokens": 500, "output_tokens": 50},
+                            {"type": "message", "input_tokens": 10, "cache_read_input_tokens": 90, "output_tokens": 5},
+                            {"type": "advisor", "input_tokens": 100, "output_tokens": 5}
+                        ]
+                    }
+                }
+            }),
+        ]);
+        let session = parse_claude_transcript(&contents, path, 1_000, "fallback").expect("session");
+        assert_eq!(session.context_tokens, Some(105));
+
+        // A compaction boundary reports the post-compaction size, and a
+        // boundary with no count clears an earlier sample.
+        let contents = claude_transcript(&[
+            json!({"type": "user", "sessionId": "s3", "message": {"content": "Start"}}),
+            json!({"type": "assistant", "message": {"content": "ok", "usage": {"input_tokens": 100_000, "output_tokens": 10}}}),
+            json!({"type": "system", "subtype": "compact_boundary", "compactMetadata": {"postTokens": 4_000}}),
+        ]);
+        let session = parse_claude_transcript(&contents, path, 1_000, "fallback").expect("session");
+        assert_eq!(session.context_tokens, Some(4_000));
+
+        let contents = claude_transcript(&[
+            json!({"type": "user", "sessionId": "s4", "message": {"content": "Start"}}),
+            json!({"type": "assistant", "message": {"content": "ok", "usage": {"input_tokens": 100_000, "output_tokens": 10}}}),
+            json!({"type": "system", "subtype": "compact_boundary", "compactMetadata": {}}),
+        ]);
+        let session = parse_claude_transcript(&contents, path, 1_000, "fallback").expect("session");
+        assert_eq!(session.context_tokens, None);
+
+        // A transcript with absurd counts saturates instead of overflowing.
+        let contents = claude_transcript(&[
+            json!({"type": "user", "sessionId": "s5", "message": {"content": "Huge"}}),
+            json!({"type": "assistant", "message": {"content": "ok", "usage": {"input_tokens": i64::MAX, "cache_read_input_tokens": 10, "output_tokens": 5}}}),
+        ]);
+        let session = parse_claude_transcript(&contents, path, 1_000, "fallback").expect("session");
+        assert_eq!(session.context_tokens, Some(i64::MAX));
+
+        // A transcript with no usage at all carries no context size.
+        let contents = claude_transcript(&[
+            json!({"type": "user", "sessionId": "s5", "message": {"content": "Hi"}}),
+        ]);
+        let session = parse_claude_transcript(&contents, path, 1_000, "fallback").expect("session");
+        assert_eq!(session.context_tokens, None);
+
+        // Codex transcripts do not report a context size yet.
+        let codex = parse_codex_transcript(
+            &claude_transcript(&[
+                json!({"type": "session_meta", "payload": {"id": "codex-1", "cwd": "/work"}}),
+                json!({"type": "event_msg", "payload": {"type": "user_message", "message": "Hello"}}),
+            ]),
+            Path::new("/tmp/rollout.jsonl"),
+            1_000,
+        )
+        .expect("session");
+        assert_eq!(codex.context_tokens, None);
     }
 
     #[test]
@@ -4280,6 +4451,7 @@ fi
                 text: "already".to_string(),
                 created_at: String::new(),
             }],
+            context_tokens: None,
             export: None,
         };
         store

@@ -860,6 +860,35 @@ mod tests {
     }
 
     #[test]
+    fn an_imported_claude_thread_shows_its_context_usage() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("baton");
+        let cwd = temp.path().join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let sources = sources(temp.path());
+        write(
+            &sources
+                .claude_config_dir
+                .join("projects/fixture/session.jsonl"),
+            &[
+                json!({"type":"user","sessionId":"context-session","cwd":"/work","message":{"content":"Context prompt"}}).to_string(),
+                json!({"type":"assistant","message":{"content":"Context reply","model":"claude-sonnet-5","usage":{"input_tokens":2,"cache_read_input_tokens":300_000,"output_tokens":500}}}).to_string(),
+            ]
+            .join("\n"),
+        );
+        let store = std::sync::Arc::new(std::sync::Mutex::new(BatonStore::memory().unwrap()));
+        let imported = import_local_shared(&store, &home, &cwd, &sources, 50).unwrap();
+        assert_eq!(imported.sessions_imported, 1);
+        let thread = store.lock().unwrap().list_threads(None).unwrap().remove(0);
+        assert_eq!(thread.current_model.as_deref(), Some("claude-sonnet-5"));
+        assert_eq!(
+            store.lock().unwrap().thread_context(&thread.id).unwrap(),
+            (None, Some(300_502), Some("claude-sonnet-5".to_string()))
+        );
+    }
+
+    #[test]
     fn local_import_report_names_malformed_files_without_blocking_valid_ones() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("baton");

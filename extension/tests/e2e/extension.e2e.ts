@@ -3415,6 +3415,77 @@ async function proveComposerSendLifecycle(workspace: import("playwright").Page) 
     );
   }
   await removeComposerSendGate(workspace);
+
+  // A dropped second Steer (the command palette can fire while the first is
+  // still in flight) must not take the reply strip's claim from the steer
+  // that is actually running: the held steer's success still clears its strip.
+  await installTurnControlGate(workspace);
+  const steerReplyTarget = workspace
+    .locator('.transcript article[data-role="assistant"]:not([data-live="true"])')
+    .last();
+  await steerReplyTarget
+    .locator('[data-action="reply-message"]')
+    .waitFor({ timeout: 15000 });
+  await steerReplyTarget.locator('[data-action="reply-message"]').click();
+  await workspace.locator("[data-reply-strip]").waitFor({ timeout: 15000 });
+  await workspace.locator('textarea[name="prompt"]').fill("steer with reply");
+  await holdTurnControlGate(workspace, "steer");
+  await workspace.keyboard.press("Control+k");
+  await workspace.locator(".command-palette").waitFor({ timeout: 15000 });
+  await workspace.keyboard.type("steer");
+  await workspace.locator('[data-palette-command="steer"]').click();
+  await waitTurnControlGateHeld(workspace, 1);
+  await workspace.keyboard.press("Control+k");
+  await workspace.locator(".command-palette").waitFor({ timeout: 15000 });
+  await workspace.keyboard.type("steer");
+  await workspace.locator('[data-palette-command="steer"]').click();
+  await settleTransitions(workspace);
+  const steerSteerCalls = await turnControlGateCalls(workspace, "steer");
+  if (steerSteerCalls.length !== 1) {
+    throw new Error(
+      `a dropped second steer sent ${steerSteerCalls.length} requests, expected 1`,
+    );
+  }
+  const steeredReply = await resolveTurnControlGateHeld(workspace, {
+    ok: true,
+    response: { ok: true, result: { delivered: true } },
+  });
+  await workspace
+    .locator("[data-turn-notice]")
+    .getByText("Steer delivered")
+    .waitFor({ timeout: 15000 });
+  await settleTransitions(workspace);
+  const steerReplySettled = await workspace.evaluate(() => {
+    const users = Array.from(
+      document.querySelectorAll('.transcript article[data-role="user"]'),
+    );
+    const last = users[users.length - 1];
+    return {
+      prompt:
+        document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')
+          ?.value ?? "",
+      strip: document.querySelectorAll("[data-reply-strip]").length,
+      quotes: last?.querySelectorAll("[data-reply-quote]").length ?? 0,
+      notice:
+        document.querySelector("[data-turn-notice]")?.textContent?.trim() ?? "",
+      sendError: document.querySelectorAll("[data-composer-send-error]").length,
+      banner: document.querySelector("[data-global-error]")?.textContent?.trim() ?? "",
+    };
+  });
+  if (
+    steeredReply.command !== "steer" ||
+    steerReplySettled.prompt !== "" ||
+    steerReplySettled.strip !== 0 ||
+    steerReplySettled.quotes !== 1 ||
+    !steerReplySettled.notice.includes("Steer delivered") ||
+    steerReplySettled.sendError !== 0 ||
+    steerReplySettled.banner !== ""
+  ) {
+    throw new Error(
+      `a dropped second steer took the reply strip: ${JSON.stringify({ steeredReply, steerReplySettled })}`,
+    );
+  }
+  await removeTurnControlGate(workspace);
 }
 
 async function proveTabActionLifecycle(

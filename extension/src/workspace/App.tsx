@@ -5994,6 +5994,7 @@ export function App() {
   function steerRunning() {
     if (!thread || !prompt.trim()) return;
     const pendingReply = replyTarget;
+    const previousClaims = replyClaims.current;
     const claimed = beginReplyClaim(replyClaims.current, replyScope, pendingReply);
     replyClaims.current = claimed.state;
     const payload: SteerPayload = {
@@ -6006,7 +6007,12 @@ export function App() {
       reply: claimed.reply,
     };
     const requestId = startTurnControl(payload);
-    if (requestId === null) return;
+    if (requestId === null) {
+      // A dropped steer carries no request, so it must not take the strip's
+      // claim from the steer that is still in flight.
+      replyClaims.current = previousClaims;
+      return;
+    }
     void runSteer(payload, requestId);
   }
 

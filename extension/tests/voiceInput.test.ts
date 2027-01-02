@@ -62,6 +62,8 @@ describe("voice input state machine", () => {
     expect(beginVoice(started, snapshot).started).toBe(false);
     const stopped = voiceRecordingStopped(started, 1, clip(), 2000);
     expect(beginVoice(stopped, snapshot).started).toBe(false);
+    expect(voiceBusy(began.state)).toBe(true);
+    expect(voiceBusy(started)).toBe(false);
     expect(voiceBusy(stopped)).toBe(true);
     expect(voiceBusy(INITIAL_VOICE_INPUT)).toBe(false);
   });

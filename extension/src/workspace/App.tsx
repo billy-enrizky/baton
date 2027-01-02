@@ -18560,7 +18560,7 @@ export function App() {
                     }
                   }}
                 >
-                  {voice.phase === "requesting" ? (
+                  {voice.phase === "requesting" || voice.phase === "transcribing" ? (
                     <Spinner />
                   ) : voice.phase === "recording" ? (
                     <DictateStopGlyph />

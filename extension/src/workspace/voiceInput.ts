@@ -191,12 +191,10 @@ export function cancelVoice(state: VoiceInputState): VoiceInputState {
   return { ...INITIAL_VOICE_INPUT, requestId: state.requestId + 1 };
 }
 
+/// Loading phases show the shared spinner and set aria-busy; recording is an
+/// active capture with a Stop control, so it is not a loading state.
 export function voiceBusy(state: VoiceInputState): boolean {
-  return (
-    state.phase === "requesting" ||
-    state.phase === "recording" ||
-    state.phase === "transcribing"
-  );
+  return state.phase === "requesting" || state.phase === "transcribing";
 }
 
 export type VoiceInsertion = { draft: string; caret: number };

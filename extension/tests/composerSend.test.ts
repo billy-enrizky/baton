@@ -13,6 +13,7 @@ import {
   composerSendFailed,
   composerSendThread,
   composerSendView,
+  editComposerSendPrompt,
   isComposerSendCurrent,
   resetComposerSend,
   retryComposerSend,
@@ -435,6 +436,44 @@ describe("composer send state machine", () => {
     const lateThree = composerSendFailed(lateOne.state, 3, "three");
     expect(lateThree.draft).toEqual({ draftKey: "thread-b", draft: "fresh" });
     expect(lateThree.state.detached).toEqual([]);
+  });
+
+  test("a new send on the same thread supersedes its parked draft", () => {
+    const parked = resetComposerSend(deliveringState(1));
+    expect(parked.detached).toHaveLength(1);
+    const sameThread = beginComposerSend(parked, "thread-a", "again");
+    expect(sameThread.requestId).toBe(3);
+    expect(sameThread.state.detached).toEqual([]);
+    const late = composerSendFailed(sameThread.state, 1, "Error: native host timed out (submit)");
+    expect(late.painted).toBe(false);
+    expect(late.draft).toBeNull();
+    expect(late.state).toBe(sameThread.state);
+    const otherThread = beginComposerSend(parked, "thread-b", "fresh");
+    expect(otherThread.state.detached).toEqual([
+      { requestId: 1, draftKey: "thread-a", draft: "continue" },
+    ]);
+  });
+
+  test("editing the prompt closes an awaiting preview and clears a failure", () => {
+    const awaiting = awaitingState(1);
+    const closed = editComposerSendPrompt(awaiting);
+    expect(closed).toMatchObject({
+      phase: "idle",
+      requestId: 1,
+      handoff: null,
+      error: null,
+    });
+    const failed = composerSendFailed(deliveringState(1), 1, "Error: tab closed").state;
+    const cleared = editComposerSendPrompt(failed);
+    expect(cleared).toMatchObject({ phase: "idle", error: null });
+    for (const phase of [
+      INITIAL_COMPOSER_SEND,
+      beginComposerSend(INITIAL_COMPOSER_SEND, "thread-a", "continue").state,
+      composerSendChecking(beginComposerSend(INITIAL_COMPOSER_SEND, "thread-a", "continue").state, 1),
+      deliveringState(1),
+    ]) {
+      expect(editComposerSendPrompt(phase)).toBe(phase);
+    }
   });
 
   test("a failed run starts fresh from Send while its inline failure is up", () => {

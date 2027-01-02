@@ -607,7 +607,6 @@ import {
 import {
   beginComposerSend,
   cancelComposerHandoff,
-  clearComposerSendFailure,
   composerSendAwaiting,
   composerSendChecking,
   composerSendConfirmHandoff,
@@ -617,6 +616,7 @@ import {
   composerSendFailed,
   composerSendThread,
   composerSendView,
+  editComposerSendPrompt,
   isComposerSendCurrent,
   resetComposerSend,
   retryComposerSend,
@@ -1888,8 +1888,8 @@ function useComposerSendController() {
       commit(outcome.state);
       return outcome.draft;
     },
-    clearFailure() {
-      commit(clearComposerSendFailure(stateRef.current));
+    promptEdited() {
+      commit(editComposerSendPrompt(stateRef.current));
     },
     cancelHandoff() {
       commit(cancelComposerHandoff(stateRef.current));
@@ -1902,6 +1902,9 @@ function useComposerSendController() {
     },
     isCurrent(requestId: number) {
       return isComposerSendCurrent(stateRef.current, requestId);
+    },
+    draftText() {
+      return stateRef.current.draft;
     },
     reset() {
       commit(resetComposerSend(stateRef.current));
@@ -5761,10 +5764,11 @@ export function App() {
 
   /// Puts the unsent text back in its thread's draft when a failed send left
   /// that draft empty, so the message survives leaving the thread; a newer
-  /// draft the user typed meanwhile wins.
+  /// draft the user typed meanwhile wins. The thread on screen is read from
+  /// the live ref, never the render that started the failed send.
   function restoreDraft(threadId: string, text: string) {
     if (!text.trim()) return;
-    if ((thread?.id ?? "new") === threadId) {
+    if ((activeThreadIdRef.current ?? "new") === threadId) {
       setPrompt((current) => (current.trim() === "" ? text : current));
     }
     setDrafts((current) => {
@@ -8752,7 +8756,7 @@ export function App() {
     const next = text.trim();
     if (!next) return;
     setPrompt(next);
-    composerSend.clearFailure();
+    composerSend.promptEdited();
     setPromptCursor(next.length);
     placePromptCaret(next, next.length);
     saveDraft(thread?.id ?? "new", next);
@@ -9444,8 +9448,10 @@ export function App() {
       });
       if (live()) {
         applyFollow({ type: "send" });
-        setPrompt("");
-        setComposerExpanded(false);
+        if (promptLatest.current === composerSend.draftText()) {
+          setPrompt("");
+          setComposerExpanded(false);
+        }
         const entries = await refreshQueue(delivery.threadId);
         if (live() && entries.length > 0) {
           const outcome = await drainNext(delivery.threadId);
@@ -9474,8 +9480,10 @@ export function App() {
     if (live()) {
       applyFollow({ type: "send" });
       pendingSubmit.current = { threadId: delivery.threadId, text: delivery.text };
-      setPrompt("");
-      setComposerExpanded(false);
+      if (promptLatest.current === composerSend.draftText()) {
+        setPrompt("");
+        setComposerExpanded(false);
+      }
       startTurnPoll(true);
     }
     void refreshThreads();
@@ -10318,7 +10326,7 @@ export function App() {
     if (!activeMention) return;
     const next = applyMention(prompt, activeMention, value);
     setPrompt(next.prompt);
-    composerSend.clearFailure();
+    composerSend.promptEdited();
     setPromptCursor(next.cursor);
     placePromptCaret(next.prompt, next.cursor);
     mentionSearch.reset();
@@ -10349,7 +10357,7 @@ export function App() {
     if (!activeSkillMentionToken) return;
     const next = applySkillMention(prompt, activeSkillMentionToken, name);
     setPrompt(next.prompt);
-    composerSend.clearFailure();
+    composerSend.promptEdited();
     setPromptCursor(next.cursor);
     placePromptCaret(next.prompt, next.cursor);
     setSkillMentionIndex(0);
@@ -16811,6 +16819,7 @@ export function App() {
                   ref={promptRef}
                   name="prompt"
                   rows={composerFieldRows(composerExpanded, prompt)}
+                  readOnly={sendView.busy}
                   value={prompt}
                   placeholder="Ask anything, @ tabs or files, $ skills, / commands"
                   onFocus={() => setComposerExpanded(true)}
@@ -16830,7 +16839,7 @@ export function App() {
                   onChange={(event) => {
                     const text = event.target.value;
                     setPrompt(text);
-                    composerSend.clearFailure();
+                    composerSend.promptEdited();
                     setPromptCursor(event.target.selectionStart ?? text.length);
                     saveDraft(thread?.id ?? "new", text);
                   }}
@@ -16943,7 +16952,7 @@ export function App() {
                     } else if (event.key === "Escape" && slashMatches.length > 0) {
                       event.preventDefault();
                       setPrompt("");
-                      composerSend.clearFailure();
+                      composerSend.promptEdited();
                       clearDraft(thread?.id ?? "new");
                     } else if (event.key === "Escape" && composerExpanded) {
                       event.preventDefault();

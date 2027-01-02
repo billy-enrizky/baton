@@ -2783,6 +2783,9 @@ async function proveComposerSendLifecycle(workspace: import("playwright").Page) 
       prompt:
         document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')
           ?.value ?? "",
+      readOnly:
+        document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')
+          ?.readOnly ?? false,
       handoff: document.querySelectorAll("[data-handoff]").length,
       sendError: document.querySelectorAll("[data-composer-send-error]").length,
     };
@@ -2793,6 +2796,7 @@ async function proveComposerSendLifecycle(workspace: import("playwright").Page) 
     !busy.disabled ||
     !busy.spinner ||
     busy.prompt !== "composer send target" ||
+    !busy.readOnly ||
     busy.handoff !== 0 ||
     busy.sendError !== 0
   ) {
@@ -2936,6 +2940,9 @@ async function proveComposerSendLifecycle(workspace: import("playwright").Page) 
       prompt:
         document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')
           ?.value ?? "",
+      readOnly:
+        document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')
+          ?.readOnly ?? false,
       banner: document.querySelector("[data-global-error]")?.textContent?.trim() ?? "",
       raw: /native host timed out/i.test(document.body.textContent ?? ""),
     };
@@ -2950,6 +2957,7 @@ async function proveComposerSendLifecycle(workspace: import("playwright").Page) 
     failed.disabled ||
     failed.spinner ||
     failed.prompt !== "composer send target" ||
+    failed.readOnly ||
     failed.banner !== "" ||
     failed.raw
   ) {
@@ -13026,10 +13034,25 @@ try {
   if (!handoffText?.includes("unseen")) {
     throw new Error(`handoff preview is missing unseen turns: ${handoffText}`);
   }
+  const handoffReadOnly = await workspace.evaluate(
+    () =>
+      document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')
+        ?.readOnly ?? false,
+  );
+  if (!handoffReadOnly) {
+    throw new Error("the composer stayed editable while the handoff preview waited");
+  }
   await workspace.locator('[data-action="handoff-cancel"]').click();
   await workspace
     .locator("[data-handoff]")
     .waitFor({ state: "detached", timeout: 15000 });
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')
+        ?.readOnly === false,
+    undefined,
+    { timeout: 5000 },
+  );
 
   // Composer send lifecycle: a fresh Codex thread with one reply owns the
   // held submit, thread switch, inline failure, and exact Try again proof.

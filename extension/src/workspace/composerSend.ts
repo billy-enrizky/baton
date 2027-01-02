@@ -85,7 +85,9 @@ export type ComposerSendBegin = {
 
 /// Starts one run from idle or a failed run. A Send while another run is
 /// preparing, checking, delivering, or while the handoff preview waits for a
-/// decision is dropped, and a new run clears the previous failure.
+/// decision is dropped, and a new run clears the previous failure. A new run
+/// on a thread supersedes that thread's parked draft, so a late failure of an
+/// older run cannot bring its text back while the newer send runs.
 export function beginComposerSend(
   state: ComposerSendState,
   draftKey: string,
@@ -106,7 +108,7 @@ export function beginComposerSend(
       handoff: null,
       delivery: null,
       error: null,
-      detached: state.detached,
+      detached: state.detached.filter((entry) => entry.draftKey !== draftKey),
     },
   };
 }
@@ -322,6 +324,17 @@ export function cancelComposerHandoff(
     error: null,
     detached: state.detached,
   };
+}
+
+/// Editing or replacing the prompt clears a failed run, and closes a handoff
+/// preview that was built for the previous text so the next Send checks the
+/// new text. A run that is still in flight is untouched.
+export function editComposerSendPrompt(
+  state: ComposerSendState,
+): ComposerSendState {
+  if (state.phase === "failed") return clearComposerSendFailure(state);
+  if (state.phase === "awaiting") return cancelComposerHandoff(state);
+  return state;
 }
 
 export type ComposerSendRetry =

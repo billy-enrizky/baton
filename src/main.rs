@@ -5801,6 +5801,9 @@ fn list_audit(limit: usize, json: bool) -> Result<()> {
         if let Some(thread) = &event.thread_id {
             println!("   thread={}", sanitize::sanitize_single_line(thread));
         }
+        if let Some(metadata) = &event.metadata {
+            println!("   metadata={}", sanitize::sanitize_single_line(metadata));
+        }
         println!("   digest={digest}");
     }
     Ok(())
@@ -5820,6 +5823,7 @@ fn audit_event_json(event: &store::AuditEventRow) -> serde_json::Value {
         "result": event.result,
         "created_at": event.created_at,
         "retention": event.retention,
+        "metadata": event.metadata,
     })
 }
 

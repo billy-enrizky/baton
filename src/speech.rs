@@ -4,6 +4,8 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -70,6 +72,30 @@ impl Transcription {
     }
 }
 
+/// A cooperative cancel flag a caller can flip while a transcription is in
+/// flight. The worker stops the whisper child, or abandons a pending HTTP
+/// request, and returns a `cancelled` error promptly.
+#[derive(Debug, Clone, Default)]
+pub struct SpeechCancel(Arc<AtomicBool>);
+
+impl SpeechCancel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+fn cancelled_error() -> SpeechError {
+    SpeechError::new("cancelled", "The transcription was cancelled.")
+}
+
 /// The outcome of one transcription request, recorded without the audio or
 /// the recognized text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +104,38 @@ pub struct SpeechAudit {
     pub bytes: usize,
     pub duration_ms: u64,
     pub ok: bool,
+}
+
+impl SpeechAudit {
+    /// The audit row result: a failed request is never recorded as `ok`.
+    pub fn result(&self) -> &'static str {
+        if self.ok {
+            "ok"
+        } else {
+            "error"
+        }
+    }
+
+    /// The readable, non-sensitive fields kept in the audit row metadata
+    /// column: backend, byte count, and duration.
+    pub fn metadata_json(&self) -> Value {
+        json!({
+            "backend": self.backend,
+            "bytes": self.bytes,
+            "duration_ms": self.duration_ms,
+        })
+    }
+
+    /// The digested payload. It repeats the metadata, adds the outcome, and
+    /// never carries the audio or the transcript text.
+    pub fn payload_json(&self) -> Value {
+        json!({
+            "backend": self.backend,
+            "bytes": self.bytes,
+            "duration_ms": self.duration_ms,
+            "ok": self.ok,
+        })
+    }
 }
 
 pub fn transcribe(
@@ -101,7 +159,7 @@ pub fn transcribe(
             )
         }
     };
-    transcribe_bytes_audited(home, &bytes, mime, language)
+    transcribe_bytes_audited_cancellable(home, &bytes, mime, language, &SpeechCancel::new())
 }
 
 pub fn transcribe_bytes(
@@ -119,8 +177,19 @@ pub fn transcribe_bytes_audited(
     mime: &str,
     language: Option<&str>,
 ) -> (Result<Transcription, SpeechError>, SpeechAudit) {
+    transcribe_bytes_audited_cancellable(home, bytes, mime, language, &SpeechCancel::new())
+}
+
+pub fn transcribe_bytes_audited_cancellable(
+    home: &Path,
+    bytes: &[u8],
+    mime: &str,
+    language: Option<&str>,
+    cancel: &SpeechCancel,
+) -> (Result<Transcription, SpeechError>, SpeechAudit) {
     let started = Instant::now();
-    let (result, backend) = match transcribe_bytes_with_backend(home, bytes, mime, language) {
+    let (result, backend) = match transcribe_bytes_with_backend(home, bytes, mime, language, cancel)
+    {
         Ok((transcription, backend)) => (Ok(transcription), backend),
         Err((error, backend)) => (Err(error), backend),
     };
@@ -133,11 +202,31 @@ pub fn transcribe_bytes_audited(
     (result, audit)
 }
 
+/// whisper.cpp builds without its optional FFmpeg decoder read only these
+/// containers; WebM and MP4 clips go to the configured endpoint instead.
+fn whisper_decodes(mime: &str) -> bool {
+    matches!(
+        normalized_mime(mime),
+        Some("audio/wav") | Some("audio/ogg") | Some("audio/mpeg")
+    )
+}
+
+fn mime_label(mime: &str) -> &'static str {
+    match normalized_mime(mime) {
+        Some("audio/webm") => "WebM",
+        Some("audio/mp4") => "MP4",
+        Some("audio/ogg") => "Ogg",
+        Some("audio/mpeg") => "MP3",
+        _ => "WAV",
+    }
+}
+
 fn transcribe_bytes_with_backend(
     home: &Path,
     bytes: &[u8],
     mime: &str,
     language: Option<&str>,
+    cancel: &SpeechCancel,
 ) -> Result<(Transcription, String), (SpeechError, String)> {
     let mime = normalized_mime(mime).ok_or_else(|| {
         (
@@ -160,19 +249,36 @@ fn transcribe_bytes_with_backend(
             "none".to_string(),
         ));
     }
-    if let Some(plan) =
-        whisper_plan_from(&|name| std::env::var(name).ok(), &crate::paths::user_home())
-    {
-        return match run_whisper_plan(&plan, bytes, mime, language) {
-            Ok(transcription) => Ok((transcription, "whisper".to_string())),
-            Err(error) => Err((error, "whisper".to_string())),
-        };
+    if cancel.is_cancelled() {
+        return Err((cancelled_error(), "none".to_string()));
+    }
+    let whisper = whisper_plan_from(&|name| std::env::var(name).ok(), &crate::paths::user_home());
+    if let Some(plan) = whisper.as_ref() {
+        if whisper_decodes(mime) {
+            return match run_whisper_plan(plan, bytes, mime, language, cancel) {
+                Ok(transcription) => Ok((transcription, "whisper".to_string())),
+                Err(error) => Err((error, "whisper".to_string())),
+            };
+        }
     }
     if let Some(plan) = openai_plan(home) {
-        return match run_openai_plan(&plan, bytes, mime, language) {
+        return match run_openai_plan(&plan, bytes, mime, language, cancel) {
             Ok(transcription) => Ok((transcription, "openai".to_string())),
             Err(error) => Err((error, "openai".to_string())),
         };
+    }
+    if whisper.is_some() {
+        return Err((
+            SpeechError::new(
+                "unsupported_audio",
+                format!(
+                    "The local Whisper install cannot decode {} audio.",
+                    mime_label(mime)
+                ),
+            )
+            .with_hint("Convert the clip to WAV, or add an OpenAI API key in Settings."),
+            "none".to_string(),
+        ));
     }
     Err((
         SpeechError::new(
@@ -354,9 +460,10 @@ fn run_whisper_plan(
     bytes: &[u8],
     mime: &str,
     language: Option<&str>,
+    cancel: &SpeechCancel,
 ) -> Result<Transcription, SpeechError> {
     let dir = private_temp_dir("whisper")?;
-    let result = run_whisper_in(plan, bytes, mime, language, &dir);
+    let result = run_whisper_in(plan, bytes, mime, language, &dir, cancel);
     let _ = std::fs::remove_dir_all(&dir);
     result
 }
@@ -367,6 +474,7 @@ fn run_whisper_in(
     mime: &str,
     language: Option<&str>,
     dir: &Path,
+    cancel: &SpeechCancel,
 ) -> Result<Transcription, SpeechError> {
     let input = dir.join(format!("audio.{}", audio_extension(mime)));
     write_private(&input, bytes)?;
@@ -388,6 +496,11 @@ fn run_whisper_in(
         })?;
     let deadline = Instant::now() + WHISPER_TIMEOUT;
     let status = loop {
+        if cancel.is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(cancelled_error());
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() >= deadline => {
@@ -456,6 +569,9 @@ struct OpenAiPlan {
     azure: bool,
 }
 
+/// The credential and endpoint Codex itself would use for the active profile:
+/// the same `provider_auth_env` precedence (inline key, key variable, recipe
+/// `apiEnv`, cached `apiKeyCommand`) and the same inherited endpoint variables.
 fn openai_plan(home: &Path) -> Option<OpenAiPlan> {
     let resolved = config::resolve_provider_config_pinned(
         ProviderId::Codex,
@@ -466,28 +582,31 @@ fn openai_plan(home: &Path) -> Option<OpenAiPlan> {
         None,
         None,
     );
-    let key = resolved
-        .api_key
-        .clone()
-        .filter(|key| !key.trim().is_empty())?;
     let azure = resolved.api_source == Some(ApiSource::Azure);
+    let auth_env = config::provider_auth_env(&resolved);
+    let env_value = |name: &str| {
+        auth_env
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    let inherited = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    let key = env_value("OPENAI_API_KEY")
+        .or_else(|| azure.then(|| env_value("AZURE_OPENAI_API_KEY")).flatten())?;
     let endpoint = resolved
         .api_base_url
         .clone()
         .filter(|value| !value.trim().is_empty())
-        .or_else(|| {
-            resolved
-                .api_env
-                .get("OPENAI_BASE_URL")
-                .filter(|value| !value.trim().is_empty())
-                .cloned()
-        })
-        .or_else(|| {
-            azure
-                .then(|| resolved.api_env.get("AZURE_OPENAI_ENDPOINT").cloned())
-                .flatten()
-                .filter(|value| !value.trim().is_empty())
-        });
+        .or_else(|| env_value("OPENAI_BASE_URL"))
+        .or_else(|| azure.then(|| env_value("AZURE_OPENAI_ENDPOINT")).flatten())
+        .or_else(|| inherited("OPENAI_BASE_URL"))
+        .or_else(|| azure.then(|| inherited("AZURE_OPENAI_ENDPOINT")).flatten());
     let model = std::env::var("BATON_SPEECH_MODEL")
         .ok()
         .map(|value| value.trim().to_string())
@@ -587,19 +706,40 @@ fn run_openai_plan(
     bytes: &[u8],
     mime: &str,
     language: Option<&str>,
+    cancel: &SpeechCancel,
 ) -> Result<Transcription, SpeechError> {
+    if cancel.is_cancelled() {
+        return Err(cancelled_error());
+    }
     let plan = plan.clone();
     let bytes = bytes.to_vec();
     let mime = mime.to_string();
     let language = language.map(str::to_string);
-    std::thread::spawn(move || run_openai_on_thread(&plan, &bytes, &mime, language.as_deref()))
-        .join()
-        .unwrap_or_else(|_| {
-            Err(
-                SpeechError::new("internal", "The transcription stopped unexpectedly.")
-                    .with_hint("Try again."),
-            )
-        })
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(run_openai_on_thread(
+            &plan,
+            &bytes,
+            &mime,
+            language.as_deref(),
+        ));
+    });
+    loop {
+        match receiver.recv_timeout(Duration::from_millis(20)) {
+            Ok(result) => return result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if cancel.is_cancelled() {
+                    return Err(cancelled_error());
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(
+                    SpeechError::new("internal", "The transcription stopped unexpectedly.")
+                        .with_hint("Try again."),
+                )
+            }
+        }
+    }
 }
 
 fn run_openai_on_thread(
@@ -751,6 +891,10 @@ mod tests {
             }
             saved.push(("CODEX_HOME", std::env::var_os("CODEX_HOME")));
             std::env::set_var("CODEX_HOME", home);
+            // Ambient whisper-cli or ~/.cache/whisper must never shadow the
+            // endpoint mock, so point discovery at missing files, not at PATH.
+            std::env::set_var("BATON_WHISPER_BIN", home.join("no-whisper"));
+            std::env::set_var("BATON_WHISPER_MODEL", home.join("no-whisper-model.bin"));
             Self { saved }
         }
     }
@@ -1068,8 +1212,15 @@ printf 'model=%s lang=%s\n' "$model" "${lang:-none}" >&2
             model: model.clone(),
         };
         let dir = private_temp_dir("whisper-test").unwrap();
-        let transcription =
-            run_whisper_in(&plan, b"RIFFdata", "audio/wav", Some("en"), &dir).unwrap();
+        let transcription = run_whisper_in(
+            &plan,
+            b"RIFFdata",
+            "audio/wav",
+            Some("en"),
+            &dir,
+            &SpeechCancel::new(),
+        )
+        .unwrap();
         assert_eq!(transcription.text, "local whisper words");
         assert_eq!(transcription.backend, "whisper");
         assert_eq!(transcription.model.as_deref(), Some("ggml-base.en.bin"));
@@ -1135,6 +1286,207 @@ printf 'model=%s lang=%s\n' "$model" "${lang:-none}" >&2
             error.hint.as_deref(),
             Some("Add an OpenAI API key in Settings, or install whisper.cpp.")
         );
+    }
+
+    #[test]
+    fn openai_plan_uses_the_recipe_key_and_command_credentials() {
+        let _env = crate::test_support::ENV_LOCK.lock().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        write_config(
+            home.path(),
+            json!({
+                "codex": {
+                    "mode": "api",
+                    "apiEnv": {
+                        "OPENAI_API_KEY": "recipe-key",
+                        "OPENAI_BASE_URL": "https://gateway.example/v1"
+                    }
+                }
+            }),
+        );
+        let _speech = SpeechEnv::isolate(home.path());
+        let plan = openai_plan(home.path()).expect("recipe credentials");
+        assert_eq!(plan.key, "recipe-key");
+        assert_eq!(plan.url, "https://gateway.example/v1/audio/transcriptions");
+
+        #[cfg(unix)]
+        {
+            let command_home = tempfile::tempdir().unwrap();
+            write_config(
+                command_home.path(),
+                json!({
+                    "codex": {
+                        "mode": "api",
+                        "apiKeyEnv": format!("BATON_TEST_SPEECH_ABSENT_KEY_{}", std::process::id()),
+                        "apiKeyCommand": ["sh", "-c", "printf command-speech-key"]
+                    }
+                }),
+            );
+            let plan = openai_plan(command_home.path()).expect("command credentials");
+            assert_eq!(plan.key, "command-speech-key");
+            assert_eq!(
+                plan.url,
+                format!("{DEFAULT_OPENAI_ENDPOINT}/audio/transcriptions")
+            );
+        }
+    }
+
+    #[test]
+    fn openai_plan_honors_the_inherited_base_url() {
+        let _env = crate::test_support::ENV_LOCK.lock().unwrap();
+        let (endpoint, _, handle) = mock_http(MockResponse {
+            status: 200,
+            body: br#"{"text":"from the inherited gateway"}"#.to_vec(),
+            headers: Vec::new(),
+        });
+        let home = tempfile::tempdir().unwrap();
+        write_config(
+            home.path(),
+            json!({ "codex": { "mode": "api", "api_key": "sk-inherited" } }),
+        );
+        let _speech = SpeechEnv::isolate(home.path());
+        std::env::set_var("OPENAI_BASE_URL", &endpoint);
+        let plan = openai_plan(home.path()).expect("inherited endpoint");
+        assert_eq!(plan.url, format!("{endpoint}/audio/transcriptions"));
+        let transcription =
+            transcribe_bytes(home.path(), b"RIFF", "audio/wav", None).expect("inherited");
+        assert_eq!(transcription.text, "from the inherited gateway");
+        let (head, _) = handle.join().unwrap();
+        assert!(
+            head.starts_with("POST /v1/audio/transcriptions HTTP/1.1"),
+            "{head}"
+        );
+        assert!(head
+            .to_ascii_lowercase()
+            .contains("authorization: bearer sk-inherited"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn webm_goes_to_the_endpoint_when_whisper_cannot_decode_it() {
+        let _env = crate::test_support::ENV_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join("whisper-ran");
+        let whisper = root.path().join("fake-whisper");
+        crate::test_support::write_executable(
+            &whisper,
+            &format!("#!/bin/sh\nprintf ran > \"{}\"\n", marker.display()),
+        );
+        let model = root.path().join("ggml-test.bin");
+        std::fs::write(&model, b"m").unwrap();
+        let (endpoint, _, handle) = mock_http(MockResponse {
+            status: 200,
+            body: br#"{"text":"from the endpoint"}"#.to_vec(),
+            headers: Vec::new(),
+        });
+        let home = openai_home(&endpoint, "sk-webm");
+        let _speech = SpeechEnv::isolate(home.path());
+        std::env::set_var("BATON_WHISPER_BIN", &whisper);
+        std::env::set_var("BATON_WHISPER_MODEL", &model);
+        let transcription =
+            transcribe_bytes(home.path(), b"webm-bytes", "audio/webm", None).expect("endpoint");
+        assert_eq!(transcription.backend, "openai");
+        assert!(!marker.exists(), "whisper must not receive WebM audio");
+        let _ = handle.join();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn webm_with_only_whisper_installed_names_the_format() {
+        let _env = crate::test_support::ENV_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let whisper = root.path().join("fake-whisper");
+        crate::test_support::write_executable(&whisper, "#!/bin/sh\nexit 1\n");
+        let model = root.path().join("ggml-test.bin");
+        std::fs::write(&model, b"m").unwrap();
+        let home = tempfile::tempdir().unwrap();
+        write_config(home.path(), json!({}));
+        let _speech = SpeechEnv::isolate(home.path());
+        std::env::set_var("BATON_WHISPER_BIN", &whisper);
+        std::env::set_var("BATON_WHISPER_MODEL", &model);
+        let error = transcribe_bytes(home.path(), b"webm-bytes", "audio/webm", None).unwrap_err();
+        assert_eq!(error.code, "unsupported_audio");
+        assert!(error.message.contains("WebM"), "{}", error.message);
+        let audio_error =
+            transcribe_bytes(home.path(), b"mp4-bytes", "audio/mp4", None).unwrap_err();
+        assert!(
+            audio_error.message.contains("MP4"),
+            "{}",
+            audio_error.message
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_whisper_run_stops_the_child_and_reports_cancelled() {
+        let _env = crate::test_support::ENV_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let pid_file = root.path().join("whisper.pid");
+        let whisper = root.path().join("fake-whisper");
+        crate::test_support::write_executable(
+            &whisper,
+            &format!(
+                "#!/bin/sh\nprintf '%s' \"$$\" > \"{}\"\nsleep 30\n",
+                pid_file.display()
+            ),
+        );
+        let model = root.path().join("ggml-test.bin");
+        std::fs::write(&model, b"m").unwrap();
+        let home = tempfile::tempdir().unwrap();
+        write_config(home.path(), json!({}));
+        let _speech = SpeechEnv::isolate(home.path());
+        std::env::set_var("BATON_WHISPER_BIN", &whisper);
+        std::env::set_var("BATON_WHISPER_MODEL", &model);
+        let cancel = SpeechCancel::new();
+        let worker_cancel = cancel.clone();
+        let worker_home = home.path().to_path_buf();
+        let handle = std::thread::spawn(move || {
+            transcribe_bytes_audited_cancellable(
+                &worker_home,
+                b"RIFF",
+                "audio/wav",
+                None,
+                &worker_cancel,
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !pid_file.is_file() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("whisper started")
+            .trim()
+            .parse()
+            .unwrap();
+        cancel.cancel();
+        let (result, audit) = handle.join().unwrap();
+        assert_eq!(result.unwrap_err().code, "cancelled");
+        assert_eq!(audit.backend, "whisper");
+        assert!(!audit.ok);
+        assert_eq!(audit.result(), "error");
+        let mut gone = false;
+        for _ in 0..100 {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(gone, "the cancelled whisper child still runs");
+    }
+
+    #[test]
+    fn a_pre_cancelled_request_reports_cancelled_without_a_backend_call() {
+        let _env = crate::test_support::ENV_LOCK.lock().unwrap();
+        let home = openai_home("http://127.0.0.1:9/v1", "sk-cancelled");
+        let _speech = SpeechEnv::isolate(home.path());
+        let cancel = SpeechCancel::new();
+        cancel.cancel();
+        let (result, audit) =
+            transcribe_bytes_audited_cancellable(home.path(), b"RIFF", "audio/wav", None, &cancel);
+        assert_eq!(result.unwrap_err().code, "cancelled");
+        assert_eq!(audit.backend, "none");
+        assert!(!audit.ok);
     }
 
     #[test]

@@ -41,7 +41,7 @@ function delivery(overrides: Partial<ComposerSendDelivery> = {}): ComposerSendDe
     skipHandoff: false,
     idempotencyKey: "key-1",
     reply: null,
-    sourceKey: overrides.threadId ?? "thread-a",
+    sourceKey: "thread-a",
     ...overrides,
   };
 }
@@ -423,7 +423,12 @@ describe("composer send state machine", () => {
     const secondDelivering = composerSendDelivery(
       composerSendDelivering(second.state, 3),
       3,
-      delivery({ threadId: "thread-b", text: "fresh", idempotencyKey: "key-2" }),
+      delivery({
+        threadId: "thread-b",
+        text: "fresh",
+        idempotencyKey: "key-2",
+        sourceKey: "thread-b",
+      }),
     );
     const failed = composerSendFailed(secondDelivering, 3, "Error: native host timed out (submit)");
     expect(failed.painted).toBe(true);
@@ -462,7 +467,7 @@ describe("composer send state machine", () => {
     const newDelivering = composerSendDelivery(
       composerSendDelivering(newBegan.state, 1),
       1,
-      delivery({ threadId: "thread-first", text: "first" }),
+      delivery({ threadId: "thread-first", text: "first", sourceKey: "new" }),
     );
     const parked = resetComposerSend(newDelivering);
     expect(parked.detached).toEqual([
@@ -552,7 +557,7 @@ describe("composer send state machine", () => {
     const delivering = composerSendDelivery(
       composerSendDelivering(began.state, 1),
       1,
-      delivery({ threadId: "thread-created", text: "hello" }),
+      delivery({ threadId: "thread-created", text: "hello", sourceKey: "new" }),
     );
     const parked = resetComposerSend(delivering);
     expect(parked.detached).toEqual([

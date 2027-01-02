@@ -4854,7 +4854,7 @@ impl BatonStore {
         let provider: crate::types::ProviderKey = provider.into();
         let explicit = model.is_some() as i64;
         self.write_execute(
-            "UPDATE threads SET current_provider = ?, current_model = ?, model_explicit = ?, updated_at = ? WHERE id = ?",
+            "UPDATE threads SET current_provider = ?, current_model = ?, model_explicit = ?, context_window = NULL, context_used = NULL, context_model = NULL, updated_at = ? WHERE id = ?",
             params![provider.as_str(), model, explicit, now_iso(), id],
         )?;
         Ok(())
@@ -4870,7 +4870,7 @@ impl BatonStore {
     ) -> Result<()> {
         let provider: crate::types::ProviderKey = provider.into();
         self.write_execute(
-            "UPDATE threads SET current_provider = ?, updated_at = ? WHERE id = ?",
+            "UPDATE threads SET current_provider = ?, context_window = NULL, context_used = NULL, context_model = NULL, updated_at = ? WHERE id = ?",
             params![provider.as_str(), now_iso(), id],
         )?;
         Ok(())
@@ -4878,7 +4878,7 @@ impl BatonStore {
 
     pub fn set_thread_model(&self, id: &str, model: &str) -> Result<()> {
         self.write_execute(
-            "UPDATE threads SET current_model = ?, model_explicit = 1, updated_at = ? WHERE id = ?",
+            "UPDATE threads SET current_model = ?, model_explicit = 1, context_window = NULL, context_used = NULL, context_model = NULL, updated_at = ? WHERE id = ?",
             params![model, now_iso(), id],
         )?;
         Ok(())
@@ -4907,7 +4907,7 @@ impl BatonStore {
         let provider: crate::types::ProviderKey = provider.into();
         let explicit = model.is_some() as i64;
         let changed = self.write_execute(
-            "UPDATE threads SET current_provider = ?, current_model = ?, model_explicit = ?, reasoning_effort = ?, role = ?, session_mode = 'single', updated_at = ? WHERE id = ? AND NOT EXISTS (SELECT 1 FROM turns WHERE thread_id = ?)",
+            "UPDATE threads SET current_provider = ?, current_model = ?, model_explicit = ?, reasoning_effort = ?, role = ?, session_mode = 'single', context_window = NULL, context_used = NULL, context_model = NULL, updated_at = ? WHERE id = ? AND NOT EXISTS (SELECT 1 FROM turns WHERE thread_id = ?)",
             params![provider.as_str(), model, explicit, effort, role, now_iso(), id, id],
         )?;
         if changed != 1 {
@@ -4947,7 +4947,7 @@ impl BatonStore {
         let now = now_iso();
         let transaction = self.write()?;
         let changed = transaction.execute(
-            "UPDATE threads SET current_provider = ?, current_model = ?, model_explicit = 1, reasoning_effort = ?, session_mode = 'single', updated_at = ? WHERE id = ?",
+            "UPDATE threads SET current_provider = ?, current_model = ?, model_explicit = 1, reasoning_effort = ?, session_mode = 'single', context_window = NULL, context_used = NULL, context_model = NULL, updated_at = ? WHERE id = ?",
             params![provider.as_str(), model, effort, now, id],
         )?;
         if changed != 1 {
@@ -9761,7 +9761,7 @@ impl BatonStore {
                 created_at: message.created_at.clone(),
             })
             .collect();
-        let thread = self.import_thread(
+        let thread = self.import_thread_with_context(
             NewThread {
                 title: session.title.clone(),
                 cwd: session
@@ -9782,17 +9782,8 @@ impl BatonStore {
                 None
             },
             &messages,
+            session.context_tokens,
         )?;
-        // The transcript already knows how full its context was, so the
-        // imported thread shows that before its first turn in Baton.
-        if let Some(context_tokens) = session.context_tokens {
-            self.set_thread_context(
-                &thread.id,
-                None,
-                Some(context_tokens),
-                thread.current_model.as_deref(),
-            )?;
-        }
         Ok(thread)
     }
 
@@ -9802,6 +9793,21 @@ impl BatonStore {
         native_session_id: &str,
         rollout_path: Option<String>,
         messages: &[ImportedMessage],
+    ) -> Result<ThreadRow> {
+        self.import_thread_with_context(input, native_session_id, rollout_path, messages, None)
+    }
+
+    /// Imports a CLI transcript as a new thread. The transcript's context
+    /// sample is written in the same transaction as the provider session row,
+    /// so a failed write cannot leave the session marked imported without its
+    /// usage.
+    fn import_thread_with_context(
+        &self,
+        input: NewThread,
+        native_session_id: &str,
+        rollout_path: Option<String>,
+        messages: &[ImportedMessage],
+        context_tokens: Option<i64>,
     ) -> Result<ThreadRow> {
         let now = now_iso();
         let thread = self.create_thread_with_id(input, Uuid::new_v4().to_string())?;
@@ -9837,6 +9843,12 @@ impl BatonStore {
                     message.text,
                     message.created_at
                 ],
+            )?;
+        }
+        if let Some(tokens) = context_tokens {
+            tx.execute(
+                "UPDATE threads SET context_used = ?, context_model = ? WHERE id = ?",
+                params![tokens, thread.current_model, thread.id],
             )?;
         }
         tx.commit()?;
@@ -9935,6 +9947,55 @@ mod tests {
         );
         store
             .set_thread_context(&thread.id, None, None, None)
+            .unwrap();
+        assert_eq!(
+            store.thread_context(&thread.id).unwrap(),
+            (None, None, None)
+        );
+    }
+
+    #[test]
+    fn a_model_or_provider_change_clears_the_stored_context() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "context".into(),
+                cwd: "/tmp".into(),
+                provider_key: None,
+                current_provider: ProviderId::Claude,
+                current_model: Some("claude-opus-5-5".into()),
+            })
+            .unwrap();
+        let set = |model: &str| {
+            store
+                .set_thread_context(&thread.id, Some(200_000), Some(85_000), Some(model))
+                .unwrap();
+        };
+        set("claude-opus-5-5");
+        store
+            .set_thread_model(&thread.id, "claude-sonnet-5")
+            .unwrap();
+        assert_eq!(
+            store.thread_context(&thread.id).unwrap(),
+            (None, None, None)
+        );
+        set("claude-sonnet-5");
+        store
+            .set_thread_provider(&thread.id, ProviderId::Codex, Some("gpt-5".into()))
+            .unwrap();
+        assert_eq!(
+            store.thread_context(&thread.id).unwrap(),
+            (None, None, None)
+        );
+        set("gpt-5");
+        store
+            .apply_thread_switch(
+                &thread.id,
+                ProviderId::Claude,
+                "work",
+                "claude-opus-5-5",
+                None,
+            )
             .unwrap();
         assert_eq!(
             store.thread_context(&thread.id).unwrap(),

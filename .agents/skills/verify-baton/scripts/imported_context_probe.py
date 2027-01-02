@@ -67,7 +67,11 @@ def main() -> int:
     subprocess.run(["git", "config", "user.name", "probe"], cwd=workdir, check=True)
     (workdir / "README.md").write_text("# imported context probe\n")
     subprocess.run(["git", "add", "."], cwd=workdir, check=True)
-    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=workdir, check=True)
+    subprocess.run(
+        ["git", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"],
+        cwd=workdir,
+        check=True,
+    )
     (home / "config.json").write_text(json.dumps({"defaultProvider": "claude"}) + "\n")
     records = [
         {

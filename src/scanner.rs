@@ -549,8 +549,25 @@ fn parse_claude_lines<'a>(
         {
             continue;
         }
-        if let Some(context) = claude_context_tokens(&record) {
+        let context = claude_context_tokens(&record);
+        let record_model = record
+            .get("message")
+            .and_then(|message| message.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|model| !model.is_empty() && *model != "<synthetic>");
+        // A reply from another model with no sample of its own (a local
+        // error) ends the earlier model's sample instead of re-labelling it.
+        if let (Some(previous), Some(next)) = (model.as_deref(), record_model) {
+            if previous != next && context.is_none() {
+                context_tokens = None;
+            }
+        }
+        if let Some(context) = context {
             context_tokens = context;
+        }
+        if let Some(record_model) = record_model {
+            model = Some(record_model.to_string());
         }
         if let Some(session_id) = record.get("sessionId").and_then(Value::as_str) {
             let trimmed = session_id.trim();
@@ -569,12 +586,6 @@ fn parse_claude_lines<'a>(
             }
         }
         let message = record.get("message");
-        if let Some(message_model) = message.and_then(|message| message.get("model")).and_then(Value::as_str) {
-            let trimmed = message_model.trim();
-            if !trimmed.is_empty() && trimmed != "<synthetic>" {
-                model = Some(trimmed.to_string());
-            }
-        }
         let record_type = record.get("type").and_then(Value::as_str).unwrap_or("");
         if record_type != "user" && record_type != "assistant" {
             continue;
@@ -2368,6 +2379,43 @@ mod tests {
         )
         .expect("session");
         assert_eq!(codex.context_tokens, None);
+    }
+
+    #[test]
+    fn a_model_change_without_a_sample_clears_the_earlier_context() {
+        let path = Path::new("/tmp/claude.jsonl");
+        let contents = claude_transcript(&[
+            json!({"type": "user", "sessionId": "m1", "message": {"content": "Fix the build"}}),
+            json!({
+                "type": "assistant",
+                "message": {
+                    "content": "Updated the login flow",
+                    "model": "claude-sonnet-5",
+                    "usage": {"input_tokens": 10, "cache_read_input_tokens": 300_000, "output_tokens": 5}
+                }
+            }),
+            json!({
+                "type": "assistant",
+                "message": {
+                    "content": "The provider request failed",
+                    "model": "claude-opus-5-5",
+                    "usage": {"input_tokens": 0, "output_tokens": 0}
+                }
+            }),
+        ]);
+        let session = parse_claude_transcript(&contents, path, 1_000, "fallback").expect("session");
+        assert_eq!(session.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(session.context_tokens, None);
+
+        // A reply from the new model reports its own sample.
+        let contents = claude_transcript(&[
+            json!({"type": "user", "sessionId": "m2", "message": {"content": "Fix the build"}}),
+            json!({"type": "assistant", "message": {"content": "Updated", "model": "claude-sonnet-5", "usage": {"input_tokens": 10, "output_tokens": 5}}}),
+            json!({"type": "assistant", "message": {"content": "Continued", "model": "claude-opus-5-5", "usage": {"input_tokens": 40, "output_tokens": 2}}}),
+        ]);
+        let session = parse_claude_transcript(&contents, path, 1_000, "fallback").expect("session");
+        assert_eq!(session.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(session.context_tokens, Some(42));
     }
 
     #[test]

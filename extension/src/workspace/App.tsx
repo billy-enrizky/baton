@@ -533,6 +533,8 @@ import {
   isOpenBrowserEnsureCurrent,
   isOpenBrowserInstallCurrent,
   isOpenBrowserStatusCurrent,
+  mergeOpenBrowserEnsureStatus,
+  mergeOpenBrowserInstallStatus,
   openBrowserCheckFailed,
   openBrowserEnsureNotice,
   openBrowserEnsureSettled,
@@ -4515,6 +4517,15 @@ export function App() {
                 refreshOpenBrowserStatus();
                 void runLocalImportScan("", { afterPending: true });
                 if (!openBrowserSetup.isEnsureCurrent(ensureId)) return;
+                setOpenBrowser((current) =>
+                  current
+                    ? mergeOpenBrowserEnsureStatus(
+                        current,
+                        result.status,
+                        result.mcp.map((entry) => entry.target),
+                      )
+                    : result.status,
+                );
                 openBrowserSetup.ensureSettled(
                   ensureId,
                   openBrowserEnsureNotice(result),
@@ -5294,7 +5305,8 @@ export function App() {
 
   /// Asks the host for one fresh status snapshot. Only the newest status
   /// request paints `openBrowser`, so two installs settling out of order can
-  /// never show an older snapshot over a newer one.
+  /// never show an older snapshot over a newer one. A failed refresh leaves
+  /// the snapshot the settled reply already merged in place.
   function refreshOpenBrowserStatus() {
     const statusId = openBrowserSetup.beginStatus();
     void request<OpenBrowserStatus>("openbrowser-status", {
@@ -5308,8 +5320,11 @@ export function App() {
 
   /// Runs one OpenBrowser install for its exact payload. A reply for an older
   /// request for the same kind is dropped before it paints a notice or a
-  /// failure, and a settled install asks for a fresh status snapshot instead
-  /// of painting its own possibly stale one.
+  /// failure. A settled install merges only its own kind's fields from the
+  /// reply snapshot, so the section stays right when the follow-up status
+  /// refresh fails, then asks for one fresh status snapshot for the full
+  /// picture. A transport failure may still have run on the host, so it
+  /// refreshes the status too.
   async function runOpenBrowserInstall(
     payload: OpenBrowserInstallPayload,
     requestId: number,
@@ -5321,6 +5336,11 @@ export function App() {
         cwd: payload.cwd ?? undefined,
       });
       if (!openBrowserSetup.isInstallCurrent(payload.kind, requestId)) return;
+      setOpenBrowser((current) =>
+        current
+          ? mergeOpenBrowserInstallStatus(current, result.status, payload)
+          : result.status,
+      );
       refreshOpenBrowserStatus();
       const notice = openBrowserInstallNotice(payload, result);
       if (notice.tone === "error") {
@@ -5330,6 +5350,7 @@ export function App() {
       }
     } catch (caught) {
       if (!openBrowserSetup.isInstallCurrent(payload.kind, requestId)) return;
+      refreshOpenBrowserStatus();
       openBrowserSetup.installFailed(
         payload.kind,
         requestId,

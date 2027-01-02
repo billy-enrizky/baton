@@ -10,10 +10,16 @@
 /// boot ensure line is separate, so its reply can never clear a failed kind,
 /// and a manual install supersedes it so a late ensure reply paints neither a
 /// notice nor an error. Replacing the boot effect cancels a running ensure
-/// back to idle so the replacement can start a fresh one, and only the newest
-/// status snapshot request may paint the status line.
+/// back to idle so the replacement can start a fresh one. A settled reply
+/// merges the fields it owns into the shown status and then asks for one
+/// fresh `openbrowser-status` snapshot, and only the newest snapshot request
+/// may paint the whole status line.
 
-import type { OpenBrowserEnsureResult, OpenBrowserInstallResult } from "./catalog";
+import type {
+  OpenBrowserEnsureResult,
+  OpenBrowserInstallResult,
+  OpenBrowserStatus,
+} from "./catalog";
 
 export type OpenBrowserInstallKind = "cli" | "mcp" | "skills";
 
@@ -363,6 +369,56 @@ const OPEN_BROWSER_TARGET_LABELS: Record<string, string> = {
 /// install and ensure replies.
 export function openBrowserTargetLabel(target: string): string {
   return OPEN_BROWSER_TARGET_LABELS[target] ?? target;
+}
+
+/// Folds the snapshot an install reply carries into the status already on
+/// screen, touching only the fields that kind owns. The reply snapshot was
+/// read after its own install finished, so it stays right when the follow-up
+/// `openbrowser-status` refresh fails, and leaving the other kinds alone
+/// keeps a slower kind from overwriting a newer kind's result.
+export function mergeOpenBrowserInstallStatus(
+  current: OpenBrowserStatus,
+  reply: OpenBrowserStatus,
+  payload: Pick<OpenBrowserInstallPayload, "kind" | "target">,
+): OpenBrowserStatus {
+  if (payload.kind === "cli") {
+    return { ...current, cli: reply.cli, installers: reply.installers };
+  }
+  if (payload.kind === "skills") {
+    return { ...current, skills_installed: reply.skills_installed };
+  }
+  const target = payload.target === "claude" ? "claude_project" : payload.target;
+  const next = reply.mcp.find((entry) => entry.target === target);
+  if (!next) return current;
+  if (!current.mcp.some((entry) => entry.target === target)) {
+    return { ...current, mcp: [...current.mcp, next] };
+  }
+  return {
+    ...current,
+    mcp: current.mcp.map((entry) => (entry.target === target ? next : entry)),
+  };
+}
+
+/// Folds the snapshot an ensure reply carries into the status already on
+/// screen, touching only what ensure owns: the CLI, its installers, and the
+/// MCP entries it ran. Skills and the project MCP entry keep their values,
+/// so a slow ensure cannot undo a manual kind's result. Callers merge only
+/// while the ensure is still the newest action; a superseded ensure reply
+/// still refreshes the status but paints nothing.
+export function mergeOpenBrowserEnsureStatus(
+  current: OpenBrowserStatus,
+  reply: OpenBrowserStatus,
+  targets: readonly string[],
+): OpenBrowserStatus {
+  let mcp = current.mcp;
+  for (const target of targets) {
+    const next = reply.mcp.find((entry) => entry.target === target);
+    if (!next) continue;
+    mcp = mcp.some((entry) => entry.target === target)
+      ? mcp.map((entry) => (entry.target === target ? next : entry))
+      : [...mcp, next];
+  }
+  return { ...current, cli: reply.cli, installers: reply.installers, mcp };
 }
 
 /// The plain-English notice for a settled `openbrowser-install` reply.

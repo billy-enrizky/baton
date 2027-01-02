@@ -8,6 +8,8 @@ import {
   isOpenBrowserEnsureCurrent,
   isOpenBrowserInstallCurrent,
   isOpenBrowserStatusCurrent,
+  mergeOpenBrowserEnsureStatus,
+  mergeOpenBrowserInstallStatus,
   openBrowserCheckFailed,
   openBrowserEnsureNotice,
   openBrowserEnsureSettled,
@@ -23,6 +25,7 @@ import {
 import type {
   OpenBrowserEnsureResult,
   OpenBrowserInstallResult,
+  OpenBrowserStatus,
 } from "../src/workspace/catalog";
 
 const cliPayload: OpenBrowserInstallPayload = {
@@ -291,9 +294,13 @@ describe("OpenBrowser setup state machine", () => {
   });
 
   test("cancelling an older ensure id leaves the current ensure alone", () => {
-    const run = beginOpenBrowserEnsure(INITIAL_OPEN_BROWSER_SETUP);
-    expect(cancelOpenBrowserEnsure(run.state, run.requestId! + 3)).toBe(run.state);
-    expect(openBrowserSetupView(run.state).ensure.busy).toBe(true);
+    const first = beginOpenBrowserEnsure(INITIAL_OPEN_BROWSER_SETUP);
+    const cancelled = cancelOpenBrowserEnsure(first.state, first.requestId!);
+    const fresh = beginOpenBrowserEnsure(cancelled);
+    const afterOld = cancelOpenBrowserEnsure(fresh.state, first.requestId!);
+    expect(afterOld).toBe(fresh.state);
+    expect(isOpenBrowserEnsureCurrent(fresh.state, fresh.requestId!)).toBe(true);
+    expect(openBrowserSetupView(afterOld).ensure.busy).toBe(true);
   });
 
   test("only the newest status snapshot request stays current", () => {
@@ -307,6 +314,113 @@ describe("OpenBrowser setup state machine", () => {
     expect(second.state.statusSeq).toBe(2);
     expect(isOpenBrowserStatusCurrent(second.state, first.requestId)).toBe(false);
     expect(isOpenBrowserStatusCurrent(second.state, second.requestId)).toBe(true);
+  });
+});
+
+describe("OpenBrowser status merge", () => {
+  const notInstalled: OpenBrowserStatus = {
+    cli: { installed: false, path: null, version: null },
+    installers: { uv: false, pipx: false, pip: false, python: "3.12.7", npx: true },
+    mcp: [
+      { target: "claude_project", configured: false },
+      { target: "claude_global", configured: false },
+      { target: "codex", configured: false },
+      { target: "opencode", configured: false },
+    ],
+    skills_installed: false,
+    star_url: "https://github.com/billy-enrizky/openbrowser-ai",
+  };
+  const ready: OpenBrowserStatus = {
+    cli: { installed: true, path: "/tmp/openbrowser-ai", version: "openbrowser-ai 0.1.260" },
+    installers: { uv: true, pipx: false, pip: false, python: "3.12.7", npx: true },
+    mcp: [
+      { target: "claude_project", configured: true },
+      { target: "claude_global", configured: true },
+      { target: "codex", configured: true },
+      { target: "opencode", configured: true },
+    ],
+    skills_installed: true,
+    star_url: "https://github.com/billy-enrizky/openbrowser-ai",
+  };
+
+  test("a CLI reply merges the CLI and its installers only", () => {
+    const merged = mergeOpenBrowserInstallStatus(notInstalled, ready, cliPayload);
+    expect(merged.cli).toEqual(ready.cli);
+    expect(merged.installers).toEqual(ready.installers);
+    expect(merged.mcp).toEqual(notInstalled.mcp);
+    expect(merged.skills_installed).toBe(false);
+  });
+
+  test("a skills reply merges the skills flag only", () => {
+    const merged = mergeOpenBrowserInstallStatus(notInstalled, ready, skillsPayload);
+    expect(merged.skills_installed).toBe(true);
+    expect(merged.cli).toEqual(notInstalled.cli);
+    expect(merged.mcp).toEqual(notInstalled.mcp);
+  });
+
+  test("an MCP reply merges the one target it configured", () => {
+    const merged = mergeOpenBrowserInstallStatus(notInstalled, ready, mcpPayload);
+    expect(merged.mcp.find((entry) => entry.target === "codex")?.configured).toBe(true);
+    expect(merged.mcp.find((entry) => entry.target === "claude_project")?.configured).toBe(false);
+    expect(merged.cli).toEqual(notInstalled.cli);
+    expect(merged.skills_installed).toBe(false);
+  });
+
+  test("a Claude project MCP reply maps claude to the project entry", () => {
+    const merged = mergeOpenBrowserInstallStatus(notInstalled, ready, {
+      ...mcpPayload,
+      target: "claude",
+    });
+    expect(merged.mcp.find((entry) => entry.target === "claude_project")?.configured).toBe(true);
+    expect(merged.mcp.find((entry) => entry.target === "claude_global")?.configured).toBe(false);
+  });
+
+  test("an MCP reply without the target entry leaves the status alone", () => {
+    const reply: OpenBrowserStatus = {
+      ...ready,
+      mcp: ready.mcp.filter((entry) => entry.target !== "codex"),
+    };
+    expect(mergeOpenBrowserInstallStatus(notInstalled, reply, mcpPayload)).toBe(notInstalled);
+  });
+
+  test("a late kind reply never overwrites another kind's newer result", () => {
+    const afterCli = mergeOpenBrowserInstallStatus(notInstalled, ready, cliPayload);
+    const lateSkillsReply: OpenBrowserStatus = {
+      ...ready,
+      cli: notInstalled.cli,
+      installers: notInstalled.installers,
+    };
+    const merged = mergeOpenBrowserInstallStatus(afterCli, lateSkillsReply, skillsPayload);
+    expect(merged.cli).toEqual(ready.cli);
+    expect(merged.installers).toEqual(ready.installers);
+    expect(merged.skills_installed).toBe(true);
+  });
+
+  test("an ensure reply merges only the CLI and the targets it ran", () => {
+    const merged = mergeOpenBrowserEnsureStatus(notInstalled, ready, [
+      "claude_global",
+      "codex",
+      "opencode",
+    ]);
+    expect(merged.cli).toEqual(ready.cli);
+    expect(merged.installers).toEqual(ready.installers);
+    expect(merged.mcp.find((entry) => entry.target === "codex")?.configured).toBe(true);
+    expect(merged.mcp.find((entry) => entry.target === "claude_global")?.configured).toBe(true);
+    expect(merged.mcp.find((entry) => entry.target === "opencode")?.configured).toBe(true);
+    expect(merged.mcp.find((entry) => entry.target === "claude_project")?.configured).toBe(false);
+    expect(merged.skills_installed).toBe(false);
+  });
+
+  test("an ensure reply never undoes a manual skills result", () => {
+    const afterSkills = mergeOpenBrowserInstallStatus(notInstalled, ready, skillsPayload);
+    const lateEnsureReply: OpenBrowserStatus = { ...ready, skills_installed: false };
+    const merged = mergeOpenBrowserEnsureStatus(afterSkills, lateEnsureReply, [
+      "claude_global",
+      "codex",
+      "opencode",
+    ]);
+    expect(merged.skills_installed).toBe(true);
+    expect(merged.cli).toEqual(ready.cli);
   });
 });
 

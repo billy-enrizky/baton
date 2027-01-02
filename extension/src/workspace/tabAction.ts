@@ -33,7 +33,7 @@ export type TabRowActionPayload =
   | { kind: "close"; tab: TabInfo }
   | { kind: "move-to-window"; tab: TabInfo; windowId: number }
   | { kind: "move-to-group"; tab: TabInfo; group: TabGroupInfo }
-  | { kind: "ungroup-tab"; tab: TabInfo };
+  | { kind: "ungroup-tab"; tab: TabInfo; group: TabGroupInfo | null };
 
 export type TabActionPayload =
   | { kind: "new-tab" }

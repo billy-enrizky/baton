@@ -875,14 +875,85 @@ function groupUpdateProperties(
   return changes;
 }
 
-async function restorePreviousGroups(entries: PreviousGroupEntry[]): Promise<void> {
+type GroupSnapshotEntry = { groupId: number; snapshot: GroupSnapshot };
+
+function groupSnapshotOf(group: TabGroupInfo): GroupSnapshot {
+  return {
+    title: group.title,
+    color: group.color,
+    collapsed: group.collapsed,
+    windowId: group.windowId,
+  };
+}
+
+function readGroupEntries(value: unknown): GroupSnapshotEntry[] {
+  if (!Array.isArray(value)) return [];
+  const entries: GroupSnapshotEntry[] = [];
+  for (const raw of value) {
+    if (typeof raw !== "object" || raw === null) continue;
+    const item = raw as { groupId?: unknown; snapshot?: unknown };
+    const snapshot = readGroupSnapshot(item.snapshot);
+    if (typeof item.groupId === "number" && snapshot !== null) {
+      entries.push({ groupId: item.groupId, snapshot });
+    }
+  }
+  return entries;
+}
+
+/// Snapshots of the source groups that moving these tabs empties. Chrome
+/// removes an emptied group, so Undo can only rebuild it from the snapshot.
+async function emptiedSourceGroups(tabIds: number[]): Promise<GroupSnapshotEntry[]> {
+  if (tabIds.length === 0) return [];
+  const moving = new Set(tabIds);
+  const all = await readTabs();
+  const sourceIds = new Set<number>();
+  for (const tab of all) {
+    if (tab.groupId >= 0 && moving.has(tab.id)) sourceIds.add(tab.groupId);
+  }
+  for (const tab of all) {
+    if (tab.groupId >= 0 && !moving.has(tab.id)) sourceIds.delete(tab.groupId);
+  }
+  if (sourceIds.size === 0) return [];
+  const groups = await readTabGroups();
+  return groups
+    .filter((group) => sourceIds.has(group.id))
+    .map((group) => ({ groupId: group.id, snapshot: groupSnapshotOf(group) }));
+}
+
+async function restorePreviousGroups(
+  entries: PreviousGroupEntry[],
+  snapshots: GroupSnapshotEntry[] = [],
+): Promise<void> {
+  const missing = new Map<number, number[]>();
   for (const entry of entries) {
-    if (entry.groupId >= 0) {
-      await chrome.tabs
-        .group({ tabIds: [entry.tabId], groupId: entry.groupId })
-        .catch(() => undefined);
-    } else {
+    if (entry.groupId < 0) {
       await chrome.tabs.ungroup(entry.tabId).catch(() => undefined);
+      continue;
+    }
+    try {
+      await chrome.tabs.group({ tabIds: [entry.tabId], groupId: entry.groupId });
+    } catch {
+      const ids = missing.get(entry.groupId) ?? [];
+      ids.push(entry.tabId);
+      missing.set(entry.groupId, ids);
+    }
+  }
+  for (const [groupId, tabIds] of missing) {
+    const snapshot = snapshots.find((entry) => entry.groupId === groupId)?.snapshot;
+    try {
+      const created = (await chrome.tabs.group({
+        tabIds: tabIds as [number, ...number[]],
+        ...(snapshot?.windowId !== undefined
+          ? { createProperties: { windowId: snapshot.windowId } }
+          : {}),
+      })) as number;
+      if (snapshot) {
+        await chrome.tabGroups
+          .update(created, groupUpdateProperties(snapshot))
+          .catch(() => undefined);
+      }
+    } catch {
+      // The tabs stay where they are when Chrome cannot rebuild the group.
     }
   }
 }
@@ -912,9 +983,10 @@ export async function groupSelectedTabs(
   }
   const tabIds = tabs.map((tab) => tab.id);
   const previousGroups = previousGroupsOf(tabs);
+  const groups = await emptiedSourceGroups(tabIds);
   const { actionId } = await beginTabAction(
     "group_selected",
-    { tabIds, title: name, color, windowId, previousGroups },
+    { tabIds, title: name, color, windowId, previousGroups, groups },
     reason,
     true,
   );
@@ -930,11 +1002,11 @@ export async function groupSelectedTabs(
       collapsed: false,
     });
   } catch (error) {
-    await restorePreviousGroups(previousGroups);
+    await restorePreviousGroups(previousGroups, groups);
     await completeTabAction(
       actionId,
       { grouped: false, error: String(error) },
-      { previousGroups },
+      { previousGroups, groups },
     ).catch(() => undefined);
     throw error;
   }
@@ -943,6 +1015,7 @@ export async function groupSelectedTabs(
     { grouped: tabIds.length, groupId, title: name, color },
     {
       previousGroups,
+      groups,
       groupId,
       windowId,
       title: name,
@@ -1015,9 +1088,10 @@ export async function moveTabsToGroup(
   if (movable.length === 0) throw new Error("The tab is already in that group");
   const tabIds = movable.map((tab) => tab.id);
   const previousGroups = previousGroupsOf(movable);
+  const groups = await emptiedSourceGroups(tabIds);
   const { actionId } = await beginTabAction(
     "move_to_group",
-    { tabIds, groupId: group.id, previousGroups },
+    { tabIds, groupId: group.id, previousGroups, groups },
     reason,
     true,
   );
@@ -1027,18 +1101,18 @@ export async function moveTabsToGroup(
       groupId: group.id,
     });
   } catch (error) {
-    await restorePreviousGroups(previousGroups);
+    await restorePreviousGroups(previousGroups, groups);
     await completeTabAction(
       actionId,
       { moved: false, error: String(error) },
-      { previousGroups },
+      { previousGroups, groups },
     ).catch(() => undefined);
     throw error;
   }
   await completeTabAction(
     actionId,
     { moved: tabIds.length, groupId: group.id },
-    { previousGroups },
+    { previousGroups, groups },
   );
   return { actionId, count: tabIds.length };
 }
@@ -1135,9 +1209,11 @@ export async function moveTabToWindow(
   reason: string,
 ): Promise<{ actionId: string }> {
   if (windowId === tab.windowId) throw new Error("The tab is already in that window");
+  const previousGroup = tab.groupId >= 0 ? tab.groupId : -1;
+  const groups = previousGroup >= 0 ? await emptiedSourceGroups([tab.id]) : [];
   const { actionId } = await beginTabAction(
     "move_tab",
-    { tabId: tab.id, windowId },
+    { tabId: tab.id, windowId, previousGroup, groups },
     reason,
     true,
   );
@@ -1154,7 +1230,7 @@ export async function moveTabToWindow(
   await completeTabAction(
     actionId,
     { moved: true, tabId: tab.id, windowId },
-    { tabId: tab.id, windowId: tab.windowId, index: tab.index },
+    { tabId: tab.id, windowId: tab.windowId, index: tab.index, previousGroup, groups },
   );
   return { actionId };
 }
@@ -1172,6 +1248,7 @@ async function undoClosedUrls(
   group: GroupSnapshot | null = null,
 ): Promise<UndoResult> {
   const remaining = [...urls];
+  const restoredIds: number[] = [];
   let restored = 0;
   if (await hasSessionsPermission()) {
     const sessions = await chrome.sessions.getRecentlyClosed({ maxResults: 25 });
@@ -1186,7 +1263,15 @@ async function undoClosedUrls(
           : []
         : windowUrls.filter((url) => remaining.includes(url));
       if (matched.length === 0) continue;
-      await chrome.sessions.restore(session.tab?.sessionId ?? session.window?.sessionId);
+      const restoredSession = await chrome.sessions.restore(
+        session.tab?.sessionId ?? session.window?.sessionId,
+      );
+      if (restoredSession?.tab?.id !== undefined) {
+        restoredIds.push(restoredSession.tab.id);
+      }
+      for (const tab of restoredSession?.window?.tabs ?? []) {
+        if (tab.id !== undefined) restoredIds.push(tab.id);
+      }
       for (const url of matched) {
         const index = remaining.indexOf(url);
         if (index !== -1) remaining.splice(index, 1);
@@ -1198,17 +1283,21 @@ async function undoClosedUrls(
   if (remaining.length > 0) {
     const reopenedTabs = await reopenUrls(remaining, "Reopen last closed tab");
     reopened = reopenedTabs.tabIds.length;
+    restoredIds.push(...reopenedTabs.tabIds);
   }
   if (restored === 0 && reopened === 0) return {};
-  if (group !== null) {
+  if (group !== null && restoredIds.length > 0) {
+    const restoredSet = new Set(restoredIds);
     const current = await readTabs();
     const restorable = current.filter(
-      (tab) => urls.includes(tab.url) && tab.groupId === -1,
+      (tab) => restoredSet.has(tab.id) && tab.groupId === -1,
     );
     if (restorable.length > 0) {
       try {
+        const windowId = group.windowId ?? restorable[0]?.windowId;
         const groupId = (await chrome.tabs.group({
           tabIds: restorable.map((tab) => tab.id) as [number, ...number[]],
+          ...(windowId !== undefined ? { createProperties: { windowId } } : {}),
         })) as number;
         await chrome.tabGroups.update(groupId, groupUpdateProperties(group));
       } catch {
@@ -1328,8 +1417,16 @@ export async function undoTabAction(actionId: string): Promise<UndoResult> {
     const tabId = typeof record.undo.tabId === "number" ? record.undo.tabId : null;
     const windowId = typeof record.undo.windowId === "number" ? record.undo.windowId : null;
     const index = typeof record.undo.index === "number" ? record.undo.index : -1;
+    const previousGroup =
+      typeof record.undo.previousGroup === "number" ? record.undo.previousGroup : -1;
     if (tabId !== null && windowId !== null) {
       await chrome.tabs.move(tabId, { windowId, index }).catch(() => undefined);
+      if (previousGroup >= 0) {
+        await restorePreviousGroups(
+          [{ tabId, groupId: previousGroup }],
+          readGroupEntries(record.undo.groups),
+        );
+      }
       result = { moved: true };
     }
   } else if (record.kind === "pin_tab") {
@@ -1367,7 +1464,10 @@ export async function undoTabAction(actionId: string): Promise<UndoResult> {
       result = { reloaded: true };
     }
   } else if (record.kind === "group_tabs" || record.kind === "group_selected") {
-    await restorePreviousGroups(readPreviousGroups(record.undo.previousGroups));
+    await restorePreviousGroups(
+      readPreviousGroups(record.undo.previousGroups),
+      readGroupEntries(record.undo.groups),
+    );
     result = { ungrouped: true };
   } else if (record.kind === "update_group") {
     const groupId =
@@ -1383,7 +1483,10 @@ export async function undoTabAction(actionId: string): Promise<UndoResult> {
       }
     }
   } else if (record.kind === "move_to_group") {
-    await restorePreviousGroups(readPreviousGroups(record.undo.previousGroups));
+    await restorePreviousGroups(
+      readPreviousGroups(record.undo.previousGroups),
+      readGroupEntries(record.undo.groups),
+    );
     result = { moved: true };
   } else if (record.kind === "ungroup_tabs") {
     const previous = readPreviousGroups(record.undo.previousGroups);
@@ -1404,6 +1507,9 @@ export async function undoTabAction(actionId: string): Promise<UndoResult> {
       try {
         const groupId = (await chrome.tabs.group({
           tabIds: missing as [number, ...number[]],
+          ...(snapshot.windowId !== undefined
+            ? { createProperties: { windowId: snapshot.windowId } }
+            : {}),
         })) as number;
         await chrome.tabGroups.update(groupId, groupUpdateProperties(snapshot));
       } catch {

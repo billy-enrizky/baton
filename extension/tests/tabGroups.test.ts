@@ -123,10 +123,10 @@ describe("tab group helpers", () => {
   it("falls back to one flat list when groups are unavailable or absent", () => {
     const tabs = [tab(1, { groupId: 5 }), tab(2)];
     expect(tabListSections(tabs, [group(5)], "", false)).toEqual([
-      { kind: "ungrouped", key: "ungrouped", windowId: 1, tabs },
+      { kind: "ungrouped", key: "ungrouped", windowId: null, tabs },
     ]);
     expect(tabListSections(tabs, [], "", true)).toEqual([
-      { kind: "ungrouped", key: "ungrouped", windowId: 1, tabs },
+      { kind: "ungrouped", key: "ungrouped", windowId: null, tabs },
     ]);
     expect(tabListSections([], [], "", true)).toEqual([]);
   });
@@ -142,6 +142,7 @@ describe("tab group helpers", () => {
     expect(groupChoicesForTabs(groups, [tab(2, { windowId: 2 })]).map((entry) => entry.id)).toEqual([
       7,
     ]);
+    expect(groupChoicesForTabs(groups, [tab(3, { pinned: true })])).toEqual([]);
     expect(groupChoicesForTabs(groups, [])).toEqual([]);
   });
 
@@ -170,7 +171,7 @@ describe("group action keys", () => {
     expect(
       tabActionKey({ kind: "move-to-group", tab: t, group: group(5) }),
     ).toBe("tab:9");
-    expect(tabActionKey({ kind: "ungroup-tab", tab: t })).toBe("tab:9");
+    expect(tabActionKey({ kind: "ungroup-tab", tab: t, group: null })).toBe("tab:9");
   });
 
   it("drops a repeat group click while the same group is busy, not another group", () => {

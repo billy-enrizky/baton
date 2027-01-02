@@ -9529,7 +9529,11 @@ export function App() {
           break;
         }
         case "ungroup-tab": {
-          const result = await ungroupTabsAction([payload.tab], null, "Ungroup tab");
+          const result = await ungroupTabsAction(
+            [payload.tab],
+            payload.group,
+            "Ungroup tab",
+          );
           if (!tabActions.isCurrent(key, requestId)) return true;
           setLastAction({
             id: result.actionId,
@@ -9812,7 +9816,9 @@ export function App() {
       return;
     }
     if (action === "ungroup-tab") {
-      startTabAction({ kind: "ungroup-tab", tab });
+      const group =
+        tab.groupId >= 0 ? (tabGroups.find((entry) => entry.id === tab.groupId) ?? null) : null;
+      startTabAction({ kind: "ungroup-tab", tab, group });
       return;
     }
     if (action === "focus") {
@@ -13025,7 +13031,9 @@ export function App() {
     [tabs, tabGroups, tabQuery, tabGroupsAvailable],
   );
   const visibleTabIds = tabSections.flatMap((section) =>
-    section.tabs.map((tab) => tab.id),
+    section.kind === "group" && section.collapsed
+      ? []
+      : section.tabs.map((tab) => tab.id),
   );
 
   /// One tab row, shared by the grouped and ungrouped sections. Every row
@@ -17111,7 +17119,7 @@ export function App() {
               })()
             : (
                 <div key={section.key} className="tab-window-group">
-                  {tabWindows.length > 1 ? (
+                  {tabWindows.length > 1 && section.windowId !== null ? (
                     <p className="tab-window-label" role="heading" aria-level={3}>
                       Window {windowNumber(tabWindows, section.windowId)}
                     </p>

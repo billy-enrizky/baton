@@ -58,7 +58,7 @@ export type TabListSection =
       tabs: TabInfo[];
       collapsed: boolean;
     }
-  | { kind: "ungrouped"; key: string; windowId: number; tabs: TabInfo[] };
+  | { kind: "ungrouped"; key: string; windowId: number | null; tabs: TabInfo[] };
 
 /// Builds the displayed sections from the loaded tabs and groups. Groups come
 /// in first-seen order, ungrouped tabs follow per window, an active filter
@@ -71,15 +71,14 @@ export function tabListSections(
   groupsAvailable: boolean,
 ): TabListSection[] {
   const visible = filterTabList(tabs, query);
-  const first = visible[0];
-  if (!first) return [];
+  if (visible.length === 0) return [];
   const filtering = query.trim().length > 0;
   if (!groupsAvailable || groups.length === 0) {
     return [
       {
         kind: "ungrouped",
         key: "ungrouped",
-        windowId: first.windowId,
+        windowId: null,
         tabs: visible,
       },
     ];
@@ -133,6 +132,8 @@ export function groupChoicesForTabs(
 ): TabGroupInfo[] {
   const first = tabs[0];
   if (!first) return [];
+  // A pinned tab cannot join a group, so the row menu offers no group moves.
+  if (tabs.some((tab) => tab.pinned)) return [];
   const windowId = first.windowId;
   const blocked = new Set(tabs.map((tab) => tab.groupId));
   return groups.filter(

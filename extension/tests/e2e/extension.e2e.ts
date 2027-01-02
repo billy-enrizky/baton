@@ -1473,6 +1473,7 @@ async function installTabListGate(page: import("playwright").Page) {
     const gate = {
       original,
       mode: "pass" as "pass" | "hold" | "fail",
+      calls: 0,
       held: [] as Array<{
         resolve: (value: unknown) => void;
         reject: (error: unknown) => void;
@@ -1481,6 +1482,7 @@ async function installTabListGate(page: import("playwright").Page) {
     (window as unknown as { __batonTabListGate?: typeof gate }).__batonTabListGate =
       gate;
     tabsApi.query = (async (...args: unknown[]) => {
+      gate.calls += 1;
       if (gate.mode === "pass") return original(...args);
       const mode = gate.mode;
       gate.mode = "pass";
@@ -1490,6 +1492,32 @@ async function installTabListGate(page: import("playwright").Page) {
       });
     }) as typeof tabsApi.query;
   });
+}
+
+function readTabListGateCalls(page: import("playwright").Page): Promise<number> {
+  return page.evaluate(
+    () =>
+      (window as unknown as { __batonTabListGate?: { calls: number } })
+        .__batonTabListGate?.calls ?? 0,
+  );
+}
+
+/// Waits for the next list read to be issued and its own reply to land before
+/// the caller releases an older held reply.
+async function waitForNextTabListRead(page: import("playwright").Page) {
+  const calls = await readTabListGateCalls(page);
+  await page.waitForFunction(
+    (expected) =>
+      ((window as unknown as { __batonTabListGate?: { calls: number } })
+        .__batonTabListGate?.calls ?? 0) >= expected,
+    calls + 1,
+    { timeout: 15000 },
+  );
+  await page.waitForFunction(
+    () => document.querySelector(".browser-tabs .loading-line") === null,
+    undefined,
+    { timeout: 15000 },
+  );
 }
 
 function setTabListGateMode(
@@ -5574,6 +5602,7 @@ async function proveTabGroupLifecycle(
   );
   await workspace.locator('[data-rail="threads"]').click();
   await workspace.locator('[data-rail="browser"]').click();
+  await waitForNextTabListRead(workspace);
   await workspace.locator(`[data-tab-id="${g1Id}"]`).waitFor({ timeout: 15000 });
   await releaseTabListGate(workspace, "empty");
   await settleTransitions(workspace);

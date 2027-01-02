@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
+use sha2::Digest;
 #[cfg(unix)]
 use std::os::unix::net::UnixListener as StdUnixListener;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -1520,6 +1521,13 @@ pub async fn socket_loop(
 ) -> Result<()> {
     let listener = TokioUnixListener::from_std(listener).context("register the host socket")?;
     let pty = crate::pty_host::PtyRegistry::default();
+    let remote = crate::remote::RemoteHub::new(
+        store.clone(),
+        home.to_path_buf(),
+        engine.clone(),
+        pty.clone(),
+    );
+    remote.restore();
     let host_target = HostStoreTarget::from_store(&store);
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     // The host terminal is the pairing surface. A daemonized host sees EOF
@@ -1564,6 +1572,7 @@ pub async fn socket_loop(
                             let home = home.to_path_buf();
                             let pty = pty.clone();
                             let host_target = host_target.clone();
+                            let remote = Some(remote.clone());
                             clients.push(tokio::spawn(async move {
                                 if let Err(error) = serve_socket_client(
                                     store,
@@ -1572,6 +1581,7 @@ pub async fn socket_loop(
                                     home,
                                     pty,
                                     host_target,
+                                    remote,
                                 )
                                 .await
                                 {
@@ -1584,6 +1594,7 @@ pub async fn socket_loop(
             }
         }
     };
+    remote.shutdown();
     for client in &clients {
         client.abort();
     }
@@ -1620,6 +1631,13 @@ pub async fn socket_loop(
         .create(&pipe_name)
         .with_context(|| format!("create host pipe {pipe_name}"))?;
     let pty = crate::pty_host::PtyRegistry::default();
+    let remote = crate::remote::RemoteHub::new(
+        store.clone(),
+        home.to_path_buf(),
+        engine.clone(),
+        pty.clone(),
+    );
+    remote.restore();
     let host_target = HostStoreTarget::from_store(&store);
     let mut clients = Vec::new();
     let result = loop {
@@ -1639,6 +1657,7 @@ pub async fn socket_loop(
                 let home = home.to_path_buf();
                 let pty = pty.clone();
                 let host_target = host_target.clone();
+                let remote = Some(remote.clone());
                 clients.push(tokio::spawn(async move {
                     if let Err(error) = serve_socket_client(
                         store,
@@ -1647,6 +1666,7 @@ pub async fn socket_loop(
                         home,
                         pty,
                         host_target,
+                        remote,
                     )
                     .await
                     {
@@ -1656,6 +1676,7 @@ pub async fn socket_loop(
             }
         }
     };
+    remote.shutdown();
     for client in &clients {
         client.abort();
     }
@@ -2336,6 +2357,7 @@ async fn serve_socket_client<S>(
     home: std::path::PathBuf,
     pty: crate::pty_host::PtyRegistry,
     host_target: Option<HostStoreTarget>,
+    remote: Option<crate::remote::RemoteHub>,
 ) -> Result<()>
 where
     S: HostClientStream,
@@ -2367,12 +2389,20 @@ where
         let engine = engine.clone();
         let home = home.clone();
         let pty = pty.clone();
+        let remote = remote.clone();
         let responses = responses.clone();
         tokio::task::spawn_blocking(move || {
             while let Some(line) = store_lines_receiver.blocking_recv() {
                 let response = {
                     let store = store.lock().unwrap();
-                    handle_socket_line_with_pty(&store, &home, &line, engine.as_ref(), &pty)
+                    handle_socket_line_full(
+                        &store,
+                        &home,
+                        &line,
+                        engine.as_ref(),
+                        &pty,
+                        remote.as_ref(),
+                    )
                 };
                 if let Ok(text) = serde_json::to_vec(&response) {
                     if responses.send(text).is_err() {
@@ -2704,7 +2734,11 @@ fn socket_command_scope(command: &str) -> &'static str {
         | "tab-grant-create"
         | "tab-grant-revoke"
         | "git-settings-set"
-        | "profile-use" => "settings",
+        | "profile-use"
+        | "remote-enable"
+        | "remote-disable"
+        | "remote-pair-code"
+        | "remote-revoke" => "settings",
         "tab-action" | "tab-action-complete" | "tab-action-undo" | "tab-action-undo-complete" => {
             "operate"
         }
@@ -2754,6 +2788,27 @@ fn verify_socket_grant(
                 Err(error_response(id.clone(), "internal", error.to_string()))
             }
         }
+    }
+}
+
+fn bootstrap_label(value: &Value) -> String {
+    let raw = value
+        .get("args")
+        .and_then(|args| args.get("label"))
+        .and_then(Value::as_str)
+        .unwrap_or("Chrome native host");
+    let cleaned: String = raw
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        "Chrome native host".to_string()
+    } else {
+        cleaned
     }
 }
 
@@ -3098,6 +3153,17 @@ fn handle_socket_line_with_pty(
     engine: Option<&EnginePool>,
     pty: &crate::pty_host::PtyRegistry,
 ) -> Value {
+    handle_socket_line_full(store, home, line, engine, pty, None)
+}
+
+fn handle_socket_line_full(
+    store: &BatonStore,
+    home: &std::path::Path,
+    line: &str,
+    engine: Option<&EnginePool>,
+    pty: &crate::pty_host::PtyRegistry,
+    remote: Option<&crate::remote::RemoteHub>,
+) -> Value {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
         return error_response(Value::Null, "malformed_line", "line is not JSON");
     };
@@ -3109,8 +3175,9 @@ fn handle_socket_line_with_pty(
     // A same-uid native host can mint its own revocable grant. A same-uid
     // process can already read the grant files, so this adds no privilege.
     if command == "native-bootstrap" {
+        let label = bootstrap_label(&value);
         let request = crate::grants::GrantRequest {
-            label: Some("Chrome native host".to_string()),
+            label: Some(label),
             ..crate::grants::GrantRequest::new(vec![
                 crate::grants::Scope::Read,
                 crate::grants::Scope::Operate,
@@ -4587,6 +4654,170 @@ fn handle_socket_line_with_pty(
                 response(id, json!({"id": pty_id, "closed": true}))
             }
             Err(error) => error_response(id, "not_found", error.to_string()),
+        };
+    }
+    if command == "remote-status" {
+        return match remote {
+            Some(hub) => response(id, hub.status_with_devices(store)),
+            None => response(id, crate::remote::disabled_status(store)),
+        };
+    }
+    if command == "remote-devices" {
+        let devices = remote.map(|hub| hub.devices(store)).unwrap_or_default();
+        return response(id, json!({ "devices": devices }));
+    }
+    if command == "remote-enable" {
+        let Some(hub) = remote else {
+            return error_response(
+                id,
+                "not_implemented",
+                "Remote access needs the running host. Start baton serve first.",
+            );
+        };
+        let args = value.get("args").and_then(Value::as_object);
+        let port = match args.and_then(|args| args.get("port")) {
+            None | Some(Value::Null) => None,
+            Some(value) => match value
+                .as_u64()
+                .filter(|port| *port <= u16::MAX as u64)
+            {
+                Some(port) => Some(port as u16),
+                None => {
+                    return error_response(
+                        id,
+                        "malformed_line",
+                        "remote-enable args.port must be between 0 and 65535",
+                    )
+                }
+            },
+        };
+        let bind = match args.and_then(|args| args.get("bind")) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(bind)) if !bind.trim().is_empty() && bind.len() <= 64 => {
+                Some(bind.trim().to_string())
+            }
+            _ => {
+                return error_response(
+                    id,
+                    "malformed_line",
+                    "remote-enable args.bind must be an IP address",
+                )
+            }
+        };
+        return match hub.enable(bind.as_deref(), port) {
+            Ok(mut value) => {
+                value["devices"] = json!(hub.devices(store));
+                response(id, value)
+            }
+            Err(error) => error_response(id, "remote_bind", error.to_string()),
+        };
+    }
+    if command == "remote-disable" {
+        return match remote {
+            Some(hub) => match hub.disable() {
+                Ok(mut value) => {
+                    value["devices"] = json!(hub.devices(store));
+                    response(id, value)
+                }
+                Err(error) => error_response(id, "remote_disable", error.to_string()),
+            },
+            None => response(id, crate::remote::disabled_status(store)),
+        };
+    }
+    if command == "remote-pair-code" {
+        let Some(hub) = remote else {
+            return error_response(
+                id,
+                "not_implemented",
+                "Remote access needs the running host. Start baton serve first.",
+            );
+        };
+        return match hub.pairing_with_devices(store) {
+            Ok(value) => response(id, value),
+            Err(error) => error_response(id, "remote_off", error.to_string()),
+        };
+    }
+    if command == "remote-revoke" {
+        let grant = grant.expect("remote-revoke requires a verified grant");
+        let raw = value
+            .get("args")
+            .and_then(|args| args.get("id").or_else(|| args.get("grant_id")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let Some(raw) = raw else {
+            return error_response(id, "malformed_line", "remote-revoke args.id is required");
+        };
+        let rows = match store.list_grant_rows() {
+            Ok(rows) => rows,
+            Err(error) => return error_response(id, "internal", error.to_string()),
+        };
+        let mobile: Vec<_> = rows
+            .into_iter()
+            .filter(|row| {
+                row.revoked_at.is_none()
+                    && row
+                        .label
+                        .as_deref()
+                        .is_some_and(|label| label.starts_with("mobile:"))
+            })
+            .collect();
+        let target = if crate::grants::valid_grant_id(raw) {
+            mobile.iter().find(|row| row.grant_id == raw)
+        } else {
+            let matches: Vec<_> = mobile
+                .iter()
+                .filter(|row| row.grant_id.starts_with(raw))
+                .collect();
+            if matches.len() > 1 {
+                return error_response(
+                    id,
+                    "malformed_line",
+                    "that id matches more than one device",
+                );
+            }
+            matches.first().copied()
+        };
+        let Some(target) = target else {
+            return error_response(id, "not_found", "no paired device matches that id");
+        };
+        let label = target.label.clone().unwrap_or_default();
+        let device = label
+            .strip_prefix("mobile:")
+            .unwrap_or(&label)
+            .trim()
+            .to_string();
+        let environment = engine.map(EnginePool::environment).unwrap_or_else(|| {
+            crate::claim::installation_id(home).unwrap_or_else(|| "unclaimed".into())
+        });
+        let audit = match crate::audit::grant_event(
+            &grant.grant_id,
+            &environment,
+            Some(&target.grant_id),
+            None,
+            crate::audit::AuditAction::RemoteRevoke,
+            &json!({
+                "grant_id": target.grant_id,
+                "device": device,
+                "label": label,
+            }),
+        ) {
+            Ok(event) => event,
+            Err(error) => return error_response(id, "internal", error.to_string()),
+        };
+        return match crate::grants::revoke_with_event(store, home, &target.grant_id, &audit) {
+            Ok(true) => {
+                if let Some(hub) = remote {
+                    hub.forget_seen(&target.grant_id);
+                }
+                let devices = remote.map(|hub| hub.devices(store)).unwrap_or_default();
+                response(
+                    id,
+                    json!({ "id": target.grant_id, "revoked": true, "devices": devices }),
+                )
+            }
+            Ok(false) => error_response(id, "not_found", "no paired device matches that id"),
+            Err(error) => error_response(id, "internal", error.to_string()),
         };
     }
     if command == "auth-api-key" {
@@ -10120,6 +10351,199 @@ fn threads(
     Ok(response(Value::Null, json!({ "threads": listed })))
 }
 
+/// Dispatches one authenticated remote RPC through the same command handler
+/// as the local socket. The LAN bridge blocks local-only commands before
+/// reaching this wrapper, so no remote caller can bootstrap or toggle itself.
+pub(crate) fn remote_dispatch_rpc(
+    store: &Arc<Mutex<BatonStore>>,
+    home: &Path,
+    line: &str,
+    engine: Option<&EnginePool>,
+    pty: &crate::pty_host::PtyRegistry,
+) -> Value {
+    let store = store.lock().unwrap();
+    handle_socket_line_full(&store, home, line, engine, pty, None)
+}
+
+fn parse_event_cursor(after: Option<&str>) -> Result<(i64, Option<String>), Value> {
+    let Some(after) = after else {
+        return Ok((0, None));
+    };
+    let Some((id, digest)) = after.split_once(':') else {
+        return Err(json!({
+            "ok": false,
+            "error": {"code": "bad_cursor", "message": "The event cursor is not valid."}
+        }));
+    };
+    let Ok(id) = id.parse::<i64>() else {
+        return Err(json!({
+            "ok": false,
+            "error": {"code": "bad_cursor", "message": "The event cursor is not valid."}
+        }));
+    };
+    if id < 0 || digest.is_empty() {
+        return Err(json!({
+            "ok": false,
+            "error": {"code": "bad_cursor", "message": "The event cursor is not valid."}
+        }));
+    }
+    Ok((id, Some(after.to_string())))
+}
+
+fn event_digest(value: &Value) -> String {
+    let bytes = serde_json::to_vec(value).unwrap_or_default();
+    let digest = sha2::Sha256::digest(&bytes);
+    digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn remote_event_snapshot(
+    store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant: &crate::store::GrantSummary,
+    thread: Option<&str>,
+    after_id: i64,
+) -> Result<Value, Value> {
+    let (max_id, state) = store.remote_event_state(thread).map_err(
+        |error| json!({"ok": false, "error": {"code": "internal", "message": error.to_string()}}),
+    )?;
+    match thread {
+        Some(thread_id) => {
+            let Some(row) = store.get_thread(thread_id).map_err(|error| {
+                json!({"ok": false, "error": {"code": "internal", "message": error.to_string()}})
+            })? else {
+                return Err(json!({
+                    "ok": false,
+                    "error": {"code": "not_found", "message": format!("no thread matches {thread_id}")}
+                }));
+            };
+            if !crate::grants::allows_project(
+                &grant.project_allowlist,
+                std::path::Path::new(&row.cwd),
+            ) {
+                return Err(json!({
+                    "ok": false,
+                    "error": {"code": "not_permitted", "message": "This device cannot read that thread."}
+                }));
+            }
+            let rows = if after_id > 0 {
+                store
+                    .list_messages_after(thread_id, after_id, 200)
+                    .map_err(|error| {
+                        json!({"ok": false, "error": {"code": "internal", "message": error.to_string()}})
+                    })?
+            } else {
+                Vec::new()
+            };
+            let running = store
+                .count_open_turns(Some(thread_id))
+                .map_err(|error| {
+                    json!({"ok": false, "error": {"code": "internal", "message": error.to_string()}})
+                })?
+                > 0;
+            let turn_started_at = store.open_turn_started_at(thread_id).unwrap_or(None);
+            let approvals = engine
+                .map(|pool| pool.list_approvals(&grant.project_allowlist, Some(thread_id)))
+                .unwrap_or_default();
+            let questions = engine
+                .map(|pool| pool.list_questions(&grant.project_allowlist, Some(thread_id)))
+                .unwrap_or_default();
+            let (live_text, live_reasoning) = engine
+                .and_then(|pool| pool.live_snapshot(Some(grant), thread_id))
+                .unwrap_or((None, None));
+            let live = (live_text.is_some() || live_reasoning.is_some()).then(|| {
+                json!({
+                    "thread_id": thread_id,
+                    "turn": rows.last().map(|message| message.turn).unwrap_or(0),
+                    "provider": row.provider_key.as_str(),
+                    "model": rows.last().and_then(|message| message.model.clone()).or_else(|| row.current_model.clone()),
+                    "text": live_text.unwrap_or_default(),
+                    "reasoning": live_reasoning,
+                    "streaming": true,
+                })
+            });
+            let digest = event_digest(&json!({
+                "state": state,
+                "running": running,
+                "turn_started_at": turn_started_at,
+                "approvals": approvals,
+                "questions": questions,
+                "live": live,
+            }));
+            Ok(json!({
+                "ok": true,
+                "changed": true,
+                "cursor": format!("{max_id}:{digest}"),
+                "thread_id": thread_id,
+                "running_turns": if running { 1 } else { 0 },
+                "turn_started_at": turn_started_at,
+                "approvals": approvals,
+                "questions": questions,
+                "live": live,
+                "messages": rows.iter().map(message_json).collect::<Vec<_>>(),
+            }))
+        }
+        None => {
+            let approvals = engine
+                .map(|pool| pool.list_approvals(&grant.project_allowlist, None))
+                .unwrap_or_default();
+            let questions = engine
+                .map(|pool| pool.list_questions(&grant.project_allowlist, None))
+                .unwrap_or_default();
+            let digest = event_digest(&json!({
+                "state": state,
+                "approvals": approvals.len(),
+                "questions": questions.len(),
+            }));
+            Ok(json!({
+                "ok": true,
+                "changed": true,
+                "cursor": format!("{max_id}:{digest}"),
+                "threads_changed": true,
+            }))
+        }
+    }
+}
+
+/// Bounded long-poll for the mobile app. A cursor encodes the thread's latest
+/// message id and a digest of running state, live text, approvals, and
+/// questions. Passing the same cursor waits until something changes or the
+/// caller's timeout expires.
+pub(crate) fn remote_events_poll(
+    store: &Arc<Mutex<BatonStore>>,
+    engine: Option<&EnginePool>,
+    grant: &crate::store::GrantSummary,
+    thread: Option<&str>,
+    after: Option<&str>,
+    timeout: std::time::Duration,
+) -> Value {
+    let (after_id, after_cursor) = match parse_event_cursor(after) {
+        Ok(parsed) => parsed,
+        Err(value) => return value,
+    };
+    let started = std::time::Instant::now();
+    loop {
+        let value = {
+            let store = store.lock().unwrap();
+            match remote_event_snapshot(&store, engine, grant, thread, after_id) {
+                Ok(value) => value,
+                Err(value) => return value,
+            }
+        };
+        let unchanged = after_cursor
+            .as_deref()
+            .is_some_and(|cursor| value["cursor"].as_str() == Some(cursor));
+        if !unchanged || started.elapsed() >= timeout {
+            let mut value = value;
+            value["changed"] = json!(!unchanged);
+            return value;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
 /// Handles one protocol line. `None` means the line produced no response.
 pub fn handle_line(store: &BatonStore, line: &str) -> Option<Value> {
     let value: Value = match serde_json::from_str(line) {
@@ -12520,6 +12944,188 @@ mod tests {
         .to_string();
         let denied = handle_socket_line_with_pty(&store, home.path(), &request, None, &pty);
         assert_eq!(denied["error"]["code"], "not_permitted");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_commands_require_scopes_and_revoke_audits() {
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let shared = Arc::new(Mutex::new(store));
+        let pty = crate::pty_host::PtyRegistry::default();
+        let hub = crate::remote::RemoteHub::new(
+            shared.clone(),
+            home.path().to_path_buf(),
+            None,
+            pty.clone(),
+        );
+        let read = mint(
+            &shared.lock().unwrap(),
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read]),
+        )
+        .unwrap();
+        let operate = mint(
+            &shared.lock().unwrap(),
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let settings = mint(
+            &shared.lock().unwrap(),
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Settings]),
+        )
+        .unwrap();
+        let request = |grant: &crate::grants::MintedGrant, id: u64, command: &str, args: Value| {
+            let store = shared.lock().unwrap();
+            handle_socket_line_full(
+                &store,
+                home.path(),
+                &json!({
+                    "v": 1,
+                    "kind": "request",
+                    "id": id,
+                    "command": command,
+                    "grant_id": &grant.summary.grant_id,
+                    "secret": &grant.secret,
+                    "args": args,
+                })
+                .to_string(),
+                None,
+                &pty,
+                Some(&hub),
+            )
+        };
+
+        let status = request(&read, 1, "remote-status", json!({}));
+        assert_eq!(status["ok"], true, "{status}");
+        assert_eq!(status["result"]["enabled"], false);
+        let devices = request(&read, 2, "remote-devices", json!({}));
+        assert_eq!(devices["ok"], true, "{devices}");
+        assert_eq!(devices["result"]["devices"], json!([]));
+
+        let denied = request(
+            &read,
+            3,
+            "remote-enable",
+            json!({"bind": "127.0.0.1", "port": 0}),
+        );
+        assert_eq!(denied["error"]["code"], "not_permitted", "{denied}");
+        let denied_operate = request(
+            &operate,
+            4,
+            "remote-enable",
+            json!({"bind": "127.0.0.1", "port": 0}),
+        );
+        assert_eq!(
+            denied_operate["error"]["code"], "not_permitted",
+            "{denied_operate}"
+        );
+
+        let enabled = request(
+            &settings,
+            5,
+            "remote-enable",
+            json!({"bind": "127.0.0.1", "port": 0}),
+        );
+        assert_eq!(enabled["ok"], true, "{enabled}");
+        let code = enabled["result"]["code"].as_str().unwrap().to_string();
+        let port = enabled["result"]["port"].as_u64().unwrap();
+        assert!(port > 0, "{enabled}");
+        assert!(
+            enabled["result"]["pairing_url"]
+                .as_str()
+                .unwrap()
+                .contains(&code),
+            "{enabled}"
+        );
+
+        let paired = hub
+            .pair(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                &code,
+                "Pixel 9",
+            )
+            .unwrap();
+        let listed = request(&read, 6, "remote-devices", json!({}));
+        assert_eq!(listed["result"]["devices"][0]["device"], "Pixel 9");
+
+        let dispatched = remote_dispatch_rpc(
+            &shared,
+            home.path(),
+            &json!({
+                "v": 1,
+                "kind": "request",
+                "id": 7,
+                "command": "threads",
+                "args": {},
+                "grant_id": &paired.grant_id,
+                "secret": &paired.secret,
+            })
+            .to_string(),
+            None,
+            &pty,
+        );
+        assert_eq!(dispatched["ok"], true, "{dispatched}");
+
+        let denied_revoke = request(&read, 8, "remote-revoke", json!({"id": paired.grant_id}));
+        assert_eq!(denied_revoke["error"]["code"], "not_permitted");
+        let revoked = request(
+            &settings,
+            9,
+            "remote-revoke",
+            json!({"id": &paired.grant_id[..8]}),
+        );
+        assert_eq!(revoked["ok"], true, "{revoked}");
+        assert_eq!(revoked["result"]["revoked"], true);
+        assert_eq!(revoked["result"]["devices"], json!([]));
+        let refused = remote_dispatch_rpc(
+            &shared,
+            home.path(),
+            &json!({
+                "v": 1,
+                "kind": "request",
+                "id": 10,
+                "command": "threads",
+                "args": {},
+                "grant_id": &paired.grant_id,
+                "secret": &paired.secret,
+            })
+            .to_string(),
+            None,
+            &pty,
+        );
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(refused["error"]["code"], "revoked", "{refused}");
+
+        let audits = shared.lock().unwrap().list_audit_events(20).unwrap();
+        assert!(
+            audits.iter().any(|event| {
+                event.action == "remote.pair"
+                    && event.actor == crate::audit::REMOTE_ACTOR
+                    && event.target.as_deref() == Some(paired.grant_id.as_str())
+            }),
+            "{audits:?}"
+        );
+        assert!(
+            audits.iter().any(|event| {
+                event.action == "remote.revoke"
+                    && event.actor == settings.summary.grant_id
+                    && event.target.as_deref() == Some(paired.grant_id.as_str())
+            }),
+            "{audits:?}"
+        );
+
+        let fresh = request(&settings, 11, "remote-pair-code", json!({}));
+        assert_eq!(fresh["ok"], true, "{fresh}");
+        let off = request(&settings, 12, "remote-disable", json!({}));
+        assert_eq!(off["ok"], true, "{off}");
+        assert_eq!(off["result"]["enabled"], false);
+        let after_off = request(&settings, 13, "remote-pair-code", json!({}));
+        assert_eq!(after_off["ok"], false);
+        assert_eq!(after_off["error"]["code"], "remote_off");
+        hub.shutdown();
     }
 
     #[cfg(unix)]
@@ -20543,6 +21149,7 @@ exit 1
                 home.path().to_path_buf(),
                 crate::pty_host::PtyRegistry::default(),
                 HostStoreTarget::from_store(&store),
+                None,
             ));
             let (read, mut write) = client.into_split();
             let mut reader = BufReader::new(read);
@@ -20670,6 +21277,7 @@ exit 1
                 home.path().to_path_buf(),
                 crate::pty_host::PtyRegistry::default(),
                 host_target,
+                None,
             ));
             let (read, mut write) = client.into_split();
             let mut reader = BufReader::new(read);
@@ -20855,6 +21463,7 @@ exit 1
                 home.path().to_path_buf(),
                 crate::pty_host::PtyRegistry::default(),
                 HostStoreTarget::from_store(&store),
+                None,
             ));
             let (read, mut write) = client.into_split();
             let mut reader = BufReader::new(read);
@@ -21001,6 +21610,7 @@ exit 1
                 home.path().to_path_buf(),
                 crate::pty_host::PtyRegistry::default(),
                 host_target,
+                None,
             ));
             let (read, mut write) = client.into_split();
             let mut reader = BufReader::new(read);
@@ -21095,6 +21705,7 @@ exit 1
                 home.path().to_path_buf(),
                 crate::pty_host::PtyRegistry::default(),
                 host_target,
+                None,
             ));
             let (read, mut write) = client.into_split();
             let mut reader = BufReader::new(read);
@@ -21207,6 +21818,7 @@ exit 1
                 home.path().to_path_buf(),
                 crate::pty_host::PtyRegistry::default(),
                 host_target,
+                None,
             ));
             let (read, mut write) = client.into_split();
             let mut reader = BufReader::new(read);
@@ -21352,6 +21964,7 @@ exit 1
                 home.path().to_path_buf(),
                 crate::pty_host::PtyRegistry::default(),
                 host_target,
+                None,
             ));
             let (read, mut write) = client.into_split();
             let mut reader = BufReader::new(read);

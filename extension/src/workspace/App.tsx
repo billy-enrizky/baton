@@ -505,6 +505,25 @@ import {
   type SkillPublishState,
 } from "./skillPublish";
 import { BusyLabel, LoadingLine, Spinner } from "./Spinner";
+import { RemoteAccessPanel } from "./RemoteAccessPanel";
+import {
+  INITIAL_REMOTE_ACCESS,
+  beginRemoteAction,
+  beginRemoteLoad,
+  isRemoteActionCurrent,
+  isRemoteLoadCurrent,
+  parseRemoteRevoke,
+  parseRemoteStatus,
+  remoteAccessView,
+  remoteActionDone,
+  remoteActionFailed,
+  remoteLoadFail,
+  remoteLoadOk,
+  resetRemoteAccess,
+  type RemoteAccessState,
+  type RemoteActionKind,
+  type RemoteActionResult,
+} from "./remoteAccess";
 import { helperPollDelay } from "./helperInstall";
 import {
   hostUpdateState,
@@ -1592,6 +1611,53 @@ function useListLoadController(initial: ListLoadState = INITIAL_LIST_LOAD) {
     },
     isCurrent(requestId: number) {
       return isListLoadCurrent(stateRef.current, requestId);
+    },
+  };
+}
+
+/// Owns the Settings Remote access panel in a ref so a late status read or
+/// action reply never overwrites a newer snapshot, clears a newer spinner, or
+/// paints an error.
+function useRemoteAccessController() {
+  const stateRef = useRef<RemoteAccessState>(INITIAL_REMOTE_ACCESS);
+  const [state, setState] = useState<RemoteAccessState>(INITIAL_REMOTE_ACCESS);
+  function commit(next: RemoteAccessState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    beginLoad() {
+      const next = beginRemoteLoad(stateRef.current);
+      commit(next.state);
+      return next.requestId;
+    },
+    loadOk(requestId: number, status: ReturnType<typeof parseRemoteStatus>) {
+      commit(remoteLoadOk(stateRef.current, requestId, status));
+    },
+    loadFail(requestId: number, detail: string) {
+      commit(remoteLoadFail(stateRef.current, requestId, detail));
+    },
+    isLoadCurrent(requestId: number) {
+      return isRemoteLoadCurrent(stateRef.current, requestId);
+    },
+    begin(kind: RemoteActionKind, target?: string) {
+      const next = beginRemoteAction(stateRef.current, kind, target);
+      commit(next.state);
+      return next.started ? next.requestId : null;
+    },
+    done(requestId: number, result: RemoteActionResult) {
+      commit(remoteActionDone(stateRef.current, requestId, result));
+    },
+    fail(requestId: number, detail: string) {
+      commit(remoteActionFailed(stateRef.current, requestId, detail));
+    },
+    isActionCurrent(requestId: number) {
+      return isRemoteActionCurrent(stateRef.current, requestId);
+    },
+    reset() {
+      commit(resetRemoteAccess(stateRef.current));
     },
   };
 }
@@ -3430,6 +3496,8 @@ export function App() {
   const [skillTargets, setSkillTargets] = useState<SkillTarget[]>([]);
   const skillTargetsLoad = useListLoadController();
   const skillTargetsView = listLoadView(skillTargetsLoad.state);
+  const remoteAccess = useRemoteAccessController();
+  const remoteAccessPanel = remoteAccessView(remoteAccess.state);
   const [schedules, setSchedules] = useState<ScheduleRow[]>([]);
   const [schedulesLoaded, setSchedulesLoaded] = useState(false);
   const [scheduleQuery, setScheduleQuery] = useState("");
@@ -5012,6 +5080,15 @@ export function App() {
     void refreshSkillTargets();
   }, [workspaceReady, workspaceSection, skillTargetsLoad.state.phase]);
 
+  useEffect(() => {
+    if (workspaceSection !== "settings") {
+      remoteAccess.reset();
+      return;
+    }
+    if (!workspaceReady || remoteAccess.state.phase !== "idle") return;
+    void refreshRemoteAccess();
+  }, [workspaceReady, workspaceSection, remoteAccess.state.phase]);
+
   function applyProfiles(catalog: ProfileCatalog) {
     setProfileCatalog(catalog);
     const pending = profileActions.pendingKeys();
@@ -5673,6 +5750,60 @@ export function App() {
     const payload = skillPublishRow(skillPublishActions.state, key).retryRequest;
     if (!payload) return;
     void runSkillPublish(key, payload);
+  }
+
+  async function refreshRemoteAccess() {
+    const requestId = remoteAccess.beginLoad();
+    try {
+      const raw = await request<unknown>("remote-status", {});
+      if (!remoteAccess.isLoadCurrent(requestId)) return;
+      remoteAccess.loadOk(requestId, parseRemoteStatus(raw));
+    } catch (caught) {
+      if (!remoteAccess.isLoadCurrent(requestId)) return;
+      remoteAccess.loadFail(requestId, String(caught));
+    }
+  }
+
+  /// Runs one Remote access action. `target` is the device id for revoke.
+  async function runRemoteAction(kind: RemoteActionKind, target?: string) {
+    const requestId = remoteAccess.begin(kind, target);
+    if (requestId === null) return;
+    try {
+      if (kind === "revoke") {
+        const raw = await request<unknown>("remote-revoke", {
+          id: target ?? "",
+        });
+        if (!remoteAccess.isActionCurrent(requestId)) return;
+        const parsed = parseRemoteRevoke(raw);
+        if (parsed === null) {
+          remoteAccess.fail(requestId, "Remote access did not confirm the revoke");
+          return;
+        }
+        remoteAccess.done(requestId, parsed);
+        return;
+      }
+      const command =
+        kind === "enable"
+          ? "remote-enable"
+          : kind === "disable"
+            ? "remote-disable"
+            : "remote-pair-code";
+      const raw = await request<unknown>(command, {});
+      if (!remoteAccess.isActionCurrent(requestId)) return;
+      remoteAccess.done(requestId, {
+        kind: "status",
+        status: parseRemoteStatus(raw),
+      });
+    } catch (caught) {
+      if (!remoteAccess.isActionCurrent(requestId)) return;
+      remoteAccess.fail(requestId, String(caught));
+    }
+  }
+
+  function retryRemoteAction() {
+    const failed = remoteAccess.state.failedAction;
+    if (failed === null) return;
+    void runRemoteAction(failed, remoteAccess.state.failedTarget ?? undefined);
   }
 
   async function refreshTasks() {
@@ -15725,6 +15856,18 @@ export function App() {
           </button>
           <button
             type="button"
+            data-settings-nav="remote"
+            onClick={() =>
+              document
+                .getElementById("settings-remote")
+                ?.scrollIntoView({ block: "start" })
+            }
+          >
+            <GlobeIcon aria-hidden width={13} height={13} />
+            <span>Remote access</span>
+          </button>
+          <button
+            type="button"
             data-settings-nav="openbrowser"
             onClick={() =>
               document
@@ -16304,6 +16447,15 @@ export function App() {
             ) : null}
           </div>
         )}
+        <RemoteAccessPanel
+          view={remoteAccessPanel}
+          onEnable={() => void runRemoteAction("enable")}
+          onDisable={() => void runRemoteAction("disable")}
+          onPair={() => void runRemoteAction("pair")}
+          onRevoke={(id) => void runRemoteAction("revoke", id)}
+          onRetryLoad={() => void refreshRemoteAccess()}
+          onRetryAction={() => retryRemoteAction()}
+        />
         <h3 id="settings-shortcuts">Keyboard shortcuts</h3>
         <ul className="grant-list" data-shortcuts>
           <li><span>Toggle sidebar</span><span className="tab-origin">Ctrl+B or Cmd+B</span></li>

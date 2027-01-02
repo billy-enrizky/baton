@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
+  beginReplyClaim,
+  forgetReplyClaim,
+  INITIAL_REPLY_CLAIMS,
+  releaseReplyClaim,
   REPLY_EXCERPT_MAX,
   REPLY_OWN_HEAD,
   replyChipLabel,
@@ -147,5 +151,51 @@ describe("reply quote format", () => {
     expect(replyStripLabel({ author: "agent", label: null })).toBe("Replying to Agent");
     expect(replyChipLabel({ author: "user", label: null })).toBe("Replied to your message");
     expect(replyChipLabel({ author: "agent", label: "Claude Code" })).toBe("Replied to Claude Code");
+  });
+});
+
+describe("reply claim ownership", () => {
+  test("a send claims the displayed reply target under a new id", () => {
+    const none = beginReplyClaim(INITIAL_REPLY_CLAIMS, "thread-a", null);
+    expect(none.reply).toBeNull();
+    expect(none.state).toBe(INITIAL_REPLY_CLAIMS);
+
+    const first = beginReplyClaim(INITIAL_REPLY_CLAIMS, "thread-a", { id: "reply-1" });
+    expect(first.reply).toEqual({ scope: "thread-a", id: "reply-1", claim: 1 });
+    expect(first.state).toEqual({ owners: { "thread-a": 1 }, seq: 1 });
+
+    const second = beginReplyClaim(first.state, "thread-a", { id: "reply-1" });
+    expect(second.reply).toEqual({ scope: "thread-a", id: "reply-1", claim: 2 });
+    expect(second.state).toEqual({ owners: { "thread-a": 2 }, seq: 2 });
+  });
+
+  test("only the newest claim releases the strip; an older send clears nothing", () => {
+    const first = beginReplyClaim(INITIAL_REPLY_CLAIMS, "thread-a", { id: "reply-1" });
+    const second = beginReplyClaim(first.state, "thread-a", { id: "reply-1" });
+    const stale = releaseReplyClaim(second.state, first.reply!);
+    expect(stale.owned).toBe(false);
+    expect(stale.state).toBe(second.state);
+    const owned = releaseReplyClaim(second.state, second.reply!);
+    expect(owned.owned).toBe(true);
+    expect(owned.state).toEqual({ owners: {}, seq: 2 });
+    const again = releaseReplyClaim(owned.state, second.reply!);
+    expect(again.owned).toBe(false);
+  });
+
+  test("cancelling or replacing the strip drops its claim", () => {
+    const claimed = beginReplyClaim(INITIAL_REPLY_CLAIMS, "thread-a", { id: "reply-1" });
+    const forgotten = forgetReplyClaim(claimed.state, "thread-a");
+    expect(forgotten).toEqual({ owners: {}, seq: 1 });
+    const late = releaseReplyClaim(forgotten, claimed.reply!);
+    expect(late.owned).toBe(false);
+    expect(forgetReplyClaim(forgotten, "thread-a")).toBe(forgotten);
+  });
+
+  test("claims on different scopes do not release each other", () => {
+    const first = beginReplyClaim(INITIAL_REPLY_CLAIMS, "thread-a", { id: "reply-1" });
+    const second = beginReplyClaim(first.state, "thread-b", { id: "reply-2" });
+    const released = releaseReplyClaim(second.state, first.reply!);
+    expect(released.owned).toBe(true);
+    expect(released.state).toEqual({ owners: { "thread-b": 2 }, seq: 2 });
   });
 });

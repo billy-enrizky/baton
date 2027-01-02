@@ -534,10 +534,15 @@ import {
 import { groupThreadsByProject, threadProjectRoot } from "./sidebarGroups";
 import { ReplyQuoteChip, ReplyStrip } from "./ReplyStrip";
 import {
+  beginReplyClaim,
+  forgetReplyClaim,
+  INITIAL_REPLY_CLAIMS,
+  releaseReplyClaim,
   replyExcerpt,
   replyQuoteOf,
   replyStripLabel,
   withReplyQuote,
+  type ReplyClaimState,
   type ReplyTarget,
 } from "./replyQuote";
 import { parseHostUsage, usageStatusChip, type HostUsage } from "./usage";
@@ -604,6 +609,34 @@ import {
   stepComposerEffort,
   type ComposerCatalog,
 } from "./composer";
+import {
+  beginComposerSend,
+  cancelComposerHandoff,
+  composerSendAwaiting,
+  composerSendChecking,
+  composerSendConfirmHandoff,
+  composerSendDelivery,
+  composerSendDelivering,
+  composerSendDone,
+  composerSendDraftOf,
+  composerSendFailed,
+  composerSendThread,
+  composerSendView,
+  editComposerSendPrompt,
+  isComposerSendCurrent,
+  resetComposerSend,
+  retryComposerSend,
+  type ComposerHandoff,
+  type ComposerSendDelivery,
+  type ComposerSendReply,
+  type ComposerSendState,
+  INITIAL_COMPOSER_SEND,
+} from "./composerSend";
+import {
+  isUnsentDraftKey,
+  NEW_THREAD_DRAFT_KEY,
+  restoreDraftSlot,
+} from "./drafts";
 import { notifyNewInteractions, workspaceInBackground } from "./notifications";
 import {
   defaultMcpSyncHarnesses,
@@ -1817,6 +1850,80 @@ function useChooserActionController() {
   };
 }
 
+/// Owns the composer Send lifecycle in a ref so every await checks the newest
+/// run: a repeat Send is dropped, a reply or error that lands after a thread
+/// switch paints nothing, and a failed delivery keeps its exact request for
+/// Try again. A run still delivering when the user moves to another thread
+/// parks its draft in the state, so a late failure puts the unsent text back
+/// in its own thread without painting the thread on screen.
+function useComposerSendController() {
+  const stateRef = useRef<ComposerSendState>(INITIAL_COMPOSER_SEND);
+  const [state, setState] = useState<ComposerSendState>(INITIAL_COMPOSER_SEND);
+  function commit(next: ComposerSendState) {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+  }
+  return {
+    state,
+    begin(draftKey: string, draft: string) {
+      const next = beginComposerSend(stateRef.current, draftKey, draft);
+      commit(next.state);
+      return next.started ? next.requestId : null;
+    },
+    checking(requestId: number) {
+      commit(composerSendChecking(stateRef.current, requestId));
+    },
+    awaiting(requestId: number, handoff: ComposerHandoff) {
+      commit(composerSendAwaiting(stateRef.current, requestId, handoff));
+    },
+    delivering(requestId: number) {
+      commit(composerSendDelivering(stateRef.current, requestId));
+    },
+    confirmHandoff(draft: string) {
+      const next = composerSendConfirmHandoff(stateRef.current, draft);
+      if (!next.started || next.requestId === null) return null;
+      commit(next.state);
+      return next.requestId;
+    },
+    thread(requestId: number, threadId: string) {
+      commit(composerSendThread(stateRef.current, requestId, threadId));
+    },
+    delivery(requestId: number, delivery: ComposerSendDelivery) {
+      commit(composerSendDelivery(stateRef.current, requestId, delivery));
+    },
+    done(requestId: number) {
+      commit(composerSendDone(stateRef.current, requestId));
+    },
+    fail(requestId: number, message: string) {
+      const outcome = composerSendFailed(stateRef.current, requestId, message);
+      commit(outcome.state);
+      return outcome.draft;
+    },
+    promptEdited() {
+      commit(editComposerSendPrompt(stateRef.current));
+    },
+    cancelHandoff() {
+      commit(cancelComposerHandoff(stateRef.current));
+    },
+    retry() {
+      const next = retryComposerSend(stateRef.current);
+      if (next === null) return null;
+      commit(next.state);
+      return next;
+    },
+    isCurrent(requestId: number) {
+      return isComposerSendCurrent(stateRef.current, requestId);
+    },
+    draftOf(requestId: number) {
+      return composerSendDraftOf(stateRef.current, requestId);
+    },
+    reset() {
+      commit(resetComposerSend(stateRef.current));
+    },
+  };
+}
+
 /// Owns the Settings account profile switches in a ref so each provider keeps
 /// its own spinner and failure: a reply for an older switch never clears a
 /// newer one, and two providers can switch independently.
@@ -2951,7 +3058,7 @@ export function App() {
   const [transcriptGeneration, setTranscriptGeneration] = useState(0);
   const [turnStartedAt, setTurnStartedAt] = useState<string | null>(null);
   const [turnClock, setTurnClock] = useState(() => Date.now());
-  const [sending, setSending] = useState(false);
+  const composerSend = useComposerSendController();
   const [turnNotice, setTurnNotice] = useState<string | null>(null);
   const [queue, setQueue] = useState<QueueEntry[]>([]);
   const [retryable, setRetryable] = useState<RetryableTurn[]>([]);
@@ -2965,13 +3072,6 @@ export function App() {
   const [sideMessages, setSideMessages] = useState<Message[]>([]);
   const sideChat = useSideChatController();
   const sideView = sideChatView(sideChat.state);
-  const [handoff, setHandoff] = useState<{
-    payload: string;
-    unseen: number;
-    prompt: string;
-    reply?: { scope: string; id: string } | null;
-  } | null>(null);
-  const [handoffBusy, setHandoffBusy] = useState(false);
   const [approvals, setApprovals] = useState<Approval[]>([]);
   const [questions, setQuestions] = useState<QuestionRequest[]>([]);
   const [answers, setAnswers] = useState<Record<string, Record<string, QuestionDraft>>>({});
@@ -3053,6 +3153,10 @@ export function App() {
   const [worktrees, setWorktrees] = useState<Worktree[]>([]);
   const worktreesLoad = usePanelLoadController();
   const [drafts, setDrafts] = useState<Record<string, string>>({});
+  // The New thread draft slot the composer edits: "new", or an unsent row
+  // opened from the sidebar. A New thread is not one thread, so edits and
+  // Send write to the slot the user opened.
+  const newDraftSlotRef = useRef(NEW_THREAD_DRAFT_KEY);
   const [pinnedThreads, setPinnedThreads] = useState<string[]>([]);
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
@@ -3308,6 +3412,7 @@ export function App() {
   const scrollAnchorRef = useRef<ScrollAnchor | null>(null);
   const scrollGuardUntil = useRef(0);
   const replySeq = useRef(0);
+  const replyClaims = useRef<ReplyClaimState>(INITIAL_REPLY_CLAIMS);
   const replyAnnounceTimer = useRef<number | null>(null);
   const replyLandingTimer = useRef<number | null>(null);
   useEffect(
@@ -4184,6 +4289,7 @@ export function App() {
         const savedThread = stored.thread as Thread | undefined;
         if (active && savedThread?.id) {
           setViewTarget(savedThread.id, savedThread.cwd ?? "");
+          activeThreadIdRef.current = savedThread.id;
           setThread(savedThread);
           transcriptLoad.open(savedThread.id);
           startTurnPoll(false, false);
@@ -5660,6 +5766,13 @@ export function App() {
     }
   }
 
+  /// The draft slot the composer on screen writes to: the open thread's
+  /// draft, or on New thread the slot the user opened. Read from the live
+  /// refs so a late reply writes to the slot the user is on now.
+  function composerDraftKey(): string {
+    return activeThreadIdRef.current ?? newDraftSlotRef.current;
+  }
+
   function saveDraft(threadId: string, text: string) {
     setDrafts((current) => {
       const next = { ...current };
@@ -5674,15 +5787,55 @@ export function App() {
     saveDraft(threadId, "");
   }
 
+  /// Clears a thread's saved draft only while it still holds the text the run
+  /// delivered, so a newer draft the user typed meanwhile survives.
+  function clearDraftIf(threadId: string, text: string) {
+    if (!text) return;
+    setDrafts((current) => {
+      if ((current[threadId] ?? "") !== text) return current;
+      const next = { ...current };
+      delete next[threadId];
+      void chrome.storage.local.set({ drafts: next });
+      return next;
+    });
+  }
+
+  /// Puts the unsent text back in its thread's draft when a failed send left
+  /// that draft empty, so the message survives leaving the thread; a newer
+  /// draft the user typed meanwhile wins. The thread on screen is read from
+  /// the live ref, never the render that started the failed send.
+  function restoreDraft(threadId: string, text: string) {
+    if (!text.trim()) return;
+    if (composerDraftKey() === threadId) {
+      setPrompt((current) => (current.trim() === "" ? text : current));
+    }
+    setDrafts((current) => {
+      const next = restoreDraftSlot(current, threadId, text);
+      if (next === current) return current;
+      void chrome.storage.local.set({ drafts: next });
+      return next;
+    });
+  }
+
   function discardDraft(threadId: string) {
     clearDraft(threadId);
-    if (thread?.id === threadId) setPrompt("");
+    if (composerDraftKey() !== threadId) return;
+    setPrompt("");
+    composerSend.promptEdited();
   }
 
   function openDraft(threadId: string) {
     const summary = threads.find((entry) => entry.id === threadId);
-    if (summary) openThread(summary);
+    if (summary) {
+      openThread(summary);
+      return;
+    }
+    // A draft key that is not a thread belongs to the New thread composer:
+    // open New thread on that slot so its edits and Send write to this row.
+    resetThread();
+    newDraftSlotRef.current = threadId;
     setPrompt(drafts[threadId] ?? "");
+    window.history.pushState({ batonThread: null }, "");
   }
 
   /// Queue reads paint only while their thread is still the one on screen, so
@@ -5715,14 +5868,16 @@ export function App() {
         return "drained";
       }
       if (result.busy) {
-        applyTurnPoll(ensureTurnPoll(turnPollRef.current, Date.now()));
+        if (activeThreadIdRef.current === threadId) {
+          applyTurnPoll(ensureTurnPoll(turnPollRef.current, Date.now()));
+        }
         return "busy";
       }
       return "idle";
     } catch (caught) {
       const detail = String(caught);
       if (isTransportError(detail)) return "transport";
-      setError(detail);
+      if (activeThreadIdRef.current === threadId) setError(detail);
       return "error";
     } finally {
       draining.current = false;
@@ -5792,7 +5947,7 @@ export function App() {
         turnControl.done(payload.threadId, "steer", requestId);
         setPrompt("");
         setComposerExpanded(false);
-        if (payload.reply) clearReplyTarget(payload.reply.scope, payload.reply.id);
+        if (payload.reply) clearReplyTarget(payload.reply.scope, payload.reply.id, payload.reply.claim);
         setTurnNotice("Steer delivered to the running turn.");
       } else if (result.rejected) {
         await request("queue-add", {
@@ -5807,7 +5962,7 @@ export function App() {
         turnControl.done(payload.threadId, "steer", requestId);
         setPrompt("");
         setComposerExpanded(false);
-        if (payload.reply) clearReplyTarget(payload.reply.scope, payload.reply.id);
+        if (payload.reply) clearReplyTarget(payload.reply.scope, payload.reply.id, payload.reply.claim);
         setTurnNotice(
           `Steer not delivered (${result.reason ?? "unknown"}); queued for after this turn.`,
         );
@@ -5865,7 +6020,9 @@ export function App() {
   function steerRunning() {
     if (!thread || !prompt.trim()) return;
     const pendingReply = replyTarget;
-    const scope = replyScope;
+    const previousClaims = replyClaims.current;
+    const claimed = beginReplyClaim(replyClaims.current, replyScope, pendingReply);
+    replyClaims.current = claimed.state;
     const payload: SteerPayload = {
       kind: "steer",
       threadId: thread.id,
@@ -5873,10 +6030,15 @@ export function App() {
         ? withReplyQuote(prompt, pendingReply, agentLabelFor(selected))
         : prompt,
       idempotencyKey: crypto.randomUUID(),
-      reply: pendingReply ? { scope, id: pendingReply.id } : null,
+      reply: claimed.reply,
     };
     const requestId = startTurnControl(payload);
-    if (requestId === null) return;
+    if (requestId === null) {
+      // A dropped steer carries no request, so it must not take the strip's
+      // claim from the steer that is still in flight.
+      replyClaims.current = previousClaims;
+      return;
+    }
     void runSteer(payload, requestId);
   }
 
@@ -7374,7 +7536,9 @@ export function App() {
     setEditingQueueId(null);
     setEditingQueueText("");
     setRetryable([]);
-    setHandoff(null);
+    activeThreadIdRef.current = null;
+    newDraftSlotRef.current = NEW_THREAD_DRAFT_KEY;
+    composerSend.reset();
     applyTurnPoll(stopTurnPoll(turnPollRef.current));
     setTurnStartedAt(null);
     setTurnNotice(null);
@@ -8139,7 +8303,8 @@ export function App() {
     setQueue([]);
     setEditingQueueId(null);
     setEditingQueueText("");
-    setHandoff(null);
+    activeThreadIdRef.current = summary.id;
+    composerSend.reset();
     setGoalMenuOpen(false);
     setBranchOpen(false);
     setBranchList(null);
@@ -8651,9 +8816,10 @@ export function App() {
     const next = text.trim();
     if (!next) return;
     setPrompt(next);
+    composerSend.promptEdited();
     setPromptCursor(next.length);
     placePromptCaret(next, next.length);
-    saveDraft(thread?.id ?? "new", next);
+    saveDraft(composerDraftKey(), next);
     setComposerExpanded(true);
     setTurnNotice(null);
   }
@@ -8675,6 +8841,7 @@ export function App() {
 
   function startReply(message: Message) {
     replySeq.current += 1;
+    replyClaims.current = forgetReplyClaim(replyClaims.current, replyScope);
     const target: ReplyTarget = {
       id: `${Date.now().toString(36)}-${replySeq.current}`,
       messageId: String(message.id),
@@ -8689,6 +8856,7 @@ export function App() {
 
   function cancelReply() {
     if (!replyTarget) return;
+    replyClaims.current = forgetReplyClaim(replyClaims.current, replyScope);
     setReplyTargets((current) => {
       if (!current[replyScope]) return current;
       const next = { ...current };
@@ -8698,7 +8866,13 @@ export function App() {
     announceReply("Reply cancelled");
   }
 
-  function clearReplyTarget(scope: string, id: string) {
+  /// Clears the reply strip a successful delivery quoted, only while that
+  /// delivery still owns the strip: a newer send that quoted the same target
+  /// has claimed it again, so an older send's late success clears nothing.
+  function clearReplyTarget(scope: string, id: string, claim: number) {
+    const released = releaseReplyClaim(replyClaims.current, { scope, id, claim });
+    replyClaims.current = released.state;
+    if (!released.owned) return;
     setReplyTargets((current) => {
       if (current[scope]?.id !== id) return current;
       const next = { ...current };
@@ -9328,7 +9502,103 @@ export function App() {
     }
   }
 
-  async function deliver(text: string, skipHandoff: boolean) {
+  /// Applies the reply target and saved draft a successful delivery consumed,
+  /// on screen or after the run left it: the host took the prompt, so a
+  /// reopened thread must not restore it and the reply strip must not quote
+  /// the same message twice. A newer draft or reply target survives.
+  function settleDelivery(
+    delivery: ComposerSendDelivery,
+    owned: { draftKey: string; draft: string } | null,
+  ) {
+    if (owned && owned.draft) {
+      clearDraftIf(owned.draftKey, owned.draft);
+      clearDeliveredPrompt(owned, delivery.sourceKey);
+    }
+    if (delivery.reply) clearReplyTarget(delivery.reply.scope, delivery.reply.id, delivery.reply.claim);
+  }
+
+  /// Clears the composer text a successful delivery consumed: only the draft
+  /// slot the send came from still holds it. That slot is the created thread,
+  /// the thread the send went to, or the New thread draft row ("new" or an
+  /// unsent row) the user reopened before the reply landed. A newer draft, a
+  /// different New thread draft row, or another thread's text survives even
+  /// when it happens to read the same.
+  function clearDeliveredPrompt(
+    owned: { draftKey: string; draft: string },
+    sourceKey: string,
+  ) {
+    if (promptLatest.current !== owned.draft) return;
+    const activeSlot = composerDraftKey();
+    if (activeSlot !== owned.draftKey && activeSlot !== sourceKey) return;
+    setPrompt("");
+    setComposerExpanded(false);
+  }
+
+  /// Sends the delivery request for one run and applies its result while the
+  /// run is still on screen. The delivery is the exact payload a failure keeps
+  /// so Try again replays the same request (same idempotency key) instead of
+  /// sending the prompt twice.
+  async function runDelivery(requestId: number, delivery: ComposerSendDelivery) {
+    const live = () => composerSend.isCurrent(requestId);
+    if (delivery.command === "queue-add") {
+      await request("queue-add", {
+        thread: delivery.threadId,
+        text: delivery.text,
+        idempotency_key: delivery.idempotencyKey,
+      });
+      const owned = composerSend.draftOf(requestId);
+      settleDelivery(delivery, owned);
+      if (live()) applyFollow({ type: "send" });
+      // The queue write only stores the prompt: drain the thread even after
+      // the user moved on, so the accepted message is not left waiting.
+      const entries = await refreshQueue(delivery.threadId);
+      if (entries.length > 0) {
+        const outcome = await drainNext(delivery.threadId);
+        if (live()) {
+          if (outcome === "drained") {
+            startTurnPoll(true);
+          } else if (
+            outcome === "busy" ||
+            outcome === "transport" ||
+            outcome === null
+          ) {
+            applyTurnPoll(ensureTurnPoll(turnPollRef.current, Date.now()));
+          }
+        }
+      }
+      void refreshThreads();
+      return;
+    }
+    await request("submit", {
+      thread: delivery.threadId,
+      text: delivery.text,
+      skip_handoff: delivery.skipHandoff,
+      idempotency_key: delivery.idempotencyKey,
+    });
+    const owned = composerSend.draftOf(requestId);
+    settleDelivery(delivery, owned);
+    if (live()) {
+      applyFollow({ type: "send" });
+      pendingSubmit.current = { threadId: delivery.threadId, text: delivery.text };
+      startTurnPoll(true);
+    }
+    void refreshThreads();
+  }
+
+  /// Delivers one prompt to the active thread, creating the thread for a
+  /// first message. Once the host write starts the send is committed: a reply
+  /// that lands after the user moved to another thread still finishes the
+  /// host turn, but never touches the screen.
+  async function deliver(
+    text: string,
+    skipHandoff: boolean,
+    requestId: number,
+    reply: ComposerSendReply | null,
+  ) {
+    const live = () => composerSend.isCurrent(requestId);
+    // The draft slot this send came from: the thread's draft, or the New
+    // thread draft row ("new" or an unsent row) that will create a thread.
+    const source = composerSend.draftOf(requestId);
     let target = thread;
     if (!target) {
       const created = await request<{ thread: Thread }>("thread-create", {
@@ -9340,76 +9610,66 @@ export function App() {
         title: "Browser thread",
       });
       target = created.thread;
-      cursor.current = 0;
-      setMessages([]);
-      setLive("");
-      setLiveReasoning("");
-      clearSubagentRoster();
-      setViewTarget(target.id, target.cwd ?? cwd);
-      resetPanelData();
-      setThread(target);
-      void chrome.storage.local.set({ thread: target });
-      clearDraft("new");
+      composerSend.thread(requestId, target.id);
+      // The created thread owns the prompt now, so the New thread draft slot
+      // it was sent from must not come back — even after the user moved on.
+      clearDraftIf(source?.draftKey ?? "new", source?.draft ?? "");
+      if (live()) {
+        activeThreadIdRef.current = target.id;
+        cursor.current = 0;
+        setMessages([]);
+        setLive("");
+        setLiveReasoning("");
+        clearSubagentRoster();
+        setViewTarget(target.id, target.cwd ?? cwd);
+        resetPanelData();
+        setThread(target);
+        void chrome.storage.local.set({ thread: target });
+      }
     }
-    clearDraft(target.id);
-    setAttachments([]);
-    attachmentStage.reset();
-    attachStageFiles.current = null;
-    setTurnNotice(null);
-    setRetryable([]);
-    if (
-      shouldQueueSubmit({
+    const delivery: ComposerSendDelivery = {
+      command: shouldQueueSubmit({
         turnRunning,
         pendingSubmit: pendingSubmit.current?.threadId === target.id,
         queueLength: queue.length,
       })
-    ) {
-      await request("queue-add", {
-        thread: target.id,
-        text,
-        idempotency_key: crypto.randomUUID(),
-      });
-      applyFollow({ type: "send" });
-      setPrompt("");
-      setComposerExpanded(false);
-      const entries = await refreshQueue(target.id);
-      if (entries.length > 0) {
-        const outcome = await drainNext(target.id);
-        if (outcome === "drained") {
-          startTurnPoll(true);
-        } else if (outcome === "busy" || outcome === "transport" || outcome === null) {
-          applyTurnPoll(ensureTurnPoll(turnPollRef.current, Date.now()));
-        }
-      }
-    } else {
-      await request("submit", {
-        thread: target.id,
-        text,
-        skip_handoff: skipHandoff,
-        idempotency_key: crypto.randomUUID(),
-      });
-      applyFollow({ type: "send" });
-      pendingSubmit.current = { threadId: target.id, text };
-      setPrompt("");
-      setComposerExpanded(false);
-      startTurnPoll(true);
+        ? "queue-add"
+        : "submit",
+      threadId: target.id,
+      text,
+      skipHandoff,
+      idempotencyKey: crypto.randomUUID(),
+      reply,
+      sourceKey: source?.draftKey ?? target.id,
+    };
+    composerSend.delivery(requestId, delivery);
+    if (live()) {
+      clearDraft(target.id);
+      setAttachments([]);
+      attachmentStage.reset();
+      attachStageFiles.current = null;
+      setTurnNotice(null);
+      setRetryable([]);
     }
-    void refreshThreads();
+    await runDelivery(requestId, delivery);
   }
 
   async function deliverHandoff(skipHandoff: boolean) {
-    const pending = handoff;
+    const pending = composerSend.state.handoff;
     if (!pending) return;
-    setHandoff(null);
-    setSending(true);
+    const requestId = composerSend.confirmHandoff(
+      promptLatest.current || pending.prompt,
+    );
+    if (requestId === null) return;
     setError(null);
     try {
-      await deliver(pending.prompt, skipHandoff);
-      if (pending.reply) clearReplyTarget(pending.reply.scope, pending.reply.id);
+      await deliver(pending.prompt, skipHandoff, requestId, pending.reply);
+      const current = composerSend.isCurrent(requestId);
+      composerSend.done(requestId);
+      if (!current) return;
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setSending(false);
+      const failed = composerSend.fail(requestId, String(caught));
+      if (failed) restoreDraft(failed.draftKey, failed.draft);
     }
   }
 
@@ -9485,24 +9745,20 @@ export function App() {
 
   async function send(override?: string) {
     const outboundText = override ?? prompt;
-    if (
-      !selected ||
-      !outboundText.trim() ||
-      sending ||
-      handoffBusy ||
-      attachmentStage.busy()
-    ) {
-      return;
-    }
-    setSending(true);
+    if (!selected || !outboundText.trim() || attachmentStage.busy()) return;
+    const requestId = composerSend.begin(composerDraftKey(), outboundText);
+    if (requestId === null) return;
     setError(null);
     if (!providerOnboardingDismissed && !thread && messages.length === 0) {
       dismissProviderOnboarding();
     }
     try {
       const expanded = await expandTabMentions(withAttachmentMarkers(outboundText, attachments));
+      if (!composerSend.isCurrent(requestId)) return;
       const pendingReply = replyTarget;
-      const scope = replyScope;
+      const claimed = beginReplyClaim(replyClaims.current, replyScope, pendingReply);
+      replyClaims.current = claimed.state;
+      const reply = claimed.reply;
       const outbound = pendingReply
         ? withReplyQuote(expanded.text, pendingReply, agentLabelFor(selected))
         : expanded.text;
@@ -9512,34 +9768,55 @@ export function App() {
         queueLength: queue.length,
       });
       if (thread && messages.length > 0 && direct) {
-        setHandoffBusy(true);
-        try {
-          const preview = await request<HandoffPreview>("handoff-preview", {
-            thread: thread.id,
+        composerSend.checking(requestId);
+        const preview = await request<HandoffPreview>("handoff-preview", {
+          thread: thread.id,
+          prompt: outbound,
+        });
+        if (!composerSend.isCurrent(requestId)) return;
+        if (preview.needed) {
+          composerSend.awaiting(requestId, {
+            payload: preview.payload ?? "",
+            unseen: preview.unseen,
             prompt: outbound,
+            reply,
           });
-          if (preview.needed) {
-            setHandoff({
-              payload: preview.payload ?? "",
-              unseen: preview.unseen,
-              prompt: outbound,
-              reply: pendingReply ? { scope, id: pendingReply.id } : null,
-            });
-            if (expanded.omitted > 0) setTurnNotice(tabMentionNotice(expanded.omitted));
-            return;
-          }
-        } finally {
-          setHandoffBusy(false);
+          if (expanded.omitted > 0) setTurnNotice(tabMentionNotice(expanded.omitted));
+          return;
         }
       }
-      await deliver(outbound, false);
-      if (pendingReply) clearReplyTarget(scope, pendingReply.id);
+      composerSend.delivering(requestId);
+      await deliver(outbound, false, requestId, reply);
+      const current = composerSend.isCurrent(requestId);
+      composerSend.done(requestId);
+      if (!current) return;
       if (expanded.omitted > 0) setTurnNotice(tabMentionNotice(expanded.omitted));
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setSending(false);
+      const failed = composerSend.fail(requestId, String(caught));
+      if (failed) restoreDraft(failed.draftKey, failed.draft);
     }
+  }
+
+  /// Try again on the inline send failure: a failed delivery replays its exact
+  /// request (same idempotency key, no second handoff check); a failure before
+  /// the host write starts the send from the composer again.
+  function retryComposerSendAction() {
+    const retry = composerSend.retry();
+    if (retry === null) return;
+    setError(null);
+    if (retry.kind === "send") {
+      void send(retry.draft);
+      return;
+    }
+    void (async () => {
+      try {
+        await runDelivery(retry.requestId, retry.delivery);
+        composerSend.done(retry.requestId);
+      } catch (caught) {
+        const failed = composerSend.fail(retry.requestId, String(caught));
+        if (failed) restoreDraft(failed.draftKey, failed.draft);
+      }
+    })();
   }
 
   function runOrchestrationDemo() {
@@ -10158,11 +10435,12 @@ export function App() {
     if (!activeMention) return;
     const next = applyMention(prompt, activeMention, value);
     setPrompt(next.prompt);
+    composerSend.promptEdited();
     setPromptCursor(next.cursor);
     placePromptCaret(next.prompt, next.cursor);
     mentionSearch.reset();
     setMentionIndex(0);
-    saveDraft(thread?.id ?? "new", next.prompt);
+    saveDraft(composerDraftKey(), next.prompt);
   }
 
   function insertMention(path: string) {
@@ -10172,6 +10450,11 @@ export function App() {
   async function insertTabMention(tab: TabInfo) {
     const origin = originOf(tab.url);
     if (origin && !grants.includes(origin)) {
+      // Granting page access waits on the host while the user can edit the
+      // prompt or move to another draft slot, so the mention applies only
+      // while the composer it was picked from is still on screen unchanged.
+      const slot = composerDraftKey();
+      const draft = prompt;
       setTurnNotice(null);
       try {
         await grantOrigin(origin);
@@ -10180,6 +10463,7 @@ export function App() {
         setTurnNotice(`Page access was not granted for ${origin}; the tab mention was cancelled.`);
         return;
       }
+      if (composerDraftKey() !== slot || promptLatest.current !== draft) return;
     }
     insertMentionValue(tabMentionValue(tab));
   }
@@ -10188,10 +10472,11 @@ export function App() {
     if (!activeSkillMentionToken) return;
     const next = applySkillMention(prompt, activeSkillMentionToken, name);
     setPrompt(next.prompt);
+    composerSend.promptEdited();
     setPromptCursor(next.cursor);
     placePromptCaret(next.prompt, next.cursor);
     setSkillMentionIndex(0);
-    saveDraft(thread?.id ?? "new", next.prompt);
+    saveDraft(composerDraftKey(), next.prompt);
   }
 
   function composerHasDraggedFiles(event: DragEvent<HTMLElement>) {
@@ -10242,11 +10527,13 @@ export function App() {
     "permission",
   );
 
+  const sendView = composerSendView(composerSend.state);
+  const handoff = sendView.handoff;
   const sendControl = composerSendState({
     prompt,
-    sending,
-    handoffBusy,
-    handoffPending: handoff !== null,
+    sending: sendView.sending,
+    handoffBusy: sendView.handoffBusy,
+    handoffPending: sendView.handoffPending,
     turnRunning,
     queueLength: queue.length,
     attaching: attachView.busy,
@@ -10277,7 +10564,8 @@ export function App() {
     } else if (event.key === "Escape") {
       event.preventDefault();
       setPrompt("");
-      clearDraft(thread?.id ?? "new");
+      composerSend.promptEdited();
+      clearDraft(composerDraftKey());
       document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')?.focus();
     }
   }
@@ -12441,7 +12729,8 @@ export function App() {
                     onClick={() => openDraft(threadId)}
                   >
                     <span className="thread-row__title">
-                      {threads.find((entry) => entry.id === threadId)?.title ?? "New thread"}
+                      {threads.find((entry) => entry.id === threadId)?.title ??
+                        (isUnsentDraftKey(threadId) ? "Unsent message" : "New thread")}
                     </span>
                     <span className="thread-row__provider">{text.slice(0, 60)}</span>
                   </button>
@@ -16072,7 +16361,7 @@ export function App() {
             <button
               type="button"
               data-action="handoff-cancel"
-              onClick={() => setHandoff(null)}
+              onClick={() => composerSend.cancelHandoff()}
             >
               Cancel
             </button>
@@ -16551,6 +16840,30 @@ export function App() {
               onRetry={() => retryTurnControlAction("permission")}
             />
           ) : null}
+          {sendView.error ? (
+            <div className="composer__retry" role="alert" data-composer-send-error>
+              <ExclamationTriangleIcon
+                aria-hidden
+                width={14}
+                height={14}
+                className="composer__retry-icon"
+              />
+              <span
+                className="composer__retry-text"
+                title={transportDetailMessage(sendView.error)}
+              >
+                {transportDetailMessage(sendView.error)}
+              </span>
+              <button
+                type="button"
+                data-action="retry-composer-send"
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={retryComposerSendAction}
+              >
+                Try again
+              </button>
+            </div>
+          ) : null}
           <div className="composer__card" data-composer-card>
             {composerDragActive ? (
               <p className="composer__drop-hint" data-drop-hint role="status">
@@ -16623,6 +16936,7 @@ export function App() {
                   ref={promptRef}
                   name="prompt"
                   rows={composerFieldRows(composerExpanded, prompt)}
+                  readOnly={sendView.busy}
                   value={prompt}
                   placeholder="Ask anything, @ tabs or files, $ skills, / commands"
                   onFocus={() => setComposerExpanded(true)}
@@ -16642,8 +16956,9 @@ export function App() {
                   onChange={(event) => {
                     const text = event.target.value;
                     setPrompt(text);
+                    composerSend.promptEdited();
                     setPromptCursor(event.target.selectionStart ?? text.length);
-                    saveDraft(thread?.id ?? "new", text);
+                    saveDraft(composerDraftKey(), text);
                   }}
                   onKeyDown={(event) => {
                     if (event.key === "Escape" && replyTarget) {
@@ -16754,7 +17069,8 @@ export function App() {
                     } else if (event.key === "Escape" && slashMatches.length > 0) {
                       event.preventDefault();
                       setPrompt("");
-                      clearDraft(thread?.id ?? "new");
+                      composerSend.promptEdited();
+                      clearDraft(composerDraftKey());
                     } else if (event.key === "Escape" && composerExpanded) {
                       event.preventDefault();
                       setComposerExpanded(false);
@@ -16966,7 +17282,8 @@ export function App() {
                       onClick={() => {
                         command.action();
                         setPrompt("");
-                        clearDraft(thread?.id ?? "new");
+                        composerSend.promptEdited();
+                        clearDraft(composerDraftKey());
                       }}
                     >
                       <span className="suggestions__icon" aria-hidden="true">

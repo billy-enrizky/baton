@@ -3274,6 +3274,255 @@ async function proveBranchListLoadLifecycle(
   });
 }
 
+type SkillTargetsGate = {
+  original: typeof chrome.runtime.sendMessage;
+  hold: boolean;
+  held: Array<{ message: unknown; resolve: (value: unknown) => void }>;
+  seen: Array<{ cwd: string | null }>;
+};
+
+/// Proves the Skills and MCP publish target list is one explicit list-load
+/// lifecycle: the page shows a spinner while `skill-targets` runs, a transport
+/// timeout shows the plain error with Try again instead of the raw timeout
+/// text, the list keeps its loaded rows instead of clearing them, and Try
+/// again replays the same request and enables Publish once the targets land.
+async function proveSkillTargetsLoadLifecycle(
+  workspace: import("playwright").Page,
+) {
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    const gate: SkillTargetsGate = {
+      original,
+      hold: true,
+      held: [],
+      seen: [],
+    };
+    (window as unknown as { __batonSkillTargetsGate?: SkillTargetsGate })
+      .__batonSkillTargetsGate = gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const request = (
+        message as {
+          request?: { command?: string; args?: Record<string, unknown> };
+        } | null
+      )?.request;
+      if (request?.command === "skill-targets") {
+        gate.seen.push({
+          cwd: (request.args?.cwd as string | undefined) ?? null,
+        });
+        if (gate.hold) {
+          return await new Promise((resolve) => {
+            gate.held.push({ message, resolve });
+          });
+        }
+      }
+      return original(message);
+    }) as typeof runtime.sendMessage;
+  });
+  await workspace.locator('[data-rail="skills"]').click();
+  await workspace.locator("[data-skills-mcp]").waitFor({ timeout: 15000 });
+  await workspace.waitForFunction(
+    () => {
+      const gate = (
+        window as unknown as { __batonSkillTargetsGate?: SkillTargetsGate }
+      ).__batonSkillTargetsGate;
+      return gate?.held.length === 1;
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  const loading = await workspace.evaluate(() => {
+    const section = document.querySelector("[data-skills-mcp]");
+    const line = [...(section?.querySelectorAll("p.loading-line") ?? [])].find(
+      (node) => node.textContent?.includes("Loading publish targets..."),
+    );
+    const publish = document.querySelector<HTMLButtonElement>(
+      '[data-action="open-skill-publish"]',
+    );
+    return {
+      busy: line?.getAttribute("aria-busy") ?? null,
+      role: line?.getAttribute("role") ?? null,
+      spinner: line?.querySelector("[data-spinner]") !== null,
+      text: line?.textContent?.trim() ?? "",
+      publishDisabled: publish?.disabled ?? false,
+      error: document.querySelector("[data-skill-targets-error]") !== null,
+    };
+  });
+  if (
+    loading.busy !== "true" ||
+    loading.role !== "status" ||
+    !loading.spinner ||
+    !loading.text.includes("Loading publish targets...") ||
+    !loading.publishDisabled ||
+    loading.error
+  ) {
+    throw new Error(
+      `the skills publish target list lost its loading spinner: ${JSON.stringify(loading)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonSkillTargetsGate?: SkillTargetsGate }
+    ).__batonSkillTargetsGate;
+    const first = gate?.held.shift();
+    if (!first) throw new Error("missing held skill-targets request");
+    first.resolve({ ok: false, error: "Error: native host timed out (skill-targets)" });
+  });
+  await workspace.locator("[data-skill-targets-error]").waitFor({ timeout: 15000 });
+  const failure = await workspace.evaluate(() => {
+    const box = document.querySelector("[data-skill-targets-error]");
+    const section = document.querySelector("[data-skills-mcp]");
+    const loadingLine = [...(section?.querySelectorAll("p.loading-line") ?? [])].some(
+      (node) => node.textContent?.includes("Loading publish targets..."),
+    );
+    const publish = document.querySelector<HTMLButtonElement>(
+      '[data-action="open-skill-publish"]',
+    );
+    return {
+      text: box?.textContent?.trim() ?? "",
+      role: box?.getAttribute("role") ?? null,
+      retry: box?.querySelector('[data-action="retry-skill-targets"]') !== null,
+      loadingLine,
+      publishDisabled: publish?.disabled ?? false,
+      globalError: document.querySelector("[data-global-error]")?.textContent ?? "",
+    };
+  });
+  if (
+    !failure.text.includes("Baton Helper is not responding.") ||
+    failure.text.includes("native host timed out") ||
+    failure.role !== "alert" ||
+    !failure.retry ||
+    failure.loadingLine ||
+    !failure.publishDisabled ||
+    failure.globalError.includes("skill-targets")
+  ) {
+    throw new Error(
+      `a failed skill-targets load lost its plain error or Try again: ${JSON.stringify(failure)}`,
+    );
+  }
+  if (process.env.BATON_E2E_SKILL_TARGETS_RACE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_SKILL_TARGETS_RACE_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  const seenBeforeRetry = await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonSkillTargetsGate?: SkillTargetsGate }
+    ).__batonSkillTargetsGate;
+    return gate?.seen ?? [];
+  });
+  await workspace.locator('[data-action="retry-skill-targets"]').click();
+  await workspace.waitForFunction(
+    () => {
+      const gate = (
+        window as unknown as { __batonSkillTargetsGate?: SkillTargetsGate }
+      ).__batonSkillTargetsGate;
+      return gate?.held.length === 1;
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  const retrying = await workspace.evaluate(() => {
+    const section = document.querySelector("[data-skills-mcp]");
+    const line = [...(section?.querySelectorAll("p.loading-line") ?? [])].find(
+      (node) => node.textContent?.includes("Loading publish targets..."),
+    );
+    return {
+      spinner: line?.querySelector("[data-spinner]") !== null,
+      busy: line?.getAttribute("aria-busy") ?? null,
+      error: document.querySelector("[data-skill-targets-error]") !== null,
+    };
+  });
+  if (!retrying.spinner || retrying.busy !== "true" || retrying.error) {
+    throw new Error(
+      `Try again did not show the skill-targets spinner: ${JSON.stringify(retrying)}`,
+    );
+  }
+  const seenBeforeResolve = await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonSkillTargetsGate?: SkillTargetsGate }
+    ).__batonSkillTargetsGate;
+    return gate?.seen ?? [];
+  });
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonSkillTargetsGate?: SkillTargetsGate }
+    ).__batonSkillTargetsGate;
+    if (!gate) throw new Error("skill targets gate missing");
+    const second = gate.held.shift();
+    if (!second) throw new Error("missing held skill-targets request");
+    gate.hold = false;
+    second.resolve(gate.original(second.message));
+  });
+  await workspace.waitForFunction(
+    () => {
+      const publish = document.querySelector<HTMLButtonElement>(
+        '[data-action="open-skill-publish"]',
+      );
+      return (
+        document.querySelector("[data-skill-targets-error]") === null &&
+        publish !== null &&
+        publish.disabled === false
+      );
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  const settled = await workspace.evaluate(() => {
+    const section = document.querySelector("[data-skills-mcp]");
+    const loadingLine = [...(section?.querySelectorAll("p.loading-line") ?? [])].some(
+      (node) => node.textContent?.includes("Loading publish targets..."),
+    );
+    const publish = document.querySelector<HTMLButtonElement>(
+      '[data-action="open-skill-publish"]',
+    );
+    const gate = (
+      window as unknown as { __batonSkillTargetsGate?: SkillTargetsGate }
+    ).__batonSkillTargetsGate;
+    return {
+      error: document.querySelector("[data-skill-targets-error]") !== null,
+      loadingLine,
+      publishDisabled: publish?.disabled ?? true,
+      seen: gate?.seen ?? [],
+    };
+  });
+  const failedRequest = seenBeforeRetry[seenBeforeRetry.length - 1];
+  const retriedRequest = settled.seen[settled.seen.length - 1];
+  if (
+    settled.error ||
+    settled.loadingLine ||
+    settled.publishDisabled ||
+    seenBeforeResolve.length !== seenBeforeRetry.length + 1 ||
+    settled.seen.length !== seenBeforeRetry.length + 1 ||
+    retriedRequest?.cwd !== failedRequest?.cwd
+  ) {
+    throw new Error(
+      `Try again did not replay the skill-targets request: ${JSON.stringify({
+        seenBeforeRetry,
+        seenBeforeResolve,
+        settled,
+      })}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonSkillTargetsGate?: SkillTargetsGate }
+    ).__batonSkillTargetsGate;
+    if (gate?.original) {
+      chrome.runtime.sendMessage = gate.original as typeof chrome.runtime.sendMessage;
+    }
+    delete (
+      window as unknown as { __batonSkillTargetsGate?: SkillTargetsGate }
+    ).__batonSkillTargetsGate;
+  });
+}
+
 type SetupJobGate = {
   calls: string[];
   opened: string[];
@@ -6856,6 +7105,7 @@ try {
   }
 
   // Skills and MCP page: discovered rows, search, harness config, and rescan.
+  await proveSkillTargetsLoadLifecycle(workspace);
   await workspace.locator('[data-rail="skills"]').click();
   await workspace.locator("[data-skills-mcp]").waitFor({ timeout: 15000 });
   const stateSummary = workspace.locator("[data-local-state-summary]");

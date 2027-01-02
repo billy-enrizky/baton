@@ -1462,6 +1462,58 @@ async function removeTabActionGate(page: import("playwright").Page) {
   });
 }
 
+/// Records every host command the workspace sends so a file save can prove it
+/// calls `file-write` directly without an approval request.
+async function installFileSaveRecorder(page: import("playwright").Page) {
+  await page.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    const recorder = { original, commands: [] as string[] };
+    (window as unknown as { __batonFileSaveRecorder?: typeof recorder })
+      .__batonFileSaveRecorder = recorder;
+    runtime.sendMessage = (async (message: unknown) => {
+      const command = (
+        message as { request?: { command?: string } } | null
+      )?.request?.command;
+      if (command) recorder.commands.push(command);
+      return original(message);
+    }) as typeof runtime.sendMessage;
+  });
+}
+
+function fileSaveRecorderCommands(
+  page: import("playwright").Page,
+): Promise<string[]> {
+  return page.evaluate(() => {
+    const recorder = (
+      window as unknown as { __batonFileSaveRecorder?: { commands: string[] } }
+    ).__batonFileSaveRecorder;
+    return recorder?.commands ?? [];
+  });
+}
+
+async function removeFileSaveRecorder(page: import("playwright").Page) {
+  await page.evaluate(() => {
+    const recorder = (
+      window as unknown as {
+        __batonFileSaveRecorder?: {
+          original: (...args: unknown[]) => Promise<unknown>;
+        };
+      }
+    ).__batonFileSaveRecorder;
+    if (!recorder) return;
+    (
+      chrome.runtime as unknown as {
+        sendMessage: (...args: unknown[]) => Promise<unknown>;
+      }
+    ).sendMessage = recorder.original;
+    delete (window as unknown as { __batonFileSaveRecorder?: unknown })
+      .__batonFileSaveRecorder;
+  });
+}
+
 /// Wraps chrome.runtime.sendMessage so one thread-delete host request can be
 /// held in flight while the test inspects the delete dialog's locked state
 /// and resolves it with a transport timeout.
@@ -16374,14 +16426,71 @@ try {
     await workspace.screenshot({ path: process.env.BATON_E2E_FILE_EDIT_SCREENSHOT });
     if (previous) await workspace.setViewportSize(previous);
   }
-  await workspace.locator('[data-action="file-edit-save"]').click();
+  const saveButton = workspace.locator('[data-action="file-edit-save"]');
+  if ((await saveButton.innerText()).trim() !== "Save") {
+    throw new Error("the file editor Save button does not read Save");
+  }
+  await installFileSaveRecorder(workspace);
+  await saveButton.click();
+  if (
+    (await workspace.locator('[data-approvals], [role="dialog"]:visible').count()) !== 0
+  ) {
+    throw new Error("saving an edited file opened an approval dialog");
+  }
   await fileEditor.waitFor({ state: "detached", timeout: 15000 });
   await workspace
     .locator("[data-file-preview]")
     .getByText("first line")
     .waitFor({ timeout: 15000 });
+  const saveCommands = await fileSaveRecorderCommands(workspace);
+  await removeFileSaveRecorder(workspace);
+  const mutatingSaveCommands = saveCommands.filter(
+    (command) =>
+      command === "file-write" ||
+      command === "file-create" ||
+      command === "file-delete" ||
+      /^(thread-(create|config|archive|unarchive|delete|goal|permission|fork|rename)|interaction-|approval|grant-|project-(create|scratch)|tab-action)/.test(
+        command,
+      ),
+  );
+  if (mutatingSaveCommands.length !== 1 || mutatingSaveCommands[0] !== "file-write") {
+    throw new Error(
+      `saving an edited file did not call only file-write: ${JSON.stringify(saveCommands)}`,
+    );
+  }
+  if (saveCommands.some((command) => /approval|approve/i.test(command))) {
+    throw new Error(
+      `saving an edited file sent an approval command: ${JSON.stringify(saveCommands)}`,
+    );
+  }
   if (!existsSync(freshPath) || readFileSync(freshPath, "utf8") !== "first line\n") {
     throw new Error("the new file was not written to disk");
+  }
+  const savedAudit = await workspace.evaluate(async () => {
+    const reply = await chrome.runtime.sendMessage({
+      type: "baton-request",
+      request: {
+        v: 1,
+        kind: "request",
+        id: 9950,
+        command: "audit",
+        args: { limit: 100 },
+      },
+    });
+    return (reply?.response?.result?.events ?? []) as {
+      action: string;
+      target?: string | null;
+    }[];
+  });
+  if (
+    !savedAudit.some(
+      (event) =>
+        event.action === "file.write" &&
+        typeof event.target === "string" &&
+        event.target.endsWith("fresh.md"),
+    )
+  ) {
+    throw new Error("saving an edited file did not write a file.write audit row");
   }
   await workspace
     .locator("[data-file-results]")

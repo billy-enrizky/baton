@@ -211,6 +211,11 @@ describe("branch chip DOM", () => {
     expect(retry?.textContent?.trim()).toBe("Try again");
     await act(async () => retry?.click());
     expect(retried).toBe(1);
+    // The retry clears the failure and unmounts its button, so focus returns
+    // to the search field instead of falling out of the menu.
+    expect(document.activeElement).toBe(
+      document.querySelector("[data-branch-search]"),
+    );
     await act(async () => root.unmount());
   });
 
@@ -355,6 +360,64 @@ describe("branch chip DOM", () => {
     expect(hint?.getAttribute("aria-busy")).toBe("true");
     expect(hint?.querySelector("[data-spinner]")).not.toBeNull();
     expect(hint?.textContent).toContain("Loading branches...");
+    await act(async () => root.unmount());
+  });
+
+  test("shows the plain load error with Try again and keeps the rows", async () => {
+    let retried = 0;
+    const { root, show } = render();
+    await show(
+      <BranchChip
+        branch="main"
+        open
+        list={list}
+        error="Baton Helper is not responding."
+        onRetryLoad={() => {
+          retried += 1;
+        }}
+        onOpenChange={() => {}}
+        onSearch={() => {}}
+        onSelect={() => {}}
+      />,
+    );
+    const hint = document.querySelector("[data-branch-hint]");
+    const retry = document.querySelector<HTMLButtonElement>(
+      '[data-action="retry-branch-list"]',
+    );
+    expect(hint?.getAttribute("role")).toBe("alert");
+    expect(hint?.getAttribute("data-branch-error")).toBe("true");
+    expect(hint?.textContent).toContain("Baton Helper is not responding.");
+    expect(hint?.querySelector("[data-spinner]")).toBeNull();
+    expect(retry).not.toBeNull();
+    expect(document.querySelectorAll("[data-branch-option]").length).toBeGreaterThan(0);
+    await act(async () => {
+      retry?.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+    });
+    expect(retried).toBe(1);
+    expect(document.activeElement).toBe(
+      document.querySelector("[data-branch-search]"),
+    );
+    await act(async () => root.unmount());
+  });
+
+  test("shows the blocker instead of a load retry when a blocker owns the hint", async () => {
+    const { root, show } = render();
+    await show(
+      <BranchChip
+        branch="main"
+        open
+        list={{ ...list, changed_files: 2 }}
+        error="Baton Helper is not responding."
+        onRetryLoad={() => {}}
+        onOpenChange={() => {}}
+        onSearch={() => {}}
+        onSelect={() => {}}
+      />,
+    );
+    const hint = document.querySelector("[data-branch-hint]");
+    expect(hint?.textContent).toContain("Commit or discard 2 changed files");
+    expect(hint?.getAttribute("data-branch-error")).toBeNull();
+    expect(document.querySelector('[data-action="retry-branch-list"]')).toBeNull();
     await act(async () => root.unmount());
   });
 

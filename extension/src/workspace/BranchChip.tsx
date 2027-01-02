@@ -47,6 +47,7 @@ type BranchChipProps = {
   error: string | null;
   switchError?: string | null;
   onRetry?: () => void;
+  onRetryLoad?: () => void;
   blockedReason?: string | null;
   onOpenChange: (open: boolean) => void;
   onSearch: (query: string) => void;
@@ -62,6 +63,7 @@ export function BranchChip({
   error,
   switchError = null,
   onRetry,
+  onRetryLoad,
   blockedReason = null,
   onOpenChange,
   onSearch,
@@ -143,6 +145,14 @@ export function BranchChip({
     onOpenChange(false);
   }
 
+  // Clearing a failure unmounts the Try again button that held focus, so a
+  // retry click hands focus back to the search field and Escape and typing
+  // keep working while the retry runs.
+  function retryWithFocus(retry: (() => void) | undefined) {
+    retry?.();
+    searchRef.current?.focus();
+  }
+
   function choose(row: BranchRow) {
     if (branchRowBlocked(row, blockers, busy)) return;
     if (row.kind === "local" && row.current) {
@@ -189,9 +199,10 @@ export function BranchChip({
     }
   }
 
+  const loadError = blockers.blocker ? null : error;
   const hint =
     blockers.blocker ??
-    error ??
+    loadError ??
     (loading ? "Loading branches..." : null);
 
   return (
@@ -344,7 +355,7 @@ export function BranchChip({
                   type="button"
                   className="session-error__retry"
                   data-action="retry-branch-switch"
-                  onClick={onRetry}
+                  onClick={() => retryWithFocus(onRetry)}
                 >
                   Try again
                 </button>
@@ -354,12 +365,22 @@ export function BranchChip({
           <p
             className={loading ? "branch-chip__hint loading-line" : "branch-chip__hint"}
             data-branch-hint
-            data-branch-error={error ? "true" : undefined}
-            role={error ? "alert" : loading ? "status" : undefined}
+            data-branch-error={loadError ? "true" : undefined}
+            role={loadError ? "alert" : loading ? "status" : undefined}
             aria-busy={loading || undefined}
           >
             {loading ? <Spinner /> : null}
             {hint}
+            {loadError && onRetryLoad ? (
+              <button
+                type="button"
+                className="session-error__retry"
+                data-action="retry-branch-list"
+                onClick={() => retryWithFocus(onRetryLoad)}
+              >
+                Try again
+              </button>
+            ) : null}
           </p>
         </div>
       ) : null}

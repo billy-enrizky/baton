@@ -2467,6 +2467,295 @@ async function proveChooserRecentRowLock(
   await removeChooserActionGate(workspace);
 }
 
+type BranchListGate = {
+  original: typeof chrome.runtime.sendMessage;
+  hold: boolean;
+  held: Array<{ message: unknown; resolve: (value: unknown) => void }>;
+  seen: Array<{ query: string | null; thread: string | null; cwd: string | null }>;
+};
+
+/// Proves the branch picker's list load is one explicit lifecycle: the picker
+/// shows a spinner for the newest `git-branches` request, a stale success
+/// never clears the newer spinner or paints rows, a transport timeout shows
+/// the plain error with Try again instead of the raw timeout text, and Try
+/// again replays the same query and target.
+async function proveBranchListLoadLifecycle(
+  workspace: import("playwright").Page,
+  projectBranch: string,
+) {
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    const gate: BranchListGate = {
+      original,
+      hold: false,
+      held: [],
+      seen: [],
+    };
+    (window as unknown as { __batonBranchListGate?: BranchListGate }).__batonBranchListGate =
+      gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const request = (
+        message as {
+          request?: { command?: string; args?: Record<string, unknown> };
+        } | null
+      )?.request;
+      if (request?.command === "git-branches") {
+        const args = request.args ?? {};
+        gate.seen.push({
+          query: (args.query as string | undefined) ?? null,
+          thread: (args.thread as string | undefined) ?? null,
+          cwd: (args.cwd as string | undefined) ?? null,
+        });
+        if (gate.hold) {
+          return await new Promise((resolve) => {
+            gate.held.push({ message, resolve });
+          });
+        }
+      }
+      return original(message);
+    }) as typeof runtime.sendMessage;
+  });
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonBranchListGate?: BranchListGate }
+    ).__batonBranchListGate;
+    if (!gate) throw new Error("branch list gate missing");
+    gate.hold = true;
+  });
+  const branchChip = workspace.locator("[data-branch-chip]");
+  await branchChip.locator('[data-action="open-branch-menu"]').click();
+  await workspace.waitForFunction(
+    () => {
+      const gate = (
+        window as unknown as { __batonBranchListGate?: BranchListGate }
+      ).__batonBranchListGate;
+      return gate?.held.length === 1;
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  const loading = await workspace.evaluate(() => {
+    const hint = document.querySelector("[data-branch-hint]");
+    const trigger = document.querySelector<HTMLButtonElement>(
+      '[data-action="open-branch-menu"]',
+    );
+    return {
+      busy: hint?.getAttribute("aria-busy") ?? null,
+      role: hint?.getAttribute("role") ?? null,
+      spinner: hint?.querySelector("[data-spinner]") !== null,
+      text: hint?.textContent?.trim() ?? "",
+      triggerBusy: trigger?.getAttribute("aria-busy") ?? null,
+    };
+  });
+  if (
+    loading.busy !== "true" ||
+    loading.role !== "status" ||
+    !loading.spinner ||
+    !loading.text.includes("Loading branches...") ||
+    loading.triggerBusy !== null
+  ) {
+    throw new Error(
+      `the branch list lost its loading spinner: ${JSON.stringify(loading)}`,
+    );
+  }
+  await workspace.locator("[data-branch-search]").fill("feature");
+  await workspace.waitForFunction(
+    () => {
+      const gate = (
+        window as unknown as { __batonBranchListGate?: BranchListGate }
+      ).__batonBranchListGate;
+      return gate?.held.length === 2;
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonBranchListGate?: BranchListGate }
+    ).__batonBranchListGate;
+    const first = gate?.held.shift();
+    if (!first) throw new Error("missing first held git-branches request");
+    first.resolve({
+      ok: true,
+      response: {
+        ok: true,
+        result: {
+          cwd: "/stale",
+          is_repo: true,
+          current: "main",
+          detached: false,
+          branches: [
+            {
+              name: "stale-only",
+              current: true,
+              upstream: null,
+              committed_at: 1,
+            },
+          ],
+          remotes: [],
+          changed_files: 0,
+          operation: null,
+          conflicts: false,
+          status_error: null,
+          error: null,
+        },
+      },
+    });
+  });
+  await Bun.sleep(200);
+  const afterStale = await workspace.evaluate(() => {
+    const hint = document.querySelector("[data-branch-hint]");
+    const gate = (
+      window as unknown as { __batonBranchListGate?: BranchListGate }
+    ).__batonBranchListGate;
+    return {
+      busy: hint?.getAttribute("aria-busy") ?? null,
+      spinner: hint?.querySelector("[data-spinner]") !== null,
+      staleRow: document.querySelector('[data-branch-option="stale-only"]') !== null,
+      held: gate?.held.length ?? -1,
+    };
+  });
+  if (
+    afterStale.busy !== "true" ||
+    !afterStale.spinner ||
+    afterStale.staleRow ||
+    afterStale.held !== 1
+  ) {
+    throw new Error(
+      `a stale branch list reply cleared the newer spinner or painted: ${JSON.stringify(afterStale)}`,
+    );
+  }
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonBranchListGate?: BranchListGate }
+    ).__batonBranchListGate;
+    const second = gate?.held.shift();
+    if (!second) throw new Error("missing held git-branches request");
+    second.resolve({
+      ok: false,
+      error: "Error: native host timed out (git-branches)",
+    });
+  });
+  await workspace
+    .locator('[data-branch-hint][data-branch-error="true"]')
+    .waitFor({ timeout: 15000 });
+  const failure = await workspace.evaluate(() => {
+    const hint = document.querySelector("[data-branch-hint]");
+    return {
+      text: hint?.textContent?.trim() ?? "",
+      role: hint?.getAttribute("role") ?? null,
+      ariaBusy: hint?.getAttribute("aria-busy") ?? null,
+      spinner: hint?.querySelector("[data-spinner]") !== null,
+      retry: document.querySelector('[data-action="retry-branch-list"]') !== null,
+      globalError: document.querySelector("[data-global-error]")?.textContent ?? "",
+    };
+  });
+  if (
+    !failure.text.includes("Baton Helper is not responding.") ||
+    failure.text.includes("native host timed out") ||
+    failure.role !== "alert" ||
+    failure.ariaBusy !== null ||
+    failure.spinner ||
+    !failure.retry ||
+    failure.globalError.includes("git-branches")
+  ) {
+    throw new Error(
+      `a failed branch list lost its plain error or Try again: ${JSON.stringify(failure)}`,
+    );
+  }
+  if (process.env.BATON_E2E_BRANCH_LIST_RACE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_BRANCH_LIST_RACE_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  const seenBeforeRetry = await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonBranchListGate?: BranchListGate }
+    ).__batonBranchListGate;
+    return gate?.seen ?? [];
+  });
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonBranchListGate?: BranchListGate }
+    ).__batonBranchListGate;
+    if (!gate) throw new Error("branch list gate missing");
+    gate.hold = false;
+  });
+  await workspace.locator('[data-action="retry-branch-list"]').click();
+  await workspace.waitForFunction(
+    () => {
+      const hint = document.querySelector("[data-branch-hint]");
+      return (
+        hint !== null &&
+        hint.getAttribute("data-branch-error") !== "true" &&
+        hint.getAttribute("aria-busy") !== "true" &&
+        document.querySelectorAll("[data-branch-option]").length >= 1
+      );
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  const retried = await workspace.evaluate(() => {
+    const hint = document.querySelector("[data-branch-hint]");
+    const gate = (
+      window as unknown as { __batonBranchListGate?: BranchListGate }
+    ).__batonBranchListGate;
+    return {
+      seen: gate?.seen ?? [],
+      busy: hint?.getAttribute("aria-busy") ?? null,
+      text: hint?.textContent?.trim() ?? "",
+      label:
+        document
+          .querySelector("[data-branch-chip] .branch-chip__label")
+          ?.textContent?.trim() ?? "",
+    };
+  });
+  const failedRequest = seenBeforeRetry[seenBeforeRetry.length - 1];
+  const retriedRequest = retried.seen[retried.seen.length - 1];
+  if (
+    retried.busy !== null ||
+    retried.seen.length !== seenBeforeRetry.length + 1 ||
+    !retriedRequest ||
+    retriedRequest.query !== "feature" ||
+    retriedRequest.query !== failedRequest?.query ||
+    retriedRequest.thread !== failedRequest?.thread ||
+    retriedRequest.cwd !== failedRequest?.cwd ||
+    retried.label !== projectBranch
+  ) {
+    throw new Error(
+      `Try again did not replay the branch list request: ${JSON.stringify({
+        seenBeforeRetry,
+        retried,
+        projectBranch,
+      })}`,
+    );
+  }
+  await workspace.keyboard.press("Escape");
+  await workspace
+    .locator("[data-branch-menu]")
+    .waitFor({ state: "detached", timeout: 15000 });
+  await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonBranchListGate?: BranchListGate }
+    ).__batonBranchListGate;
+    if (gate?.original) {
+      chrome.runtime.sendMessage = gate.original as typeof chrome.runtime.sendMessage;
+    }
+  });
+  await workspace.evaluate(() => {
+    delete (
+      window as unknown as { __batonBranchListGate?: BranchListGate }
+    ).__batonBranchListGate;
+  });
+}
+
 type SetupJobGate = {
   calls: string[];
   opened: string[];
@@ -21861,6 +22150,8 @@ try {
       chrome.runtime.sendMessage = gate.original as typeof chrome.runtime.sendMessage;
     }
   });
+
+  await proveBranchListLoadLifecycle(workspace, projectBranch);
 
   const gitAuditActions = await workspace.evaluate(async () => {
     const reply = await chrome.runtime.sendMessage({

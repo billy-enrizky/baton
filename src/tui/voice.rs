@@ -12,10 +12,20 @@ use crate::speech::{SpeechError, Transcription};
 pub(crate) const NO_RECORDER_HINT: &str =
     "install ffmpeg or set BATON_VOICE_RECORDER, or run /voice <path.wav>";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecorderStop {
+    /// Reads `q` on stdin and finalizes the clip: ffmpeg, and an override
+    /// command such as a wrapped recorder script.
+    StdinQuit,
+    /// Ignores stdin and stops on SIGINT: arecord, rec, and sox.
+    Signal,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RecorderPlan {
     pub program: PathBuf,
     pub args: Vec<String>,
+    pub stop: RecorderStop,
 }
 
 /// Every recorder command that could record, best first, without the output
@@ -37,6 +47,7 @@ pub(crate) fn recorder_plans(
             Some(program) => vec![RecorderPlan {
                 program: PathBuf::from(program),
                 args: parts.map(str::to_string).collect(),
+                stop: RecorderStop::StdinQuit,
             }],
             None => Vec::new(),
         };
@@ -64,6 +75,7 @@ pub(crate) fn recorder_plans(
                         "-ac".into(),
                         "1".into(),
                     ],
+                    stop: RecorderStop::StdinQuit,
                 });
             }
         }
@@ -84,6 +96,7 @@ pub(crate) fn recorder_plans(
                         "-ac".into(),
                         "1".into(),
                     ],
+                    stop: RecorderStop::StdinQuit,
                 });
             }
             if let Some(arecord) = find("arecord") {
@@ -98,6 +111,7 @@ pub(crate) fn recorder_plans(
                         "-c".into(),
                         "1".into(),
                     ],
+                    stop: RecorderStop::Signal,
                 });
             }
         }
@@ -118,6 +132,7 @@ pub(crate) fn recorder_plans(
                         "-ac".into(),
                         "1".into(),
                     ],
+                    stop: RecorderStop::StdinQuit,
                 });
             }
         }
@@ -132,7 +147,10 @@ pub(crate) fn recorder_plans(
                 "16000".into(),
                 "-c".into(),
                 "1".into(),
+                "-b".into(),
+                "16".into(),
             ],
+            stop: RecorderStop::Signal,
         });
     }
     if let Some(sox) = find("sox") {
@@ -145,7 +163,10 @@ pub(crate) fn recorder_plans(
                 "16000".into(),
                 "-c".into(),
                 "1".into(),
+                "-b".into(),
+                "16".into(),
             ],
+            stop: RecorderStop::Signal,
         });
     }
     plans
@@ -164,6 +185,7 @@ pub(crate) fn current_recorder_plans() -> Vec<RecorderPlan> {
 /// the group its descendants still hold open.
 pub(crate) struct RecorderChild {
     child: Child,
+    stop: RecorderStop,
     #[cfg(unix)]
     group: Option<i32>,
 }
@@ -173,7 +195,11 @@ impl RecorderChild {
     /// test's direct spawn; only the child itself is signalled.
     #[cfg(all(test, unix))]
     fn adopted(child: Child) -> Self {
-        Self { child, group: None }
+        Self {
+            child,
+            stop: RecorderStop::StdinQuit,
+            group: None,
+        }
     }
 }
 
@@ -201,6 +227,7 @@ pub(crate) fn spawn_recorder(
     let group = Some(child.id() as i32);
     Ok(RecorderChild {
         child,
+        stop: plan.stop,
         #[cfg(unix)]
         group,
     })
@@ -260,19 +287,25 @@ fn child_survives_startup(child: &mut RecorderChild, grace: Duration) -> bool {
     }
 }
 
-/// Asks the recorder to finish, then stops the recorder this process owns and
-/// every descendant that stayed in its process group, including when the
-/// leader already exited on `q` or on the first signal.
+/// Asks a stdin-driven recorder to finish, then stops the recorder this
+/// process owns and every descendant that stayed in its process group,
+/// including when the leader already exited on `q` or on the first signal. A
+/// signal-driven recorder gets SIGINT at once, so nothing records past the
+/// stop request while the stdin grace would have run.
 pub(crate) fn stop_recorder(recorder: &mut RecorderChild) {
     let child = &mut recorder.child;
-    if let Some(stdin) = child.stdin.as_mut() {
-        let _ = stdin.write_all(b"q\n");
-        let _ = stdin.flush();
-    }
-    let _ = child.stdin.take();
-    if wait_for_exit(child, Duration::from_millis(2500)) {
-        recorder.stop_remaining_group();
-        return;
+    if recorder.stop == RecorderStop::StdinQuit {
+        if let Some(stdin) = child.stdin.as_mut() {
+            let _ = stdin.write_all(b"q\n");
+            let _ = stdin.flush();
+        }
+        let _ = child.stdin.take();
+        if wait_for_exit(child, Duration::from_millis(2500)) {
+            recorder.stop_remaining_group();
+            return;
+        }
+    } else {
+        let _ = child.stdin.take();
     }
     #[cfg(unix)]
     {
@@ -481,10 +514,12 @@ exit 0
             RecorderPlan {
                 program: dying,
                 args: Vec::new(),
+                stop: RecorderStop::StdinQuit,
             },
             RecorderPlan {
                 program: living,
                 args: Vec::new(),
+                stop: RecorderStop::StdinQuit,
             },
         ];
         // A loaded machine can stall a freshly spawned shell past the default
@@ -548,10 +583,30 @@ exit 0
         let rec = plan(&[], &[("rec", "/usr/bin/rec")], "linux").unwrap();
         assert_eq!(rec.program, PathBuf::from("/usr/bin/rec"));
         assert!(rec.args.contains(&"16000".to_string()));
+        assert_eq!(rec.stop, RecorderStop::Signal);
         let sox = plan(&[], &[("sox", "/usr/bin/sox")], "macos").unwrap();
         assert_eq!(sox.program, PathBuf::from("/usr/bin/sox"));
         assert!(sox.args.contains(&"-d".to_string()));
+        assert_eq!(sox.stop, RecorderStop::Signal);
         assert!(plan(&[], &[], "linux").is_none());
+    }
+
+    #[test]
+    fn sox_plans_pin_sixteen_bit_samples() {
+        for (program, os) in [("rec", "linux"), ("sox", "macos")] {
+            let selected = plan(&[], &[(program, "/usr/bin/sox")], os).unwrap();
+            let bits = selected
+                .args
+                .windows(2)
+                .find(|pair| pair[0] == "-b")
+                .expect("a sample width flag");
+            assert_eq!(bits[1], "16", "{program} kept the input sample width");
+            assert_eq!(
+                selected.args.last().map(String::as_str),
+                Some("16"),
+                "the width follows the channel count and precedes the output path"
+            );
+        }
     }
 
     #[test]
@@ -616,6 +671,48 @@ exit 0
 
     #[cfg(unix)]
     #[test]
+    fn stop_recorder_signals_a_signal_driven_recorder_at_once() {
+        let root = tempfile::tempdir().unwrap();
+        let output = root.path().join("out.wav");
+        let ready = root.path().join("signal-ready");
+        let script = root.path().join("signal-recorder");
+        crate::test_support::write_executable(
+            &script,
+            &format!(
+                r#"#!/bin/sh
+[ "$1" = "baton-readiness-probe" ] && exit 0
+printf 'RIFF' > "$1"
+trap 'exit 0' INT
+printf ready > "{}"
+while :; do sleep 0.05; done
+"#,
+                ready.display()
+            ),
+        );
+        let plan = RecorderPlan {
+            program: script,
+            args: Vec::new(),
+            stop: RecorderStop::Signal,
+        };
+        let mut recorder = spawn_recorder(&plan, &output).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !ready.is_file() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready.is_file(), "the signal recorder installed its trap");
+        let started = Instant::now();
+        stop_recorder(&mut recorder);
+        assert!(
+            started.elapsed() < Duration::from_millis(1200),
+            "a signal-driven recorder waited out the stdin grace: {:?}",
+            started.elapsed()
+        );
+        assert!(recorder.child.try_wait().unwrap().is_some());
+        assert_eq!(std::fs::read(&output).unwrap(), b"RIFF");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn stop_recorder_stops_a_descendant_after_the_wrapper_exits() {
         let root = tempfile::tempdir().unwrap();
         let output = root.path().join("out.wav");
@@ -645,6 +742,7 @@ exit 0
         let plan = RecorderPlan {
             program: script,
             args: Vec::new(),
+            stop: RecorderStop::StdinQuit,
         };
         let mut recorder = spawn_recorder(&plan, &output).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);

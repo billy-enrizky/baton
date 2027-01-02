@@ -17184,6 +17184,28 @@ fn handle_key(
         return;
     }
 
+    // The recording hint names Enter and Esc, so those keys stay with the
+    // recorder even while an approval or question waits: Enter must never
+    // grant a tool request behind the recording controls.
+    let voice_recording = state
+        .voice_phase
+        .as_ref()
+        .is_some_and(voice::VoicePhase::is_recording);
+    if voice_recording && voice_stop_key(&key) {
+        stop_voice_recording(state, store);
+        return;
+    }
+    if (voice_recording
+        || matches!(
+            state.voice_phase,
+            Some(voice::VoicePhase::Transcribing { .. })
+        ))
+        && voice_cancel_key(&key)
+    {
+        cancel_voice(state);
+        return;
+    }
+
     if !state.approvals.is_empty() {
         let mut moved = false;
         if let Some(approval) = state.approvals.last_mut() {
@@ -25393,7 +25415,7 @@ fn write_voice_audit(
     audit: &crate::speech::SpeechAudit,
 ) {
     let metadata = audit.metadata_json();
-    if let Ok(event) = crate::audit::event_with_result_and_metadata(
+    let event = match crate::audit::event_with_result_and_metadata(
         crate::audit::TUI_ACTOR,
         environment,
         Some("speech"),
@@ -25403,7 +25425,14 @@ fn write_voice_audit(
         audit.result(),
         Some(&metadata),
     ) {
-        let _ = store.lock().unwrap().append_audit_event(&event);
+        Ok(event) => event,
+        Err(error) => {
+            eprintln!("baton: speech transcription audit event not built: {error}");
+            return;
+        }
+    };
+    if let Err(error) = store.lock().unwrap().append_audit_event(&event) {
+        eprintln!("baton: speech transcription audit row not saved: {error}");
     }
 }
 
@@ -25574,7 +25603,7 @@ fn start_voice_recording_with_plans(
         path: path.clone(),
         child: Arc::clone(&recorder),
     }));
-    state.voice_recorder = Some(recorder);
+    state.voice_recorder = Some(Arc::clone(&recorder));
     state.voice_temp = path.parent().map(std::path::Path::to_path_buf);
     state.voice_cancel = None;
     state.notice = Some(match seconds {
@@ -25582,11 +25611,14 @@ fn start_voice_recording_with_plans(
         None => "recording voice input | enter stops, esc cancels".to_string(),
     });
     // Every recording stops itself at its limit, so a plain `/voice` clip can
-    // never grow past the 8 MiB audio cap.
+    // never grow past the 8 MiB audio cap. The deadline stops the recorder
+    // itself before it queues the event: a UI blocked on an editor or a long
+    // paste must not let the microphone run past the limit.
     let limit = seconds.unwrap_or(MAX_VOICE_SECONDS);
     let sender = state.voice_sender.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(limit));
+        stop_shared_recorder(&recorder);
         let _ = sender.send(voice::VoiceEvent::AutoStop { request });
     });
 }
@@ -26474,13 +26506,9 @@ fn request_remote_host(state: &mut TuiState, action: RemoteHostAction) {
             RemoteHostAction::Off => ("remote-disable", serde_json::json!({})),
             RemoteHostAction::Revoke(id) => ("remote-revoke", serde_json::json!({ "id": id })),
         };
-        let result = crate::remote::local_host_rpc(
-            &home,
-            command,
-            args,
-            std::time::Duration::from_secs(5),
-        )
-        .map_err(|error| error.to_string());
+        let result =
+            crate::remote::local_host_rpc(&home, command, args, std::time::Duration::from_secs(5))
+                .map_err(|error| error.to_string());
         let _ = sender.send(RemoteEvent::Host {
             request,
             action,
@@ -29212,6 +29240,20 @@ fn newline_chord_label(shortcut: SendShortcut) -> &'static str {
     }
 }
 
+/// A plain Enter, with no modifier, stops a live recording: the composer
+/// hint names it, so it must never fall through to an approval or a question.
+fn voice_stop_key(key: &KeyEvent) -> bool {
+    key.code == KeyCode::Enter
+        && !key.modifiers.intersects(
+            KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT | KeyModifiers::SUPER,
+        )
+}
+
+/// A bare Escape cancels a live recording or a transcription in flight.
+fn voice_cancel_key(key: &KeyEvent) -> bool {
+    key.code == KeyCode::Esc && key.modifiers.is_empty()
+}
+
 fn handle_composer_key_inner(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
@@ -29231,23 +29273,11 @@ fn handle_composer_key_inner(
         state.voice_phase,
         Some(voice::VoicePhase::Transcribing { .. })
     );
-    if voice_recording {
-        let plain_enter = key.code == KeyCode::Enter
-            && !key.modifiers.intersects(
-                KeyModifiers::CONTROL
-                    | KeyModifiers::ALT
-                    | KeyModifiers::SHIFT
-                    | KeyModifiers::SUPER,
-            );
-        if plain_enter {
-            stop_voice_recording(state, store);
-            return;
-        }
+    if voice_recording && voice_stop_key(&key) {
+        stop_voice_recording(state, store);
+        return;
     }
-    if (voice_recording || voice_transcribing)
-        && key.code == KeyCode::Esc
-        && key.modifiers.is_empty()
-    {
+    if (voice_recording || voice_transcribing) && voice_cancel_key(&key) {
         cancel_voice(state);
         return;
     }
@@ -118394,6 +118424,7 @@ printf 'hello from voice\n' > "$input.txt"
         let plan = voice::RecorderPlan {
             program: recorder.clone(),
             args: Vec::new(),
+            stop: voice::RecorderStop::StdinQuit,
         };
 
         start_voice_recording_with_plan(&mut state, &plan, None);
@@ -118457,6 +118488,7 @@ printf 'hello from voice\n' > "$input.txt"
         let plan = voice::RecorderPlan {
             program: recorder,
             args: Vec::new(),
+            stop: voice::RecorderStop::StdinQuit,
         };
         start_voice_recording_with_plan(&mut state, &plan, None);
         let request = state
@@ -118490,6 +118522,113 @@ printf 'hello from voice\n' > "$input.txt"
         assert_eq!(state.input, "hello from voice");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn voice_enter_stops_recording_before_a_pending_approval() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_sender, _engine_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let recorder = fake_voice_recorder(home.path());
+        let plan = voice::RecorderPlan {
+            program: recorder,
+            args: Vec::new(),
+            stop: voice::RecorderStop::StdinQuit,
+        };
+        start_voice_recording_with_plan(&mut state, &plan, None);
+        let (respond, mut decision) = tokio::sync::oneshot::channel();
+        state.approvals.push(ApprovalState {
+            thread_id: state.thread.id.clone(),
+            id: "approval-voice".into(),
+            kind: "permissions".into(),
+            summary: "run command".into(),
+            choices: Vec::new(),
+            selected: 0,
+            respond,
+        });
+        handle_key(&mut state, &store, &engine_sender, key(KeyCode::Enter));
+        assert!(
+            matches!(
+                state.voice_phase,
+                Some(voice::VoicePhase::Transcribing { .. })
+            ),
+            "enter stops the recording instead of answering the approval"
+        );
+        assert_eq!(state.approvals.len(), 1, "the approval is still waiting");
+        assert!(
+            decision.try_recv().is_err(),
+            "the approval received no decision"
+        );
+        shutdown_voice_recording(&mut state);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn voice_escape_cancels_before_a_pending_approval() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_sender, _engine_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let recorder = fake_voice_recorder(home.path());
+        let plan = voice::RecorderPlan {
+            program: recorder,
+            args: Vec::new(),
+            stop: voice::RecorderStop::StdinQuit,
+        };
+        start_voice_recording_with_plan(&mut state, &plan, None);
+        let (respond, _) = tokio::sync::oneshot::channel();
+        state.approvals.push(ApprovalState {
+            thread_id: state.thread.id.clone(),
+            id: "approval-voice".into(),
+            kind: "permissions".into(),
+            summary: "run command".into(),
+            choices: Vec::new(),
+            selected: 0,
+            respond,
+        });
+        handle_key(&mut state, &store, &engine_sender, key(KeyCode::Esc));
+        assert!(state.voice_phase.is_none(), "escape cancels the recording");
+        assert_eq!(state.approvals.len(), 1, "the approval is still waiting");
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or_default()
+            .contains("voice recording cancelled"));
+        shutdown_voice_recording(&mut state);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn voice_deadline_stops_the_recorder_without_the_ui() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let recorder = fake_voice_recorder(home.path());
+        let plan = voice::RecorderPlan {
+            program: recorder,
+            args: Vec::new(),
+            stop: voice::RecorderStop::StdinQuit,
+        };
+        start_voice_recording_with_plan(&mut state, &plan, Some(1));
+        let handle = state.voice_recorder.clone().expect("shared recorder");
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            if handle.lock().unwrap().is_none() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the deadline thread never stopped the recorder"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            matches!(state.voice_phase, Some(voice::VoicePhase::Recording(_))),
+            "the recorder stopped before the UI applied the auto stop"
+        );
+        shutdown_voice_recording(&mut state);
+    }
+
     #[test]
     fn voice_start_failure_names_the_recorder() {
         let home = tempfile::tempdir().unwrap();
@@ -118498,6 +118637,7 @@ printf 'hello from voice\n' > "$input.txt"
         let plan = voice::RecorderPlan {
             program: std::path::PathBuf::from("/nonexistent/baton-voice-recorder"),
             args: Vec::new(),
+            stop: voice::RecorderStop::StdinQuit,
         };
         start_voice_recording_with_plan(&mut state, &plan, None);
         assert!(state.voice_phase.is_none());
@@ -118811,6 +118951,7 @@ printf 'hello from voice\n' > "$input.txt"
         let plan = voice::RecorderPlan {
             program: recorder,
             args: Vec::new(),
+            stop: voice::RecorderStop::StdinQuit,
         };
         start_voice_recording_with_plan(&mut state, &plan, None);
         let deadline = Instant::now() + Duration::from_secs(5);

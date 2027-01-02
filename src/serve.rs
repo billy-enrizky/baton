@@ -2974,7 +2974,7 @@ fn record_speech_transcribe_audit(
         .map(EnginePool::environment)
         .unwrap_or_else(|| "unclaimed".into());
     let metadata = audit.metadata_json();
-    if let Ok(event) = crate::audit::grant_event_with_result_and_metadata(
+    let event = match crate::audit::grant_event_with_result_and_metadata(
         &grant.grant_id,
         &environment,
         Some("speech"),
@@ -2984,7 +2984,14 @@ fn record_speech_transcribe_audit(
         audit.result(),
         Some(&metadata),
     ) {
-        let _ = store.append_audit_event(&event);
+        Ok(event) => event,
+        Err(error) => {
+            eprintln!("baton: speech transcription audit event not built: {error}");
+            return;
+        }
+    };
+    if let Err(error) = store.append_audit_event(&event) {
+        eprintln!("baton: speech transcription audit row not saved: {error}");
     }
 }
 
@@ -4715,10 +4722,7 @@ fn handle_socket_line_full(
         let args = value.get("args").and_then(Value::as_object);
         let port = match args.and_then(|args| args.get("port")) {
             None | Some(Value::Null) => None,
-            Some(value) => match value
-                .as_u64()
-                .filter(|port| *port <= u16::MAX as u64)
-            {
+            Some(value) => match value.as_u64().filter(|port| *port <= u16::MAX as u64) {
                 Some(port) => Some(port as u16),
                 None => {
                     return error_response(

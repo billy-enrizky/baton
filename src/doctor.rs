@@ -1636,6 +1636,7 @@ mod tests {
         let value = to_json(&unread);
         assert_eq!(value["resources"]["memory_level"], "unknown");
         assert_eq!(value["resources"]["disk_level"], "unknown");
+        assert_eq!(value["resources"]["cpu_level"], "unknown");
         assert_eq!(value["resources"]["worst_level"], "unknown");
         assert_eq!(value["pressure"]["memory_level"], "unknown");
         assert_eq!(value["pressure"]["disk_level"], "unknown");

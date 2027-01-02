@@ -1523,6 +1523,7 @@ redact::tests::every_occurrence_is_replaced	0.005
 redact::tests::replaces_a_configured_secret	0.005
 redact::tests::short_values_are_not_secrets	0.005
 redact::tests::the_longest_secret_wins_when_one_contains_another	0.005
+resources::tests::a_held_raise_keeps_its_badge_part_without_a_reading	0.005
 resources::tests::a_hovering_value_keeps_its_level_until_it_clears_the_dead_band	0.005
 resources::tests::badge_names_cpu_pressure	0.005
 resources::tests::badge_names_only_the_kinds_under_pressure	0.005

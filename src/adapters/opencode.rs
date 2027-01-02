@@ -1419,6 +1419,7 @@ fn form_question_prompts(form: &Value) -> Vec<QuestionPrompt> {
                     || options.is_empty(),
                 options,
                 multi_select,
+                max_selections: None,
                 secret: false,
                 single_line: false,
             })

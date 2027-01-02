@@ -26,6 +26,8 @@ import {
   questionAnswerPayload,
   questionDraftAnswers,
   questionDraftReady,
+  questionDraftSelectionCount,
+  questionDraftWithinSelections,
   resetInteractionAnswers,
   resetInteractionRoster,
   type QuestionDraft,
@@ -79,6 +81,12 @@ const multiCustom: QuestionPrompt = {
   ...singleCustom,
   id: "m",
   multi_select: true,
+};
+
+const cappedMulti: QuestionPrompt = {
+  ...multiCustom,
+  id: "c",
+  max_selections: 1,
 };
 
 function draft(selected: string[], custom = ""): QuestionDraft {
@@ -150,6 +158,70 @@ describe("question answer drafts", () => {
     expect(both).toEqual(draft(["alpha", "beta"]));
     expect(pickQuestionOption(multiCustom, both, "alpha")).toEqual(draft(["beta"]));
     expect(pickQuestionOption(multiCustom, draft(["beta"]), "beta")).toEqual(draft([]));
+  });
+
+  it("caps a multi-select draft at its max selections", () => {
+    const first = pickQuestionOption(cappedMulti, undefined, "alpha");
+    expect(first).toEqual(draft(["alpha"]));
+    expect(pickQuestionOption(cappedMulti, first, "beta")).toEqual(draft(["alpha"]));
+    expect(questionDraftSelectionCount(cappedMulti, draft(["alpha", "beta"]))).toBe(2);
+    expect(questionDraftWithinSelections(cappedMulti, draft(["alpha", "beta"]))).toBe(false);
+    expect(questionDraftWithinSelections(cappedMulti, draft(["alpha"]))).toBe(true);
+    expect(questionDraftWithinSelections(cappedMulti, draft([], "own path"))).toBe(true);
+    expect(questionDraftSelectionCount(cappedMulti, draft(["alpha"], "Beta"))).toBe(2);
+    expect(questionDraftWithinSelections(cappedMulti, draft(["alpha"], "Beta"))).toBe(false);
+    expect(questionDraftWithinSelections(cappedMulti, draft(["alpha"], "beta"))).toBe(false);
+    expect(
+      questionAnswerPayload(
+        { ...QUESTION, questions: [cappedMulti] },
+        { c: draft(["alpha"], "Beta") },
+        "key-cap-label",
+      ),
+    ).toBeNull();
+    expect(questionDraftWithinSelections(cappedMulti, draft(["alpha"], "own path"))).toBe(true);
+    expect(
+      questionDraftReady(
+        { ...QUESTION, questions: [cappedMulti] },
+        { c: draft(["alpha", "beta"]) },
+      ),
+    ).toBe(false);
+    expect(
+      questionAnswerPayload(
+        { ...QUESTION, questions: [cappedMulti] },
+        { c: draft(["alpha", "beta"]) },
+        "key-cap-over",
+      ),
+    ).toBeNull();
+    expect(
+      questionAnswerPayload(
+        { ...QUESTION, questions: [cappedMulti] },
+        { c: draft(["alpha"], "own path") },
+        "key-cap-ok",
+      ),
+    ).toEqual({
+      kind: "question",
+      requestId: "question-1",
+      answers: { c: ["alpha", "own path"] },
+      idempotencyKey: "key-cap-ok",
+    });
+    expect(pickQuestionOption(cappedMulti, first, "alpha")).toEqual(draft([]));
+  });
+
+  it("treats a null max selections as uncapped", () => {
+    const uncapped = { ...multiCustom, max_selections: null };
+    expect(questionDraftWithinSelections(uncapped, draft(["alpha", "beta"]))).toBe(true);
+    expect(
+      questionAnswerPayload(
+        { ...QUESTION, questions: [uncapped] },
+        { m: draft(["alpha", "beta"]) },
+        "key-top",
+      ),
+    ).toEqual({
+      kind: "question",
+      requestId: "question-1",
+      answers: { m: ["alpha", "beta"] },
+      idempotencyKey: "key-top",
+    });
   });
 
   it("clears custom text when a single-select option is picked", () => {

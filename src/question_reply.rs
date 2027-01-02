@@ -72,6 +72,7 @@ mod tests {
             ],
             allow_custom: true,
             multi_select: true,
+            max_selections: None,
             secret,
             single_line: false,
         }

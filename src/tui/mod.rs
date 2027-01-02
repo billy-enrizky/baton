@@ -17097,8 +17097,12 @@ fn handle_key(
             let question = state.questions.last_mut().expect("question checked above");
             question_key(question, key)
         };
-        if let QuestionKey::Answer(answer) = outcome {
-            finish_question_answers(state, store, engine_command_sender, answer);
+        match outcome {
+            QuestionKey::Answer(answer) => {
+                finish_question_answers(state, store, engine_command_sender, answer);
+            }
+            QuestionKey::Notice(notice) => state.notice = Some(notice),
+            QuestionKey::None => {}
         }
         return;
     }
@@ -50268,6 +50272,7 @@ fn decision_for_choice(choice: &ApprovalChoice) -> ApprovalDecision {
 enum QuestionKey {
     None,
     Answer(Vec<String>),
+    Notice(String),
 }
 
 fn question_key(question: &mut QuestionState, key: KeyEvent) -> QuestionKey {
@@ -50326,6 +50331,13 @@ fn question_key(question: &mut QuestionState, key: KeyEvent) -> QuestionKey {
                     Vec::new()
                 };
                 answers.push(answer);
+                // Custom text that names another listed option counts toward
+                // the cap, so a capped prompt refuses it instead of sending an
+                // answer the host would reject.
+                if let Some(notice) = selection_cap_refusal(prompt, &answers) {
+                    question.custom = Some(custom);
+                    return QuestionKey::Notice(notice);
+                }
                 return QuestionKey::Answer(answers);
             }
             KeyCode::Backspace => {
@@ -50383,6 +50395,11 @@ fn question_key(question: &mut QuestionState, key: KeyEvent) -> QuestionKey {
                 .position(|index| *index == question.selected)
             {
                 question.toggled.remove(position);
+            } else if let Some(max) = question.questions[question.index]
+                .max_selections
+                .filter(|max| question.toggled.len() >= *max)
+            {
+                return QuestionKey::Notice(selection_cap_notice(max));
             } else {
                 question.toggled.push(question.selected);
             }
@@ -50418,6 +50435,20 @@ fn question_key(question: &mut QuestionState, key: KeyEvent) -> QuestionKey {
         _ => {}
     }
     QuestionKey::None
+}
+
+fn selection_cap_notice(max: usize) -> String {
+    format!(
+        "choose at most {max} option{}",
+        if max == 1 { "" } else { "s" }
+    )
+}
+
+/// The refusal when an answer names more listed options than the prompt's
+/// selection cap allows; `None` when the answer stays inside its cap.
+fn selection_cap_refusal(prompt: &QuestionPrompt, answers: &[String]) -> Option<String> {
+    let max = prompt.max_selections?;
+    (prompt.listed_answer_count(answers) > max).then(|| selection_cap_notice(max))
 }
 
 fn question_selected_answers(question: &QuestionState) -> Vec<String> {
@@ -51012,30 +51043,43 @@ fn draw_question(
             ));
         }
     }
+    // A capped multi-select prompt names its limit so the toggle refusal is
+    // never a silent no-op.
+    let cap = prompt
+        .max_selections
+        .filter(|_| prompt.multi_select)
+        .map(|max| format!(" (up to {max})"))
+        .unwrap_or_default();
     let (footer, compact) = if question.custom.is_some() && prompt.single_line {
         (
-            "type an answer, enter submit, esc",
-            "type an answer, enter, esc",
+            "type an answer, enter submit, esc".to_string(),
+            "type an answer, enter, esc".to_string(),
         )
     } else if question.custom.is_some() {
         (
-            "type an answer, enter submit, shift+enter newline, esc",
-            "type an answer, enter, shift+enter, esc",
+            "type an answer, enter submit, shift+enter newline, esc".to_string(),
+            "type an answer, enter, shift+enter, esc".to_string(),
         )
     } else if prompt.multi_select && prompt.allow_custom {
         (
-            "space toggle, enter submit, esc type an answer",
-            "space toggle, enter, esc custom",
+            format!("space toggle{cap}, enter submit, esc type an answer"),
+            format!("space toggle{cap}, enter, esc custom"),
         )
     } else if prompt.multi_select {
-        ("space toggle, enter submit", "space toggle, enter")
+        (
+            format!("space toggle{cap}, enter submit"),
+            format!("space toggle{cap}, enter"),
+        )
     } else if prompt.allow_custom {
         (
-            "up/down select, enter answer, esc type an answer",
-            "up/down, enter, esc custom",
+            "up/down select, enter answer, esc type an answer".to_string(),
+            "up/down, enter, esc custom".to_string(),
         )
     } else {
-        ("up/down select, enter answer", "up/down, enter")
+        (
+            "up/down select, enter answer".to_string(),
+            "up/down, enter".to_string(),
+        )
     };
     let footer = if text.pages > 1 {
         format!(
@@ -59423,6 +59467,7 @@ mod tests {
             }],
             allow_custom: false,
             multi_select: false,
+            max_selections: None,
             secret: false,
             single_line: false,
         };
@@ -59499,6 +59544,7 @@ mod tests {
                 }],
                 allow_custom: false,
                 multi_select: false,
+                max_selections: None,
                 secret: false,
                 single_line: false,
             }],
@@ -59879,6 +59925,7 @@ mod tests {
                 options,
                 allow_custom: false,
                 multi_select: false,
+                max_selections: None,
                 secret: false,
                 single_line: false,
             }],
@@ -59951,6 +59998,7 @@ mod tests {
                 ],
                 allow_custom: false,
                 multi_select: false,
+                max_selections: None,
                 secret: false,
                 single_line: false,
             }],
@@ -60006,6 +60054,7 @@ mod tests {
                 options,
                 allow_custom: true,
                 multi_select: false,
+                max_selections: None,
                 secret: false,
                 single_line: false,
             }],
@@ -60053,6 +60102,7 @@ mod tests {
                 }],
                 allow_custom: false,
                 multi_select: false,
+                max_selections: None,
                 secret: false,
                 single_line: false,
             }],
@@ -60121,6 +60171,7 @@ mod tests {
                         ],
                         allow_custom: false,
                         multi_select: false,
+                        max_selections: None,
                         secret: false,
                         single_line: false,
                     },
@@ -60142,6 +60193,7 @@ mod tests {
                         ],
                         allow_custom: false,
                         multi_select: false,
+                        max_selections: None,
                         secret: false,
                         single_line: false,
                     },
@@ -60241,6 +60293,7 @@ mod tests {
                     ],
                     allow_custom: false,
                     multi_select: false,
+                    max_selections: None,
                     secret: false,
                     single_line: false,
                 }],
@@ -60303,6 +60356,7 @@ mod tests {
                     options: Vec::new(),
                     allow_custom: true,
                     multi_select: false,
+                    max_selections: None,
                     secret: true,
                     single_line: false,
                 }],
@@ -60361,6 +60415,7 @@ mod tests {
                 options: Vec::new(),
                 allow_custom: true,
                 multi_select: false,
+                max_selections: None,
                 secret: false,
                 single_line: false,
             }],
@@ -60411,6 +60466,7 @@ mod tests {
                 options: Vec::new(),
                 allow_custom: true,
                 multi_select: false,
+                max_selections: None,
                 secret: false,
                 single_line: false,
             }],
@@ -60477,6 +60533,7 @@ mod tests {
                     }],
                     allow_custom: false,
                     multi_select: false,
+                    max_selections: None,
                     secret: false,
                     single_line: false,
                 }],
@@ -60561,6 +60618,7 @@ mod tests {
                     options: Vec::new(),
                     allow_custom: true,
                     multi_select: false,
+                    max_selections: None,
                     secret,
                     single_line: false,
                 }],
@@ -60815,6 +60873,7 @@ mod tests {
             }],
             allow_custom: true,
             multi_select: false,
+            max_selections: None,
             secret: true,
             single_line: false,
         };
@@ -60908,6 +60967,7 @@ mod tests {
                 }],
                 allow_custom: false,
                 multi_select: false,
+                max_selections: None,
                 secret: false,
                 single_line: false,
             }],
@@ -60944,6 +61004,7 @@ mod tests {
                 }],
                 allow_custom: true,
                 multi_select: false,
+                max_selections: None,
                 secret: true,
                 single_line: false,
             }],
@@ -61005,6 +61066,7 @@ mod tests {
                     }],
                     allow_custom: true,
                     multi_select: false,
+                    max_selections: None,
                     secret: true,
                     single_line: false,
                 }],
@@ -61069,6 +61131,7 @@ mod tests {
             ],
             allow_custom: false,
             multi_select: false,
+            max_selections: None,
             secret: false,
             single_line: false,
         };
@@ -61122,6 +61185,7 @@ mod tests {
                     }],
                     allow_custom: true,
                     multi_select: false,
+                    max_selections: None,
                     secret: false,
                     single_line: false,
                 }],
@@ -61186,6 +61250,7 @@ mod tests {
                     options: Vec::new(),
                     allow_custom: true,
                     multi_select: false,
+                    max_selections: None,
                     secret: false,
                     single_line: false,
                 }],
@@ -61261,6 +61326,7 @@ mod tests {
                     options: Vec::new(),
                     allow_custom: true,
                     multi_select: false,
+                    max_selections: None,
                     secret: false,
                     single_line: true,
                 }],
@@ -61335,6 +61401,7 @@ mod tests {
                     options: Vec::new(),
                     allow_custom: true,
                     multi_select: false,
+                    max_selections: None,
                     secret: false,
                     single_line: true,
                 }],
@@ -61383,6 +61450,7 @@ mod tests {
                 options: Vec::new(),
                 allow_custom: true,
                 multi_select: false,
+                max_selections: None,
                 secret: false,
                 single_line: true,
             }],
@@ -61427,6 +61495,7 @@ mod tests {
                         }],
                         allow_custom: false,
                         multi_select: false,
+                        max_selections: None,
                         secret: false,
                         single_line: false,
                     },
@@ -61441,6 +61510,7 @@ mod tests {
                         }],
                         allow_custom: false,
                         multi_select: false,
+                        max_selections: None,
                         secret: false,
                         single_line: false,
                     },
@@ -61496,6 +61566,7 @@ mod tests {
                 options: Vec::new(),
                 allow_custom: true,
                 multi_select: false,
+                max_selections: None,
                 secret: false,
                 single_line: false,
             }],
@@ -61529,6 +61600,7 @@ mod tests {
                 options: Vec::new(),
                 allow_custom: true,
                 multi_select: false,
+                max_selections: None,
                 secret: false,
                 single_line: false,
             }],
@@ -61590,6 +61662,7 @@ mod tests {
                     ],
                     allow_custom: false,
                     multi_select: true,
+                    max_selections: None,
                     secret: false,
                     single_line: false,
                 }],
@@ -61662,6 +61735,223 @@ mod tests {
         assert!(state.questions.is_empty());
     }
 
+    fn question_state(
+        state: &mut TuiState,
+        prompt: QuestionPrompt,
+    ) -> tokio::sync::oneshot::Receiver<Vec<QuestionAnswer>> {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let thread_id = state.thread.id.clone();
+        apply_turn_event_for_thread(
+            state,
+            thread_id,
+            TurnEvent::QuestionRequest {
+                id: "capped-question".into(),
+                questions: vec![prompt],
+                source: None,
+                respond: sender,
+            },
+        );
+        receiver
+    }
+
+    fn capped_multi_select_prompt(
+        max_selections: Option<usize>,
+        allow_custom: bool,
+    ) -> QuestionPrompt {
+        QuestionPrompt {
+            id: "files".into(),
+            header: "Files".into(),
+            question: "Which files?".into(),
+            options: vec![
+                QuestionOption {
+                    id: String::new(),
+                    label: "Readme".into(),
+                    description: String::new(),
+                },
+                QuestionOption {
+                    id: String::new(),
+                    label: "CI".into(),
+                    description: String::new(),
+                },
+                QuestionOption {
+                    id: String::new(),
+                    label: "Installer".into(),
+                    description: String::new(),
+                },
+            ],
+            allow_custom,
+            multi_select: true,
+            max_selections,
+            secret: false,
+            single_line: false,
+        }
+    }
+
+    fn multi_select_question_state(
+        state: &mut TuiState,
+        max_selections: Option<usize>,
+    ) -> tokio::sync::oneshot::Receiver<Vec<QuestionAnswer>> {
+        question_state(state, capped_multi_select_prompt(max_selections, false))
+    }
+
+    #[test]
+    fn question_picker_caps_a_multi_select_prompt_at_its_max_items() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut receiver = multi_select_question_state(&mut state, Some(1));
+        let key = |code| KeyEvent {
+            code,
+            modifiers: KeyModifiers::empty(),
+            kind: KeyEventKind::Press,
+            state: crossterm::event::KeyEventState::empty(),
+        };
+
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(
+            text.contains("space toggle (up to 1), enter submit"),
+            "{text}"
+        );
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char(' ')),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Down),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char(' ')),
+        );
+        assert_eq!(state.notice.as_deref(), Some("choose at most 1 option"));
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(text.contains("[x] Readme"), "{text}");
+        assert!(text.contains("[ ] CI"), "{text}");
+        assert!(receiver.try_recv().is_err(), "the question is still open");
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Home),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char(' ')),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Down),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char(' ')),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        let answers = receiver.try_recv().unwrap();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].answers, vec!["CI".to_string()]);
+    }
+
+    #[test]
+    fn a_capped_multi_select_refuses_custom_text_that_names_another_option() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut receiver = question_state(&mut state, capped_multi_select_prompt(Some(1), true));
+        let key = |code| KeyEvent {
+            code,
+            modifiers: KeyModifiers::empty(),
+            kind: KeyEventKind::Press,
+            state: crossterm::event::KeyEventState::empty(),
+        };
+        let press = |state: &mut TuiState, code| {
+            handle_key(state, &store, &engine_command_sender, key(code));
+        };
+
+        press(&mut state, KeyCode::Char(' '));
+        press(&mut state, KeyCode::Esc);
+        press(&mut state, KeyCode::Char('C'));
+        press(&mut state, KeyCode::Char('I'));
+        press(&mut state, KeyCode::Enter);
+        assert_eq!(state.notice.as_deref(), Some("choose at most 1 option"));
+        assert!(
+            receiver.try_recv().is_err(),
+            "the over-cap answer is not sent"
+        );
+        assert_eq!(
+            state
+                .questions
+                .last()
+                .and_then(|question| question.custom.as_deref()),
+            Some("CI"),
+            "the refused custom draft stays editable"
+        );
+
+        press(&mut state, KeyCode::Backspace);
+        press(&mut state, KeyCode::Backspace);
+        for character in "notes".chars() {
+            press(&mut state, KeyCode::Char(character));
+        }
+        press(&mut state, KeyCode::Enter);
+        let answers = receiver.try_recv().unwrap();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(
+            answers[0].answers,
+            vec!["Readme".to_string(), "notes".to_string()],
+            "custom text that names no option rides beside the cap"
+        );
+    }
+
+    #[test]
+    fn a_two_choice_cap_reports_the_plural_limit() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let _receiver = multi_select_question_state(&mut state, Some(2));
+        let key = |code| KeyEvent {
+            code,
+            modifiers: KeyModifiers::empty(),
+            kind: KeyEventKind::Press,
+            state: crossterm::event::KeyEventState::empty(),
+        };
+        let press = |state: &mut TuiState, code| {
+            handle_key(state, &store, &engine_command_sender, key(code));
+        };
+        press(&mut state, KeyCode::Char(' '));
+        press(&mut state, KeyCode::Down);
+        press(&mut state, KeyCode::Char(' '));
+        press(&mut state, KeyCode::Down);
+        press(&mut state, KeyCode::Char(' '));
+        assert_eq!(state.notice.as_deref(), Some("choose at most 2 options"));
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(text.contains("[x] Readme"), "{text}");
+        assert!(text.contains("[x] CI"), "{text}");
+        assert!(text.contains("[ ] Installer"), "{text}");
+    }
+
     #[test]
     fn child_question_overlay_names_the_child_and_lists_options() {
         let home = tempfile::tempdir().unwrap();
@@ -61691,6 +61981,7 @@ mod tests {
                     ],
                     allow_custom: true,
                     multi_select: false,
+                    max_selections: None,
                     secret: false,
                     single_line: false,
                 }],
@@ -61732,6 +62023,7 @@ mod tests {
                     options: Vec::new(),
                     allow_custom: true,
                     multi_select: false,
+                    max_selections: None,
                     secret: true,
                     single_line: false,
                 }],
@@ -61794,6 +62086,7 @@ mod tests {
                     ],
                     allow_custom: true,
                     multi_select: false,
+                    max_selections: None,
                     secret: false,
                     single_line: false,
                 }],
@@ -70953,6 +71246,7 @@ mod tests {
                     ],
                     allow_custom,
                     multi_select,
+                    max_selections: None,
                     secret: false,
                     single_line: false,
                 })

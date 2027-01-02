@@ -466,6 +466,7 @@ fn question_prompts(params: &Value) -> Vec<QuestionPrompt> {
                     .get("multiSelect")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                max_selections: None,
                 secret: question
                     .get("isSecret")
                     .and_then(Value::as_bool)
@@ -3248,6 +3249,7 @@ mod tests {
             options: vec![QuestionOption::with_id("option-0", "Strict", "Tight")],
             allow_custom: false,
             multi_select: false,
+            max_selections: None,
             secret: false,
             single_line: false,
         }];
@@ -3343,6 +3345,7 @@ mod tests {
                 options: Vec::new(),
                 allow_custom: true,
                 multi_select: false,
+                max_selections: None,
                 secret: false,
                 single_line: false,
             },
@@ -3353,6 +3356,7 @@ mod tests {
                 options: Vec::new(),
                 allow_custom: true,
                 multi_select: false,
+                max_selections: None,
                 secret: false,
                 single_line: false,
             },

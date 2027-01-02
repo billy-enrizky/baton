@@ -374,6 +374,7 @@ import {
   pruneInteractionAnswers,
   questionAnswerPayload,
   questionDraftReady,
+  questionDraftSelectionCount,
   resetInteractionAnswers,
   resetInteractionRoster,
   type InteractionAnswerPayload,
@@ -3636,10 +3637,12 @@ export function App() {
     const reducedMotion =
       typeof window.matchMedia === "function" &&
       window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    // A capped option button can be disabled, and a disabled control cannot
+    // take focus; keep the focus target on a control that can receive it.
     const control = card.querySelector<HTMLElement>(
       ask.kind === "approval"
-        ? '[data-action="approval-choice"]'
-        : '[data-action="question-option"], [data-action="question-custom"]',
+        ? '[data-action="approval-choice"]:not(:disabled)'
+        : '[data-action="question-option"]:not(:disabled), [data-action="question-custom"]:not(:disabled)',
     );
     // A tall question section can leave its first choice above the viewport
     // when the whole section is centered.
@@ -13276,52 +13279,70 @@ export function App() {
                     data-question-id={question.request_id}
                     aria-busy={view.busy || undefined}
                   >
-                    {question.questions.map((prompt) => (
-                      <fieldset key={prompt.id}>
-                        <legend>{prompt.header}</legend>
-                        <p>{prompt.question}</p>
-                        <div className="section-header__actions">
-                          {prompt.options.map((option) => (
-                            <button
-                              key={option.id}
-                              type="button"
-                              data-action="question-option"
-                              data-prompt={prompt.id}
-                              data-option={option.id}
-                              disabled={view.busy}
-                              aria-pressed={(
-                                answers[question.request_id]?.[prompt.id]?.selected ?? []
-                              ).includes(option.id)}
-                              onClick={() =>
-                                updateQuestionDraft(question.request_id, prompt.id, (draft) =>
-                                  pickQuestionOption(prompt, draft, option.id),
-                                )
-                              }
-                            >
-                              {option.label}
-                            </button>
-                          ))}
-                        </div>
-                        {prompt.allow_custom ? (
-                          <label>
-                            Custom answer
-                            <input
-                              type={prompt.secret ? "password" : "text"}
-                              data-action="question-custom"
-                              data-prompt={prompt.id}
-                              disabled={view.busy}
-                              value={answers[question.request_id]?.[prompt.id]?.custom ?? ""}
-                              onChange={(event) => {
-                                const text = event.target.value;
-                                updateQuestionDraft(question.request_id, prompt.id, (draft) =>
-                                  editQuestionCustom(prompt, draft, text),
-                                );
-                              }}
-                            />
-                          </label>
-                        ) : null}
-                      </fieldset>
-                    ))}
+                    {question.questions.map((prompt) => {
+                      const promptDraft = answers[question.request_id]?.[prompt.id];
+                      const selectionLimit =
+                        prompt.multi_select &&
+                        typeof prompt.max_selections === "number"
+                          ? prompt.max_selections
+                          : null;
+                      const atSelectionLimit =
+                        selectionLimit !== null &&
+                        questionDraftSelectionCount(prompt, promptDraft) >= selectionLimit;
+                      return (
+                        <fieldset key={prompt.id}>
+                          <legend>{prompt.header}</legend>
+                          <p>{prompt.question}</p>
+                          {selectionLimit !== null ? (
+                            <p className="interaction-hint" data-question-cap={selectionLimit}>
+                              Choose up to {selectionLimit} option
+                              {selectionLimit === 1 ? "" : "s"}.
+                            </p>
+                          ) : null}
+                          <div className="section-header__actions">
+                            {prompt.options.map((option) => {
+                              const selected = (promptDraft?.selected ?? []).includes(option.id);
+                              return (
+                                <button
+                                  key={option.id}
+                                  type="button"
+                                  data-action="question-option"
+                                  data-prompt={prompt.id}
+                                  data-option={option.id}
+                                  disabled={view.busy || (atSelectionLimit && !selected)}
+                                  aria-pressed={selected}
+                                  onClick={() =>
+                                    updateQuestionDraft(question.request_id, prompt.id, (draft) =>
+                                      pickQuestionOption(prompt, draft, option.id),
+                                    )
+                                  }
+                                >
+                                  {option.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          {prompt.allow_custom ? (
+                            <label>
+                              Custom answer
+                              <input
+                                type={prompt.secret ? "password" : "text"}
+                                data-action="question-custom"
+                                data-prompt={prompt.id}
+                                disabled={view.busy}
+                                value={promptDraft?.custom ?? ""}
+                                onChange={(event) => {
+                                  const text = event.target.value;
+                                  updateQuestionDraft(question.request_id, prompt.id, (draft) =>
+                                    editQuestionCustom(prompt, draft, text),
+                                  );
+                                }}
+                              />
+                            </label>
+                          ) : null}
+                        </fieldset>
+                      );
+                    })}
                     <button
                       type="button"
                       data-action="answer-question"

@@ -1383,6 +1383,7 @@ fn xai_question_prompts(params: &Value) -> Vec<QuestionPrompt> {
                     .get("multiSelect")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                max_selections: None,
                 secret: false,
                 single_line: false,
             })
@@ -1555,6 +1556,7 @@ fn antigravity_elicitation_form(params: &Value) -> Option<ElicitationForm> {
                 options: Vec::new(),
                 allow_custom: true,
                 multi_select: false,
+                max_selections: None,
                 secret: false,
                 single_line,
             });
@@ -1619,6 +1621,15 @@ fn antigravity_elicitation_form(params: &Value) -> Option<ElicitationForm> {
             field.get("type").and_then(Value::as_str) == Some("string")
                 && field.get("title").and_then(Value::as_str) == Some("Other")
         });
+        // A multi-select array whose `maxItems` is lower than its option count
+        // caps how many options one answer may pick; zero leaves no answer.
+        let max_items = field
+            .get("maxItems")
+            .and_then(Value::as_u64)
+            .and_then(|value| usize::try_from(value).ok());
+        if multi && max_items == Some(0) {
+            return None;
+        }
         questions.push(QuestionPrompt {
             id: id.clone(),
             header: format!("Question {}", position + 1),
@@ -1634,6 +1645,7 @@ fn antigravity_elicitation_form(params: &Value) -> Option<ElicitationForm> {
                 .collect(),
             allow_custom: other,
             multi_select: multi,
+            max_selections: max_items.filter(|max| multi && *max < entries.len()),
             secret: false,
             single_line: false,
         });
@@ -1742,6 +1754,7 @@ fn antigravity_question_prompts(params: &Value) -> Vec<QuestionPrompt> {
         options,
         allow_custom: false,
         multi_select: false,
+        max_selections: None,
         secret: false,
         single_line: false,
     }]
@@ -10304,6 +10317,7 @@ mod tests {
             options: Vec::new(),
             allow_custom: false,
             multi_select: false,
+            max_selections: None,
             secret: false,
             single_line: false,
         }];
@@ -10394,6 +10408,7 @@ mod tests {
             options: Vec::new(),
             allow_custom: false,
             multi_select: false,
+            max_selections: None,
             secret: false,
             single_line: false,
         }];
@@ -10466,6 +10481,7 @@ mod tests {
             options: Vec::new(),
             allow_custom: false,
             multi_select: false,
+            max_selections: None,
             secret: false,
             single_line: false,
         }];
@@ -10529,6 +10545,64 @@ mod tests {
         assert_eq!(second.question, "Pick files");
         assert!(second.multi_select);
         assert!(second.allow_custom);
+    }
+
+    fn capped_elicitation_params(max_items: Value) -> Value {
+        json!({
+            "mode": "form",
+            "message": "Pick one tool",
+            "requestedSchema": {
+                "properties": {
+                    "q1": {
+                        "type": "array",
+                        "title": "Pick one tool",
+                        "maxItems": max_items,
+                        "items": {
+                            "anyOf": [
+                                { "const": "a", "title": "A" },
+                                { "const": "b", "title": "B" },
+                                { "const": "c", "title": "C" }
+                            ]
+                        }
+                    },
+                    "q2": {
+                        "type": "string",
+                        "title": "Which approach?",
+                        "oneOf": [
+                            { "const": "1", "title": "Simple" },
+                            { "const": "2", "title": "Safe" }
+                        ]
+                    }
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn antigravity_elicitation_form_reads_max_items_for_a_multi_choice_field() {
+        let capped =
+            antigravity_elicitation_form(&capped_elicitation_params(json!(1))).expect("form");
+        assert_eq!(capped.questions[0].max_selections, Some(1));
+        assert!(capped.questions[0].multi_select);
+        assert_eq!(
+            capped.questions[1].max_selections, None,
+            "a single-select field has no selection cap"
+        );
+
+        let wide =
+            antigravity_elicitation_form(&capped_elicitation_params(json!(3))).expect("form");
+        assert_eq!(
+            wide.questions[0].max_selections, None,
+            "maxItems equal to the option count is no cap"
+        );
+
+        let unlimited = antigravity_elicitation_form(&capped_elicitation_params(Value::Null));
+        assert_eq!(unlimited.expect("form").questions[0].max_selections, None);
+
+        assert!(
+            antigravity_elicitation_form(&capped_elicitation_params(json!(0))).is_none(),
+            "maxItems 0 leaves no answer, so the form is declined"
+        );
     }
 
     #[test]
@@ -10736,6 +10810,7 @@ mod tests {
             options: Vec::new(),
             allow_custom: true,
             multi_select: false,
+            max_selections: None,
             secret: false,
             single_line: false,
         }];
@@ -10762,6 +10837,7 @@ mod tests {
             options: vec![QuestionOption::with_id("option-0", "Workspace", "")],
             allow_custom: false,
             multi_select: false,
+            max_selections: None,
             secret: false,
             single_line: false,
         }];
@@ -10782,6 +10858,7 @@ mod tests {
             options: Vec::new(),
             allow_custom: true,
             multi_select: true,
+            max_selections: None,
             secret: false,
             single_line: false,
         }];

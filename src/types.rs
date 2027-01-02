@@ -690,6 +690,9 @@ pub struct QuestionPrompt {
     pub options: Vec<QuestionOption>,
     pub allow_custom: bool,
     pub multi_select: bool,
+    /// The most listed options one multi-select answer may carry. `None` lets
+    /// the answer use every option.
+    pub max_selections: Option<usize>,
     pub secret: bool,
     /// The provider declared a one-line answer field. Line breaks fold to
     /// spaces and Shift+Enter or Alt+Enter submit instead of adding a line.
@@ -708,8 +711,20 @@ impl QuestionPrompt {
     }
 
     /// The option an answer value names, by stable id or by its raw label.
-    /// A custom answer names no option.
+    /// A custom answer names no option. An empty value and an unassigned
+    /// empty option id never match, an exact id outranks a label, and an
+    /// `option-N` value keeps its index meaning.
     pub fn option_for_answer(&self, value: &str) -> Option<&QuestionOption> {
+        if value.is_empty() {
+            return None;
+        }
+        if let Some(option) = self
+            .options
+            .iter()
+            .find(|option| !option.id.is_empty() && option.id == value)
+        {
+            return Some(option);
+        }
         if let Some(index) = value
             .strip_prefix("option-")
             .and_then(|value| value.parse::<usize>().ok())
@@ -717,6 +732,15 @@ impl QuestionPrompt {
             return self.options.get(index);
         }
         self.options.iter().find(|option| option.label == value)
+    }
+
+    /// How many answer values name a listed option. Custom text that does not
+    /// name one rides beside the selection cap instead of counting toward it.
+    pub fn listed_answer_count(&self, answers: &[String]) -> usize {
+        answers
+            .iter()
+            .filter(|value| self.option_for_answer(value).is_some())
+            .count()
     }
 
     /// The provider label for one answer value. A custom value is returned
@@ -743,6 +767,12 @@ impl QuestionPrompt {
             return true;
         }
         if !self.multi_select && answers.len() > 1 {
+            return false;
+        }
+        if self
+            .max_selections
+            .is_some_and(|max| self.listed_answer_count(answers) > max)
+        {
             return false;
         }
         answers
@@ -906,6 +936,7 @@ mod tests {
             ],
             allow_custom: false,
             multi_select: false,
+            max_selections: None,
             secret: false,
             single_line: false,
         };
@@ -922,9 +953,96 @@ mod tests {
 
         let multi = QuestionPrompt {
             multi_select: true,
+            max_selections: None,
             ..prompt
         };
         assert!(multi.accepts(&["Rust".into(), "Go".into()]));
+    }
+
+    #[test]
+    fn a_multi_select_prompt_caps_its_listed_options() {
+        let prompt = QuestionPrompt {
+            id: "files".into(),
+            header: "Files".into(),
+            question: "Which files?".into(),
+            options: vec![
+                QuestionOption::with_id("a", "Alpha", ""),
+                QuestionOption::with_id("b", "Beta", ""),
+                QuestionOption::with_id("c", "Gamma", ""),
+            ],
+            allow_custom: true,
+            multi_select: true,
+            max_selections: Some(2),
+            secret: false,
+            single_line: false,
+        };
+        assert!(prompt.accepts(&["a".into(), "b".into()]));
+        assert!(!prompt.accepts(&["a".into(), "b".into(), "c".into()]));
+        assert!(
+            prompt.accepts(&["a".into(), "another".into()]),
+            "a custom answer does not count toward the listed option cap"
+        );
+        assert!(
+            prompt.accepts(&["a".into(), "b".into(), "another".into()]),
+            "custom text that names no option rides beside the listed cap"
+        );
+        assert!(
+            !prompt.accepts(&["a".into(), "b".into(), "Gamma".into()]),
+            "custom text that names an offered option counts toward the cap"
+        );
+        assert!(prompt.accepts(&["Alpha".into(), "Beta".into()]));
+        assert!(prompt.accepts(&[]));
+    }
+
+    #[test]
+    fn option_for_answer_prefers_an_exact_id_and_ignores_empty_values() {
+        let prompt = QuestionPrompt {
+            id: "pick".into(),
+            header: "Pick".into(),
+            question: "Pick one".into(),
+            options: vec![
+                QuestionOption::with_id("", "option-1", ""),
+                QuestionOption::with_id("option-1", "Mirror", ""),
+            ],
+            allow_custom: true,
+            multi_select: false,
+            max_selections: None,
+            secret: false,
+            single_line: false,
+        };
+        assert_eq!(
+            prompt
+                .option_for_answer("option-1")
+                .map(|option| option.label.as_str()),
+            Some("Mirror"),
+            "an earlier label does not shadow an exact option id"
+        );
+        assert!(
+            prompt.option_for_answer("").is_none(),
+            "an empty value names no option"
+        );
+
+        let unassigned = QuestionPrompt {
+            options: vec![QuestionOption::with_id("", "Rust", "")],
+            ..prompt.clone()
+        };
+        assert!(
+            unassigned.option_for_answer("").is_none(),
+            "an empty value never matches an unassigned empty option id"
+        );
+        assert_eq!(
+            unassigned
+                .option_for_answer("option-0")
+                .map(|option| option.label.as_str()),
+            Some("Rust"),
+            "an option-N value keeps its index meaning"
+        );
+        assert_eq!(
+            unassigned
+                .option_for_answer("Rust")
+                .map(|option| option.label.as_str()),
+            Some("Rust")
+        );
     }
 
     #[test]
@@ -941,6 +1059,7 @@ mod tests {
             ],
             allow_custom: true,
             multi_select: false,
+            max_selections: None,
             secret: false,
             single_line: false,
         };

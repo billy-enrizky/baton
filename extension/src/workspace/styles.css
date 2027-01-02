@@ -6409,6 +6409,17 @@ details[open] > summary > .disclosure-chevron {
   background: var(--surface-hover);
 }
 
+.interaction-card button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.interaction-card .interaction-hint {
+  margin: -4px 0 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
 @media (min-width: 1200px) {
   .workspace-shell[data-choose-project="false"][data-section="threads"][data-panel="closed"] .thread-inspector {
     position: fixed;

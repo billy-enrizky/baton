@@ -293,6 +293,7 @@ impl RemoteQuestions {
                         })).collect::<Vec<_>>(),
                         "allow_custom": prompt.allow_custom,
                         "multi_select": prompt.multi_select,
+                        "max_selections": prompt.max_selections,
                         "secret": prompt.secret,
                         "single_line": prompt.single_line,
                     })).collect::<Vec<_>>(),
@@ -19101,6 +19102,7 @@ exit 1
                 }],
                 allow_custom: false,
                 multi_select: false,
+                max_selections: None,
                 secret: false,
                 single_line: false,
             }],
@@ -19131,6 +19133,56 @@ exit 1
         questions.clear_thread("thread-1");
         assert!(first_receiver.try_recv().is_err());
         assert!(questions.list(None).is_empty());
+    }
+
+    #[test]
+    fn remote_question_take_enforces_the_multi_select_cap() {
+        let mut pending = RemoteQuestions::default();
+        let (respond, _answer) = tokio::sync::oneshot::channel();
+        pending.insert(
+            "thread-1".into(),
+            "q-1".into(),
+            vec![crate::types::QuestionPrompt {
+                id: "files".into(),
+                header: "Files".into(),
+                question: "Which files?".into(),
+                options: vec![
+                    crate::types::QuestionOption::with_id("a", "Alpha", ""),
+                    crate::types::QuestionOption::with_id("b", "Beta", ""),
+                ],
+                allow_custom: false,
+                multi_select: true,
+                max_selections: Some(1),
+                secret: false,
+                single_line: false,
+            }],
+            respond,
+        );
+        let listed = pending.list(Some("thread-1"));
+        assert_eq!(listed[0]["questions"][0]["max_selections"], 1);
+        let over = pending.take(
+            "q-1",
+            &[crate::types::QuestionAnswer {
+                id: "files".into(),
+                answers: vec!["a".into(), "b".into()],
+            }],
+        );
+        assert!(matches!(over, Err(QuestionTakeError::Invalid(_))));
+        assert_eq!(
+            pending.list(None).len(),
+            1,
+            "a refused answer leaves the question pending"
+        );
+        let taken = pending
+            .take(
+                "q-1",
+                &[crate::types::QuestionAnswer {
+                    id: "files".into(),
+                    answers: vec!["a".into()],
+                }],
+            )
+            .unwrap_or_else(|_| panic!("one option is within the cap"));
+        assert_eq!(taken.answers[0].answers, vec!["a".to_string()]);
     }
 
     #[cfg(unix)]
@@ -19169,6 +19221,7 @@ exit 1
                 options: Vec::new(),
                 allow_custom: true,
                 multi_select: false,
+                max_selections: None,
                 secret: false,
                 single_line: false,
             }],
@@ -19214,6 +19267,7 @@ exit 1
                 options: Vec::new(),
                 allow_custom: true,
                 multi_select: false,
+                max_selections: None,
                 secret: false,
                 single_line: false,
             }],
@@ -19283,6 +19337,7 @@ exit 1
                 ],
                 allow_custom: false,
                 multi_select: true,
+                max_selections: None,
                 secret: false,
                 single_line: false,
             },
@@ -19293,6 +19348,7 @@ exit 1
                 options: Vec::new(),
                 allow_custom: true,
                 multi_select: false,
+                max_selections: None,
                 secret: true,
                 single_line: false,
             },

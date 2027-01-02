@@ -3516,6 +3516,42 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn speech_transcribe_validates_args_and_reports_audits() {
+        let home = tempfile::tempdir().unwrap();
+        let (response, audit) = speech_transcribe(
+            home.path(),
+            json!(4),
+            &json!({"args": {"mime": "audio/wav"}}),
+        );
+        assert_eq!(response["id"], 4);
+        assert_eq!(response["error"]["code"], "malformed_line");
+        assert_eq!(audit.backend, "none");
+        assert!(!audit.ok);
+
+        let (response, audit) = speech_transcribe(
+            home.path(),
+            json!(5),
+            &json!({"args": {"audio_base64": "!!!", "mime": "audio/wav"}}),
+        );
+        assert_eq!(response["id"], 5);
+        assert_eq!(response["error"]["code"], "invalid_audio");
+        assert!(response["error"]["hint"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("base64"));
+        assert_eq!(audit.bytes, 0);
+        assert!(!audit.ok);
+
+        let (response, audit) = speech_transcribe(
+            home.path(),
+            json!(6),
+            &json!({"args": {"audio_base64": "UklGRg==", "mime": "text/plain"}}),
+        );
+        assert_eq!(response["error"]["code"], "unsupported_audio");
+        assert!(!audit.ok);
+    }
+
+    #[test]
     fn update_check_reports_development_builds_without_network_access() {
         let checked = update_check(json!(1));
         assert_eq!(checked["ok"], true, "{checked}");

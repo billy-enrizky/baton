@@ -698,4 +698,10 @@ mod tests {
         assert_eq!(AuditAction::QueueClear.as_str(), "queue.clear");
         assert_eq!(AuditAction::ThreadFork.as_str(), "thread.fork");
     }
+
+    #[test]
+    fn speech_transcribe_maps_to_the_operate_scope() {
+        assert_eq!(AuditAction::SpeechTranscribe.as_str(), "speech.transcribe");
+        assert_eq!(AuditAction::SpeechTranscribe.scope(), OPERATE_SCOPE);
+    }
 }

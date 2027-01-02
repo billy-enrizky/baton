@@ -4871,6 +4871,12 @@ fn handle_socket_line_full(
     if command == "gateway-models-fetch" {
         return crate::host_commands::gateway_models_fetch(home, id, &value);
     }
+    if command == "speech-transcribe" {
+        let grant = grant.expect("speech-transcribe requires a verified grant");
+        let (response, audit) = crate::host_commands::speech_transcribe(home, id, &value);
+        record_speech_transcribe_audit(store, engine, &grant, &audit);
+        return response;
+    }
     if command == "auth-login" {
         let grant = grant.expect("auth-login requires a verified grant");
         return crate::host_commands::auth_login(home, store, engine, &grant.grant_id, id, &value);
@@ -16000,6 +16006,87 @@ exit 1
     }
 
     #[cfg(unix)]
+    #[test]
+    fn speech_transcribe_requires_operate_scope_and_audits_without_the_audio() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let pty = crate::pty_host::PtyRegistry::default();
+        let request = |grant: &crate::grants::MintedGrant, command: &str, id: u64, args: Value| {
+            json!({
+                "v": 1,
+                "kind": "request",
+                "id": id,
+                "command": command,
+                "grant_id": grant.summary.grant_id,
+                "secret": grant.secret,
+                "args": args,
+            })
+            .to_string()
+        };
+
+        let denied = handle_socket_line_with_pty(
+            &store,
+            home.path(),
+            &request(
+                &read,
+                "speech-transcribe",
+                1,
+                json!({"audio_base64": "UklGRg==", "mime": "audio/wav"}),
+            ),
+            None,
+            &pty,
+        );
+        assert_eq!(denied["error"]["code"], "not_permitted", "{denied}");
+
+        let missing = handle_socket_line_with_pty(
+            &store,
+            home.path(),
+            &request(&operate, "speech-transcribe", 2, json!({"mime": "audio/wav"})),
+            None,
+            &pty,
+        );
+        assert_eq!(missing["error"]["code"], "malformed_line", "{missing}");
+
+        // Invalid base64 fails before a backend is chosen, so no audio leaves
+        // the host and the audit row carries only counts.
+        let invalid = handle_socket_line_with_pty(
+            &store,
+            home.path(),
+            &request(
+                &operate,
+                "speech-transcribe",
+                3,
+                json!({"audio_base64": "!!!not-base64!!!", "mime": "audio/wav"}),
+            ),
+            None,
+            &pty,
+        );
+        assert_eq!(invalid["error"]["code"], "invalid_audio", "{invalid}");
+        assert!(invalid["error"]["hint"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("base64"));
+
+        let events = store.list_audit_events(10).unwrap();
+        let row = events
+            .iter()
+            .find(|event| event.action == "speech.transcribe")
+            .expect("speech audit row");
+        assert_eq!(row.scope, crate::audit::OPERATE_SCOPE);
+        assert_eq!(row.target.as_deref(), Some("speech"));
+        assert_eq!(row.actor, operate.summary.grant_id);
+        assert_eq!(row.result, "ok");
+    }
+
     #[test]
     fn onboarding_rpcs_gate_login_and_install_scopes() {
         use crate::grants::{mint, GrantRequest, Scope};

@@ -3278,7 +3278,7 @@ type SkillTargetsGate = {
   original: typeof chrome.runtime.sendMessage;
   hold: boolean;
   held: Array<{ message: unknown; resolve: (value: unknown) => void }>;
-  seen: Array<{ cwd: string | null }>;
+  seen: Array<{ args: string }>;
 };
 
 /// Proves the Skills and MCP publish target list is one explicit list-load
@@ -3310,7 +3310,7 @@ async function proveSkillTargetsLoadLifecycle(
       )?.request;
       if (request?.command === "skill-targets") {
         gate.seen.push({
-          cwd: (request.args?.cwd as string | undefined) ?? null,
+          args: JSON.stringify(request.args ?? {}),
         });
         if (gate.hold) {
           return await new Promise((resolve) => {
@@ -3500,7 +3500,7 @@ async function proveSkillTargetsLoadLifecycle(
     settled.publishDisabled ||
     seenBeforeResolve.length !== seenBeforeRetry.length + 1 ||
     settled.seen.length !== seenBeforeRetry.length + 1 ||
-    retriedRequest?.cwd !== failedRequest?.cwd
+    retriedRequest?.args !== failedRequest?.args
   ) {
     throw new Error(
       `Try again did not replay the skill-targets request: ${JSON.stringify({

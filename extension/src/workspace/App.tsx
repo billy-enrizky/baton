@@ -157,6 +157,24 @@ import { ReasoningRow } from "./ReasoningRow";
 import { ToolGroupRow } from "./ToolGroupRow";
 import { groupToolMessages } from "./toolGroupModel";
 import { ComposerPicker } from "./ComposerPicker";
+import {
+  INITIAL_VOICE_INPUT,
+  beginVoice,
+  cancelVoice,
+  microphoneErrorText,
+  retryVoice,
+  voiceBusy,
+  voiceElapsedText,
+  voiceErrorHint,
+  voiceInsertion,
+  voiceRecordingStarted,
+  voiceRecordingStopped,
+  voiceRequestFailed,
+  voiceTranscriptionDone,
+  voiceTranscriptionFailed,
+  type VoiceInputState,
+} from "./voiceInput";
+import { startVoiceCapture, type VoiceCapture } from "./voiceRecorder";
 import { DiffView } from "./DiffView";
 import { PermissionChip } from "./PermissionChip";
 import { BranchChip } from "./BranchChip";
@@ -1016,6 +1034,36 @@ function parseProjectSettings(value: unknown): Record<string, ProjectSettings> {
 }
 
 const FILE_LIST_LIMIT = 2000;
+
+/// The composer's microphone mark: one flat stroke, colored by the button.
+function DictateGlyph() {
+  return (
+    <svg
+      aria-hidden
+      width="16"
+      height="16"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <rect x="5.75" y="2" width="4.5" height="7.5" rx="2.25" />
+      <path d="M3.5 7.5a4.5 4.5 0 0 0 9 0" />
+      <path d="M8 12v2" />
+    </svg>
+  );
+}
+
+/// The static Stop square shown while dictation records.
+function DictateStopGlyph() {
+  return (
+    <svg aria-hidden width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
+      <rect x="4.5" y="4.5" width="7" height="7" rx="1" />
+    </svg>
+  );
+}
 
 function FileKindIcon({ path }: { path: string }) {
   switch (fileIconKind(path)) {
@@ -3281,6 +3329,10 @@ export function App() {
   const [composerDragActive, setComposerDragActive] = useState(false);
   const composerDragDepth = useRef(0);
   const promptRef = useRef<HTMLTextAreaElement | null>(null);
+  const [voice, setVoice] = useState<VoiceInputState>(INITIAL_VOICE_INPUT);
+  const voiceRef = useRef<VoiceInputState>(INITIAL_VOICE_INPUT);
+  const voiceCaptureRef = useRef<VoiceCapture | null>(null);
+  const [voiceClock, setVoiceClock] = useState(0);
   const pendingPromptCaret = useRef<{ text: string; cursor: number } | null>(null);
   const [promptCaretTicket, setPromptCaretTicket] = useState(0);
   const [usage, setUsage] = useState<UsageReport | null>(null);
@@ -4956,6 +5008,13 @@ export function App() {
   useEffect(() => {
     promptLatest.current = prompt;
   }, [prompt]);
+
+  useEffect(() => {
+    if (voice.phase !== "recording") return;
+    setVoiceClock(Date.now());
+    const timer = window.setInterval(() => setVoiceClock(Date.now()), 500);
+    return () => window.clearInterval(timer);
+  }, [voice.phase]);
 
   // The caret placement for an insertion lands synchronously with the commit
   // that renders its text. A later animation frame could otherwise move the
@@ -11031,6 +11090,126 @@ export function App() {
       if (composerDraftKey() !== slot || promptLatest.current !== draft) return;
     }
     insertMentionValue(tabMentionValue(tab));
+  }
+
+  /// Dictation: one explicit lifecycle per composer scope. The mic request
+  /// waits on the browser prompt, the recording captures 16 kHz mono WAV, and
+  /// the host `speech-transcribe` reply inserts at the saved caret only while
+  /// the same composer slot and draft are still on screen.
+  function setVoiceState(next: VoiceInputState) {
+    voiceRef.current = next;
+    setVoice(next);
+  }
+
+  async function startDictation() {
+    const snapshot = {
+      owner: composerDraftKey(),
+      draft: promptLatest.current,
+      caret: promptCursor,
+    };
+    const began = beginVoice(voiceRef.current, snapshot);
+    if (!began.started || began.requestId === null) return;
+    const requestId = began.requestId;
+    setVoiceState(began.state);
+    try {
+      const capture = await startVoiceCapture({ onLimit: () => stopDictation() });
+      const current = voiceRef.current;
+      if (current.requestId !== requestId || current.phase !== "requesting") {
+        capture.cancel();
+        return;
+      }
+      voiceCaptureRef.current = capture;
+      setVoiceState(voiceRecordingStarted(current, requestId, Date.now()));
+    } catch (caught) {
+      const current = voiceRef.current;
+      if (current.requestId !== requestId) return;
+      setVoiceState(
+        voiceRequestFailed(current, requestId, microphoneErrorText(caught), null),
+      );
+    }
+  }
+
+  function stopDictation() {
+    const current = voiceRef.current;
+    if (current.phase !== "recording") return;
+    const capture = voiceCaptureRef.current;
+    voiceCaptureRef.current = null;
+    let clip = null;
+    try {
+      clip = capture?.stop() ?? null;
+    } catch {
+      clip = null;
+    }
+    const stopped = voiceRecordingStopped(current, current.requestId, clip, Date.now());
+    setVoiceState(stopped);
+    if (stopped.phase === "transcribing") {
+      void transcribeVoiceDictation(stopped.requestId, stopped.audio, stopped.mime);
+    }
+  }
+
+  async function transcribeVoiceDictation(
+    requestId: number,
+    audio: string | null,
+    mime: string | null,
+  ) {
+    if (audio === null || mime === null) return;
+    try {
+      const result = await request<{ text?: string }>("speech-transcribe", {
+        audio_base64: audio,
+        mime,
+      });
+      const current = voiceRef.current;
+      if (current.requestId !== requestId || current.phase !== "transcribing") return;
+      const owner = composerDraftKey();
+      const insertion = voiceInsertion(
+        current.snapshot,
+        { owner, draft: promptLatest.current },
+        typeof result?.text === "string" ? result.text : "",
+      );
+      setVoiceState(voiceTranscriptionDone(current, requestId));
+      if (insertion === null) return;
+      setPrompt(insertion.draft);
+      promptLatest.current = insertion.draft;
+      composerSend.promptEdited();
+      setPromptCursor(insertion.caret);
+      placePromptCaret(insertion.draft, insertion.caret);
+      saveDraft(owner, insertion.draft);
+    } catch (caught) {
+      const current = voiceRef.current;
+      if (current.requestId !== requestId || current.phase !== "transcribing") return;
+      setVoiceState(
+        voiceTranscriptionFailed(
+          current,
+          requestId,
+          errorText(caught),
+          voiceErrorHint(caught),
+        ),
+      );
+    }
+  }
+
+  function retryDictation() {
+    const state = voiceRef.current;
+    if (state.phase !== "error") return;
+    if (state.audio !== null && state.mime !== null) {
+      const retried = retryVoice(state);
+      if (!retried.started || retried.requestId === null) return;
+      setVoiceState(retried.state);
+      void transcribeVoiceDictation(
+        retried.requestId,
+        retried.state.audio,
+        retried.state.mime,
+      );
+      return;
+    }
+    void startDictation();
+  }
+
+  function cancelDictation() {
+    const capture = voiceCaptureRef.current;
+    voiceCaptureRef.current = null;
+    capture?.cancel();
+    setVoiceState(cancelVoice(voiceRef.current));
   }
 
   function insertSkillMention(name: string) {
@@ -17874,6 +18053,36 @@ export function App() {
               </button>
             </div>
           ) : null}
+          {voice.error ? (
+            <div className="composer__retry" role="alert" data-voice-error>
+              <ExclamationTriangleIcon
+                aria-hidden
+                width={14}
+                height={14}
+                className="composer__retry-icon"
+              />
+              <span className="composer__retry-text" title={voice.error}>
+                {voice.error}
+                {voice.hint ? ` ${voice.hint}` : ""}
+              </span>
+              <button
+                type="button"
+                data-action="retry-dictate"
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => retryDictation()}
+              >
+                Try again
+              </button>
+              <button
+                type="button"
+                data-action="cancel-dictate"
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => cancelDictation()}
+              >
+                Cancel
+              </button>
+            </div>
+          ) : null}
           <div className="composer__card" data-composer-card>
             {composerDragActive ? (
               <p className="composer__drop-hint" data-drop-hint role="status">
@@ -18332,6 +18541,48 @@ export function App() {
                   aria-label="Choose files to attach"
                   onChange={(event) => void stageAttachments(event.target.files)}
                 />
+                <button
+                  type="button"
+                  className="composer__attach composer__dictate"
+                  data-action="dictate"
+                  data-voice-state={voice.phase}
+                  aria-label={voice.phase === "recording" ? "Stop dictation" : "Dictate"}
+                  title={voice.phase === "recording" ? "Stop dictation" : "Dictate"}
+                  aria-busy={voiceBusy(voice) || undefined}
+                  disabled={voice.phase === "requesting" || voice.phase === "transcribing"}
+                  onClick={() => {
+                    if (voice.phase === "recording") {
+                      stopDictation();
+                      return;
+                    }
+                    if (voice.phase === "idle" || voice.phase === "error") {
+                      void startDictation();
+                    }
+                  }}
+                >
+                  {voice.phase === "requesting" ? (
+                    <Spinner />
+                  ) : voice.phase === "recording" ? (
+                    <DictateStopGlyph />
+                  ) : (
+                    <DictateGlyph />
+                  )}
+                </button>
+                {voice.phase === "recording" ? (
+                  <span className="composer__voice-clock" data-voice-clock aria-live="off">
+                    {voiceElapsedText(
+                      voice.recordingStartedAt === null
+                        ? voice.elapsedMs
+                        : Math.max(0, voiceClock - voice.recordingStartedAt),
+                    )}
+                  </span>
+                ) : null}
+                {voice.phase === "transcribing" ? (
+                  <span className="composer__voice-status" data-voice-status aria-live="polite">
+                    <Spinner />
+                    <BusyLabel>Transcribing...</BusyLabel>
+                  </span>
+                ) : null}
                 <PermissionChip
                   mode={thread?.permission_mode ?? draftPermission}
                   ceiling={grantCeiling}

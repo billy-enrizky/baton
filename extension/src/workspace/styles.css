@@ -7821,6 +7821,29 @@ details[open] > summary > .disclosure-chevron {
   color: var(--canvas-text);
 }
 
+.composer .composer__dictate[data-voice-state="recording"] {
+  color: var(--diff-del);
+}
+
+.composer__voice-clock {
+  display: inline-flex;
+  align-items: center;
+  min-width: 36px;
+  color: var(--canvas-text);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 16px;
+}
+
+.composer__voice-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 16px;
+}
+
 .workspace-shell[data-choose-project="false"][data-section="threads"] .composer__controls {
   display: flex;
   flex: 0 1 auto;

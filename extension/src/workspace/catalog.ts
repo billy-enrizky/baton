@@ -470,7 +470,7 @@ export async function request<T>(
   let reply: {
     ok?: boolean;
     error?: string;
-    response?: { ok?: boolean; result?: unknown; error?: { message?: string } };
+    response?: { ok?: boolean; result?: unknown; error?: { message?: string; hint?: string } };
   };
   try {
     reply = await chrome.runtime.sendMessage({
@@ -491,7 +491,11 @@ export async function request<T>(
   }
   emitTransportHealth({ ok: true });
   if (!reply.response?.ok) {
-    throw new Error(reply.response?.error?.message ?? "host error");
+    const message = reply.response?.error?.message ?? "host error";
+    const hint = reply.response?.error?.hint;
+    const error = new Error(message) as Error & { hint?: string };
+    if (typeof hint === "string" && hint.trim() !== "") error.hint = hint;
+    throw error;
   }
   return reply.response.result as T;
 }

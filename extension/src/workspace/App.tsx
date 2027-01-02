@@ -1531,6 +1531,9 @@ function useListLoadController(initial: ListLoadState = INITIAL_LIST_LOAD) {
       }
       commit(clearListLoadError(current));
     },
+    clearError() {
+      commit(clearListLoadError(stateRef.current));
+    },
     isCurrent(requestId: number) {
       return isListLoadCurrent(stateRef.current, requestId);
     },
@@ -3005,10 +3008,13 @@ export function App() {
   const [goalMenuOpen, setGoalMenuOpen] = useState(false);
   const [branchOpen, setBranchOpen] = useState(false);
   const [branchList, setBranchList] = useState<GitBranchList | null>(null);
-  const [branchLoading, setBranchLoading] = useState(false);
+  const branchListLoad = useListLoadController();
+  const branchListView = listLoadView(branchListLoad.state);
+  const branchListRetry = useRef<{ query: string; cwd: string }>({
+    query: "",
+    cwd: "",
+  });
   const branchSwitch = useBranchSwitchController();
-  const [branchError, setBranchError] = useState<string | null>(null);
-  const branchRequestSeq = useRef(0);
   const branchView = branchSwitchView(branchSwitch.state);
   const branchLoadedKey = useRef("");
   const [goalClock, setGoalClock] = useState(() => Date.now());
@@ -5007,7 +5013,6 @@ export function App() {
     clear(setBrowserError);
     clear(setProjectPreviewError);
     clear(setOpenBrowserMessage);
-    clear(setBranchError);
     gitActions.clearTransportErrors(isTransportError);
     checkpointDiffActions.clearTransportErrors(isTransportError);
     threadsLoad.clearErrorIf(isTransportError);
@@ -7000,23 +7005,26 @@ export function App() {
 
   async function refreshBranches(query = "", targetCwd = (thread?.cwd ?? cwd).trim()) {
     if (!thread?.id && !targetCwd) return;
-    const seq = ++branchRequestSeq.current;
-    setBranchLoading(true);
+    const requestId = branchListLoad.begin();
+    branchListRetry.current = { query, cwd: targetCwd };
     try {
       const args: Record<string, unknown> = {};
       if (thread?.id) args.thread = thread.id;
       else args.cwd = targetCwd;
       if (query.trim()) args.query = query.trim();
       const list = await request<GitBranchList>("git-branches", args);
-      if (seq !== branchRequestSeq.current) return;
+      if (!branchListLoad.isCurrent(requestId)) return;
       setBranchList(list);
-      setBranchError(list.error);
+      if (list.error) branchListLoad.fail(requestId, list.error);
+      else branchListLoad.ok(requestId);
     } catch (caught) {
-      if (seq !== branchRequestSeq.current) return;
-      setBranchError(String(caught));
-    } finally {
-      if (seq === branchRequestSeq.current) setBranchLoading(false);
+      if (!branchListLoad.isCurrent(requestId)) return;
+      branchListLoad.fail(requestId, String(caught));
     }
+  }
+
+  function retryBranchList() {
+    void refreshBranches(branchListRetry.current.query, branchListRetry.current.cwd);
   }
 
   async function runBranchSwitch(payload: BranchSwitchPayload) {
@@ -8308,7 +8316,8 @@ export function App() {
     setGoalMenuOpen(false);
     setBranchOpen(false);
     setBranchList(null);
-    setBranchError(null);
+    branchListLoad.reset();
+    branchListRetry.current = { query: "", cwd: "" };
     branchSwitch.reset();
     branchLoadedKey.current = "";
     setPrompt(drafts[summary.id] ?? "");
@@ -9998,7 +10007,8 @@ export function App() {
     branchLoadedKey.current = targetKey;
     setBranchOpen(false);
     setBranchList(null);
-    setBranchError(null);
+    branchListLoad.reset();
+    branchListRetry.current = { query: "", cwd: "" };
     branchSwitch.reset();
     const timer = window.setTimeout(() => void refreshBranches("", cleanCwd), 200);
     return () => window.clearTimeout(timer);
@@ -17333,22 +17343,27 @@ export function App() {
                     branch={composerBranchState.branch}
                     open={branchOpen}
                     list={branchList}
-                    loading={branchLoading}
+                    loading={branchListView.busy}
                     busy={branchView.busy}
-                    error={branchError ? transportDetailMessage(branchError) : null}
+                    error={
+                      branchListView.error
+                        ? transportDetailMessage(branchListView.error)
+                        : null
+                    }
                     switchError={
                       branchView.error
                         ? transportDetailMessage(branchView.error)
                         : null
                     }
                     onRetry={retryBranchSwitch}
+                    onRetryLoad={retryBranchList}
                     blockedReason={
                       turnRunning ? "Wait for this chat's turn to finish." : null
                     }
                     onOpenChange={(open) => {
                       setBranchOpen(open);
                       if (open) {
-                        setBranchError(null);
+                        branchListLoad.clearError();
                         branchSwitch.clearFailure();
                       }
                     }}

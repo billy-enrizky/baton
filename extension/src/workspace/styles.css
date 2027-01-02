@@ -4598,6 +4598,10 @@ textarea:focus-visible {
 }
 
 .branch-chip__hint {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
   margin: 0;
   min-height: 32px;
   color: var(--muted);

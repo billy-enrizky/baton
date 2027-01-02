@@ -1,7 +1,7 @@
 use baton::adapters::codex::CodexAdapter;
 use baton::adapters::{
     duplex_halves, BatonAdapter, CompactSessionInput, ForkSessionInput, ModelListInput,
-    RevertSessionInput, SteerOutcome, SteerRequest, TransportHalves,
+    RevertSessionInput, SteerOutcome, SteerRequest, TransportHalves, WarmInput,
 };
 use baton::types::{
     ApprovalDecision, GoalStatus, NativeSessionRef, PermissionMode, ProviderId, QuestionAnswer,
@@ -430,6 +430,197 @@ async fn fake_server_resume_with_approval(
                         "params": {
                             "threadId": "native-existing",
                             "turn": { "id": "turn-approval", "status": "completed", "items": [] }
+                        }
+                    }),
+                )
+                .await;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Default)]
+struct ArchivedThreadLog {
+    methods: Vec<String>,
+    names: Vec<String>,
+    existing: Option<(String, String)>,
+}
+
+async fn fake_server_archived_thread(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+    log: Arc<std::sync::Mutex<ArchivedThreadLog>>,
+    start_archived: bool,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    let mut archived = start_archived;
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let id = frame.get("id").cloned();
+        let thread_id = frame
+            .get("params")
+            .and_then(|params| params.get("threadId"))
+            .and_then(Value::as_str)
+            .unwrap_or("native-archived")
+            .to_string();
+        if !method.is_empty() {
+            log.lock().unwrap().methods.push(method.clone());
+        }
+        match method.as_str() {
+            "thread/read" => {
+                let existing = log.lock().unwrap().existing.clone();
+                let thread = match existing {
+                    Some((name, preview)) => {
+                        json!({ "id": thread_id, "name": name, "preview": preview })
+                    }
+                    None => json!({ "id": thread_id, "preview": "" }),
+                };
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "thread": thread } }),
+                )
+                .await;
+            }
+            "thread/name/set" => {
+                if let Some(name) = frame
+                    .get("params")
+                    .and_then(|params| params.get("name"))
+                    .and_then(Value::as_str)
+                {
+                    log.lock().unwrap().names.push(name.to_string());
+                }
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+            }
+            "initialize" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+            }
+            "thread/start" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "thread": { "id": "native-t1", "path": "/rollout.jsonl" } }
+                    }),
+                )
+                .await;
+            }
+            "thread/resume" => {
+                if archived {
+                    send(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32600,
+                                "message": format!(
+                                    "session {thread_id} is archived. Run `codex unarchive {thread_id}` to unarchive it first."
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+                } else {
+                    send(
+                        &mut write,
+                        json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    )
+                    .await;
+                }
+            }
+            "thread/fork" => {
+                if archived {
+                    send(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32600,
+                                "message": format!(
+                                    "session {thread_id} is archived. Run `codex unarchive {thread_id}` to unarchive it first."
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+                } else {
+                    send(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "thread": { "id": "native-fork" } }
+                        }),
+                    )
+                    .await;
+                }
+            }
+            "thread/archive" => {
+                archived = true;
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+            }
+            "thread/unarchive" => {
+                archived = false;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "thread": { "id": thread_id } }
+                    }),
+                )
+                .await;
+            }
+            "turn/start" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "turn": { "id": "turn-archived", "status": "inProgress" } }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": thread_id,
+                            "turn": {
+                                "id": "turn-archived",
+                                "status": "completed",
+                                "items": [ { "type": "agentMessage", "text": "restored" } ]
+                            }
                         }
                     }),
                 )
@@ -2493,6 +2684,243 @@ async fn codex_adapter_resumes_sessions_and_maps_approvals() {
         .unwrap()
         .unwrap();
     let _ = ProviderId::Codex;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_adapter_archives_a_loaded_session_and_restores_it_before_resuming() {
+    let log = Arc::new(std::sync::Mutex::new(ArchivedThreadLog {
+        existing: Some((
+            "You are a worker in an isolated\u{2026}".to_string(),
+            "You are a worker in an isolated worktree. Do the task".to_string(),
+        )),
+        ..Default::default()
+    }));
+    let spawner = {
+        let log = log.clone();
+        Arc::new(
+            move |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
+                let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+                tokio::spawn(fake_server_archived_thread(
+                    server_read,
+                    server_write,
+                    log.clone(),
+                    false,
+                ));
+                Ok(halves)
+            },
+        )
+    };
+    let mut adapter = CodexAdapter::new(spawner);
+    adapter
+        .warm(WarmInput {
+            cwd: "/work".into(),
+            auth_env: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(adapter
+        .archive_session("native-archived", Some("archive probe"))
+        .await
+        .unwrap());
+    let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.start_turn(
+            baton::adapters::TurnStartInput {
+                turn: 1,
+                thread_id: "bt".into(),
+                cwd: "/work".into(),
+                model: "m".into(),
+                effort: None,
+                prompt: "p".into(),
+                permission_mode: PermissionMode::Default,
+                auth_env: vec![],
+                prompt_suggestions: false,
+            },
+            Some(baton::types::NativeSessionRef {
+                native_session_id: "native-archived".into(),
+                rollout_path: None,
+            }),
+            event_sender,
+        ),
+    )
+    .await
+    .expect("turn finishes")
+    .unwrap();
+
+    let recorded = log.lock().unwrap().methods.clone();
+    let names = log.lock().unwrap().names.clone();
+    assert_eq!(
+        names,
+        ["archive probe"],
+        "the worker thread takes the task title"
+    );
+    let read = recorded
+        .iter()
+        .position(|method| method == "thread/read")
+        .expect("thread read");
+    let name = recorded
+        .iter()
+        .position(|method| method == "thread/name/set")
+        .expect("thread name");
+    let archive = recorded
+        .iter()
+        .position(|method| method == "thread/archive")
+        .expect("archive request");
+    let unarchive = recorded
+        .iter()
+        .position(|method| method == "thread/unarchive")
+        .expect("unarchive request");
+    let resumes: Vec<usize> = recorded
+        .iter()
+        .enumerate()
+        .filter(|(_, method)| *method == "thread/resume")
+        .map(|(index, _)| index)
+        .collect();
+    assert!(read < name && name < archive);
+    assert_eq!(resumes.len(), 2, "{recorded:?}");
+    assert!(archive < resumes[0] && resumes[0] < unarchive && unarchive < resumes[1]);
+    assert!(recorded.iter().any(|method| method == "turn/start"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_adapter_archive_keeps_a_chosen_thread_name() {
+    let log = Arc::new(std::sync::Mutex::new(ArchivedThreadLog {
+        existing: Some(("My own title".into(), "worker preamble".into())),
+        ..Default::default()
+    }));
+    let spawner = {
+        let log = log.clone();
+        Arc::new(
+            move |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
+                let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+                tokio::spawn(fake_server_archived_thread(
+                    server_read,
+                    server_write,
+                    log.clone(),
+                    false,
+                ));
+                Ok(halves)
+            },
+        )
+    };
+    let mut adapter = CodexAdapter::new(spawner);
+    adapter
+        .warm(WarmInput {
+            cwd: "/work".into(),
+            auth_env: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(adapter
+        .archive_session("native-archived", Some("archive probe"))
+        .await
+        .unwrap());
+    let log = log.lock().unwrap();
+    assert!(log.names.is_empty(), "{:?}", log.names);
+    assert!(log.methods.iter().any(|method| method == "thread/read"));
+    assert!(log.methods.iter().any(|method| method == "thread/archive"));
+    assert!(!log.methods.iter().any(|method| method == "thread/name/set"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_adapter_archive_without_a_name_skips_naming() {
+    let log = Arc::new(std::sync::Mutex::new(ArchivedThreadLog::default()));
+    let spawner = {
+        let log = log.clone();
+        Arc::new(
+            move |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
+                let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+                tokio::spawn(fake_server_archived_thread(
+                    server_read,
+                    server_write,
+                    log.clone(),
+                    false,
+                ));
+                Ok(halves)
+            },
+        )
+    };
+    let mut adapter = CodexAdapter::new(spawner);
+    adapter
+        .warm(WarmInput {
+            cwd: "/work".into(),
+            auth_env: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(adapter
+        .archive_session("native-archived", None)
+        .await
+        .unwrap());
+    let log = log.lock().unwrap();
+    assert!(!log
+        .methods
+        .iter()
+        .any(|method| method == "thread/read" || method == "thread/name/set"));
+    assert!(log.methods.iter().any(|method| method == "thread/archive"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_adapter_restores_an_archived_thread_before_forking() {
+    let log = Arc::new(std::sync::Mutex::new(ArchivedThreadLog::default()));
+    let spawner = {
+        let log = log.clone();
+        Arc::new(
+            move |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
+                let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+                tokio::spawn(fake_server_archived_thread(
+                    server_read,
+                    server_write,
+                    log.clone(),
+                    true,
+                ));
+                Ok(halves)
+            },
+        )
+    };
+    let mut adapter = CodexAdapter::new(spawner);
+    let forked = adapter
+        .fork_session(ForkSessionInput {
+            cwd: "/work".into(),
+            model: "m".into(),
+            session: NativeSessionRef {
+                native_session_id: "native-archived".into(),
+                rollout_path: None,
+            },
+            auth_env: vec![],
+            last_turn_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(forked.as_deref(), Some("native-fork"));
+    let recorded = log.lock().unwrap().methods.clone();
+    let unarchive = recorded
+        .iter()
+        .position(|method| method == "thread/unarchive")
+        .expect("unarchive request");
+    let forks: Vec<usize> = recorded
+        .iter()
+        .enumerate()
+        .filter(|(_, method)| *method == "thread/fork")
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(forks.len(), 2, "{recorded:?}");
+    assert!(forks[0] < unarchive && unarchive < forks[1]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_adapter_archive_session_without_a_runtime_returns_false() {
+    let spawner = Arc::new(
+        |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
+            panic!("archive_session must not spawn a runtime");
+        },
+    );
+    let mut adapter = CodexAdapter::new(spawner);
+    assert!(!adapter
+        .archive_session("native-archived", Some("archive probe"))
+        .await
+        .unwrap());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1254,10 +1254,20 @@ orchestrate::tests::apply_orchestrator_answer_stores_the_answer_and_falls_back_o
 orchestrate::tests::archives_a_finished_run_idempotently_and_refuses_a_running_run	0.023
 orchestrate::tests::auto_review_followup_approves_a_pending_task	0.225
 orchestrate::tests::auto_review_followup_honors_the_review_setting	0.112
+orchestrate::tests::cancel_codex_thread_archive_stops_a_pending_retry	0.990
 orchestrate::tests::cancellation_during_worker_setup_marks_the_worker_cancelled	0.041
 orchestrate::tests::cancellation_stops_the_worker_group_and_marks_the_run_cancelled	0.096
 orchestrate::tests::cancellation_wins_over_completed_tasks_and_a_blocked_review	0.006
 orchestrate::tests::child_exec_args_carry_the_host_id_without_exporting_it	0.006
+orchestrate::tests::codex_archive_job_names_the_worker_before_archiving	0.190
+orchestrate::tests::codex_archive_retries_until_codex_accepts	0.220
+orchestrate::tests::codex_archive_runs_the_cli_against_the_sessions_codex_home	0.180
+orchestrate::tests::codex_archive_skips_a_thread_without_a_codex_session_or_uuid	0.060
+orchestrate::tests::codex_archive_uses_the_api_env_codex_home_without_a_rollout_path	0.200
+orchestrate::tests::codex_name_sets_the_worker_task_title_and_keeps_a_chosen_name	0.270
+orchestrate::tests::codex_rollout_home_and_archived_check_read_the_codex_layout	0.005
+orchestrate::tests::codex_thread_commands_run_one_at_a_time	0.880
+orchestrate::tests::codex_worker_thread_is_archived_reads_the_sessions_rollout_home	0.060
 orchestrate::tests::coordinator_bridge_env_keeps_a_recipe_override_of_the_native_key	0.007
 orchestrate::tests::coordinator_bridge_env_keeps_the_resolved_key_authoritative	0.006
 orchestrate::tests::coordinator_command_carries_no_host_identity	0.005
@@ -1346,6 +1356,7 @@ orchestrate::tests::source_profiles_pin_the_role_model_and_coordinator_snapshot	
 orchestrate::tests::stored_run_reconstructs_a_report	0.105
 orchestrate::tests::the_planner_prompt_expands_governed_memories	0.044
 orchestrate::tests::trim_orchestrator_answer_rejects_empty_and_caps_bytes	0.007
+orchestrate::tests::unarchive_runs_the_cli_against_the_given_codex_home	0.120
 orchestrate::tests::unsupported_provider_effort_fails_the_task_with_a_clear_error	0.040
 orchestrate::tests::validate_run_id_accepts_a_canonical_uuid_and_refuses_anything_else	0.006
 orchestrate::tests::wait_after_kill_gives_up_on_a_running_child	0.259
@@ -1646,6 +1657,7 @@ runtime::tests::an_unlocked_auto_memory_default_yields_to_a_user_setting	0.008
 runtime::tests::an_untrusted_turn_hook_is_skipped_and_named	0.023
 runtime::tests::antigravity_picked_family_inherits_the_configured_level	0.006
 runtime::tests::approval_choice_labels_are_redacted	0.005
+runtime::tests::archive_worker_thread_uses_the_loaded_codex_adapter	0.030
 runtime::tests::build_adapters_includes_one_configured_agent_per_name	0.022
 runtime::tests::citations_expand_for_the_harness_but_the_raw_link_is_stored_and_echoed	0.030
 runtime::tests::claude_payload_uses_native_skill_syntax_and_keeps_the_transcript_token	0.030

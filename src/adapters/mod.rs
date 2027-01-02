@@ -1607,6 +1607,18 @@ pub trait BatonAdapter: Send {
     async fn compact_session(&mut self, _input: CompactSessionInput) -> Result<CompactOutcome> {
         Ok(CompactOutcome::default())
     }
+    /// Archives a finished native session so the harness's own history stops
+    /// listing it. `name` is the thread's task title; a harness that keeps its
+    /// own display names may set it before archiving. Returns true when the
+    /// harness accepted the archive; the default keeps the session where the
+    /// harness stored it.
+    async fn archive_session(
+        &mut self,
+        _native_session_id: &str,
+        _name: Option<&str>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
     /// Starts a runtime before the first turn. The default is a no-op for
     /// harnesses that spawn their transport per turn. A warm failure is
     /// opportunistic: the next turn retries the normal start path.

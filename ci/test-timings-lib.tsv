@@ -602,6 +602,7 @@ doctor::tests::next_action_covers_setup_states	0.005
 doctor::tests::probe_version_rejects_a_nonzero_exit	0.046
 doctor::tests::renders_provider_readiness_and_processes	0.006
 doctor::tests::unix_user_dirs_cover_installer_locations	0.006
+doctor::tests::unread_resources_report_unknown_levels	0.006
 doctor::tests::version_lines_parse_the_first_version_token	0.006
 doctor::tests::windows_user_dirs_cover_installer_locations	0.006
 egress::tests::every_named_path_has_a_reach_and_a_detail	0.005
@@ -1538,6 +1539,7 @@ resources::tests::memory_levels_use_the_available_share	0.004
 resources::tests::observe_levels_sets_keeps_and_clears_since	0.005
 resources::tests::pressure_state_survives_a_reload_and_malformed_files_start_calm	0.005
 resources::tests::rank_agents_samples_a_live_process_and_describes_it	0.010
+resources::tests::unread_kinds_grade_unknown_not_calm	0.005
 resources::tests::vm_stat_sums_free_purgeable_and_file_backed_pages	0.005
 resume::tests::claude_resume_and_fork	0.005
 resume::tests::codex_resume_and_fork_carry_profile_flags	0.005

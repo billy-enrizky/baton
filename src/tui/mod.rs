@@ -53392,7 +53392,7 @@ fn draw_status(frame: &mut ratatui::Frame, state: &TuiState, area: Rect) {
             let color = match badge.level {
                 crate::resources::Level::Severe => COLORS.error,
                 crate::resources::Level::Elevated => COLORS.warning,
-                crate::resources::Level::None => COLORS.muted,
+                crate::resources::Level::None | crate::resources::Level::Unknown => COLORS.muted,
             };
             spans.push(Span::styled(
                 format!(" | {}", badge.text),

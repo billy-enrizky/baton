@@ -1010,6 +1010,175 @@ async function removeTurnControlGate(page: import("playwright").Page) {
   });
 }
 
+const COMPOSER_SEND_GATE_COMMANDS = [
+  "handoff-preview",
+  "submit",
+  "queue-add",
+  "thread-create",
+];
+
+/// Wraps chrome.runtime.sendMessage so one composer Send request can be held
+/// in flight while the test inspects its busy state and then resolved with a
+/// transport timeout or released to the real host reply.
+async function installComposerSendGate(page: import("playwright").Page) {
+  await page.evaluate((commands) => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    const gate = {
+      original,
+      hold: {} as Record<string, number>,
+      calls: [] as Array<{ command: string; args: Record<string, unknown> }>,
+      held: [] as Array<{
+        command: string;
+        args: Record<string, unknown>;
+        message: unknown;
+        resolve: (value: unknown) => void;
+      }>,
+    };
+    (window as unknown as { __batonComposerGate?: typeof gate }).__batonComposerGate =
+      gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const request = (
+        message as {
+          request?: { command?: string; args?: Record<string, unknown> };
+        } | null
+      )?.request;
+      const command = request?.command;
+      if (command && commands.includes(command)) {
+        const args = request?.args ?? {};
+        gate.calls.push({ command, args });
+        if ((gate.hold[command] ?? 0) > 0) {
+          gate.hold[command] = (gate.hold[command] ?? 1) - 1;
+          return await new Promise((resolve) => {
+            gate.held.push({ command, args, message, resolve });
+          });
+        }
+      }
+      return original(message);
+    }) as typeof runtime.sendMessage;
+  }, COMPOSER_SEND_GATE_COMMANDS);
+}
+
+function composerSendGateCalls(
+  page: import("playwright").Page,
+  command: string,
+): Promise<Array<{ command: string; args: Record<string, unknown> }>> {
+  return page.evaluate((wanted) => {
+    const gate = (
+      window as unknown as {
+        __batonComposerGate?: {
+          calls: Array<{ command: string; args: Record<string, unknown> }>;
+        };
+      }
+    ).__batonComposerGate;
+    return (gate?.calls ?? []).filter((call) => call.command === wanted);
+  }, command);
+}
+
+function holdComposerSendGate(page: import("playwright").Page, command: string) {
+  return page.evaluate((wanted) => {
+    const gate = (
+      window as unknown as { __batonComposerGate?: { hold: Record<string, number> } }
+    ).__batonComposerGate;
+    if (!gate) throw new Error("composer send gate missing");
+    gate.hold[wanted] = (gate.hold[wanted] ?? 0) + 1;
+  }, command);
+}
+
+/// The delivery moves from checking to delivering after the awaited preview
+/// reply, so wait for that render before inspecting the busy Send button.
+function waitComposerSendState(
+  page: import("playwright").Page,
+  state: string,
+) {
+  return page.waitForFunction(
+    (wanted) =>
+      document
+        .querySelector('[data-action="send"]')
+        ?.getAttribute("data-send-state") === wanted,
+    state,
+    { timeout: 15000 },
+  );
+}
+
+function waitComposerSendGateHeld(page: import("playwright").Page, count: number) {
+  return page.waitForFunction(
+    (expected) =>
+      ((window as unknown as { __batonComposerGate?: { held: unknown[] } })
+        .__batonComposerGate?.held.length ?? 0) >= expected,
+    count,
+    { timeout: 15000 },
+  );
+}
+
+function resolveComposerSendGateHeld(
+  page: import("playwright").Page,
+  reply: unknown,
+): Promise<{ command: string; args: Record<string, unknown> }> {
+  return page.evaluate((value) => {
+    const gate = (
+      window as unknown as {
+        __batonComposerGate?: {
+          held: Array<{
+            command: string;
+            args: Record<string, unknown>;
+            resolve: (reply: unknown) => void;
+          }>;
+        };
+      }
+    ).__batonComposerGate;
+    const held = gate?.held.shift();
+    if (!held) throw new Error("missing held composer send request");
+    held.resolve(value);
+    return { command: held.command, args: held.args };
+  }, reply);
+}
+
+/// Lets a held composer request reach the real host and resolves its caller
+/// with the host's own reply.
+async function releaseComposerSendGateHeld(page: import("playwright").Page) {
+  await page.evaluate(async () => {
+    const gate = (
+      window as unknown as {
+        __batonComposerGate?: {
+          original: (message: unknown) => Promise<unknown>;
+          held: Array<{
+            command: string;
+            args: Record<string, unknown>;
+            message: unknown;
+            resolve: (reply: unknown) => void;
+          }>;
+        };
+      }
+    ).__batonComposerGate;
+    const held = gate?.held.shift();
+    if (!gate || !held) throw new Error("missing held composer send request");
+    held.resolve(await gate.original(held.message));
+  });
+}
+
+async function removeComposerSendGate(page: import("playwright").Page) {
+  await page.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __batonComposerGate?: {
+          original: (...args: unknown[]) => Promise<unknown>;
+        };
+      }
+    ).__batonComposerGate;
+    if (!gate) return;
+    (
+      chrome.runtime as unknown as {
+        sendMessage: (...args: unknown[]) => Promise<unknown>;
+      }
+    ).sendMessage = gate.original;
+    delete (window as unknown as { __batonComposerGate?: unknown })
+      .__batonComposerGate;
+  });
+}
+
 const WORKER_PANE_GATE_COMMANDS = [
   "worker-keep-open",
   "interrupt",
@@ -2586,6 +2755,332 @@ async function proveThreadDeleteLifecycle(
 /// row and a page action settle independently, a timeout shows the plain
 /// error with Try again inline in that row (never the workspace banner), and
 /// Try again replays the exact payload.
+/// The composer Send owns one explicit lifecycle: a held submit keeps the
+/// Starting... spinner, disables the send button, and drops a repeat click; a
+/// thread switch while it is held leaves the next thread with its own draft
+/// and no error, and returns the failed draft to the thread it belongs to; a
+/// failure that lands on the thread shows the plain error inline with Try
+/// again (never the workspace banner) and keeps the prompt; and Try again
+/// replays the exact submit (same idempotency key, no second handoff check)
+/// before the host reply lands the turn.
+async function proveComposerSendLifecycle(workspace: import("playwright").Page) {
+  await installComposerSendGate(workspace);
+  const threadA = await activeThreadId(workspace);
+
+  await workspace.locator('textarea[name="prompt"]').fill("composer send target");
+  await holdComposerSendGate(workspace, "submit");
+  await workspace.locator('[data-action="send"]').click();
+  await waitComposerSendGateHeld(workspace, 1);
+  await waitComposerSendState(workspace, "sending");
+  const busy = await workspace.evaluate(() => {
+    const send = document.querySelector<HTMLButtonElement>('[data-action="send"]');
+    send?.click();
+    return {
+      state: send?.getAttribute("data-send-state") ?? null,
+      busy: send?.getAttribute("aria-busy") ?? null,
+      disabled: send?.disabled ?? false,
+      spinner: send?.querySelector("[data-spinner]") !== null,
+      prompt:
+        document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')
+          ?.value ?? "",
+      handoff: document.querySelectorAll("[data-handoff]").length,
+      sendError: document.querySelectorAll("[data-composer-send-error]").length,
+    };
+  });
+  if (
+    busy.state !== "sending" ||
+    busy.busy !== "true" ||
+    !busy.disabled ||
+    !busy.spinner ||
+    busy.prompt !== "composer send target" ||
+    busy.handoff !== 0 ||
+    busy.sendError !== 0
+  ) {
+    throw new Error(
+      `a held composer send lost its spinner: ${JSON.stringify(busy)}`,
+    );
+  }
+  const submitCallsWhileHeld = await composerSendGateCalls(workspace, "submit");
+  if (submitCallsWhileHeld.length !== 1) {
+    throw new Error(
+      `a repeat composer send click sent ${submitCallsWhileHeld.length} requests, expected 1`,
+    );
+  }
+  const previewCalls = await composerSendGateCalls(workspace, "handoff-preview");
+  if (previewCalls.length !== 1) {
+    throw new Error(
+      `composer send checked handoff ${previewCalls.length} times, expected 1`,
+    );
+  }
+
+  // Switching threads while the submit is held: the next thread keeps its
+  // draft, stays idle, and shows no error or banner from the held send.
+  const otherId = await workspace.evaluate(() => {
+    const other = Array.from(
+      document.querySelectorAll<HTMLElement>(".sidebar .thread-row"),
+    ).find(
+      (row) =>
+        row.getAttribute("aria-current") !== "true" &&
+        (row.textContent ?? "").includes("Codex local prompt"),
+    );
+    return other?.getAttribute("data-thread-id") ?? "";
+  });
+  if (!otherId) throw new Error("composer send lifecycle needs a second thread");
+  await workspace.locator(`.sidebar [data-thread-id="${otherId}"]`).first().click();
+  await workspace.waitForFunction(
+    (id) =>
+      document
+        .querySelector('.sidebar .thread-row[aria-current="true"]')
+        ?.getAttribute("data-thread-id") === id,
+    otherId,
+    { timeout: 15000 },
+  );
+  await workspace
+    .locator(".transcript")
+    .getByText("Codex local prompt")
+    .waitFor({ timeout: 15000 });
+  await workspace.locator('textarea[name="prompt"]').fill("other thread draft");
+  await resolveComposerSendGateHeld(workspace, {
+    ok: false,
+    error: "Error: native host timed out (submit)",
+  });
+  await settleTransitions(workspace);
+  await Bun.sleep(150);
+  const otherState = await workspace.evaluate(() => {
+    const send = document.querySelector<HTMLButtonElement>('[data-action="send"]');
+    return {
+      state: send?.getAttribute("data-send-state") ?? null,
+      spinner: send?.querySelector("[data-spinner]") !== null,
+      prompt:
+        document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')
+          ?.value ?? "",
+      sendError: document.querySelectorAll("[data-composer-send-error]").length,
+      banner: document.querySelector("[data-global-error]")?.textContent?.trim() ?? "",
+    };
+  });
+  if (
+    otherState.state !== "ready" ||
+    otherState.spinner ||
+    otherState.prompt !== "other thread draft" ||
+    otherState.sendError !== 0 ||
+    otherState.banner !== ""
+  ) {
+    throw new Error(
+      `a stale composer send painted the next thread: ${JSON.stringify(otherState)}`,
+    );
+  }
+  const draftsAfterFailure = await workspace.evaluate(async () => {
+    const stored = await chrome.storage.local.get("drafts");
+    return (stored.drafts ?? {}) as Record<string, string>;
+  });
+  if (draftsAfterFailure[threadA] !== "composer send target") {
+    throw new Error(
+      `a failed composer send lost its thread draft: ${JSON.stringify(draftsAfterFailure)}`,
+    );
+  }
+  if (draftsAfterFailure[otherId] !== "other thread draft") {
+    throw new Error("a stale composer send cleared the next thread's draft");
+  }
+
+  // Returning to the thread restores the unsent text; the switch already
+  // cleared the failure, so no stale inline error waits there.
+  await workspace.locator(`.sidebar [data-thread-id="${threadA}"]`).first().click();
+  await workspace.waitForFunction(
+    (id) =>
+      document
+        .querySelector('.sidebar .thread-row[aria-current="true"]')
+        ?.getAttribute("data-thread-id") === id,
+    threadA,
+    { timeout: 15000 },
+  );
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')
+        ?.value === "composer send target",
+    undefined,
+    { timeout: 15000 },
+  );
+  const restored = await workspace.evaluate(() => ({
+    sendError: document.querySelectorAll("[data-composer-send-error]").length,
+    state:
+      document.querySelector('[data-action="send"]')?.getAttribute("data-send-state") ??
+      null,
+  }));
+  if (restored.sendError !== 0 || restored.state !== "ready") {
+    throw new Error(
+      `returning to the thread left a stale send failure: ${JSON.stringify(restored)}`,
+    );
+  }
+
+  // A failure that lands on the thread shows the plain error inline with Try
+  // again, never the workspace banner, and keeps the prompt.
+  await holdComposerSendGate(workspace, "submit");
+  await workspace.locator('[data-action="send"]').click();
+  await waitComposerSendGateHeld(workspace, 1);
+  await resolveComposerSendGateHeld(workspace, {
+    ok: false,
+    error: "Error: native host timed out (submit)",
+  });
+  await workspace.locator("[data-composer-send-error]").waitFor({ timeout: 15000 });
+  const failed = await workspace.evaluate(() => {
+    const block = document.querySelector("[data-composer-send-error]");
+    const send = document.querySelector<HTMLButtonElement>('[data-action="send"]');
+    return {
+      text: block?.textContent?.trim() ?? "",
+      alert: block?.getAttribute("role") ?? null,
+      retry: block?.querySelector('[data-action="retry-composer-send"]') !== null,
+      state: send?.getAttribute("data-send-state") ?? null,
+      busy: send?.getAttribute("aria-busy") ?? null,
+      disabled: send?.disabled ?? false,
+      spinner: send?.querySelector("[data-spinner]") !== null,
+      prompt:
+        document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')
+          ?.value ?? "",
+      banner: document.querySelector("[data-global-error]")?.textContent?.trim() ?? "",
+      raw: /native host timed out/i.test(document.body.textContent ?? ""),
+    };
+  });
+  if (
+    !failed.text.includes("Baton Helper is not responding.") ||
+    !failed.text.includes("Try again") ||
+    failed.alert !== "alert" ||
+    !failed.retry ||
+    failed.state !== "ready" ||
+    failed.busy !== null ||
+    failed.disabled ||
+    failed.spinner ||
+    failed.prompt !== "composer send target" ||
+    failed.banner !== "" ||
+    failed.raw
+  ) {
+    throw new Error(
+      `a failed composer send lost its inline retry: ${JSON.stringify(failed)}`,
+    );
+  }
+  if (process.env.BATON_E2E_COMPOSER_SEND_RACE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_COMPOSER_SEND_RACE_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+
+  // Try again replays the exact submit (same idempotency key) with no second
+  // handoff check; the release lets the real host reply land the turn.
+  const submitCallsBeforeRetry = await composerSendGateCalls(workspace, "submit");
+  const previewCallsBeforeRetry = await composerSendGateCalls(
+    workspace,
+    "handoff-preview",
+  );
+  await holdComposerSendGate(workspace, "submit");
+  await workspace.locator('[data-action="retry-composer-send"]').click();
+  await waitComposerSendGateHeld(workspace, 1);
+  await waitComposerSendState(workspace, "sending");
+  const submitCallsAfterRetry = await composerSendGateCalls(workspace, "submit");
+  const previewCallsAfterRetry = await composerSendGateCalls(
+    workspace,
+    "handoff-preview",
+  );
+  const failedSubmit = submitCallsBeforeRetry.at(-1)?.args;
+  const retriedSubmit = submitCallsAfterRetry.at(-1)?.args;
+  if (
+    submitCallsAfterRetry.length !== submitCallsBeforeRetry.length + 1 ||
+    previewCallsAfterRetry.length !== previewCallsBeforeRetry.length ||
+    JSON.stringify(retriedSubmit) !== JSON.stringify(failedSubmit) ||
+    typeof retriedSubmit?.idempotency_key !== "string"
+  ) {
+    throw new Error(
+      `composer send Try again changed its request: ${JSON.stringify({
+        submitCallsBeforeRetry,
+        submitCallsAfterRetry,
+        previewCallsBeforeRetry,
+        previewCallsAfterRetry,
+      })}`,
+    );
+  }
+  const retryBusy = await workspace.evaluate(() => {
+    const send = document.querySelector<HTMLButtonElement>('[data-action="send"]');
+    return {
+      state: send?.getAttribute("data-send-state") ?? null,
+      spinner: send?.querySelector("[data-spinner]") !== null,
+      sendError: document.querySelectorAll("[data-composer-send-error]").length,
+    };
+  });
+  if (
+    retryBusy.state !== "sending" ||
+    !retryBusy.spinner ||
+    retryBusy.sendError !== 0
+  ) {
+    throw new Error(
+      `a held composer send retry lost its spinner: ${JSON.stringify(retryBusy)}`,
+    );
+  }
+  const repliesBefore = await workspace
+    .locator('.transcript article[data-role="assistant"]')
+    .count();
+  await releaseComposerSendGateHeld(workspace);
+  try {
+    await workspace.waitForFunction(
+      (count) => {
+        const transcript = document.querySelector(".transcript");
+        if (!transcript) return false;
+        const added = Array.from(
+          transcript.querySelectorAll('article[data-role="assistant"]'),
+        ).slice(count);
+        return (
+          added.some((article) =>
+            (article.textContent ?? "").includes("rewrote the file"),
+          ) &&
+          document
+            .querySelector('[data-action="send"]')
+            ?.getAttribute("data-send-state") === "ready"
+        );
+      },
+      repliesBefore,
+      { timeout: 30000 },
+    );
+  } catch (caught) {
+    const detail = await workspace.evaluate((count) => {
+      const transcript = document.querySelector(".transcript");
+      const articles = Array.from(
+        transcript?.querySelectorAll('article[data-role="assistant"]') ?? [],
+      );
+      return {
+        sendState:
+          document.querySelector('[data-action="send"]')?.getAttribute("data-send-state") ??
+          null,
+        prompt:
+          document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')?.value ?? "",
+        sendError:
+          document.querySelector("[data-composer-send-error]")?.textContent?.trim() ?? "",
+        banner: document.querySelector("[data-global-error]")?.textContent?.trim() ?? "",
+        articlesBefore: count,
+        articlesAfter: articles.length,
+        transcriptTail: (transcript?.textContent ?? "").slice(-300),
+      };
+    }, repliesBefore);
+    throw new Error(
+      `a retried composer send did not settle: ${JSON.stringify(detail)} (${String(caught)})`,
+    );
+  }
+  await settleTransitions(workspace);
+  const settled = await workspace.evaluate(() => ({
+    prompt:
+      document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')
+        ?.value ?? "",
+    sendError: document.querySelectorAll("[data-composer-send-error]").length,
+    banner: document.querySelector("[data-global-error]")?.textContent?.trim() ?? "",
+  }));
+  if (settled.prompt !== "" || settled.sendError !== 0 || settled.banner !== "") {
+    throw new Error(
+      `a retried composer send did not settle: ${JSON.stringify(settled)}`,
+    );
+  }
+  await removeComposerSendGate(workspace);
+}
+
 async function proveTabActionLifecycle(
   workspace: import("playwright").Page,
   context: import("playwright").BrowserContext,
@@ -12535,6 +13030,13 @@ try {
   await workspace
     .locator("[data-handoff]")
     .waitFor({ state: "detached", timeout: 15000 });
+
+  // Composer send lifecycle: a fresh Codex thread with one reply owns the
+  // held submit, thread switch, inline failure, and exact Try again proof.
+  await startNewThreadThroughModal(workspace);
+  await selectHarness(workspace, "codex");
+  await sendPromptAndWaitForReply(workspace, "composer send seed", "rewrote the file");
+  await proveComposerSendLifecycle(workspace);
 
   // Approvals and questions: the fake harness asks, and the workspace answers.
   await startNewThreadThroughModal(workspace);

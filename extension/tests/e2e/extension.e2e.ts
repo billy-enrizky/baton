@@ -2198,6 +2198,570 @@ function resolveOpenBrowserInstallHeld(page: import("playwright").Page, kind: st
   }, kind);
 }
 
+type RemoteAccessGateWindow = {
+  __batonRemoteGate?: {
+    original: typeof chrome.runtime.sendMessage;
+    holdStatus: number;
+    holdEnable: number;
+    calls: string[];
+    held: Array<{ command: string; resolve: (value: unknown) => void }>;
+  };
+};
+
+/// Wraps `chrome.runtime.sendMessage` for the Settings Remote access proof:
+/// counts the remote-* commands, holds a `remote-status` and a
+/// `remote-enable` for the loading and busy assertions, and rewrites a real
+/// `remote-enable` to bind loopback on an ephemeral port so the test never
+/// opens a LAN port or collides with a running host's default 7788.
+async function installRemoteAccessGate(page: import("playwright").Page) {
+  await page.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    const gate = {
+      original,
+      holdStatus: 0,
+      holdEnable: 0,
+      calls: [] as string[],
+      held: [] as Array<{ command: string; resolve: (value: unknown) => void }>,
+    };
+    (window as unknown as RemoteAccessGateWindow).__batonRemoteGate = gate;
+    runtime.sendMessage = (async (message: unknown) => {
+      const envelope = message as {
+        request?: { command?: string; args?: Record<string, unknown> };
+      } | null;
+      const request = envelope?.request;
+      const command = request?.command;
+      if (typeof command !== "string" || !command.startsWith("remote-")) {
+        return original(message);
+      }
+      gate.calls.push(command);
+      let outbound: unknown = message;
+      if (command === "remote-enable" && request) {
+        outbound = {
+          ...(message as Record<string, unknown>),
+          request: {
+            ...request,
+            args: { bind: "127.0.0.1", port: 0 },
+          },
+        };
+      }
+      const hold =
+        command === "remote-status"
+          ? gate.holdStatus
+          : command === "remote-enable"
+            ? gate.holdEnable
+            : 0;
+      if (hold > 0) {
+        if (command === "remote-status") gate.holdStatus -= 1;
+        else gate.holdEnable -= 1;
+        return await new Promise((resolve) => {
+          gate.held.push({ command, resolve });
+        });
+      }
+      return original(outbound);
+    }) as typeof runtime.sendMessage;
+  });
+}
+
+function holdRemoteAccessGate(
+  page: import("playwright").Page,
+  command: "remote-status" | "remote-enable",
+) {
+  return page.evaluate((wanted) => {
+    const gate = (window as unknown as RemoteAccessGateWindow).__batonRemoteGate;
+    if (!gate) throw new Error("remote access gate missing");
+    if (wanted === "remote-status") gate.holdStatus += 1;
+    else gate.holdEnable += 1;
+  }, command);
+}
+
+function waitRemoteAccessGateHeld(
+  page: import("playwright").Page,
+  command: string,
+) {
+  return page.waitForFunction(
+    (wanted) => {
+      const gate = (window as unknown as RemoteAccessGateWindow).__batonRemoteGate;
+      return gate?.held.some((entry) => entry.command === wanted) === true;
+    },
+    command,
+    { timeout: 15000 },
+  );
+}
+
+function resolveRemoteAccessGateHeld(
+  page: import("playwright").Page,
+  command: string,
+  reply: unknown,
+) {
+  return page.evaluate(
+    ({ wanted, value }) => {
+      const gate = (window as unknown as RemoteAccessGateWindow).__batonRemoteGate;
+      const index =
+        gate?.held.findIndex((entry) => entry.command === wanted) ?? -1;
+      if (!gate || index < 0) throw new Error(`missing held ${wanted}`);
+      const [entry] = gate.held.splice(index, 1);
+      if (!entry) throw new Error(`missing held ${wanted}`);
+      entry.resolve(value);
+    },
+    { wanted: command, value: reply },
+  );
+}
+
+function remoteAccessGateCalls(
+  page: import("playwright").Page,
+): Promise<string[]> {
+  return page.evaluate(() => {
+    const gate = (window as unknown as RemoteAccessGateWindow).__batonRemoteGate;
+    return gate ? [...gate.calls] : [];
+  });
+}
+
+async function removeRemoteAccessGate(page: import("playwright").Page) {
+  await page.evaluate(() => {
+    const runtime = chrome.runtime as unknown as { sendMessage: unknown };
+    const gate = (window as unknown as RemoteAccessGateWindow).__batonRemoteGate;
+    if (gate?.original) runtime.sendMessage = gate.original;
+    delete (window as unknown as RemoteAccessGateWindow).__batonRemoteGate;
+  });
+}
+
+/// Proves the Settings Remote access panel is one explicit lifecycle. The
+/// first `remote-status` read shows its loading line with a spinner, a
+/// transport timeout becomes the plain "Baton Helper is not responding."
+/// line with Try again (never the raw command name), Try again loads the off
+/// state, the enable button spins and disables while held so a repeat click
+/// sends nothing, a failed enable keeps the off state with a plain error and
+/// Try again that replays the enable for real, the on state draws the pairing
+/// QR with code, countdown and link, a phone that pairs over the LAN route
+/// appears under Phones and is refused after Revoke, and Turn off remote
+/// access stops the listener.
+async function proveRemoteAccessLifecycle(workspace: import("playwright").Page) {
+  await installRemoteAccessGate(workspace);
+  await holdRemoteAccessGate(workspace, "remote-status");
+  await workspace.locator('[data-rail="settings"]').click();
+  // The first status read is held: the panel shows its one loading line.
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-remote-loading] .loading-line")
+        ?.textContent?.includes("Loading remote access...") === true,
+    undefined,
+    { timeout: 15000 },
+  );
+  const loading = await workspace.evaluate(() => {
+    const gate = (window as unknown as RemoteAccessGateWindow).__batonRemoteGate;
+    const line = document.querySelector("[data-remote-loading] .loading-line");
+    return {
+      text: line?.textContent?.trim() ?? "",
+      role: line?.getAttribute("role") ?? null,
+      ariaBusy: line?.getAttribute("aria-busy") ?? null,
+      spinner: line?.querySelector("[data-spinner]") !== null,
+      state: document
+        .querySelector("[data-remote-access]")
+        ?.getAttribute("data-remote-state"),
+      calls: gate ? [...gate.calls] : [],
+    };
+  });
+  if (
+    loading.text !== "Loading remote access..." ||
+    loading.role !== "status" ||
+    loading.ariaBusy !== "true" ||
+    !loading.spinner ||
+    loading.state !== "unknown" ||
+    loading.calls.filter((command) => command === "remote-status").length !== 1
+  ) {
+    throw new Error(
+      `the remote access load lost its loading line: ${JSON.stringify(loading)}`,
+    );
+  }
+  await resolveRemoteAccessGateHeld(workspace, "remote-status", {
+    ok: false,
+    error: "Error: native host timed out (remote-status)",
+  });
+  await workspace.locator("[data-remote-load-error]").waitFor({ timeout: 15000 });
+  const loadFailure = await workspace.evaluate(() => {
+    const block = document.querySelector("[data-remote-load-error]");
+    return {
+      text: block?.textContent?.trim() ?? "",
+      role: block?.getAttribute("role") ?? null,
+      retry: document.querySelector('[data-action="retry-remote-load"]') !== null,
+      globalError:
+        document.querySelector("[data-global-error]")?.textContent ?? "",
+    };
+  });
+  if (
+    !loadFailure.text.includes("Baton Helper is not responding.") ||
+    loadFailure.text.includes("native host timed out") ||
+    loadFailure.role !== "alert" ||
+    !loadFailure.retry ||
+    loadFailure.globalError.includes("remote-status")
+  ) {
+    throw new Error(
+      `a failed remote access load lost its plain error: ${JSON.stringify(loadFailure)}`,
+    );
+  }
+  // Try again reads the real host status and lands on the off state.
+  await workspace.locator('[data-action="retry-remote-load"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-remote-access]")
+        ?.getAttribute("data-remote-state") === "off",
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator('[data-settings-nav="remote"]').click();
+  // The enable button is held: it spins and disables and a repeat click sends
+  // nothing.
+  await holdRemoteAccessGate(workspace, "remote-enable");
+  await workspace.locator('[data-action="remote-enable"]').click();
+  await waitRemoteAccessGateHeld(workspace, "remote-enable");
+  await workspace.evaluate(() => {
+    document
+      .querySelector<HTMLButtonElement>('[data-action="remote-enable"]')
+      ?.click();
+  });
+  await Bun.sleep(200);
+  const busy = await workspace.evaluate(() => {
+    const gate = (window as unknown as RemoteAccessGateWindow).__batonRemoteGate;
+    const button = document.querySelector<HTMLButtonElement>(
+      '[data-action="remote-enable"]',
+    );
+    return {
+      text: button?.textContent?.trim() ?? "",
+      disabled: button?.disabled ?? null,
+      ariaBusy: button?.getAttribute("aria-busy") ?? null,
+      spinner: button?.querySelector("[data-spinner]") !== null,
+      enableCalls: (gate?.calls ?? []).filter((entry) => entry === "remote-enable")
+        .length,
+      state: document
+        .querySelector("[data-remote-access]")
+        ?.getAttribute("data-remote-state"),
+    };
+  });
+  if (
+    busy.text !== "Turning on..." ||
+    busy.disabled !== true ||
+    busy.ariaBusy !== "true" ||
+    !busy.spinner ||
+    busy.enableCalls !== 1 ||
+    busy.state !== "off"
+  ) {
+    throw new Error(
+      `the held remote enable lost its spinner or a repeat click sent a request: ${JSON.stringify(busy)}`,
+    );
+  }
+  await resolveRemoteAccessGateHeld(workspace, "remote-enable", {
+    ok: false,
+    error: "Error: native host timed out (remote-enable)",
+  });
+  await workspace
+    .locator("[data-remote-action-error]")
+    .waitFor({ timeout: 15000 });
+  const actionFailure = await workspace.evaluate(() => {
+    const block = document.querySelector("[data-remote-action-error]");
+    const button = document.querySelector<HTMLButtonElement>(
+      '[data-action="remote-enable"]',
+    );
+    return {
+      text: block?.textContent?.trim() ?? "",
+      role: block?.getAttribute("role") ?? null,
+      retry: document.querySelector('[data-action="retry-remote-action"]') !== null,
+      globalError:
+        document.querySelector("[data-global-error]")?.textContent ?? "",
+      offCopy: document.querySelector("[data-remote-off-copy]") !== null,
+      disabled: button?.disabled ?? null,
+      ariaBusy: button?.getAttribute("aria-busy") ?? null,
+      spinner: button?.querySelector("[data-spinner]") !== null,
+      state: document
+        .querySelector("[data-remote-access]")
+        ?.getAttribute("data-remote-state"),
+    };
+  });
+  if (
+    !actionFailure.text.includes("Baton Helper is not responding.") ||
+    actionFailure.text.includes("native host timed out") ||
+    actionFailure.role !== "alert" ||
+    !actionFailure.retry ||
+    actionFailure.globalError.includes("remote-enable") ||
+    !actionFailure.offCopy ||
+    actionFailure.disabled !== false ||
+    actionFailure.ariaBusy !== null ||
+    actionFailure.spinner ||
+    actionFailure.state !== "off"
+  ) {
+    throw new Error(
+      `a failed remote enable lost its plain error or Try again: ${JSON.stringify(actionFailure)}`,
+    );
+  }
+  if (process.env.BATON_E2E_REMOTE_ACCESS_RACE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_REMOTE_ACCESS_RACE_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  // Try again replays the enable; the gate now lets it reach the host.
+  await workspace.locator('[data-action="retry-remote-action"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-remote-access]")
+        ?.getAttribute("data-remote-state") === "on",
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.waitForFunction(
+    () =>
+      (document.querySelector("[data-remote-qr] path")?.getAttribute("d") ?? "")
+        .length > 0,
+    undefined,
+    { timeout: 15000 },
+  );
+  const on = await workspace.evaluate(() => {
+    const code =
+      document.querySelector("[data-remote-code]")?.textContent?.trim() ?? "";
+    const link =
+      document.querySelector("[data-remote-link]")?.textContent?.trim() ?? "";
+    const path =
+      document.querySelector("[data-remote-qr] path")?.getAttribute("d") ?? "";
+    let parsed: {
+      protocol: string;
+      host: string;
+      endpoint: string | null;
+      code: string | null;
+    } | null = null;
+    try {
+      const url = new URL(link);
+      parsed = {
+        protocol: url.protocol,
+        host: url.hostname,
+        endpoint: url.searchParams.get("url"),
+        code: url.searchParams.get("code"),
+      };
+    } catch {
+      parsed = null;
+    }
+    return {
+      code,
+      link,
+      parsed,
+      qrRuns: (path.match(/M/g) ?? []).length,
+      qrLength: path.length,
+      expiry:
+        document
+          .querySelector("[data-remote-code-expiry]")
+          ?.textContent?.trim() ?? "",
+      endpoint:
+        document.querySelector("[data-remote-endpoint]")?.textContent?.trim() ??
+        "",
+      pairingCopy:
+        document
+          .querySelector("[data-remote-pairing-copy]")
+          ?.textContent?.trim() ?? "",
+      actionError: document.querySelector("[data-remote-action-error]") !== null,
+      enableButton: document.querySelector('[data-action="remote-enable"]') !== null,
+      devicesEmpty: document.querySelector("[data-remote-devices-empty]") !== null,
+    };
+  });
+  if (
+    on.code.length !== 8 ||
+    !/^[A-Z0-9]{8}$/.test(on.code) ||
+    on.parsed === null ||
+    on.parsed.protocol !== "baton:" ||
+    on.parsed.host !== "connect" ||
+    on.parsed.code !== on.code ||
+    on.parsed.endpoint === null ||
+    !/^http:\/\/127\.0\.0\.1:\d+$/.test(on.parsed.endpoint) ||
+    on.endpoint !== on.parsed.endpoint ||
+    on.qrRuns < 20 ||
+    on.qrLength < 200 ||
+    !/^Code expires in [0-5]:\d\d$/.test(on.expiry) ||
+    !on.pairingCopy.includes("Scan this code") ||
+    on.actionError ||
+    on.enableButton ||
+    !on.devicesEmpty
+  ) {
+    throw new Error(`the remote access on state is wrong: ${JSON.stringify(on)}`);
+  }
+  if (process.env.BATON_E2E_REMOTE_ACCESS_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_REMOTE_ACCESS_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  // The LAN route answers ping, exchanges the one-time code for a device
+  // grant, and that device appears in the panel after a fresh status reply.
+  const endpoint = on.parsed?.endpoint ?? "";
+  const ping = await fetch(`${endpoint}/v1/ping`);
+  const pingBody = (await ping.json()) as Record<string, unknown>;
+  if (
+    ping.status !== 200 ||
+    pingBody.app !== "baton" ||
+    pingBody.paired !== false ||
+    typeof pingBody.protocol !== "number"
+  ) {
+    throw new Error(
+      `remote ping failed: ${ping.status} ${JSON.stringify(pingBody)}`,
+    );
+  }
+  const pair = await fetch(`${endpoint}/v1/pair`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ code: on.code, device: "E2E Phone" }),
+  });
+  const pairBody = (await pair.json()) as Record<string, unknown>;
+  const grantId = typeof pairBody.grantId === "string" ? pairBody.grantId : "";
+  const secret = typeof pairBody.secret === "string" ? pairBody.secret : "";
+  if (
+    pair.status !== 200 ||
+    pairBody.ok !== true ||
+    grantId.length === 0 ||
+    secret.length === 0
+  ) {
+    throw new Error(
+      `remote pair failed: ${pair.status} ${JSON.stringify(pairBody)}`,
+    );
+  }
+  const rpc = await fetch(`${endpoint}/v1/rpc`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      grantId,
+      secret,
+      v: 1,
+      id: 1,
+      command: "threads",
+      args: {},
+    }),
+  });
+  const rpcBody = (await rpc.json()) as Record<string, unknown>;
+  if (rpc.status !== 200 || rpcBody.ok !== true) {
+    throw new Error(
+      `a paired device could not read threads: ${rpc.status} ${JSON.stringify(rpcBody).slice(0, 300)}`,
+    );
+  }
+  await workspace.locator('[data-action="remote-pair"]').click();
+  await workspace.waitForFunction(
+    (deviceId) => {
+      const row = document.querySelector(`[data-remote-device="${deviceId}"]`);
+      return row?.textContent?.includes("E2E Phone") === true;
+    },
+    grantId,
+    { timeout: 15000 },
+  );
+  const paired = await workspace.evaluate((deviceId) => {
+    const rows = document.querySelectorAll("[data-remote-device]");
+    const row = document.querySelector(`[data-remote-device="${deviceId}"]`);
+    const revoke = row?.querySelector<HTMLButtonElement>(
+      '[data-action="remote-revoke"]',
+    );
+    return {
+      rows: rows.length,
+      text: row?.textContent?.trim() ?? "",
+      revokeId: revoke?.getAttribute("data-revoke-id") ?? null,
+      empty: document.querySelector("[data-remote-devices-empty]") !== null,
+      code:
+        document.querySelector("[data-remote-code]")?.textContent?.trim() ?? "",
+    };
+  }, grantId);
+  if (
+    paired.rows !== 1 ||
+    paired.revokeId !== grantId ||
+    paired.empty ||
+    paired.code.length !== 8
+  ) {
+    throw new Error(`the paired phone row is wrong: ${JSON.stringify(paired)}`);
+  }
+  // Revoke: the row disappears and the host refuses that device.
+  await workspace
+    .locator(`[data-action="remote-revoke"][data-revoke-id="${grantId}"]`)
+    .click();
+  await workspace.waitForFunction(
+    (deviceId) =>
+      document.querySelector(`[data-remote-device="${deviceId}"]`) === null,
+    grantId,
+    { timeout: 15000 },
+  );
+  const revoked = await workspace.evaluate((deviceId) => ({
+    rows: document.querySelectorAll("[data-remote-device]").length,
+    empty: document.querySelector("[data-remote-devices-empty]") !== null,
+    error: document.querySelector("[data-remote-action-error]") !== null,
+    revokeButton: document.querySelector(`[data-revoke-id="${deviceId}"]`) !== null,
+    state: document
+      .querySelector("[data-remote-access]")
+      ?.getAttribute("data-remote-state"),
+  }), grantId);
+  if (
+    revoked.rows !== 0 ||
+    !revoked.empty ||
+    revoked.error ||
+    revoked.revokeButton ||
+    revoked.state !== "on"
+  ) {
+    throw new Error(`the revoked phone row stayed: ${JSON.stringify(revoked)}`);
+  }
+  const refused = await fetch(`${endpoint}/v1/rpc`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ grantId, secret, v: 1, id: 2, command: "threads", args: {} }),
+  });
+  if (refused.status !== 401) {
+    throw new Error(`a revoked device was not refused: ${refused.status}`);
+  }
+  // Turn off: back to the off state and the listener is really down.
+  await workspace.locator('[data-action="remote-disable"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-remote-access]")
+        ?.getAttribute("data-remote-state") === "off",
+    undefined,
+    { timeout: 15000 },
+  );
+  const off = await workspace.evaluate(() => ({
+    offCopy: document.querySelector("[data-remote-off-copy]") !== null,
+    enableButton: document.querySelector('[data-action="remote-enable"]') !== null,
+    qr: document.querySelector("[data-remote-qr]") !== null,
+    error: document.querySelector("[data-remote-action-error]") !== null,
+  }));
+  if (!off.offCopy || !off.enableButton || off.qr || off.error) {
+    throw new Error(`the remote access off state is wrong: ${JSON.stringify(off)}`);
+  }
+  let listenerDown = false;
+  try {
+    const after = await fetch(`${endpoint}/v1/ping`);
+    listenerDown = after.status >= 500;
+  } catch {
+    listenerDown = true;
+  }
+  if (!listenerDown) {
+    throw new Error("the remote access listener still answers after Turn off");
+  }
+  const calls = await remoteAccessGateCalls(workspace);
+  const expected: Array<[string, number]> = [
+    ["remote-status", 2],
+    ["remote-enable", 2],
+    ["remote-pair-code", 1],
+    ["remote-revoke", 1],
+    ["remote-disable", 1],
+  ];
+  for (const [command, count] of expected) {
+    if (calls.filter((entry) => entry === command).length !== count) {
+      throw new Error(`unexpected ${command} count: ${calls.join(",")}`);
+    }
+  }
+  await removeRemoteAccessGate(workspace);
+}
+
 async function proveOpenBrowserSetupLifecycle(workspace: import("playwright").Page) {
   await workspace.evaluate(() => sessionStorage.setItem("batonOpenBrowserGate", "on"));
   await installOpenBrowserGate(workspace);
@@ -26899,6 +27463,7 @@ try {
 
   await proveUpdateRowLifecycle(workspace);
   await proveOpenBrowserSetupLifecycle(workspace);
+  await proveRemoteAccessLifecycle(workspace);
   await assertBusyStatesHaveSpinners(workspace);
   if (errors.length > 0) throw new Error(`console errors: ${errors.join("; ")}`);
   const userAgent = await workspace.evaluate(() => navigator.userAgent);

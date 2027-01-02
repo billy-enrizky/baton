@@ -1,6 +1,7 @@
 /// One explicit lifecycle for the OpenBrowser setup section: the boot
 /// `openbrowser-ensure` run that installs the CLI and the harness MCP entries,
-/// and the three manual `openbrowser-install` actions (CLI, MCP, skills).
+/// the three manual `openbrowser-install` actions (CLI, MCP, skills), and the
+/// guarded `openbrowser-status` snapshots that both reconcile after a settle.
 ///
 /// Each kind owns at most one install: a repeat click while that kind is in
 /// flight is dropped, the other kinds keep their own spinner, notice, and
@@ -8,7 +9,9 @@
 /// its result, and a failure keeps the exact payload Try again replays. The
 /// boot ensure line is separate, so its reply can never clear a failed kind,
 /// and a manual install supersedes it so a late ensure reply paints neither a
-/// notice nor an error.
+/// notice nor an error. Replacing the boot effect cancels a running ensure
+/// back to idle so the replacement can start a fresh one, and only the newest
+/// status snapshot request may paint the status line.
 
 import type { OpenBrowserEnsureResult, OpenBrowserInstallResult } from "./catalog";
 
@@ -55,12 +58,15 @@ export type OpenBrowserEnsureState = {
 };
 
 export type OpenBrowserSetupState = {
-  /// Monotonic id for the newest OpenBrowser request.
+  /// Monotonic id for the newest OpenBrowser ensure or install request.
   seq: number;
   ensure: OpenBrowserEnsureState;
   pending: Partial<Record<OpenBrowserInstallKind, OpenBrowserInstallPending>>;
   notices: Partial<Record<OpenBrowserInstallKind, OpenBrowserNotice>>;
   failures: Partial<Record<OpenBrowserInstallKind, OpenBrowserInstallFailure>>;
+  /// Monotonic id for the newest `openbrowser-status` snapshot request.
+  statusSeq: number;
+  statusRequestId: number;
 };
 
 export const INITIAL_OPEN_BROWSER_SETUP: OpenBrowserSetupState = {
@@ -69,6 +75,8 @@ export const INITIAL_OPEN_BROWSER_SETUP: OpenBrowserSetupState = {
   pending: {},
   notices: {},
   failures: {},
+  statusSeq: 0,
+  statusRequestId: 0,
 };
 
 function without<K extends string, V>(
@@ -114,6 +122,47 @@ export function isOpenBrowserEnsureCurrent(
   requestId: number,
 ): boolean {
   return state.ensure.phase === "running" && state.ensure.requestId === requestId;
+}
+
+/// The boot effect is being replaced (a helper recovery bumps the boot
+/// nonce). The old effect's pending ensure is abandoned back to idle so the
+/// replacement boot check can start its own ensure; the old request id can
+/// never settle or paint after this.
+export function cancelOpenBrowserEnsure(
+  state: OpenBrowserSetupState,
+  requestId: number,
+): OpenBrowserSetupState {
+  if (!isOpenBrowserEnsureCurrent(state, requestId)) return state;
+  return {
+    ...state,
+    ensure: { phase: "idle", requestId: 0, message: null },
+  };
+}
+
+export type OpenBrowserStatusBegin = {
+  requestId: number;
+  state: OpenBrowserSetupState;
+};
+
+/// Starts one `openbrowser-status` snapshot request. Only the newest status
+/// request may paint `openBrowser`; an older reply that lands after a newer
+/// status request was sent is dropped.
+export function beginOpenBrowserStatus(
+  state: OpenBrowserSetupState,
+): OpenBrowserStatusBegin {
+  const statusSeq = state.statusSeq + 1;
+  return {
+    requestId: statusSeq,
+    state: { ...state, statusSeq, statusRequestId: statusSeq },
+  };
+}
+
+/// True only while `requestId` is still the newest status snapshot request.
+export function isOpenBrowserStatusCurrent(
+  state: OpenBrowserSetupState,
+  requestId: number,
+): boolean {
+  return requestId !== 0 && state.statusRequestId === requestId;
 }
 
 /// The boot ensure settled. A reply that lands after a manual install began

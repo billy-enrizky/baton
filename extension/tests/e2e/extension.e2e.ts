@@ -2001,7 +2001,7 @@ function resolveOpenBrowserEnsureHeld(page: import("playwright").Page) {
           ok: false,
           cli: { action: "failed", ok: false, installed: false, output: "boom" },
           mcp: [{ target: "codex", action: "failed", ok: false, message: "boom" }],
-          status: gate.notInstalled,
+          status: gate.configurable,
         },
       },
     });
@@ -2078,6 +2078,7 @@ async function proveOpenBrowserSetupLifecycle(workspace: import("playwright").Pa
   // A manual install supersedes the boot ensure: the loading line clears, the
   // clicked button owns the spinner, the other kinds stay clickable, and a
   // second click on the busy button sends nothing.
+  await holdOpenBrowserGateInstall(workspace, "skills");
   await workspace.locator('[data-action="install-openbrowser-skills"]').click();
   await waitForOpenBrowserGateHeld(workspace, "skills");
   await workspace.evaluate(() => {
@@ -2130,6 +2131,7 @@ async function proveOpenBrowserSetupLifecycle(workspace: import("playwright").Pa
   }
   await Bun.sleep(150);
   const superseded = await workspace.evaluate(() => {
+    const gate = (window as unknown as OpenBrowserGateWindow).__batonOpenBrowserGate;
     const button = document.querySelector<HTMLButtonElement>(
       '[data-action="install-openbrowser-skills"]',
     );
@@ -2138,13 +2140,16 @@ async function proveOpenBrowserSetupLifecycle(workspace: import("playwright").Pa
       busy: button?.getAttribute("aria-busy") ?? null,
       spinner: button?.querySelector("[data-spinner]") !== null,
       statusText: document.querySelector("[data-openbrowser]")?.textContent ?? "",
+      statusCalls: gate?.statusCalls ?? 0,
     };
   });
   if (
     superseded.ensureLine ||
     superseded.busy !== "true" ||
     !superseded.spinner ||
-    superseded.statusText.includes("openbrowser-ai")
+    superseded.statusText.includes("openbrowser-ai") ||
+    !superseded.statusText.includes("CLI not installed") ||
+    superseded.statusCalls < 2
   ) {
     throw new Error(
       `a superseded ensure reply painted something: ${JSON.stringify(superseded)}`,
@@ -2233,9 +2238,53 @@ async function proveOpenBrowserSetupLifecycle(workspace: import("playwright").Pa
     throw new Error(`the MCP notice is wrong: ${JSON.stringify(noticed)}`);
   }
   // Try again replays the exact failed payload, clears the failure, and
-  // returns focus to the button that owns the retried install.
+  // returns focus to the button that owns the retried install once the held
+  // request settles (the disabled button cannot keep focus while it runs).
+  await holdOpenBrowserGateInstall(workspace, "skills");
   await workspace.locator('[data-action="retry-openbrowser-skills"]').click();
+  await waitForOpenBrowserGateHeld(workspace, "skills");
+  const retrying = await workspace.evaluate(() => {
+    const gate = (window as unknown as OpenBrowserGateWindow).__batonOpenBrowserGate;
+    const button = document.querySelector<HTMLButtonElement>(
+      '[data-action="install-openbrowser-skills"]',
+    );
+    return {
+      text: button?.textContent?.trim() ?? "",
+      disabled: button?.disabled ?? null,
+      ariaBusy: button?.getAttribute("aria-busy") ?? null,
+      spinner: button?.querySelector("[data-spinner]") !== null,
+      error: document.querySelector("[data-openbrowser-error='skills']") !== null,
+      notice: document.querySelector("[data-openbrowser-notice='skills']") !== null,
+      installs: gate?.installs.length ?? 0,
+    };
+  });
+  if (
+    retrying.text !== "Installing..." ||
+    retrying.disabled !== true ||
+    retrying.ariaBusy !== "true" ||
+    !retrying.spinner ||
+    retrying.error ||
+    retrying.notice ||
+    retrying.installs !== 3
+  ) {
+    throw new Error(
+      `the retried OpenBrowser install is not busy: ${JSON.stringify(retrying)}`,
+    );
+  }
+  const retryHeld = await resolveOpenBrowserInstallHeld(workspace, "skills");
+  if (retryHeld.command !== "openbrowser-install" || retryHeld.kind !== "skills") {
+    throw new Error(
+      `openbrowser gate held ${retryHeld.command} ${retryHeld.kind} on retry`,
+    );
+  }
   await workspace.locator('[data-openbrowser-notice="skills"]').waitFor({ timeout: 15000 });
+  await workspace.waitForFunction(
+    () =>
+      document.activeElement?.getAttribute("data-action") ===
+      "install-openbrowser-skills",
+    undefined,
+    { timeout: 5000 },
+  );
   const retried = await workspace.evaluate(() => {
     const gate = (window as unknown as OpenBrowserGateWindow).__batonOpenBrowserGate;
     const button = document.querySelector<HTMLButtonElement>(

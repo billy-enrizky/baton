@@ -528,8 +528,11 @@ import {
   OPEN_BROWSER_INSTALL_KINDS,
   beginOpenBrowserEnsure,
   beginOpenBrowserInstall,
+  beginOpenBrowserStatus,
+  cancelOpenBrowserEnsure,
   isOpenBrowserEnsureCurrent,
   isOpenBrowserInstallCurrent,
+  isOpenBrowserStatusCurrent,
   openBrowserCheckFailed,
   openBrowserEnsureNotice,
   openBrowserEnsureSettled,
@@ -2008,8 +2011,19 @@ function useOpenBrowserSetupController() {
       commit(next.state);
       return next.started ? next.requestId : null;
     },
+    cancelEnsure(requestId: number) {
+      commit(cancelOpenBrowserEnsure(stateRef.current, requestId));
+    },
     ensureSettled(requestId: number, notice: OpenBrowserNotice) {
       commit(openBrowserEnsureSettled(stateRef.current, requestId, notice));
+    },
+    beginStatus() {
+      const next = beginOpenBrowserStatus(stateRef.current);
+      commit(next.state);
+      return next.requestId;
+    },
+    isStatusCurrent(requestId: number) {
+      return isOpenBrowserStatusCurrent(stateRef.current, requestId);
     },
     checkFailed(message: string) {
       commit(openBrowserCheckFailed(stateRef.current, message));
@@ -3438,6 +3452,7 @@ export function App() {
   const openBrowserButtons = useRef<
     Record<OpenBrowserInstallKind, HTMLButtonElement | null>
   >({ cli: null, mcp: null, skills: null });
+  const openBrowserRetry = useRef<OpenBrowserInstallKind | null>(null);
   const [browserError, setBrowserError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const rightTabListRef = useRef<HTMLDivElement>(null);
@@ -3894,6 +3909,15 @@ export function App() {
       ? "ready"
       : "pending";
   const openBrowserView = openBrowserSetupView(openBrowserSetup.state);
+  useEffect(() => {
+    const kind = openBrowserRetry.current;
+    if (kind === null) return;
+    if (openBrowserSetup.state.pending[kind]) return;
+    openBrowserRetry.current = null;
+    if (document.activeElement === document.body) {
+      openBrowserButtons.current[kind]?.focus();
+    }
+  }, [openBrowserSetup.state]);
   const chooserLock = chooserGateLock(chooserGate, bridge);
   const chooserLocked = chooserLock.locked;
   const chooserProbing = chooserGate.phase === "probing";
@@ -4280,6 +4304,7 @@ export function App() {
 
   useEffect(() => {
     let active = true;
+    let ensureRequestId: number | null = null;
     const load = async () => {
       try {
         projectListLoad.pending();
@@ -4468,9 +4493,10 @@ export function App() {
 
         // OpenBrowser is optional and its installer can run for minutes. The
         // host runs it off the store lock, and it never blocks the chooser.
+        const bootStatusId = openBrowserSetup.beginStatus();
         void request<OpenBrowserStatus>("openbrowser-status", {})
           .then((status) => {
-            if (!active) return;
+            if (!active || !openBrowserSetup.isStatusCurrent(bootStatusId)) return;
             setOpenBrowser(status);
             const missing = status.mcp.some(
               (entry) => entry.target !== "claude_project" && !entry.configured,
@@ -4478,16 +4504,17 @@ export function App() {
             if (status.cli.installed && !missing) return;
             const ensureId = openBrowserSetup.beginEnsure();
             if (ensureId === null) return;
+            ensureRequestId = ensureId;
             void request<OpenBrowserEnsureResult>("openbrowser-ensure", {})
               .then((result) => {
                 if (!active) return;
                 // A manual install supersedes the boot ensure, so its late
-                // status snapshot, notice, and error are all dropped.
-                if (!openBrowserSetup.isEnsureCurrent(ensureId)) return;
-                setOpenBrowser(result.status);
-                // The boot scan may still be in flight; wait for it to settle
-                // so this rescan is not dropped and the new MCP entry shows.
+                // snapshot, notice, and error are suppressed. The host still
+                // performed its writes, so reconcile with a fresh status and
+                // rescan the local inventory without clearing a kind failure.
+                refreshOpenBrowserStatus();
                 void runLocalImportScan("", { afterPending: true });
+                if (!openBrowserSetup.isEnsureCurrent(ensureId)) return;
                 openBrowserSetup.ensureSettled(
                   ensureId,
                   openBrowserEnsureNotice(result),
@@ -4502,7 +4529,9 @@ export function App() {
               });
           })
           .catch((caught) => {
-            if (active) openBrowserSetup.checkFailed(String(caught));
+            if (active && openBrowserSetup.isStatusCurrent(bootStatusId)) {
+              openBrowserSetup.checkFailed(String(caught));
+            }
           });
 
         const [catalog, profiles] = await Promise.all([
@@ -4569,6 +4598,9 @@ export function App() {
     void load();
     return () => {
       active = false;
+      if (ensureRequestId !== null) {
+        openBrowserSetup.cancelEnsure(ensureRequestId);
+      }
     };
   }, [bootNonce]);
 
@@ -5260,9 +5292,22 @@ export function App() {
     return catalog.harnesses;
   }
 
+  /// Asks the host for one fresh status snapshot. Only the newest status
+  /// request paints `openBrowser`, so two installs settling out of order can
+  /// never show an older snapshot over a newer one.
+  function refreshOpenBrowserStatus() {
+    const statusId = openBrowserSetup.beginStatus();
+    void request<OpenBrowserStatus>("openbrowser-status", {})
+      .then((status) => {
+        if (openBrowserSetup.isStatusCurrent(statusId)) setOpenBrowser(status);
+      })
+      .catch(() => undefined);
+  }
+
   /// Runs one OpenBrowser install for its exact payload. A reply for an older
-  /// request for the same kind is dropped before it paints the status, a
-  /// notice, or a failure.
+  /// request for the same kind is dropped before it paints a notice or a
+  /// failure, and a settled install asks for a fresh status snapshot instead
+  /// of painting its own possibly stale one.
   async function runOpenBrowserInstall(
     payload: OpenBrowserInstallPayload,
     requestId: number,
@@ -5274,7 +5319,7 @@ export function App() {
         cwd: payload.cwd ?? undefined,
       });
       if (!openBrowserSetup.isInstallCurrent(payload.kind, requestId)) return;
-      setOpenBrowser(result.status);
+      refreshOpenBrowserStatus();
       const notice = openBrowserInstallNotice(payload, result);
       if (notice.tone === "error") {
         openBrowserSetup.installFailed(payload.kind, requestId, notice.message);
@@ -5303,12 +5348,14 @@ export function App() {
   }
 
   /// Replays the install that failed on this button with the exact payload it
-  /// used, then returns focus to that button because clearing the error
-  /// unmounts the Try again that held focus.
+  /// used. Clearing the failure unmounts the Try again that held focus, and
+  /// the retried button is disabled while it runs, so focus is restored when
+  /// the retried install settles.
   function retryInstallOpenBrowser(kind: OpenBrowserInstallKind) {
     const next = openBrowserSetup.retry(kind);
-    if (next) void runOpenBrowserInstall(next.payload, next.requestId);
-    openBrowserButtons.current[kind]?.focus();
+    if (!next) return;
+    openBrowserRetry.current = kind;
+    void runOpenBrowserInstall(next.payload, next.requestId);
   }
 
   function applyThreadList(list: ThreadSummary[]) {

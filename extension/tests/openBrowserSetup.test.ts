@@ -3,8 +3,11 @@ import {
   INITIAL_OPEN_BROWSER_SETUP,
   beginOpenBrowserEnsure,
   beginOpenBrowserInstall,
+  beginOpenBrowserStatus,
+  cancelOpenBrowserEnsure,
   isOpenBrowserEnsureCurrent,
   isOpenBrowserInstallCurrent,
+  isOpenBrowserStatusCurrent,
   openBrowserCheckFailed,
   openBrowserEnsureNotice,
   openBrowserEnsureSettled,
@@ -265,6 +268,45 @@ describe("OpenBrowser setup state machine", () => {
       failed: true,
     });
     expect(beginOpenBrowserEnsure(failed).started).toBe(false);
+  });
+
+  test("cancelling a running ensure settles it back to idle so a fresh boot can start", () => {
+    const run = beginOpenBrowserEnsure(INITIAL_OPEN_BROWSER_SETUP);
+    const cancelled = cancelOpenBrowserEnsure(run.state, run.requestId!);
+    expect(openBrowserSetupView(cancelled).ensure).toEqual({
+      busy: false,
+      message: null,
+      failed: false,
+    });
+    expect(isOpenBrowserEnsureCurrent(cancelled, run.requestId!)).toBe(false);
+    const late = openBrowserEnsureSettled(cancelled, run.requestId!, {
+      tone: "error",
+      message: "Could not install the OpenBrowser CLI.",
+    });
+    expect(late).toBe(cancelled);
+    const fresh = beginOpenBrowserEnsure(cancelled);
+    expect(fresh.started).toBe(true);
+    expect(fresh.requestId).toBe(cancelled.seq + 1);
+    expect(openBrowserSetupView(fresh.state).ensure.busy).toBe(true);
+  });
+
+  test("cancelling an older ensure id leaves the current ensure alone", () => {
+    const run = beginOpenBrowserEnsure(INITIAL_OPEN_BROWSER_SETUP);
+    expect(cancelOpenBrowserEnsure(run.state, run.requestId! + 3)).toBe(run.state);
+    expect(openBrowserSetupView(run.state).ensure.busy).toBe(true);
+  });
+
+  test("only the newest status snapshot request stays current", () => {
+    const first = beginOpenBrowserStatus(INITIAL_OPEN_BROWSER_SETUP);
+    expect(first.requestId).toBe(1);
+    expect(first.state.statusSeq).toBe(1);
+    expect(isOpenBrowserStatusCurrent(first.state, first.requestId)).toBe(true);
+    expect(isOpenBrowserStatusCurrent(first.state, 0)).toBe(false);
+    const second = beginOpenBrowserStatus(first.state);
+    expect(second.requestId).toBe(2);
+    expect(second.state.statusSeq).toBe(2);
+    expect(isOpenBrowserStatusCurrent(second.state, first.requestId)).toBe(false);
+    expect(isOpenBrowserStatusCurrent(second.state, second.requestId)).toBe(true);
   });
 });
 

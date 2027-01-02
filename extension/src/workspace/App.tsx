@@ -5297,7 +5297,9 @@ export function App() {
   /// never show an older snapshot over a newer one.
   function refreshOpenBrowserStatus() {
     const statusId = openBrowserSetup.beginStatus();
-    void request<OpenBrowserStatus>("openbrowser-status", {})
+    void request<OpenBrowserStatus>("openbrowser-status", {
+      cwd: cwd || undefined,
+    })
       .then((status) => {
         if (openBrowserSetup.isStatusCurrent(statusId)) setOpenBrowser(status);
       })

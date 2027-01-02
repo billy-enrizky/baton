@@ -5733,8 +5733,8 @@ async function proveTabGroupLifecycle(
     .selectOption(`group:${groupId}`);
   await waitForAsyncCondition(
     workspace,
-    async (id) => (await chrome.tabs.get(id)).groupId === groupId,
-    g3Id,
+    async (ids) => (await chrome.tabs.get(ids.tabId)).groupId === ids.groupId,
+    { tabId: g3Id, groupId },
     "tab move to group",
   );
   await workspace.locator(`[data-tab-group-id="${groupId}"] [data-tab-id="${g3Id}"]`).waitFor({
@@ -5763,8 +5763,8 @@ async function proveTabGroupLifecycle(
   await waitForUndoClear(workspace);
   await waitForAsyncCondition(
     workspace,
-    async (id) => (await chrome.tabs.get(id)).groupId === groupId,
-    g3Id,
+    async (ids) => (await chrome.tabs.get(ids.tabId)).groupId === ids.groupId,
+    { tabId: g3Id, groupId },
     "ungroup undo back into the group",
   );
 

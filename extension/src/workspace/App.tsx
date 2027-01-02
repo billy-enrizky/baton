@@ -5303,14 +5303,17 @@ export function App() {
     return catalog.harnesses;
   }
 
-  /// Asks the host for one fresh status snapshot. Only the newest status
-  /// request paints `openBrowser`, so two installs settling out of order can
-  /// never show an older snapshot over a newer one. A failed refresh leaves
-  /// the snapshot the settled reply already merged in place.
-  function refreshOpenBrowserStatus() {
+  /// Asks the host for one fresh status snapshot for `statusCwd`: the folder
+  /// the settled request used (an install payload keeps its own cwd, even
+  /// when Try again runs after the project changed), else the open project.
+  /// Only the newest status request paints `openBrowser`, so two installs
+  /// settling out of order can never show an older snapshot over a newer one.
+  /// A failed refresh leaves the snapshot the settled reply already merged in
+  /// place.
+  function refreshOpenBrowserStatus(statusCwd: string | null = cwd || null) {
     const statusId = openBrowserSetup.beginStatus();
     void request<OpenBrowserStatus>("openbrowser-status", {
-      cwd: cwd || undefined,
+      cwd: statusCwd || undefined,
     })
       .then((status) => {
         if (openBrowserSetup.isStatusCurrent(statusId)) setOpenBrowser(status);
@@ -5341,7 +5344,7 @@ export function App() {
           ? mergeOpenBrowserInstallStatus(current, result.status, payload)
           : result.status,
       );
-      refreshOpenBrowserStatus();
+      refreshOpenBrowserStatus(payload.cwd);
       const notice = openBrowserInstallNotice(payload, result);
       if (notice.tone === "error") {
         openBrowserSetup.installFailed(payload.kind, requestId, notice.message);
@@ -5350,7 +5353,7 @@ export function App() {
       }
     } catch (caught) {
       if (!openBrowserSetup.isInstallCurrent(payload.kind, requestId)) return;
-      refreshOpenBrowserStatus();
+      refreshOpenBrowserStatus(payload.cwd);
       openBrowserSetup.installFailed(
         payload.kind,
         requestId,

@@ -916,6 +916,13 @@ type LaunchDefaults = {
   effort: string;
 };
 
+/// The Session settings API key save payload: Try again replays this exact
+/// provider and key even after the field or the harness selection moved.
+type ApiKeySavePayload = {
+  provider: string;
+  key: string;
+};
+
 function parseLaunchDefaults(value: unknown): LaunchDefaults {
   if (!value || typeof value !== "object") {
     return { harness: "", model: "", effort: "" };
@@ -2986,7 +2993,9 @@ export function App() {
   const [modelEfforts, setModelEfforts] = useState<Record<string, string[]>>({});
   const [effort, setEffort] = useState("default");
   const [apiKey, setApiKey] = useState("");
-  const [apiKeyBusy, setApiKeyBusy] = useState(false);
+  const apiKeyLatest = useRef("");
+  const apiKeySave = useFormSaveController<ApiKeySavePayload>();
+  const apiKeyInputRef = useRef<HTMLInputElement>(null);
   const [cwd, setCwd] = useState("");
   const [prompt, setPrompt] = useState("");
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
@@ -3568,6 +3577,14 @@ export function App() {
   const selectedRef = useRef(selected);
   useEffect(() => {
     selectedRef.current = selected;
+  }, [selected]);
+
+  // The API key field belongs to the harness it was typed for: switching the
+  // harness drops the draft so a key pasted for one provider can never be
+  // saved to another.
+  useEffect(() => {
+    apiKeyLatest.current = "";
+    setApiKey("");
   }, [selected]);
 
   // A thread switch follows the end again, and entering the transcript
@@ -9496,19 +9513,40 @@ export function App() {
     startTabAction({ kind: "revoke", origin });
   }
 
-  async function saveApiKey() {
-    if (!selected || !apiKey || apiKeyBusy) return;
-    setApiKeyBusy(true);
-    setError(null);
+  /// Saves the typed API key for the selected harness. One save runs at a time
+  /// across the panel, a failure keeps the exact provider and key for Try
+  /// again, and a reply clears the field only while it still holds the saved
+  /// key for the harness that is still on screen.
+  async function saveApiKey(replay?: ApiKeySavePayload) {
+    const payload = replay ?? { provider: selected, key: apiKey };
+    if (!payload.provider || !payload.key) return;
+    const requestId = apiKeySave.begin(payload.provider, payload);
+    if (requestId === null) return;
     try {
-      await request("auth-api-key", { provider: selected, key: apiKey });
-      setApiKey("");
-      await refreshHarnesses();
+      await request("auth-api-key", {
+        provider: payload.provider,
+        key: payload.key,
+      });
+      if (!apiKeySave.isCurrent(requestId)) return;
+      apiKeySave.done(requestId);
+      if (
+        selectedRef.current === payload.provider &&
+        apiKeyLatest.current === payload.key
+      ) {
+        apiKeyLatest.current = "";
+        setApiKey("");
+      }
+      void refreshHarnesses().catch(() => undefined);
     } catch (caught) {
-      setError(String(caught));
-    } finally {
-      setApiKeyBusy(false);
+      if (apiKeySave.isCurrent(requestId)) {
+        apiKeySave.fail(requestId, String(caught));
+      }
     }
+  }
+
+  function retrySaveApiKey() {
+    const replay = apiKeyView.retry;
+    if (replay !== null) void saveApiKey(replay);
   }
 
   /// Applies the reply target and saved draft a successful delivery consumed,
@@ -9840,6 +9878,7 @@ export function App() {
   const gitView = gitSettingsView(gitSettings.state, gitCwd);
   const projectView = formSaveView(projectSave.state, projectKey);
   const launchView = formSaveView(launchSave.state, LAUNCH_SAVE_KEY);
+  const apiKeyView = formSaveView(apiKeySave.state, selected);
 
   useEffect(() => {
     fileOpenSeq.current += 1;
@@ -17492,10 +17531,17 @@ export function App() {
                   <label>
                     API key
                     <input
+                      ref={apiKeyInputRef}
                       name="apiKey"
                       type="password"
                       value={apiKey}
-                      onChange={(event) => setApiKey(event.target.value)}
+                      onChange={(event) => {
+                        apiKeyLatest.current = event.target.value;
+                        setApiKey(event.target.value);
+                        apiKeySave.edit(selected);
+                      }}
+                      aria-invalid={apiKeyView.error ? true : undefined}
+                      aria-describedby={apiKeyView.error ? "api-key-error" : undefined}
                       autoComplete="off"
                     />
                   </label>
@@ -17503,12 +17549,35 @@ export function App() {
                     type="button"
                     data-action="save-api-key"
                     onClick={() => void saveApiKey()}
-                    disabled={!apiKey || apiKeyBusy}
-                    aria-busy={apiKeyBusy || undefined}
+                    disabled={!apiKey || apiKeyView.busy}
+                    aria-busy={apiKeyView.busy || undefined}
                   >
-                    {apiKeyBusy ? <BusyLabel>Saving...</BusyLabel> : "Save key"}
+                    {apiKeyView.busy ? <BusyLabel>Saving...</BusyLabel> : "Save key"}
                   </button>
                 </div>
+                {apiKeyView.error ? (
+                  <div
+                    id="api-key-error"
+                    className="session-error session-error--row"
+                    role="alert"
+                    data-api-key-error
+                  >
+                    <span>{transportDetailMessage(apiKeyView.error)}</span>
+                    {apiKeyView.retry ? (
+                      <button
+                        type="button"
+                        className="session-error__retry"
+                        data-action="retry-api-key"
+                        onClick={() => {
+                          retrySaveApiKey();
+                          apiKeyInputRef.current?.focus();
+                        }}
+                      >
+                        Try again
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
               </div>
           </details>
           ) : null}

@@ -493,6 +493,28 @@ describe("composer send state machine", () => {
     ]);
   });
 
+  test("a New thread send opened from an unsent slot is its own slot", () => {
+    const began = beginComposerSend(INITIAL_COMPOSER_SEND, "unsent:1", "parked");
+    const parked = resetComposerSend(
+      composerSendDelivering(began.state, 1),
+    );
+    expect(parked.detached).toEqual([
+      { requestId: 1, draftKey: "unsent:1", draft: "parked" },
+    ]);
+    // A newer send on the slot the row opened supersedes its parked draft,
+    // while a send from the plain New thread slot leaves it alone.
+    expect(beginComposerSend(parked, "unsent:1", "edited").state.detached).toEqual([]);
+    const plainNew = beginComposerSend(parked, "new", "fresh");
+    expect(plainNew.state.detached).toEqual([
+      { requestId: 1, draftKey: "unsent:1", draft: "parked" },
+    ]);
+    // The thread the late create makes still takes the parked draft over.
+    const renamed = composerSendThread(plainNew.state, 1, "thread-created");
+    expect(renamed.detached).toEqual([
+      { requestId: 1, draftKey: "thread-created", draft: "parked" },
+    ]);
+  });
+
   test("editing the prompt closes an awaiting preview and clears a failure", () => {
     const awaiting = awaitingState(1);
     const closed = editComposerSendPrompt(awaiting);

@@ -632,6 +632,11 @@ import {
   type ComposerSendState,
   INITIAL_COMPOSER_SEND,
 } from "./composerSend";
+import {
+  isUnsentDraftKey,
+  NEW_THREAD_DRAFT_KEY,
+  restoreDraftSlot,
+} from "./drafts";
 import { notifyNewInteractions, workspaceInBackground } from "./notifications";
 import {
   defaultMcpSyncHarnesses,
@@ -3148,6 +3153,10 @@ export function App() {
   const [worktrees, setWorktrees] = useState<Worktree[]>([]);
   const worktreesLoad = usePanelLoadController();
   const [drafts, setDrafts] = useState<Record<string, string>>({});
+  // The New thread draft slot the composer edits: "new", or an unsent row
+  // opened from the sidebar. A New thread is not one thread, so edits and
+  // Send write to the slot the user opened.
+  const newDraftSlotRef = useRef(NEW_THREAD_DRAFT_KEY);
   const [pinnedThreads, setPinnedThreads] = useState<string[]>([]);
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
@@ -5757,6 +5766,13 @@ export function App() {
     }
   }
 
+  /// The draft slot the composer on screen writes to: the open thread's
+  /// draft, or on New thread the slot the user opened. Read from the live
+  /// refs so a late reply writes to the slot the user is on now.
+  function composerDraftKey(): string {
+    return activeThreadIdRef.current ?? newDraftSlotRef.current;
+  }
+
   function saveDraft(threadId: string, text: string) {
     setDrafts((current) => {
       const next = { ...current };
@@ -5790,22 +5806,12 @@ export function App() {
   /// the live ref, never the render that started the failed send.
   function restoreDraft(threadId: string, text: string) {
     if (!text.trim()) return;
-    if ((activeThreadIdRef.current ?? "new") === threadId) {
+    if (composerDraftKey() === threadId) {
       setPrompt((current) => (current.trim() === "" ? text : current));
     }
     setDrafts((current) => {
-      if ((current[threadId] ?? "").trim() !== "") {
-        if (threadId !== "new") return current;
-        // A parked New thread send that never created its thread has no thread
-        // key to fall back on; keep its text as its own recoverable row rather
-        // than losing it behind a newer New thread draft.
-        let index = 1;
-        while ((current[`unsent:${index}`] ?? "").trim() !== "") index += 1;
-        const next = { ...current, [`unsent:${index}`]: text };
-        void chrome.storage.local.set({ drafts: next });
-        return next;
-      }
-      const next = { ...current, [threadId]: text };
+      const next = restoreDraftSlot(current, threadId, text);
+      if (next === current) return current;
       void chrome.storage.local.set({ drafts: next });
       return next;
     });
@@ -5813,15 +5819,23 @@ export function App() {
 
   function discardDraft(threadId: string) {
     clearDraft(threadId);
-    if ((thread?.id ?? "new") !== threadId) return;
+    if (composerDraftKey() !== threadId) return;
     setPrompt("");
     composerSend.promptEdited();
   }
 
   function openDraft(threadId: string) {
     const summary = threads.find((entry) => entry.id === threadId);
-    if (summary) openThread(summary);
+    if (summary) {
+      openThread(summary);
+      return;
+    }
+    // A draft key that is not a thread belongs to the New thread composer:
+    // open New thread on that slot so its edits and Send write to this row.
+    resetThread();
+    newDraftSlotRef.current = threadId;
     setPrompt(drafts[threadId] ?? "");
+    window.history.pushState({ batonThread: null }, "");
   }
 
   /// Queue reads paint only while their thread is still the one on screen, so
@@ -7523,6 +7537,7 @@ export function App() {
     setEditingQueueText("");
     setRetryable([]);
     activeThreadIdRef.current = null;
+    newDraftSlotRef.current = NEW_THREAD_DRAFT_KEY;
     composerSend.reset();
     applyTurnPoll(stopTurnPoll(turnPollRef.current));
     setTurnStartedAt(null);
@@ -8804,7 +8819,7 @@ export function App() {
     composerSend.promptEdited();
     setPromptCursor(next.length);
     placePromptCaret(next, next.length);
-    saveDraft(thread?.id ?? "new", next);
+    saveDraft(composerDraftKey(), next);
     setComposerExpanded(true);
     setTurnNotice(null);
   }
@@ -9579,6 +9594,9 @@ export function App() {
     const live = () => composerSend.isCurrent(requestId);
     let target = thread;
     if (!target) {
+      // The New thread draft slot this send came from: "new" or the unsent
+      // row the user opened. A created thread takes that slot's prompt.
+      const source = composerSend.draftOf(requestId);
       const created = await request<{ thread: Thread }>("thread-create", {
         cwd: cwd || undefined,
         provider: selected,
@@ -9589,10 +9607,9 @@ export function App() {
       });
       target = created.thread;
       composerSend.thread(requestId, target.id);
-      // The created thread owns the prompt now, so the new-thread draft it was
-      // sent from must not come back — even after the user moved on.
-      const owned = composerSend.draftOf(requestId);
-      clearDraftIf("new", owned?.draft ?? "");
+      // The created thread owns the prompt now, so the New thread draft slot
+      // it was sent from must not come back — even after the user moved on.
+      clearDraftIf(source?.draftKey ?? "new", source?.draft ?? "");
       if (live()) {
         activeThreadIdRef.current = target.id;
         cursor.current = 0;
@@ -9724,7 +9741,7 @@ export function App() {
   async function send(override?: string) {
     const outboundText = override ?? prompt;
     if (!selected || !outboundText.trim() || attachmentStage.busy()) return;
-    const requestId = composerSend.begin(thread?.id ?? "new", outboundText);
+    const requestId = composerSend.begin(composerDraftKey(), outboundText);
     if (requestId === null) return;
     setError(null);
     if (!providerOnboardingDismissed && !thread && messages.length === 0) {
@@ -10418,7 +10435,7 @@ export function App() {
     placePromptCaret(next.prompt, next.cursor);
     mentionSearch.reset();
     setMentionIndex(0);
-    saveDraft(thread?.id ?? "new", next.prompt);
+    saveDraft(composerDraftKey(), next.prompt);
   }
 
   function insertMention(path: string) {
@@ -10448,7 +10465,7 @@ export function App() {
     setPromptCursor(next.cursor);
     placePromptCaret(next.prompt, next.cursor);
     setSkillMentionIndex(0);
-    saveDraft(thread?.id ?? "new", next.prompt);
+    saveDraft(composerDraftKey(), next.prompt);
   }
 
   function composerHasDraggedFiles(event: DragEvent<HTMLElement>) {
@@ -10537,7 +10554,7 @@ export function App() {
       event.preventDefault();
       setPrompt("");
       composerSend.promptEdited();
-      clearDraft(thread?.id ?? "new");
+      clearDraft(composerDraftKey());
       document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')?.focus();
     }
   }
@@ -12702,7 +12719,7 @@ export function App() {
                   >
                     <span className="thread-row__title">
                       {threads.find((entry) => entry.id === threadId)?.title ??
-                        (threadId.startsWith("unsent:") ? "Unsent message" : "New thread")}
+                        (isUnsentDraftKey(threadId) ? "Unsent message" : "New thread")}
                     </span>
                     <span className="thread-row__provider">{text.slice(0, 60)}</span>
                   </button>
@@ -16930,7 +16947,7 @@ export function App() {
                     setPrompt(text);
                     composerSend.promptEdited();
                     setPromptCursor(event.target.selectionStart ?? text.length);
-                    saveDraft(thread?.id ?? "new", text);
+                    saveDraft(composerDraftKey(), text);
                   }}
                   onKeyDown={(event) => {
                     if (event.key === "Escape" && replyTarget) {
@@ -17042,7 +17059,7 @@ export function App() {
                       event.preventDefault();
                       setPrompt("");
                       composerSend.promptEdited();
-                      clearDraft(thread?.id ?? "new");
+                      clearDraft(composerDraftKey());
                     } else if (event.key === "Escape" && composerExpanded) {
                       event.preventDefault();
                       setComposerExpanded(false);
@@ -17255,7 +17272,7 @@ export function App() {
                         command.action();
                         setPrompt("");
                         composerSend.promptEdited();
-                        clearDraft(thread?.id ?? "new");
+                        clearDraft(composerDraftKey());
                       }}
                     >
                       <span className="suggestions__icon" aria-hidden="true">

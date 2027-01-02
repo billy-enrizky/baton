@@ -1103,6 +1103,36 @@ function waitComposerSendState(
   );
 }
 
+/// The quick command row paints its busy state before the run finds the PTY
+/// and sends its pty-write request, so wait for the gate to hold the request
+/// before inspecting or resolving it.
+function waitQuickCommandGateHeld(
+  page: import("playwright").Page,
+  count: number,
+) {
+  return page.waitForFunction(
+    (expected) =>
+      ((window as unknown as { __batonQuickGate?: { held: unknown[] } })
+        .__batonQuickGate?.held.length ?? 0) >= expected,
+    count,
+    { timeout: 15000 },
+  );
+}
+
+/// Reads the composer prompt and the stored drafts map together, the way the
+/// sidebar drafts rows see them.
+async function readDraftState(page: import("playwright").Page) {
+  return page.evaluate(async () => {
+    const stored = await chrome.storage.local.get("drafts");
+    return {
+      prompt:
+        document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')
+          ?.value ?? "",
+      drafts: (stored.drafts ?? {}) as Record<string, string>,
+    };
+  });
+}
+
 function waitComposerSendGateHeld(page: import("playwright").Page, count: number) {
   return page.waitForFunction(
     (expected) =>
@@ -3665,6 +3695,167 @@ async function proveComposerSendLifecycle(workspace: import("playwright").Page) 
       `a late New thread delivery kept its accepted draft: ${JSON.stringify(newReopened)}`,
     );
   }
+
+  // A parked New thread send whose thread create fails after a newer New
+  // thread draft took drafts.new keeps its text in its own unsent row. The
+  // row belongs to the New thread composer: opening it switches away from an
+  // open thread, its edits change that row only, and Send creates a thread
+  // from it and clears it.
+  await startNewThreadThroughModal(workspace);
+  await workspace.locator('textarea[name="prompt"]').fill("parked new send");
+  await holdComposerSendGate(workspace, "thread-create");
+  await workspace.locator('[data-action="send"]').click();
+  await waitComposerSendGateHeld(workspace, 1);
+  await waitComposerSendState(workspace, "sending");
+  await workspace.locator(`.sidebar [data-thread-id="${threadA}"]`).first().click();
+  await workspace.waitForFunction(
+    (id) =>
+      document
+        .querySelector('.sidebar .thread-row[aria-current="true"]')
+        ?.getAttribute("data-thread-id") === id,
+    threadA,
+    { timeout: 15000 },
+  );
+  await startNewThreadThroughModal(workspace);
+  await workspace.locator('textarea[name="prompt"]').fill("newer new draft");
+  await resolveComposerSendGateHeld(workspace, {
+    ok: false,
+    error: "Error: native host timed out (thread-create)",
+  });
+  await workspace
+    .locator('[data-drafts] [data-draft-id="unsent:1"]')
+    .waitFor({ timeout: 15000 });
+  const parked = await readDraftState(workspace);
+  if (
+    parked.prompt !== "newer new draft" ||
+    parked.drafts.new !== "newer new draft" ||
+    parked.drafts["unsent:1"] !== "parked new send"
+  ) {
+    throw new Error(
+      `a parked New thread send lost its draft: ${JSON.stringify(parked)}`,
+    );
+  }
+  const unsentTitle = (
+    await workspace
+      .locator('[data-drafts] [data-draft-id="unsent:1"] .thread-row__title')
+      .textContent()
+  )?.trim();
+  if (unsentTitle !== "Unsent message") {
+    throw new Error(`the parked New thread row has the wrong title: ${unsentTitle}`);
+  }
+  await workspace.locator(`.sidebar [data-thread-id="${threadA}"]`).first().click();
+  await workspace.waitForFunction(
+    (id) =>
+      document
+        .querySelector('.sidebar .thread-row[aria-current="true"]')
+        ?.getAttribute("data-thread-id") === id,
+    threadA,
+    { timeout: 15000 },
+  );
+  await workspace
+    .locator('[data-drafts] [data-draft-id="unsent:1"] .thread-row')
+    .click();
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')
+        ?.value === "parked new send" &&
+      document.querySelector('.sidebar .thread-row[aria-current="true"]') === null,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator('textarea[name="prompt"]').fill("parked new send edited");
+  const editedRow = await readDraftState(workspace);
+  if (
+    editedRow.drafts["unsent:1"] !== "parked new send edited" ||
+    editedRow.drafts.new !== "newer new draft"
+  ) {
+    throw new Error(
+      `editing the unsent row did not stay in its own slot: ${JSON.stringify(editedRow)}`,
+    );
+  }
+  await holdComposerSendGate(workspace, "submit");
+  await workspace.locator('[data-action="send"]').click();
+  await waitComposerSendGateHeld(workspace, 1);
+  await waitComposerSendState(workspace, "sending");
+  const slotSubmits = await composerSendGateCalls(workspace, "submit");
+  const slotSubmit = slotSubmits[slotSubmits.length - 1];
+  const afterCreate = await readDraftState(workspace);
+  const createdThreadId = String(slotSubmit?.args.thread ?? "");
+  if (
+    slotSubmit?.args.text !== "parked new send edited" ||
+    createdThreadId === "" ||
+    createdThreadId === threadA ||
+    afterCreate.drafts["unsent:1"] !== undefined ||
+    afterCreate.drafts.new !== "newer new draft"
+  ) {
+    throw new Error(
+      `a send from the unsent row did not own its slot: ${JSON.stringify({ slotSubmit, afterCreate })}`,
+    );
+  }
+  await releaseComposerSendGateHeld(workspace);
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')
+        ?.value === "" &&
+      document.querySelector('[data-action="send"]')?.getAttribute("data-send-state") ===
+        "ready",
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace
+    .locator(`.sidebar [data-thread-id="${createdThreadId}"]`)
+    .first()
+    .waitFor({ timeout: 15000 });
+
+  // The same-text case: a New thread create that fails while drafts.new still
+  // holds the prompt restores it in place instead of parking a duplicate row.
+  await workspace
+    .locator('[data-drafts] [data-draft-id="new"] .thread-row')
+    .click();
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')
+        ?.value === "newer new draft" &&
+      document.querySelector('.sidebar .thread-row[aria-current="true"]') === null,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator('textarea[name="prompt"]').fill("timed out new thread");
+  await holdComposerSendGate(workspace, "thread-create");
+  await workspace.locator('[data-action="send"]').click();
+  await waitComposerSendGateHeld(workspace, 1);
+  await waitComposerSendState(workspace, "sending");
+  await resolveComposerSendGateHeld(workspace, {
+    ok: false,
+    error: "Error: native host timed out (thread-create)",
+  });
+  await workspace.locator("[data-composer-send-error]").waitFor({ timeout: 15000 });
+  const sameText = await readDraftState(workspace);
+  const unsentKeys = Object.keys(sameText.drafts).filter((key) =>
+    key.startsWith("unsent:"),
+  );
+  if (
+    sameText.prompt !== "timed out new thread" ||
+    sameText.drafts.new !== "timed out new thread" ||
+    unsentKeys.length !== 0
+  ) {
+    throw new Error(
+      `a failed New thread create parked a duplicate: ${JSON.stringify(sameText)}`,
+    );
+  }
+  await workspace.locator('textarea[name="prompt"]').fill("");
+  await workspace
+    .locator("[data-composer-send-error]")
+    .waitFor({ state: "detached", timeout: 15000 });
+  await workspace
+    .locator('[data-drafts] [data-draft-id="new"]')
+    .waitFor({ state: "detached", timeout: 15000 });
+  const clearedNew = await readDraftState(workspace);
+  if (clearedNew.drafts.new !== undefined) {
+    throw new Error(
+      `clearing the New thread composer kept its draft: ${JSON.stringify(clearedNew)}`,
+    );
+  }
   await removeComposerSendGate(workspace);
 }
 
@@ -3694,6 +3885,23 @@ const raceARow = workspace.locator(`[data-tab-id="${raceAId}"]`);
 const raceBRow = workspace.locator(`[data-tab-id="${raceBId}"]`);
 await raceARow.waitFor({ timeout: 15000 });
 await raceBRow.waitFor({ timeout: 15000 });
+// The list paints before its audit and grant reads settle, so the read-tabs
+// button can still be busy while the rows are up. Wait for it to go idle so
+// the held pin below is the only action in flight.
+await workspace.waitForFunction(
+  () => {
+    const button = document.querySelector<HTMLButtonElement>(
+      '[data-action="read-tabs"]',
+    );
+    return (
+      button != null &&
+      !button.disabled &&
+      button.getAttribute("aria-busy") === null
+    );
+  },
+  undefined,
+  { timeout: 15000 },
+);
 await installTabActionGate(workspace);
 await holdTabActionGate(workspace);
 await raceARow.locator('[data-action="tab-more"]').selectOption("pin");
@@ -15987,6 +16195,7 @@ try {
   await quickRaceOne
     .locator('[data-action="run-quick-command"][aria-busy="true"]')
     .waitFor({ timeout: 15000 });
+  await waitQuickCommandGateHeld(workspace, 1);
   const quickFirstHeld = await workspace.evaluate(
     (ids) => {
       const row = document.querySelector(`li[data-command-id="${ids.one}"]`);
@@ -16024,6 +16233,7 @@ try {
   await quickRaceTwo
     .locator('[data-action="run-quick-command"][aria-busy="true"]')
     .waitFor({ timeout: 15000 });
+  await waitQuickCommandGateHeld(workspace, 2);
   const quickBothHeld = await workspace.evaluate(() => {
     const gate = (
       window as unknown as { __batonQuickGate?: { held: unknown[] } }
@@ -16200,6 +16410,7 @@ try {
   await quickRaceOne
     .locator('[data-action="run-quick-command"][aria-busy="true"]')
     .waitFor({ timeout: 15000 });
+  await waitQuickCommandGateHeld(workspace, 1);
   await workspace.evaluate(() => {
     const gate = (
       window as unknown as {
@@ -16235,6 +16446,7 @@ try {
   await quickRaceTwo
     .locator('[data-action="run-quick-command"][aria-busy="true"]')
     .waitFor({ timeout: 15000 });
+  await waitQuickCommandGateHeld(workspace, 1);
   await workspace.evaluate(async () => {
     const gate = (
       window as unknown as {

@@ -18,32 +18,38 @@ pub(crate) struct RecorderPlan {
     pub args: Vec<String>,
 }
 
-/// The recorder command without the output path. `BATON_VOICE_RECORDER` wins;
-/// otherwise ffmpeg per platform, then sox/rec, then arecord on Linux.
-pub(crate) fn recorder_plan(
+/// Every recorder command that could record, best first, without the output
+/// path. `BATON_VOICE_RECORDER` wins alone; otherwise ffmpeg per platform,
+/// then rec/sox, then arecord on Linux. Startup walks this list so a candidate
+/// that dies at once, such as ffmpeg with no PulseAudio input, falls through
+/// to the next one.
+pub(crate) fn recorder_plans(
     env: &dyn Fn(&str) -> Option<String>,
     find: &dyn Fn(&str) -> Option<PathBuf>,
     target_os: &str,
-) -> Option<RecorderPlan> {
+) -> Vec<RecorderPlan> {
     if let Some(overridden) = env("BATON_VOICE_RECORDER")
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
     {
         let mut parts = overridden.split_whitespace();
-        let program = PathBuf::from(parts.next()?);
-        return Some(RecorderPlan {
-            program,
-            args: parts.map(str::to_string).collect(),
-        });
+        return match parts.next() {
+            Some(program) => vec![RecorderPlan {
+                program: PathBuf::from(program),
+                args: parts.map(str::to_string).collect(),
+            }],
+            None => Vec::new(),
+        };
     }
     let device = env("BATON_VOICE_DEVICE")
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
+    let mut plans = Vec::new();
     let ffmpeg = find("ffmpeg");
     match target_os {
         "macos" => {
             if let Some(ffmpeg) = ffmpeg {
-                return Some(RecorderPlan {
+                plans.push(RecorderPlan {
                     program: ffmpeg,
                     args: vec![
                         "-y".into(),
@@ -63,7 +69,7 @@ pub(crate) fn recorder_plan(
         }
         "linux" => {
             if let Some(ffmpeg) = ffmpeg {
-                return Some(RecorderPlan {
+                plans.push(RecorderPlan {
                     program: ffmpeg,
                     args: vec![
                         "-y".into(),
@@ -81,7 +87,7 @@ pub(crate) fn recorder_plan(
                 });
             }
             if let Some(arecord) = find("arecord") {
-                return Some(RecorderPlan {
+                plans.push(RecorderPlan {
                     program: arecord,
                     args: vec![
                         "-q".into(),
@@ -97,7 +103,7 @@ pub(crate) fn recorder_plan(
         }
         "windows" => {
             if let (Some(ffmpeg), Some(device)) = (ffmpeg, device) {
-                return Some(RecorderPlan {
+                plans.push(RecorderPlan {
                     program: ffmpeg,
                     args: vec![
                         "-y".into(),
@@ -118,7 +124,7 @@ pub(crate) fn recorder_plan(
         _ => {}
     }
     if let Some(rec) = find("rec") {
-        return Some(RecorderPlan {
+        plans.push(RecorderPlan {
             program: rec,
             args: vec![
                 "-q".into(),
@@ -129,21 +135,24 @@ pub(crate) fn recorder_plan(
             ],
         });
     }
-    find("sox").map(|sox| RecorderPlan {
-        program: sox,
-        args: vec![
-            "-q".into(),
-            "-d".into(),
-            "-r".into(),
-            "16000".into(),
-            "-c".into(),
-            "1".into(),
-        ],
-    })
+    if let Some(sox) = find("sox") {
+        plans.push(RecorderPlan {
+            program: sox,
+            args: vec![
+                "-q".into(),
+                "-d".into(),
+                "-r".into(),
+                "16000".into(),
+                "-c".into(),
+                "1".into(),
+            ],
+        });
+    }
+    plans
 }
 
-pub(crate) fn current_recorder_plan() -> Option<RecorderPlan> {
-    recorder_plan(
+pub(crate) fn current_recorder_plans() -> Vec<RecorderPlan> {
+    recorder_plans(
         &|name| std::env::var(name).ok(),
         &crate::doctor::find_executable,
         std::env::consts::OS,
@@ -195,6 +204,60 @@ pub(crate) fn spawn_recorder(
         #[cfg(unix)]
         group,
     })
+}
+
+/// How long a freshly spawned recorder must stay alive to count as started.
+const RECORDER_STARTUP_GRACE: Duration = Duration::from_millis(150);
+
+/// Starts the first recorder candidate that survives its startup window. A
+/// candidate that cannot spawn or exits within the window is stopped, its
+/// process group included, and the next plan is tried.
+pub(crate) fn spawn_recorder_with_fallback(
+    plans: &[RecorderPlan],
+    output: &std::path::Path,
+) -> std::io::Result<RecorderChild> {
+    spawn_recorder_with_fallback_with_grace(plans, output, RECORDER_STARTUP_GRACE)
+}
+
+pub(crate) fn spawn_recorder_with_fallback_with_grace(
+    plans: &[RecorderPlan],
+    output: &std::path::Path,
+    grace: Duration,
+) -> std::io::Result<RecorderChild> {
+    let mut last_error = None;
+    for plan in plans {
+        match spawn_recorder(plan, output) {
+            Ok(mut child) => {
+                if child_survives_startup(&mut child, grace) {
+                    return Ok(child);
+                }
+                stop_recorder(&mut child);
+                last_error = Some(std::io::Error::other(format!(
+                    "{} exited during startup",
+                    plan.program.display()
+                )));
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "no audio recorder candidate")
+    }))
+}
+
+fn child_survives_startup(child: &mut RecorderChild, grace: Duration) -> bool {
+    let deadline = Instant::now() + grace;
+    loop {
+        match child.child.try_wait() {
+            Ok(Some(_)) => return false,
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+        if Instant::now() >= deadline {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Asks the recorder to finish, then stops the recorder this process owns and
@@ -351,7 +414,7 @@ pub(crate) enum VoiceEvent {
 mod tests {
     use super::*;
 
-    fn plan(env: &[(&str, &str)], found: &[(&str, &str)], os: &str) -> Option<RecorderPlan> {
+    fn candidates(env: &[(&str, &str)], found: &[(&str, &str)], os: &str) -> Vec<RecorderPlan> {
         let env_map: std::collections::HashMap<String, String> = env
             .iter()
             .map(|(name, value)| (name.to_string(), value.to_string()))
@@ -360,11 +423,77 @@ mod tests {
             .iter()
             .map(|(name, path)| (name.to_string(), PathBuf::from(path)))
             .collect();
-        recorder_plan(
+        recorder_plans(
             &|name| env_map.get(name).cloned(),
             &|name| found_map.get(name).cloned(),
             os,
         )
+    }
+
+    fn plan(env: &[(&str, &str)], found: &[(&str, &str)], os: &str) -> Option<RecorderPlan> {
+        candidates(env, found, os).into_iter().next()
+    }
+
+    #[test]
+    fn the_candidate_list_keeps_ffmpeg_then_arecord_then_rec_and_sox() {
+        let all = candidates(
+            &[],
+            &[
+                ("ffmpeg", "/usr/bin/ffmpeg"),
+                ("arecord", "/usr/bin/arecord"),
+                ("rec", "/usr/bin/rec"),
+                ("sox", "/usr/bin/sox"),
+            ],
+            "linux",
+        );
+        let programs: Vec<PathBuf> = all.iter().map(|plan| plan.program.clone()).collect();
+        assert_eq!(
+            programs,
+            vec![
+                PathBuf::from("/usr/bin/ffmpeg"),
+                PathBuf::from("/usr/bin/arecord"),
+                PathBuf::from("/usr/bin/rec"),
+                PathBuf::from("/usr/bin/sox"),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_recorder_with_fallback_skips_a_recorder_that_dies_at_startup() {
+        let root = tempfile::tempdir().unwrap();
+        let output = root.path().join("out.wav");
+        let dying = root.path().join("dying-recorder");
+        crate::test_support::write_executable(&dying, "#!/bin/sh\nexit 1\n");
+        let living = root.path().join("living-recorder");
+        crate::test_support::write_executable(
+            &living,
+            r#"#!/bin/sh
+[ "$1" = "baton-readiness-probe" ] && exit 0
+printf 'RIFF' > "$1"
+while IFS= read -r line; do
+  [ "$line" = "q" ] && exit 0
+done
+exit 0
+"#,
+        );
+        let plans = vec![
+            RecorderPlan {
+                program: dying,
+                args: Vec::new(),
+            },
+            RecorderPlan {
+                program: living,
+                args: Vec::new(),
+            },
+        ];
+        // A loaded machine can stall a freshly spawned shell past the default
+        // window, so the test waits long enough to observe the exit.
+        let mut recorder =
+            spawn_recorder_with_fallback_with_grace(&plans, &output, Duration::from_secs(2))
+                .unwrap();
+        stop_recorder(&mut recorder);
+        assert_eq!(std::fs::read(&output).unwrap(), b"RIFF");
     }
 
     #[test]
@@ -461,6 +590,7 @@ mod tests {
         crate::test_support::write_executable(
             &script,
             r#"#!/bin/sh
+[ "$1" = "baton-readiness-probe" ] && exit 0
 printf 'RIFF' > "$1"
 while IFS= read -r line; do
   [ "$line" = "q" ] && exit 0
@@ -496,6 +626,7 @@ exit 0
             &script,
             &format!(
                 r#"#!/bin/sh
+[ "$1" = "baton-readiness-probe" ] && exit 0
 printf 'RIFF' > "$1"
 (
   trap 'printf stopped > "{marker}"; exit 0' TERM

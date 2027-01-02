@@ -4344,443 +4344,450 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
     )?;
     frames_drawn += 1;
     let mut last_terminal_draw = Instant::now();
-    while !state.quit {
-        // Engine lifecycle first. A TurnStarted applied after a provider
-        // question would clear the freshly queued overlay before it renders.
-        while let Ok(event) = engine_event_receiver.try_recv() {
-            apply_engine_event(&mut state, &store, event, &engine_command_sender);
-            redraw = true;
-        }
-        while let Ok((event_thread, event)) = turn_event_receiver.try_recv() {
-            apply_turn_event_for_thread(&mut state, event_thread, event);
-            redraw = true;
-        }
-        while let Ok(event) = orchestration_receiver.try_recv() {
-            apply_orchestration_event(&mut state, &store, event);
-            redraw = true;
-        }
-        while let Ok(event) = native_rewind_receiver.try_recv() {
-            apply_native_rewind_event(&mut state, &store, event);
-            redraw = true;
-        }
-        if expire_native_rewind(&mut state) {
-            redraw = true;
-        }
-        while let Ok(event) = state.compact_receiver.try_recv() {
-            apply_compact_event(&mut state, event);
-            redraw = true;
-        }
-        while let Ok(event) = state.voice_receiver.try_recv() {
-            apply_voice_event(&mut state, &store, event);
-            redraw = true;
-        }
-        while let Ok(event) = state.local_import_receiver.try_recv() {
-            apply_local_import_event(&mut state, event);
-            redraw = true;
-        }
-        let mut files_events = Vec::new();
-        while let Ok(event) = state.files_picker_receiver.try_recv() {
-            files_events.push(event);
-        }
-        if !files_events.is_empty() {
-            redraw = true;
-        }
-        for event in files_events {
-            apply_files_picker_event(&mut state, event);
-        }
-        let mut worktree_loaded = false;
-        while let Ok(event) = state.worktree_picker_receiver.try_recv() {
-            apply_worktree_picker_event(&mut state, event);
-            worktree_loaded = true;
-            redraw = true;
-        }
-        while let Ok(event) = state.doctor_receiver.try_recv() {
-            apply_doctor_report_event(&mut state, event);
-            redraw = true;
-        }
-        while let Ok(event) = state.doctor_update_receiver.try_recv() {
-            apply_doctor_update_event(&mut state, event);
-            redraw = true;
-        }
-        if worktree_loaded {
-            replay_pending_worktree_keys(&mut state, &store, &engine_command_sender);
-        }
-        while let Ok(event) = state.task_folder_receiver.try_recv() {
-            apply_task_folder_event(&mut state, &store, event);
-            redraw = true;
-        }
-        while let Ok(event) = state.sessions_picker_receiver.try_recv() {
-            apply_sessions_picker_event(&mut state, event);
-            redraw = true;
-        }
-        while let Ok(event) = state.registry_picker_receiver.try_recv() {
-            apply_registry_picker_event(&mut state, event);
-            redraw = true;
-        }
-        while let Ok(event) = state.skills_registry_receiver.try_recv() {
-            apply_skills_registry_picker_event(&mut state, &store, event);
-            redraw = true;
-        }
-        while let Ok(event) = state.file_ref_receiver.try_recv() {
-            apply_file_ref_event(&mut state, event);
-            redraw = true;
-        }
-        while let Ok(event) = state.issue_picker_receiver.try_recv() {
-            apply_issue_picker_event(&mut state, event);
-            redraw = true;
-        }
-        while let Ok(event) = state.remote_receiver.try_recv() {
-            apply_remote_event(&mut state, event);
-            redraw = true;
-        }
-        let mut grep_events = Vec::new();
-        while let Ok(event) = state.grep_picker_receiver.try_recv() {
-            grep_events.push(event);
-        }
-        if !grep_events.is_empty() {
-            redraw = true;
-        }
-        for event in grep_events {
-            apply_grep_picker_event(&mut state, event);
-        }
-        while let Ok(event) = state.shell_receiver.try_recv() {
-            apply_shell_event(&mut state, &store, event);
-            redraw = true;
-        }
-        while let Ok(event) = state.setup_receiver.try_recv() {
-            apply_setup_event(&mut state, event);
-            redraw = true;
-        }
-        while let Ok(event) = state.project_clone_receiver.try_recv() {
-            apply_project_clone_event(&mut state, &store, event);
-            redraw = true;
-        }
-        while let Ok(event) = state.worktree_cleanup_receiver.try_recv() {
-            apply_worktree_cleanup_event(&mut state, &store, event);
-            redraw = true;
-        }
-        while let Ok(event) = state.ship_receiver.try_recv() {
-            apply_ship_event(&mut state, event);
-            redraw = true;
-        }
-        if let Some(open) = state.pending_editor_open.take() {
-            redraw = true;
-            let cwd = std::path::PathBuf::from(&state.thread.cwd);
-            match suspend_tui(&mut terminal) {
-                Ok(()) => {
-                    let run_result = open.command.run(&cwd);
-                    resume_tui(&mut terminal)?;
-                    state.background_probe_at = Some(Instant::now() + BACKGROUND_RECHECK_DELAY);
-                    state.notice = Some(match run_result {
-                        Ok(()) => format!("opened {}", open.label),
-                        Err(error) => crate::sanitize::sanitize_terminal_text(&format!(
-                            "editor failed: {error}"
-                        ))
-                        .into_owned(),
-                    });
-                }
-                Err(error) => {
-                    let _ = resume_tui(&mut terminal);
-                    state.notice = Some(
-                        crate::sanitize::sanitize_terminal_text(&format!(
-                            "editor launch failed: {error}"
-                        ))
-                        .into_owned(),
-                    );
+    let loop_result: Result<()> = (|| {
+        while !state.quit {
+            // Engine lifecycle first. A TurnStarted applied after a provider
+            // question would clear the freshly queued overlay before it renders.
+            while let Ok(event) = engine_event_receiver.try_recv() {
+                apply_engine_event(&mut state, &store, event, &engine_command_sender);
+                redraw = true;
+            }
+            while let Ok((event_thread, event)) = turn_event_receiver.try_recv() {
+                apply_turn_event_for_thread(&mut state, event_thread, event);
+                redraw = true;
+            }
+            while let Ok(event) = orchestration_receiver.try_recv() {
+                apply_orchestration_event(&mut state, &store, event);
+                redraw = true;
+            }
+            while let Ok(event) = native_rewind_receiver.try_recv() {
+                apply_native_rewind_event(&mut state, &store, event);
+                redraw = true;
+            }
+            if expire_native_rewind(&mut state) {
+                redraw = true;
+            }
+            while let Ok(event) = state.compact_receiver.try_recv() {
+                apply_compact_event(&mut state, event);
+                redraw = true;
+            }
+            while let Ok(event) = state.voice_receiver.try_recv() {
+                apply_voice_event(&mut state, &store, event);
+                redraw = true;
+            }
+            while let Ok(event) = state.local_import_receiver.try_recv() {
+                apply_local_import_event(&mut state, event);
+                redraw = true;
+            }
+            let mut files_events = Vec::new();
+            while let Ok(event) = state.files_picker_receiver.try_recv() {
+                files_events.push(event);
+            }
+            if !files_events.is_empty() {
+                redraw = true;
+            }
+            for event in files_events {
+                apply_files_picker_event(&mut state, event);
+            }
+            let mut worktree_loaded = false;
+            while let Ok(event) = state.worktree_picker_receiver.try_recv() {
+                apply_worktree_picker_event(&mut state, event);
+                worktree_loaded = true;
+                redraw = true;
+            }
+            while let Ok(event) = state.doctor_receiver.try_recv() {
+                apply_doctor_report_event(&mut state, event);
+                redraw = true;
+            }
+            while let Ok(event) = state.doctor_update_receiver.try_recv() {
+                apply_doctor_update_event(&mut state, event);
+                redraw = true;
+            }
+            if worktree_loaded {
+                replay_pending_worktree_keys(&mut state, &store, &engine_command_sender);
+            }
+            while let Ok(event) = state.task_folder_receiver.try_recv() {
+                apply_task_folder_event(&mut state, &store, event);
+                redraw = true;
+            }
+            while let Ok(event) = state.sessions_picker_receiver.try_recv() {
+                apply_sessions_picker_event(&mut state, event);
+                redraw = true;
+            }
+            while let Ok(event) = state.registry_picker_receiver.try_recv() {
+                apply_registry_picker_event(&mut state, event);
+                redraw = true;
+            }
+            while let Ok(event) = state.skills_registry_receiver.try_recv() {
+                apply_skills_registry_picker_event(&mut state, &store, event);
+                redraw = true;
+            }
+            while let Ok(event) = state.file_ref_receiver.try_recv() {
+                apply_file_ref_event(&mut state, event);
+                redraw = true;
+            }
+            while let Ok(event) = state.issue_picker_receiver.try_recv() {
+                apply_issue_picker_event(&mut state, event);
+                redraw = true;
+            }
+            while let Ok(event) = state.remote_receiver.try_recv() {
+                apply_remote_event(&mut state, event);
+                redraw = true;
+            }
+            let mut grep_events = Vec::new();
+            while let Ok(event) = state.grep_picker_receiver.try_recv() {
+                grep_events.push(event);
+            }
+            if !grep_events.is_empty() {
+                redraw = true;
+            }
+            for event in grep_events {
+                apply_grep_picker_event(&mut state, event);
+            }
+            while let Ok(event) = state.shell_receiver.try_recv() {
+                apply_shell_event(&mut state, &store, event);
+                redraw = true;
+            }
+            while let Ok(event) = state.setup_receiver.try_recv() {
+                apply_setup_event(&mut state, event);
+                redraw = true;
+            }
+            while let Ok(event) = state.project_clone_receiver.try_recv() {
+                apply_project_clone_event(&mut state, &store, event);
+                redraw = true;
+            }
+            while let Ok(event) = state.worktree_cleanup_receiver.try_recv() {
+                apply_worktree_cleanup_event(&mut state, &store, event);
+                redraw = true;
+            }
+            while let Ok(event) = state.ship_receiver.try_recv() {
+                apply_ship_event(&mut state, event);
+                redraw = true;
+            }
+            if let Some(open) = state.pending_editor_open.take() {
+                redraw = true;
+                let cwd = std::path::PathBuf::from(&state.thread.cwd);
+                match suspend_tui(&mut terminal) {
+                    Ok(()) => {
+                        let run_result = open.command.run(&cwd);
+                        resume_tui(&mut terminal)?;
+                        state.background_probe_at = Some(Instant::now() + BACKGROUND_RECHECK_DELAY);
+                        state.notice = Some(match run_result {
+                            Ok(()) => format!("opened {}", open.label),
+                            Err(error) => crate::sanitize::sanitize_terminal_text(&format!(
+                                "editor failed: {error}"
+                            ))
+                            .into_owned(),
+                        });
+                    }
+                    Err(error) => {
+                        let _ = resume_tui(&mut terminal);
+                        state.notice = Some(
+                            crate::sanitize::sanitize_terminal_text(&format!(
+                                "editor launch failed: {error}"
+                            ))
+                            .into_owned(),
+                        );
+                    }
                 }
             }
-        }
-        if let Some(login) = state.pending_login.take() {
-            redraw = true;
-            match suspend_tui(&mut terminal) {
-                Ok(()) => {
-                    let notice = match login {
-                        PendingLogin::Command { provider, command } => {
-                            println!("running: {}", command.join(" "));
-                            let mut child = std::process::Command::new(command[0]);
-                            child.args(&command[1..]);
-                            for name in crate::cli::login_env_removals(provider) {
-                                child.env_remove(name);
-                            }
-                            let run_result = child.status();
-                            crate::sanitize::sanitize_terminal_text(&match run_result {
-                                Ok(status) if status.success() => {
-                                    format!("{provider} login finished")
+            if let Some(login) = state.pending_login.take() {
+                redraw = true;
+                match suspend_tui(&mut terminal) {
+                    Ok(()) => {
+                        let notice = match login {
+                            PendingLogin::Command { provider, command } => {
+                                println!("running: {}", command.join(" "));
+                                let mut child = std::process::Command::new(command[0]);
+                                child.args(&command[1..]);
+                                for name in crate::cli::login_env_removals(provider) {
+                                    child.env_remove(name);
                                 }
-                                Ok(status) => format!("{provider} login exited with {status}"),
-                                Err(error) => format!("cannot run {}: {error}", command.join(" ")),
-                            })
-                            .into_owned()
-                        }
-                        PendingLogin::Antigravity => {
-                            println!("opening Antigravity Google sign-in...");
-                            match crate::antigravity_profile::login(&state.home) {
-                                Ok(summary) => summary,
-                                Err(error) => crate::sanitize::sanitize_terminal_text(&format!(
-                                    "Antigravity login failed: {error}"
-                                ))
-                                .into_owned(),
+                                let run_result = child.status();
+                                crate::sanitize::sanitize_terminal_text(&match run_result {
+                                    Ok(status) if status.success() => {
+                                        format!("{provider} login finished")
+                                    }
+                                    Ok(status) => format!("{provider} login exited with {status}"),
+                                    Err(error) => {
+                                        format!("cannot run {}: {error}", command.join(" "))
+                                    }
+                                })
+                                .into_owned()
                             }
-                        }
-                        PendingLogin::Logout { provider, command } => {
-                            println!("running: {}", command.join(" "));
-                            let run_result = std::process::Command::new(command[0])
-                                .args(&command[1..])
-                                .status();
-                            crate::sanitize::sanitize_terminal_text(&match run_result {
-                                Ok(status) if status.success() => format!(
-                                    "{provider} logout finished{}",
-                                    clear_signed_out_provider_sessions(
-                                        &store.lock().unwrap(),
-                                        provider
+                            PendingLogin::Antigravity => {
+                                println!("opening Antigravity Google sign-in...");
+                                match crate::antigravity_profile::login(&state.home) {
+                                    Ok(summary) => summary,
+                                    Err(error) => crate::sanitize::sanitize_terminal_text(
+                                        &format!("Antigravity login failed: {error}"),
                                     )
-                                ),
-                                Ok(status) => format!("{provider} logout exited with {status}"),
-                                Err(error) => {
-                                    format!("cannot run {}: {error}", command.join(" "))
+                                    .into_owned(),
                                 }
-                            })
-                            .into_owned()
-                        }
-                        PendingLogin::McpCommand { server, command } => {
-                            println!("running: {}", command.join(" "));
-                            let run_result = std::process::Command::new(&command[0])
-                                .args(&command[1..])
-                                .status();
-                            crate::sanitize::sanitize_terminal_text(&match run_result {
-                                Ok(status) if status.success() => {
-                                    format!("MCP login for {server} finished")
-                                }
-                                Ok(status) => mcp_login_failure_notice(&server, status),
-                                Err(error) => {
-                                    format!("cannot run {}: {error}", command.join(" "))
-                                }
-                            })
-                            .into_owned()
-                        }
-                        PendingLogin::AntigravityLogout => {
-                            match crate::antigravity_profile::logout(&state.home) {
-                                Ok(summary) => format!(
-                                    "{summary}{}",
-                                    clear_signed_out_provider_sessions(
-                                        &store.lock().unwrap(),
-                                        ProviderId::Antigravity
-                                    )
-                                ),
-                                Err(error) => crate::sanitize::sanitize_terminal_text(&format!(
-                                    "Antigravity logout failed: {error}"
-                                ))
-                                .into_owned(),
                             }
-                        }
-                    };
-                    resume_tui(&mut terminal)?;
-                    state.background_probe_at = Some(Instant::now() + BACKGROUND_RECHECK_DELAY);
-                    state.invalidate_config();
-                    state.notice = Some(notice);
-                }
-                Err(error) => {
-                    let _ = resume_tui(&mut terminal);
-                    state.notice = Some(
-                        crate::sanitize::sanitize_terminal_text(&format!(
-                            "login launch failed: {error}"
-                        ))
-                        .into_owned(),
-                    );
+                            PendingLogin::Logout { provider, command } => {
+                                println!("running: {}", command.join(" "));
+                                let run_result = std::process::Command::new(command[0])
+                                    .args(&command[1..])
+                                    .status();
+                                crate::sanitize::sanitize_terminal_text(&match run_result {
+                                    Ok(status) if status.success() => format!(
+                                        "{provider} logout finished{}",
+                                        clear_signed_out_provider_sessions(
+                                            &store.lock().unwrap(),
+                                            provider
+                                        )
+                                    ),
+                                    Ok(status) => format!("{provider} logout exited with {status}"),
+                                    Err(error) => {
+                                        format!("cannot run {}: {error}", command.join(" "))
+                                    }
+                                })
+                                .into_owned()
+                            }
+                            PendingLogin::McpCommand { server, command } => {
+                                println!("running: {}", command.join(" "));
+                                let run_result = std::process::Command::new(&command[0])
+                                    .args(&command[1..])
+                                    .status();
+                                crate::sanitize::sanitize_terminal_text(&match run_result {
+                                    Ok(status) if status.success() => {
+                                        format!("MCP login for {server} finished")
+                                    }
+                                    Ok(status) => mcp_login_failure_notice(&server, status),
+                                    Err(error) => {
+                                        format!("cannot run {}: {error}", command.join(" "))
+                                    }
+                                })
+                                .into_owned()
+                            }
+                            PendingLogin::AntigravityLogout => {
+                                match crate::antigravity_profile::logout(&state.home) {
+                                    Ok(summary) => format!(
+                                        "{summary}{}",
+                                        clear_signed_out_provider_sessions(
+                                            &store.lock().unwrap(),
+                                            ProviderId::Antigravity
+                                        )
+                                    ),
+                                    Err(error) => crate::sanitize::sanitize_terminal_text(
+                                        &format!("Antigravity logout failed: {error}"),
+                                    )
+                                    .into_owned(),
+                                }
+                            }
+                        };
+                        resume_tui(&mut terminal)?;
+                        state.background_probe_at = Some(Instant::now() + BACKGROUND_RECHECK_DELAY);
+                        state.invalidate_config();
+                        state.notice = Some(notice);
+                    }
+                    Err(error) => {
+                        let _ = resume_tui(&mut terminal);
+                        state.notice = Some(
+                            crate::sanitize::sanitize_terminal_text(&format!(
+                                "login launch failed: {error}"
+                            ))
+                            .into_owned(),
+                        );
+                    }
                 }
             }
-        }
-        if fire_due_limit_resume(&mut state, &store, &engine_command_sender) {
-            redraw = true;
-        }
-        if state.needs_animation() {
-            redraw = true;
-        }
-        let overlay_notify = match &state.overlay {
-            Overlay::Terminal { pane } => Some(pane.output_notify()),
-            _ => None,
-        };
-        let secondary_notify = state
-            .secondary_terminal
-            .as_ref()
-            .map(|pane| pane.output_notify());
-        let wait_for_output = async {
-            if terminal_frame_pending {
-                // A frame is already queued. Let output accumulate until the
-                // frame deadline instead of parsing every reader chunk.
-                std::future::pending::<()>().await;
+            if fire_due_limit_resume(&mut state, &store, &engine_command_sender) {
+                redraw = true;
+            }
+            if state.needs_animation() {
+                redraw = true;
+            }
+            let overlay_notify = match &state.overlay {
+                Overlay::Terminal { pane } => Some(pane.output_notify()),
+                _ => None,
+            };
+            let secondary_notify = state
+                .secondary_terminal
+                .as_ref()
+                .map(|pane| pane.output_notify());
+            let wait_for_output = async {
+                if terminal_frame_pending {
+                    // A frame is already queued. Let output accumulate until the
+                    // frame deadline instead of parsing every reader chunk.
+                    std::future::pending::<()>().await;
+                } else {
+                    match (overlay_notify, secondary_notify) {
+                        (Some(first), Some(second)) => {
+                            tokio::select! {
+                                _ = first.notified() => {}
+                                _ = second.notified() => {}
+                            }
+                        }
+                        (Some(only), None) | (None, Some(only)) => only.notified().await,
+                        (None, None) => std::future::pending::<()>().await,
+                    }
+                }
+            };
+            let interval = if terminal_frame_pending {
+                TERMINAL_FRAME_INTERVAL
+                    .saturating_sub(last_terminal_draw.elapsed())
+                    .max(Duration::from_millis(1))
             } else {
-                match (overlay_notify, secondary_notify) {
-                    (Some(first), Some(second)) => {
-                        tokio::select! {
-                            _ = first.notified() => {}
-                            _ = second.notified() => {}
+                state.poll_interval()
+            };
+            let wait = event_runtime.block_on(async {
+                tokio::select! {
+                    maybe = events.next() => TuiWait::Event(maybe),
+                    _ = wait_for_output => TuiWait::Output,
+                    _ = tokio::time::sleep(interval) => TuiWait::Timeout,
+                }
+            });
+            match wait {
+                TuiWait::Event(Some(Ok(event))) => {
+                    redraw = true;
+                    events_handled += 1;
+                    dispatch_terminal_event(&mut state, &store, &engine_command_sender, event);
+                    // A burst of keys or mouse motion should paint once. Drain the
+                    // events already queued, bounded so a continuous stream still
+                    // yields frames.
+                    let mut drained = 1;
+                    while drained < MAX_EVENTS_PER_FRAME {
+                        let next = event_runtime.block_on(async {
+                            tokio::time::timeout(EVENT_DRAIN_WAIT, events.next()).await
+                        });
+                        match next {
+                            Ok(Some(Ok(event))) => {
+                                drained += 1;
+                                events_handled += 1;
+                                dispatch_terminal_event(
+                                    &mut state,
+                                    &store,
+                                    &engine_command_sender,
+                                    event,
+                                );
+                            }
+                            _ => break,
                         }
                     }
-                    (Some(only), None) | (None, Some(only)) => only.notified().await,
-                    (None, None) => std::future::pending::<()>().await,
                 }
+                TuiWait::Event(Some(Err(error))) => return Err(error.into()),
+                TuiWait::Event(None) => std::thread::sleep(interval),
+                TuiWait::Output | TuiWait::Timeout => {}
             }
-        };
-        let interval = if terminal_frame_pending {
-            TERMINAL_FRAME_INTERVAL
-                .saturating_sub(last_terminal_draw.elapsed())
-                .max(Duration::from_millis(1))
-        } else {
-            state.poll_interval()
-        };
-        let wait = event_runtime.block_on(async {
-            tokio::select! {
-                maybe = events.next() => TuiWait::Event(maybe),
-                _ = wait_for_output => TuiWait::Output,
-                _ = tokio::time::sleep(interval) => TuiWait::Timeout,
-            }
-        });
-        match wait {
-            TuiWait::Event(Some(Ok(event))) => {
-                redraw = true;
-                events_handled += 1;
-                dispatch_terminal_event(&mut state, &store, &engine_command_sender, event);
-                // A burst of keys or mouse motion should paint once. Drain the
-                // events already queued, bounded so a continuous stream still
-                // yields frames.
-                let mut drained = 1;
-                while drained < MAX_EVENTS_PER_FRAME {
-                    let next = event_runtime.block_on(async {
-                        tokio::time::timeout(EVENT_DRAIN_WAIT, events.next()).await
-                    });
-                    match next {
-                        Ok(Some(Ok(event))) => {
-                            drained += 1;
-                            events_handled += 1;
-                            dispatch_terminal_event(
-                                &mut state,
-                                &store,
-                                &engine_command_sender,
-                                event,
-                            );
-                        }
-                        _ => break,
-                    }
-                }
-            }
-            TuiWait::Event(Some(Err(error))) => return Err(error.into()),
-            TuiWait::Event(None) => std::thread::sleep(interval),
-            TuiWait::Output | TuiWait::Timeout => {}
-        }
-        if refresh_workspace_warning(&mut state) {
-            redraw = true;
-        }
-        if state.trust_requests_checked_at.elapsed() >= TRUST_REQUEST_POLL_INTERVAL {
-            state.trust_requests_checked_at = Instant::now();
-            if refresh_trust_request_notice(&mut state, &store) {
+            if refresh_workspace_warning(&mut state) {
                 redraw = true;
             }
-        }
-        // The probe reads stdin itself, so it runs here, between waits, while
-        // no event-stream read is in flight. The idle gate makes a swallowed
-        // keystroke vanishingly unlikely.
-        if state
-            .background_probe_at
-            .is_some_and(|at| Instant::now() >= at)
-        {
-            state.background_probe_at = None;
-            if state.theme_choice == crate::config::ThemeChoice::Auto && !state.monochrome {
-                let detected = background::Probe::start().finish();
-                if apply_detected_background(&mut state, detected) {
+            if state.trust_requests_checked_at.elapsed() >= TRUST_REQUEST_POLL_INTERVAL {
+                state.trust_requests_checked_at = Instant::now();
+                if refresh_trust_request_notice(&mut state, &store) {
                     redraw = true;
                 }
             }
-        }
-        let mut terminal_changed = false;
-        if let Overlay::Terminal { pane } = &mut state.overlay {
-            let size = terminal.size()?;
-            let rows = size.height.saturating_sub(2).max(1);
-            match pane.resize(size.width.max(1), rows) {
-                Ok(changed) => terminal_changed |= changed,
-                Err(_) => terminal_changed = true,
+            // The probe reads stdin itself, so it runs here, between waits, while
+            // no event-stream read is in flight. The idle gate makes a swallowed
+            // keystroke vanishingly unlikely.
+            if state
+                .background_probe_at
+                .is_some_and(|at| Instant::now() >= at)
+            {
+                state.background_probe_at = None;
+                if state.theme_choice == crate::config::ThemeChoice::Auto && !state.monochrome {
+                    let detected = background::Probe::start().finish();
+                    if apply_detected_background(&mut state, detected) {
+                        redraw = true;
+                    }
+                }
             }
-            match pane.pump() {
-                Ok(changed) => terminal_changed |= changed,
-                Err(_) => terminal_changed = true,
-            }
-        }
-        if let Some(pane) = state.secondary_terminal.as_mut() {
-            let (width, height) = state.terminal_area.get();
-            if width > 0 && height > 2 {
-                match pane.resize(width, height - 2) {
+            let mut terminal_changed = false;
+            if let Overlay::Terminal { pane } = &mut state.overlay {
+                let size = terminal.size()?;
+                let rows = size.height.saturating_sub(2).max(1);
+                match pane.resize(size.width.max(1), rows) {
+                    Ok(changed) => terminal_changed |= changed,
+                    Err(_) => terminal_changed = true,
+                }
+                match pane.pump() {
                     Ok(changed) => terminal_changed |= changed,
                     Err(_) => terminal_changed = true,
                 }
             }
-            match pane.pump() {
-                Ok(changed) => terminal_changed |= changed,
-                Err(_) => terminal_changed = true,
+            if let Some(pane) = state.secondary_terminal.as_mut() {
+                let (width, height) = state.terminal_area.get();
+                if width > 0 && height > 2 {
+                    match pane.resize(width, height - 2) {
+                        Ok(changed) => terminal_changed |= changed,
+                        Err(_) => terminal_changed = true,
+                    }
+                }
+                match pane.pump() {
+                    Ok(changed) => terminal_changed |= changed,
+                    Err(_) => terminal_changed = true,
+                }
+            }
+            if terminal_changed {
+                terminal_frame_pending = true;
+            }
+            if terminal_frame_due(terminal_frame_pending, last_terminal_draw) {
+                redraw = true;
+            }
+            if state.background_repaint {
+                state.background_repaint = false;
+                // Swap the palette and clear the viewport the same way a focus
+                // gain does, so the next draw repaints every cell in the new
+                // background's colors instead of leaving stale ones behind.
+                terminal.backend_mut().set_background(state.background);
+                let size = terminal.size()?;
+                terminal.resize(Rect::new(0, 0, size.width, size.height))?;
+                redraw = true;
+            }
+            if state.focus_repaint {
+                state.focus_repaint = false;
+                // `Terminal::clear` reads the cursor position, which can race the
+                // event stream. A same-size resize clears the viewport and resets
+                // the buffers without that read, so the next draw repaints fully.
+                let size = terminal.size()?;
+                terminal.resize(Rect::new(0, 0, size.width, size.height))?;
+                redraw = true;
+            }
+            if redraw {
+                spinner_frame = (spinner_frame + 1) % SPINNER_FRAMES.len();
+                draw_tui_frame(
+                    &mut terminal,
+                    &state,
+                    spinner_frame,
+                    &mut previous_vs16_pairs,
+                )?;
+                frames_drawn += 1;
+                redraw = false;
+                last_terminal_draw = Instant::now();
+                terminal_frame_pending = false;
+            }
+            // Warm after the first frame and after any provider switch, so a
+            // harness bootstrap never delays the screen the user is looking at.
+            if state.client_refusal.is_none()
+                && state.warmed_provider.as_ref() != Some(&state.thread.provider_key)
+            {
+                state.warmed_provider = Some(state.thread.provider_key.clone());
+                let _ = engine_command_sender.send(EngineCommand::Warm {
+                    thread_id: state.thread.id.clone(),
+                    provider: state.thread.provider_key.clone(),
+                    cwd: state.thread.cwd.clone(),
+                });
+            }
+            if drop_hidden_terminal_focus(&mut state) {
+                redraw = true;
+            }
+            // Sample after the first draw so startup is never delayed by a sampler;
+            // the next frame shows the badge.
+            let previous_pressure = state.host_pressure.clone();
+            state.refresh_host_pressure();
+            if state.host_pressure != previous_pressure {
+                redraw = true;
             }
         }
-        if terminal_changed {
-            terminal_frame_pending = true;
-        }
-        if terminal_frame_due(terminal_frame_pending, last_terminal_draw) {
-            redraw = true;
-        }
-        if state.background_repaint {
-            state.background_repaint = false;
-            // Swap the palette and clear the viewport the same way a focus
-            // gain does, so the next draw repaints every cell in the new
-            // background's colors instead of leaving stale ones behind.
-            terminal.backend_mut().set_background(state.background);
-            let size = terminal.size()?;
-            terminal.resize(Rect::new(0, 0, size.width, size.height))?;
-            redraw = true;
-        }
-        if state.focus_repaint {
-            state.focus_repaint = false;
-            // `Terminal::clear` reads the cursor position, which can race the
-            // event stream. A same-size resize clears the viewport and resets
-            // the buffers without that read, so the next draw repaints fully.
-            let size = terminal.size()?;
-            terminal.resize(Rect::new(0, 0, size.width, size.height))?;
-            redraw = true;
-        }
-        if redraw {
-            spinner_frame = (spinner_frame + 1) % SPINNER_FRAMES.len();
-            draw_tui_frame(
-                &mut terminal,
-                &state,
-                spinner_frame,
-                &mut previous_vs16_pairs,
-            )?;
-            frames_drawn += 1;
-            redraw = false;
-            last_terminal_draw = Instant::now();
-            terminal_frame_pending = false;
-        }
-        // Warm after the first frame and after any provider switch, so a
-        // harness bootstrap never delays the screen the user is looking at.
-        if state.client_refusal.is_none()
-            && state.warmed_provider.as_ref() != Some(&state.thread.provider_key)
-        {
-            state.warmed_provider = Some(state.thread.provider_key.clone());
-            let _ = engine_command_sender.send(EngineCommand::Warm {
-                thread_id: state.thread.id.clone(),
-                provider: state.thread.provider_key.clone(),
-                cwd: state.thread.cwd.clone(),
-            });
-        }
-        if drop_hidden_terminal_focus(&mut state) {
-            redraw = true;
-        }
-        // Sample after the first draw so startup is never delayed by a sampler;
-        // the next frame shows the badge.
-        let previous_pressure = state.host_pressure.clone();
-        state.refresh_host_pressure();
-        if state.host_pressure != previous_pressure {
-            redraw = true;
-        }
-    }
+
+        Ok(())
+    })();
 
     shutdown_voice_recording(&mut state);
+    loop_result?;
 
     if debug_frames {
         eprintln!("baton frames={frames_drawn} events={events_handled}");
@@ -25508,19 +25515,29 @@ fn start_voice_recording(state: &mut TuiState, seconds: Option<u64>) {
             Some("voice input is busy | finish the current recording or transcription".into());
         return;
     }
-    let Some(plan) = voice::current_recorder_plan() else {
+    let plans = voice::current_recorder_plans();
+    if plans.is_empty() {
         state.notice = Some(format!(
             "no audio recorder found | {}",
             voice::NO_RECORDER_HINT
         ));
         return;
-    };
-    start_voice_recording_with_plan(state, &plan, seconds);
+    }
+    start_voice_recording_with_plans(state, &plans, seconds);
 }
 
+#[cfg(test)]
 fn start_voice_recording_with_plan(
     state: &mut TuiState,
     plan: &voice::RecorderPlan,
+    seconds: Option<u64>,
+) {
+    start_voice_recording_with_plans(state, std::slice::from_ref(plan), seconds);
+}
+
+fn start_voice_recording_with_plans(
+    state: &mut TuiState,
+    plans: &[voice::RecorderPlan],
     seconds: Option<u64>,
 ) {
     let path = match voice_recording_path() {
@@ -25530,15 +25547,18 @@ fn start_voice_recording_with_plan(
             return;
         }
     };
-    let child = match voice::spawn_recorder(plan, &path) {
+    let child = match voice::spawn_recorder_with_fallback(plans, &path) {
         Ok(child) => child,
         Err(error) => {
             if let Some(dir) = path.parent() {
                 let _ = std::fs::remove_dir_all(dir);
             }
+            let program = plans
+                .first()
+                .map(|plan| plan.program.display().to_string())
+                .unwrap_or_else(|| "audio recorder".to_string());
             state.notice = Some(format!(
-                "cannot start {} | {error} | {}",
-                plan.program.display(),
+                "cannot start {program} | {error} | {}",
                 voice::NO_RECORDER_HINT
             ));
             return;
@@ -29199,13 +29219,19 @@ fn handle_composer_key_inner(
     key: KeyEvent,
 ) {
     // While a recorder is live, a plain Enter stops it and transcribes the
-    // clip, and Escape cancels without transcribing. Both keys would otherwise
-    // edit the empty composer that /voice just cleared.
-    if state
+    // clip, and Escape cancels without transcribing. While a transcription is
+    // in flight Escape cancels it too, so the key never falls through to the
+    // composer and clears the draft. Both keys would otherwise edit the empty
+    // composer that /voice just cleared.
+    let voice_recording = state
         .voice_phase
         .as_ref()
-        .is_some_and(voice::VoicePhase::is_recording)
-    {
+        .is_some_and(voice::VoicePhase::is_recording);
+    let voice_transcribing = matches!(
+        state.voice_phase,
+        Some(voice::VoicePhase::Transcribing { .. })
+    );
+    if voice_recording {
         let plain_enter = key.code == KeyCode::Enter
             && !key.modifiers.intersects(
                 KeyModifiers::CONTROL
@@ -29217,10 +29243,13 @@ fn handle_composer_key_inner(
             stop_voice_recording(state, store);
             return;
         }
-        if key.code == KeyCode::Esc && key.modifiers.is_empty() {
-            cancel_voice(state);
-            return;
-        }
+    }
+    if (voice_recording || voice_transcribing)
+        && key.code == KeyCode::Esc
+        && key.modifiers.is_empty()
+    {
+        cancel_voice(state);
+        return;
     }
     // Vim mode owns the plain composer keys while it is on: Escape leaves
     // insert mode for normal-mode motions, and normal-mode keys that the map
@@ -118148,6 +118177,7 @@ exit 1
         crate::test_support::write_executable(
             &script,
             r#"#!/bin/sh
+[ "$1" = "baton-readiness-probe" ] && exit 0
 printf 'RIFF-voice-audio' > "$1"
 while IFS= read -r line; do
   [ "$line" = "q" ] && exit 0
@@ -118166,6 +118196,7 @@ exit 0
         crate::test_support::write_executable(
             &script,
             r#"#!/bin/sh
+[ "$1" = "baton-readiness-probe" ] && exit 0
 while [ $# -gt 0 ]; do
   case "$1" in
     -f) input="$2"; shift 2 ;;
@@ -118473,6 +118504,33 @@ printf 'hello from voice\n' > "$input.txt"
         assert!(state.notice.as_deref().unwrap().contains("cannot start"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn voice_escape_cancels_a_transcription_and_keeps_the_draft() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_sender, _engine_receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.set_input("keep  this draft".to_string());
+        state.input_cursor = state.input.chars().count();
+        let cancel = crate::speech::SpeechCancel::new();
+        state.voice_cancel = Some(cancel.clone());
+        state.voice_phase = Some(voice::VoicePhase::Transcribing {
+            request: 3,
+            thread_id: state.thread.id.clone(),
+        });
+
+        handle_composer_key(&mut state, &store, &engine_sender, key(KeyCode::Esc));
+        assert!(state.voice_phase.is_none());
+        assert!(cancel.is_cancelled());
+        assert_eq!(state.input, "keep  this draft");
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("voice transcription cancelled"));
+    }
+
     #[test]
     fn voice_done_event_respects_request_cursor_and_thread_guards() {
         let home = tempfile::tempdir().unwrap();
@@ -118746,7 +118804,7 @@ printf 'hello from voice\n' > "$input.txt"
         crate::test_support::write_executable(
             &recorder,
             &format!(
-                "#!/bin/sh\nprintf '%s' \"$$\" > \"{}\"\nprintf 'RIFF-voice-audio' > \"$1\"\nwhile :; do sleep 0.2; done\n",
+                "#!/bin/sh\n[ \"$1\" = \"baton-readiness-probe\" ] && exit 0\nprintf '%s' \"$$\" > \"{}\"\nprintf 'RIFF-voice-audio' > \"$1\"\nwhile :; do sleep 0.2; done\n",
                 pid_file.display()
             ),
         );

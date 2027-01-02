@@ -5439,6 +5439,7 @@ async function proveDictationLifecycle(workspace: import("playwright").Page) {
         oscillator: OscillatorNode;
         stream: MediaStream;
       } | null,
+      last: null as MediaStream | null,
     };
     (
       window as unknown as {
@@ -5463,7 +5464,9 @@ async function proveDictationLifecycle(workspace: import("playwright").Page) {
         oscillator.start();
         gate.synth = { context, oscillator, stream: destination.stream };
       }
-      return gate.synth.stream.clone();
+      const stream = gate.synth.stream.clone();
+      gate.last = stream;
+      return stream;
     }) as typeof media.getUserMedia;
   });
   await dictateButton.click();
@@ -5580,6 +5583,50 @@ async function proveDictationLifecycle(workspace: import("playwright").Page) {
   ) {
     throw new Error(
       `a cancelled transcription changed the draft: ${JSON.stringify(cancelledTranscription)}`,
+    );
+  }
+  await promptBox.fill("");
+
+  // Leaving the Threads section hides the composer, so a live recording
+  // releases its microphone, sends no transcription request, and keeps the
+  // draft for when the composer comes back.
+  const callsBeforeHide = (await speechGateCalls(workspace)).length;
+  await promptBox.fill("Stay in threads");
+  await dictateButton.click();
+  await waitVoiceState("recording");
+  await workspace.locator('[data-rail="settings"]').click();
+  await workspace.waitForSelector('[data-action="dictate"]', {
+    state: "detached",
+    timeout: 15000,
+  });
+  await workspace.locator('[data-rail="threads"]').click();
+  await workspace.waitForSelector('[data-action="dictate"]', {
+    state: "visible",
+    timeout: 15000,
+  });
+  await waitVoiceState("idle");
+  await Bun.sleep(200);
+  const hiddenComposer = await readVoiceState();
+  const hiddenMic = await workspace.evaluate(() => {
+    const gate = (
+      window as unknown as { __batonMicGate?: { last: MediaStream | null } }
+    ).__batonMicGate;
+    return (
+      gate?.last?.getAudioTracks().map((track) => track.readyState) ?? []
+    );
+  });
+  if (
+    hiddenComposer.phase !== "idle" ||
+    hiddenComposer.prompt !== "Stay in threads" ||
+    hiddenComposer.activeCancel ||
+    hiddenComposer.statusText !== null ||
+    hiddenComposer.errorText !== null ||
+    hiddenMic.length === 0 ||
+    !hiddenMic.every((state) => state === "ended") ||
+    (await speechGateCalls(workspace)).length !== callsBeforeHide
+  ) {
+    throw new Error(
+      `leaving Threads kept the microphone: ${JSON.stringify({ hiddenComposer, hiddenMic })}`,
     );
   }
   await promptBox.fill("");

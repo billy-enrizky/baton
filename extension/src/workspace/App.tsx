@@ -11212,6 +11212,25 @@ export function App() {
     setVoiceState(cancelVoice(voiceRef.current));
   }
 
+  // A dictation belongs to the composer it started in. Another workspace
+  // section, the chooser, or the helper view unmounts the Stop and Cancel
+  // controls, and switching threads or the New thread draft slot changes its
+  // owner, so either change releases the microphone and drops a pending reply
+  // instead of transcribing unseen.
+  const composerHidden =
+    chooseProjectView ||
+    helperVisible ||
+    workspaceSection !== "threads" ||
+    (minimalShell && !firstRunReady);
+  useEffect(() => {
+    const current = voiceRef.current;
+    if (current.phase === "idle") return;
+    const owner = composerDraftKey();
+    if (composerHidden || (current.snapshot !== null && current.snapshot.owner !== owner)) {
+      cancelDictation();
+    }
+  }, [composerHidden, thread?.id, prompt]);
+
   function insertSkillMention(name: string) {
     if (!activeSkillMentionToken) return;
     const next = applySkillMention(prompt, activeSkillMentionToken, name);

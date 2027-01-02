@@ -116,7 +116,14 @@ export function beginComposerSend(
       handoff: null,
       delivery: null,
       error: null,
-      detached: state.detached.filter((entry) => entry.draftKey !== draftKey),
+      // A new run on the same thread supersedes that thread's parked draft. A
+      // New thread run has not created its thread yet, so it leaves another
+      // New thread run's parked draft alone: that text belongs to its own
+      // future thread.
+      detached:
+        draftKey === "new"
+          ? state.detached
+          : state.detached.filter((entry) => entry.draftKey !== draftKey),
     },
   };
 }

@@ -5794,7 +5794,17 @@ export function App() {
       setPrompt((current) => (current.trim() === "" ? text : current));
     }
     setDrafts((current) => {
-      if ((current[threadId] ?? "").trim() !== "") return current;
+      if ((current[threadId] ?? "").trim() !== "") {
+        if (threadId !== "new") return current;
+        // A parked New thread send that never created its thread has no thread
+        // key to fall back on; keep its text as its own recoverable row rather
+        // than losing it behind a newer New thread draft.
+        let index = 1;
+        while ((current[`unsent:${index}`] ?? "").trim() !== "") index += 1;
+        const next = { ...current, [`unsent:${index}`]: text };
+        void chrome.storage.local.set({ drafts: next });
+        return next;
+      }
       const next = { ...current, [threadId]: text };
       void chrome.storage.local.set({ drafts: next });
       return next;
@@ -5803,7 +5813,9 @@ export function App() {
 
   function discardDraft(threadId: string) {
     clearDraft(threadId);
-    if (thread?.id === threadId) setPrompt("");
+    if ((thread?.id ?? "new") !== threadId) return;
+    setPrompt("");
+    composerSend.promptEdited();
   }
 
   function openDraft(threadId: string) {
@@ -9483,8 +9495,24 @@ export function App() {
     delivery: ComposerSendDelivery,
     owned: { draftKey: string; draft: string } | null,
   ) {
-    if (owned && owned.draft) clearDraftIf(owned.draftKey, owned.draft);
+    if (owned && owned.draft) {
+      clearDraftIf(owned.draftKey, owned.draft);
+      clearDeliveredPrompt(owned);
+    }
     if (delivery.reply) clearReplyTarget(delivery.reply.scope, delivery.reply.id, delivery.reply.claim);
+  }
+
+  /// Clears the composer text a successful delivery consumed, whether the run
+  /// is still on screen or the user reopened its thread (or New thread) before
+  /// the reply landed: the host took the prompt, so the composer must not keep
+  /// it. A newer draft the user typed meanwhile survives, and so does the next
+  /// thread's text.
+  function clearDeliveredPrompt(owned: { draftKey: string; draft: string }) {
+    if (promptLatest.current !== owned.draft) return;
+    const activeThreadId = activeThreadIdRef.current;
+    if (activeThreadId !== null && activeThreadId !== owned.draftKey) return;
+    setPrompt("");
+    setComposerExpanded(false);
   }
 
   /// Sends the delivery request for one run and applies its result while the
@@ -9501,13 +9529,7 @@ export function App() {
       });
       const owned = composerSend.draftOf(requestId);
       settleDelivery(delivery, owned);
-      if (live()) {
-        applyFollow({ type: "send" });
-        if (owned && promptLatest.current === owned.draft) {
-          setPrompt("");
-          setComposerExpanded(false);
-        }
-      }
+      if (live()) applyFollow({ type: "send" });
       // The queue write only stores the prompt: drain the thread even after
       // the user moved on, so the accepted message is not left waiting.
       const entries = await refreshQueue(delivery.threadId);
@@ -9539,10 +9561,6 @@ export function App() {
     if (live()) {
       applyFollow({ type: "send" });
       pendingSubmit.current = { threadId: delivery.threadId, text: delivery.text };
-      if (owned && promptLatest.current === owned.draft) {
-        setPrompt("");
-        setComposerExpanded(false);
-      }
       startTurnPoll(true);
     }
     void refreshThreads();
@@ -10518,6 +10536,7 @@ export function App() {
     } else if (event.key === "Escape") {
       event.preventDefault();
       setPrompt("");
+      composerSend.promptEdited();
       clearDraft(thread?.id ?? "new");
       document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')?.focus();
     }
@@ -12682,7 +12701,8 @@ export function App() {
                     onClick={() => openDraft(threadId)}
                   >
                     <span className="thread-row__title">
-                      {threads.find((entry) => entry.id === threadId)?.title ?? "New thread"}
+                      {threads.find((entry) => entry.id === threadId)?.title ??
+                        (threadId.startsWith("unsent:") ? "Unsent message" : "New thread")}
                     </span>
                     <span className="thread-row__provider">{text.slice(0, 60)}</span>
                   </button>
@@ -17234,6 +17254,7 @@ export function App() {
                       onClick={() => {
                         command.action();
                         setPrompt("");
+                        composerSend.promptEdited();
                         clearDraft(thread?.id ?? "new");
                       }}
                     >

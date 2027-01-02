@@ -456,6 +456,43 @@ describe("composer send state machine", () => {
     ]);
   });
 
+  test("a New thread send keeps another parked New thread draft", () => {
+    const newBegan = beginComposerSend(INITIAL_COMPOSER_SEND, "new", "first");
+    const newDelivering = composerSendDelivery(
+      composerSendDelivering(newBegan.state, 1),
+      1,
+      delivery({ threadId: "thread-first", text: "first" }),
+    );
+    const parked = resetComposerSend(newDelivering);
+    expect(parked.detached).toEqual([
+      { requestId: 1, draftKey: "new", draft: "first" },
+    ]);
+    const second = beginComposerSend(parked, "new", "second");
+    expect(second.started).toBe(true);
+    expect(second.requestId).toBe(3);
+    expect(second.state.detached).toEqual([
+      { requestId: 1, draftKey: "new", draft: "first" },
+    ]);
+    // The first run's thread create still renames its own parked draft, and
+    // its failure still hands the text back to the thread it created.
+    const renamed = composerSendThread(second.state, 1, "thread-first");
+    expect(renamed.detached).toEqual([
+      { requestId: 1, draftKey: "thread-first", draft: "first" },
+    ]);
+    const late = composerSendFailed(
+      renamed,
+      1,
+      "Error: native host timed out (submit)",
+    );
+    expect(late.painted).toBe(false);
+    expect(late.draft).toEqual({ draftKey: "thread-first", draft: "first" });
+    // A concrete thread send does not touch a parked New thread draft.
+    const concrete = beginComposerSend(parked, "thread-a", "again");
+    expect(concrete.state.detached).toEqual([
+      { requestId: 1, draftKey: "new", draft: "first" },
+    ]);
+  });
+
   test("editing the prompt closes an awaiting preview and clears a failure", () => {
     const awaiting = awaitingState(1);
     const closed = editComposerSendPrompt(awaiting);

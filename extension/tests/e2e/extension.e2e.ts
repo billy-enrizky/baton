@@ -1502,10 +1502,9 @@ function readTabListGateCalls(page: import("playwright").Page): Promise<number> 
   );
 }
 
-/// Waits for the next list read to be issued and its own reply to land before
+/// Waits for the list read issued after `calls` to land its own reply before
 /// the caller releases an older held reply.
-async function waitForNextTabListRead(page: import("playwright").Page) {
-  const calls = await readTabListGateCalls(page);
+async function waitForTabListReadAfter(page: import("playwright").Page, calls: number) {
   await page.waitForFunction(
     (expected) =>
       ((window as unknown as { __batonTabListGate?: { calls: number } })
@@ -5601,8 +5600,9 @@ async function proveTabGroupLifecycle(
     { timeout: 15000 },
   );
   await workspace.locator('[data-rail="threads"]').click();
+  const listCalls = await readTabListGateCalls(workspace);
   await workspace.locator('[data-rail="browser"]').click();
-  await waitForNextTabListRead(workspace);
+  await waitForTabListReadAfter(workspace, listCalls);
   await workspace.locator(`[data-tab-id="${g1Id}"]`).waitFor({ timeout: 15000 });
   await releaseTabListGate(workspace, "empty");
   await settleTransitions(workspace);

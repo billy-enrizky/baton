@@ -59,6 +59,7 @@ pub(crate) mod diff_render;
 mod file_preview;
 mod image_preview;
 mod markdown;
+mod voice;
 
 use viewport::wrapped_rows;
 
@@ -344,6 +345,10 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ),
     ("/git", "inspect, commit, or push the repository"),
     ("/compact", "compact the conversation to free context"),
+    (
+        "/voice",
+        "dictate a prompt or transcribe an audio file: /voice, /voice 30, or /voice <path>",
+    ),
     ("/context", "show context usage"),
     ("/init", "create a CLAUDE.md memory file"),
     ("/export", "export the conversation"),
@@ -3466,6 +3471,10 @@ pub struct TuiState {
     compact_receiver: std::sync::mpsc::Receiver<CompactEvent>,
     compact_request: u64,
     compact_running: bool,
+    voice_sender: std::sync::mpsc::Sender<voice::VoiceEvent>,
+    voice_receiver: std::sync::mpsc::Receiver<voice::VoiceEvent>,
+    voice_request: u64,
+    voice_phase: Option<voice::VoicePhase>,
     /// A compaction chosen during a running turn, by thread, to run when that
     /// thread's turn finishes.
     pending_compacts: std::collections::HashMap<String, PendingCompact>,
@@ -3732,6 +3741,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
     let (orchestration_sender, orchestration_receiver) = std::sync::mpsc::channel();
     let (native_rewind_sender, native_rewind_receiver) = std::sync::mpsc::channel();
     let (compact_sender, compact_receiver) = std::sync::mpsc::channel();
+    let (voice_sender, voice_receiver) = std::sync::mpsc::channel();
     let (files_picker_sender, files_picker_receiver) = std::sync::mpsc::channel();
     let (worktree_picker_sender, worktree_picker_receiver) = std::sync::mpsc::channel();
     let (doctor_sender, doctor_receiver) = std::sync::mpsc::channel();
@@ -3980,6 +3990,10 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         compact_receiver,
         compact_request: 0,
         compact_running: false,
+        voice_sender,
+        voice_receiver,
+        voice_request: 0,
+        voice_phase: None,
         pending_compacts: std::collections::HashMap::new(),
         pending_commands: std::collections::HashMap::new(),
         native_rewind_request: 0,
@@ -4340,6 +4354,10 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         }
         while let Ok(event) = state.compact_receiver.try_recv() {
             apply_compact_event(&mut state, event);
+            redraw = true;
+        }
+        while let Ok(event) = state.voice_receiver.try_recv() {
+            apply_voice_event(&mut state, &store, event);
             redraw = true;
         }
         while let Ok(event) = state.local_import_receiver.try_recv() {
@@ -4747,6 +4765,8 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
             redraw = true;
         }
     }
+
+    shutdown_voice_recording(&mut state);
 
     if debug_frames {
         eprintln!("baton frames={frames_drawn} events={events_handled}");
@@ -11985,6 +12005,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/turns", _) => Some("turns (no arguments)"),
         ("/memory", _) => Some("memory [--settings]"),
         ("/compact", _) => Some("compact (no arguments)"),
+        ("/voice", _) => Some("voice [seconds | <audio path>]"),
         ("/context", _) => Some("context (no arguments)"),
         ("/init", _) => Some("init (no arguments)"),
         ("/export", _) => Some("export (no arguments)"),
@@ -12097,6 +12118,15 @@ fn links_completion_rows(state: &TuiState) -> Vec<(String, String)> {
 fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestion> {
     let mut suggestions = Vec::new();
     match command {
+        "/voice" => {
+            for (seconds, description) in [
+                ("10", "record for 10 seconds"),
+                ("30", "record for 30 seconds"),
+                ("60", "record for 60 seconds"),
+            ] {
+                push_suggestion(&mut suggestions, command, seconds, description);
+            }
+        }
         "/skills" => {
             // The picker ranks rows by name, description, and source, so a
             // typed prefix narrows the names the completion offers and a
@@ -25262,6 +25292,398 @@ fn apply_compact_event(state: &mut TuiState, event: CompactEvent) {
     });
 }
 
+/// The longest a single `/voice <seconds>` recording may run.
+const MAX_VOICE_SECONDS: u64 = 300;
+
+fn voice_usage_notice() -> String {
+    "usage: /voice, /voice <seconds>, or /voice <audio path>".to_string()
+}
+
+fn handle_voice_command(state: &mut TuiState, args: &[String]) {
+    if args.is_empty() {
+        match &state.voice_phase {
+            Some(voice::VoicePhase::Recording(_)) => stop_voice_recording(state),
+            Some(voice::VoicePhase::Transcribing { .. }) => {
+                state.notice = Some("voice input is already transcribing".into());
+            }
+            None => start_voice_recording(state, None),
+        }
+        return;
+    }
+    if args.len() == 1 {
+        if let Ok(seconds) = args[0].parse::<u64>() {
+            if seconds == 0 || seconds > MAX_VOICE_SECONDS {
+                state.notice = Some(format!(
+                    "voice records for 1 to {MAX_VOICE_SECONDS} seconds | {}",
+                    voice_usage_notice()
+                ));
+            } else {
+                start_voice_recording(state, Some(seconds));
+            }
+            return;
+        }
+    }
+    let Some(raw) = single_path_arg(args) else {
+        state.notice = Some(voice_usage_notice());
+        return;
+    };
+    transcribe_voice_path(state, &raw);
+}
+
+fn transcribe_voice_path(state: &mut TuiState, raw: &str) {
+    if state.voice_phase.is_some() {
+        state.notice = Some("voice input is busy | finish the current recording or transcription".into());
+        return;
+    }
+    let path = resolve_move_path(&state.thread.cwd, raw);
+    let metadata = match std::fs::metadata(&path) {
+        Ok(metadata) if metadata.is_file() => metadata,
+        Ok(_) => {
+            state.notice = Some(format!("voice input needs an audio file: {}", path.display()));
+            return;
+        }
+        Err(error) => {
+            state.notice = Some(format!("cannot read {}: {error}", path.display()));
+            return;
+        }
+    };
+    if metadata.len() > crate::speech::MAX_AUDIO_BYTES as u64 {
+        state.notice = Some("that audio file is larger than 8 MB | record a shorter clip".into());
+        return;
+    }
+    let Some(mime) = voice::mime_for_path(&path) else {
+        state.notice = Some("unsupported audio file | use wav, webm, ogg, mp4, or mp3".into());
+        return;
+    };
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            state.notice = Some(format!("cannot read {}: {error}", path.display()));
+            return;
+        }
+    };
+    state.voice_request = state.voice_request.wrapping_add(1);
+    let request = state.voice_request;
+    let thread_id = state.thread.id.clone();
+    let cursor = state.input_cursor;
+    let audio_bytes = bytes.len();
+    let started = Instant::now();
+    state.voice_phase = Some(voice::VoicePhase::Transcribing {
+        request,
+        thread_id: thread_id.clone(),
+    });
+    state.notice = Some("transcribing voice input...".into());
+    let sender = state.voice_sender.clone();
+    let home = state.home.clone();
+    std::thread::spawn(move || {
+        let (result, audit) =
+            crate::speech::transcribe_bytes_audited(&home, &bytes, mime, None);
+        let _ = sender.send(voice::VoiceEvent::Done {
+            request,
+            thread_id,
+            cursor,
+            result,
+            audio_bytes,
+            duration_ms: started.elapsed().as_millis() as u64,
+            backend: audit.backend,
+            ok: audit.ok,
+        });
+    });
+}
+
+fn voice_recording_path() -> std::io::Result<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join(format!("baton-voice-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(dir.join("audio.wav"))
+}
+
+fn start_voice_recording(state: &mut TuiState, seconds: Option<u64>) {
+    if state.voice_phase.is_some() {
+        state.notice = Some("voice input is busy | finish the current recording or transcription".into());
+        return;
+    }
+    let Some(plan) = voice::current_recorder_plan() else {
+        state.notice = Some(format!("no audio recorder found | {}", voice::NO_RECORDER_HINT));
+        return;
+    };
+    start_voice_recording_with_plan(state, &plan, seconds);
+}
+
+fn start_voice_recording_with_plan(
+    state: &mut TuiState,
+    plan: &voice::RecorderPlan,
+    seconds: Option<u64>,
+) {
+    let path = match voice_recording_path() {
+        Ok(path) => path,
+        Err(error) => {
+            state.notice = Some(format!("cannot prepare a voice recording: {error}"));
+            return;
+        }
+    };
+    let child = match voice::spawn_recorder(plan, &path) {
+        Ok(child) => child,
+        Err(error) => {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            state.notice = Some(format!(
+                "cannot start {} | {error} | {}",
+                plan.program.display(),
+                voice::NO_RECORDER_HINT
+            ));
+            return;
+        }
+    };
+    state.voice_request = state.voice_request.wrapping_add(1);
+    let request = state.voice_request;
+    state.voice_phase = Some(voice::VoicePhase::Recording(voice::VoiceRecording {
+        request,
+        thread_id: state.thread.id.clone(),
+        cursor: state.input_cursor,
+        path,
+        child: Arc::new(Mutex::new(Some(child))),
+        started: Instant::now(),
+    }));
+    state.notice = Some(match seconds {
+        Some(seconds) => format!("recording voice input for {seconds}s | enter stops, esc cancels"),
+        None => "recording voice input | enter stops, esc cancels".to_string(),
+    });
+    if let Some(seconds) = seconds {
+        let sender = state.voice_sender.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(seconds));
+            let _ = sender.send(voice::VoiceEvent::AutoStop { request });
+        });
+    }
+}
+
+/// Stops the owned recorder, then transcribes the clip off the UI thread.
+fn stop_voice_recording(state: &mut TuiState) {
+    let Some(phase) = state.voice_phase.take() else {
+        return;
+    };
+    let voice::VoicePhase::Recording(recording) = phase else {
+        state.voice_phase = Some(phase);
+        return;
+    };
+    let request = recording.request;
+    state.voice_phase = Some(voice::VoicePhase::Transcribing {
+        request,
+        thread_id: recording.thread_id.clone(),
+    });
+    state.notice = Some("transcribing voice input...".into());
+    let sender = state.voice_sender.clone();
+    let home = state.home.clone();
+    std::thread::spawn(move || {
+        {
+            let mut guard = recording.child.lock().unwrap();
+            if let Some(child) = guard.as_mut() {
+                voice::stop_recorder(child);
+            }
+            *guard = None;
+        }
+        let bytes = std::fs::read(&recording.path).unwrap_or_default();
+        let audio_bytes = bytes.len();
+        let duration_ms = recording.started.elapsed().as_millis() as u64;
+        let (result, audit) =
+            crate::speech::transcribe_bytes_audited(&home, &bytes, "audio/wav", None);
+        if let Some(dir) = recording.path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        let _ = sender.send(voice::VoiceEvent::Done {
+            request,
+            thread_id: recording.thread_id,
+            cursor: recording.cursor,
+            result,
+            audio_bytes,
+            duration_ms,
+            backend: audit.backend,
+            ok: audit.ok,
+        });
+    });
+}
+
+fn cancel_voice(state: &mut TuiState) {
+    let Some(phase) = state.voice_phase.take() else {
+        return;
+    };
+    state.voice_request = state.voice_request.wrapping_add(1);
+    match phase {
+        voice::VoicePhase::Recording(recording) => {
+            std::thread::spawn(move || {
+                {
+                    let mut guard = recording.child.lock().unwrap();
+                    if let Some(child) = guard.as_mut() {
+                        voice::stop_recorder(child);
+                    }
+                    *guard = None;
+                }
+                if let Some(dir) = recording.path.parent() {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            });
+            state.notice = Some("voice recording cancelled".into());
+        }
+        voice::VoicePhase::Transcribing { .. } => {
+            state.notice = Some("voice transcription cancelled".into());
+        }
+    }
+}
+
+/// Stops an active recorder when the TUI exits, so no child outlives it.
+fn shutdown_voice_recording(state: &mut TuiState) {
+    let Some(phase) = state.voice_phase.take() else {
+        return;
+    };
+    if let voice::VoicePhase::Recording(recording) = phase {
+        {
+            let mut guard = recording.child.lock().unwrap();
+            if let Some(child) = guard.as_mut() {
+                voice::stop_recorder(child);
+            }
+            *guard = None;
+        }
+        if let Some(dir) = recording.path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn record_voice_audit(
+    state: &TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    thread_id: &str,
+    backend: &str,
+    bytes: usize,
+    duration_ms: u64,
+    ok: bool,
+) {
+    let environment =
+        crate::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into());
+    if let Ok(event) = crate::audit::event(
+        crate::audit::TUI_ACTOR,
+        &environment,
+        Some("speech"),
+        Some(thread_id),
+        crate::audit::AuditAction::SpeechTranscribe,
+        &serde_json::json!({
+            "backend": backend,
+            "bytes": bytes,
+            "duration_ms": duration_ms,
+            "ok": ok,
+        }),
+    ) {
+        let _ = store.lock().unwrap().append_audit_event(&event);
+    }
+}
+
+fn apply_voice_event(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    event: voice::VoiceEvent,
+) {
+    match event {
+        voice::VoiceEvent::AutoStop { request } => {
+            let current = state.voice_phase.as_ref().map(voice::VoicePhase::request);
+            if current == Some(request)
+                && state
+                    .voice_phase
+                    .as_ref()
+                    .is_some_and(voice::VoicePhase::is_recording)
+            {
+                stop_voice_recording(state);
+            }
+        }
+        voice::VoiceEvent::Done {
+            request,
+            thread_id,
+            cursor,
+            result,
+            audio_bytes,
+            duration_ms,
+            backend,
+            ok,
+        } => {
+            let Some(phase) = state.voice_phase.take() else {
+                return;
+            };
+            if phase.request() != request {
+                state.voice_phase = Some(phase);
+                return;
+            }
+            let expected_thread = phase.thread_id().to_string();
+            state.voice_phase = None;
+            record_voice_audit(
+                state,
+                store,
+                &thread_id,
+                &backend,
+                audio_bytes,
+                duration_ms,
+                ok,
+            );
+            match result {
+                Ok(transcription) => {
+                    let text = transcription.text.trim();
+                    if text.is_empty() {
+                        state.notice = Some("no speech was recognized".into());
+                        return;
+                    }
+                    if thread_id != expected_thread || thread_id != state.thread.id {
+                        state.notice =
+                            Some("voice transcription finished in another thread; nothing inserted".into());
+                        return;
+                    }
+                    let length = state.input.chars().count();
+                    let cursor = cursor.min(length);
+                    let mut insertion = text.to_string();
+                    if cursor > 0
+                        && state
+                            .input
+                            .chars()
+                            .nth(cursor - 1)
+                            .is_some_and(|ch| !ch.is_whitespace())
+                    {
+                        insertion.insert(0, ' ');
+                    }
+                    if cursor < length
+                        && state
+                            .input
+                            .chars()
+                            .nth(cursor)
+                            .is_some_and(|ch| !ch.is_whitespace())
+                    {
+                        insertion.push(' ');
+                    }
+                    state.replace_input_range(cursor, cursor, &insertion);
+                    state.suggestion_index = 0;
+                    state.esc_primed = false;
+                    state.prompt_history_index = None;
+                    state.notice = Some(format!(
+                        "voice input added ({} chars, {})",
+                        text.chars().count(),
+                        transcription.backend
+                    ));
+                }
+                Err(error) => {
+                    state.notice = Some(match error.hint {
+                        Some(hint) => {
+                            format!("voice transcription failed: {} | {hint}", error.message)
+                        }
+                        None => format!("voice transcription failed: {}", error.message),
+                    });
+                }
+            }
+        }
+    }
+}
+
 fn native_rewind_timeout() -> std::time::Duration {
     std::env::var("BATON_NATIVE_REWIND_TIMEOUT_SECS")
         .ok()
@@ -28689,6 +29111,30 @@ fn handle_composer_key_inner(
     engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
     key: KeyEvent,
 ) {
+    // While a recorder is live, a plain Enter stops it and transcribes the
+    // clip, and Escape cancels without transcribing. Both keys would otherwise
+    // edit the empty composer that /voice just cleared.
+    if state
+        .voice_phase
+        .as_ref()
+        .is_some_and(voice::VoicePhase::is_recording)
+    {
+        let plain_enter = key.code == KeyCode::Enter
+            && !key.modifiers.intersects(
+                KeyModifiers::CONTROL
+                    | KeyModifiers::ALT
+                    | KeyModifiers::SHIFT
+                    | KeyModifiers::SUPER,
+            );
+        if plain_enter {
+            stop_voice_recording(state);
+            return;
+        }
+        if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+            cancel_voice(state);
+            return;
+        }
+    }
     // Vim mode owns the plain composer keys while it is on: Escape leaves
     // insert mode for normal-mode motions, and normal-mode keys that the map
     // does not claim fall through so sending, history, and switching keep
@@ -32250,6 +32696,7 @@ fn handle_command(
             }
             state.overlay = Overlay::CompactPicker { selected: 0 };
         }
+        "/voice" => handle_voice_command(state, &args),
         "/context" => {
             // The transcript may hold only the newest page; the context total
             // must still cover every stored message.
@@ -35641,7 +36088,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
     let suggestions = suggestions_for(state);
     let composer_width = (area.width.saturating_sub(2)).max(10) as usize;
     let meta_lines = composer_meta_lines(state, composer_width);
-    let hint_lines = composer_hint_lines(state, composer_width);
+    let hint_lines = composer_hint_lines(state, composer_width, spinner_frame);
     let composer_rows = 2u16
         + state.composer_input_rows() as u16
         + meta_lines.len() as u16
@@ -52147,6 +52594,14 @@ fn composer_hint(state: &TuiState) -> Option<String> {
             select.line + 1
         ));
     }
+    if let Some(phase) = &state.voice_phase {
+        return Some(match phase {
+            voice::VoicePhase::Recording(_) => {
+                "recording voice input | enter stops, esc cancels".to_string()
+            }
+            voice::VoicePhase::Transcribing { .. } => "transcribing voice input...".to_string(),
+        });
+    }
     let command = state.input.split_whitespace().next().unwrap_or_default();
     if shell_mode_input(&state.input) {
         return Some(if state.shell_running {
@@ -52524,8 +52979,23 @@ fn composer_meta_lines(state: &TuiState, width: usize) -> Vec<Line<'static>> {
     markdown::wrap_spans_with_indent(spans, width.max(1), 0)
 }
 
-fn composer_hint_lines(state: &TuiState, width: usize) -> Vec<Line<'static>> {
-    composer_hint(state)
+fn composer_hint_lines(
+    state: &TuiState,
+    width: usize,
+    spinner_frame: usize,
+) -> Vec<Line<'static>> {
+    let voice_hint = matches!(
+        state.voice_phase,
+        Some(voice::VoicePhase::Transcribing { .. })
+    )
+    .then(|| {
+        format!(
+            "{} transcribing voice input...",
+            SPINNER_FRAMES[spinner_frame % SPINNER_FRAMES.len()]
+        )
+    });
+    voice_hint
+        .or_else(|| composer_hint(state))
         .map(|hint| {
             markdown::wrap_spans_with_indent(
                 vec![Span::styled(hint, Style::default().fg(COLORS.accent))],
@@ -53795,7 +54265,15 @@ impl TuiState {
             self.overlay,
             Overlay::FilesPicker { loading: true, .. } | Overlay::GrepPicker { loading: true, .. }
         );
-        turn_spinner || background_spinner || self.orchestration_pending || loading_picker
+        let voice_transcribing = matches!(
+            self.voice_phase,
+            Some(voice::VoicePhase::Transcribing { .. })
+        );
+        turn_spinner
+            || background_spinner
+            || self.orchestration_pending
+            || loading_picker
+            || voice_transcribing
     }
 
     /// Fast polling is only for animation or work that can produce an event
@@ -55224,6 +55702,7 @@ mod tests {
         let (project_clone_sender, project_clone_receiver) = std::sync::mpsc::channel();
         let (worktree_cleanup_sender, worktree_cleanup_receiver) = std::sync::mpsc::channel();
         let (ship_sender, ship_receiver) = std::sync::mpsc::channel();
+        let (voice_sender, voice_receiver) = std::sync::mpsc::channel();
         let slash_usage = store
             .lock()
             .unwrap()
@@ -55439,6 +55918,10 @@ mod tests {
             compact_receiver: std::sync::mpsc::channel().1,
             compact_request: 0,
             compact_running: false,
+            voice_sender,
+            voice_receiver,
+            voice_request: 0,
+            voice_phase: None,
             pending_compacts: std::collections::HashMap::new(),
             pending_commands: std::collections::HashMap::new(),
             native_rewind_request: 0,
@@ -59475,7 +59958,7 @@ mod tests {
         );
 
         state.input = "/grep ".to_string();
-        let lines = composer_hint_lines(&state, 50);
+        let lines = composer_hint_lines(&state, 50, 0);
         let first = lines
             .first()
             .map(|line| {
@@ -117572,5 +118055,460 @@ exit 1
             !state.prompt_suggestions.contains_key(&thread_id),
             "the withdrawn thread keeps no stale suggestion"
         );
+    }
+
+
+    fn fake_voice_recorder(root: &std::path::Path) -> std::path::PathBuf {
+        let script = root.join("fake-voice-recorder");
+        crate::test_support::write_executable(
+            &script,
+            r#"#!/bin/sh
+printf 'RIFF-voice-audio' > "$1"
+while IFS= read -r line; do
+  [ "$line" = "q" ] && exit 0
+done
+exit 0
+"#,
+        );
+        script
+    }
+
+    fn fake_voice_whisper(root: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let model = root.join("ggml-voice-test.bin");
+        std::fs::write(&model, b"model").unwrap();
+        let script = root.join("fake-voice-whisper");
+        crate::test_support::write_executable(
+            &script,
+            r#"#!/bin/sh
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -f) input="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf 'hello from voice\n' > "$input.txt"
+"#,
+        );
+        (script, model)
+    }
+
+    struct VoiceEnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl VoiceEnvGuard {
+        fn set(pairs: &[(&'static str, std::path::PathBuf)]) -> Self {
+            let mut saved = Vec::new();
+            for (name, value) in pairs {
+                saved.push((*name, std::env::var_os(name)));
+                std::env::set_var(name, value);
+            }
+            Self(saved)
+        }
+    }
+
+    impl Drop for VoiceEnvGuard {
+        fn drop(&mut self) {
+            for (name, value) in self.0.drain(..) {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn voice_command_offers_choices_usage_and_rejects_bad_arguments() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_sender, _engine_receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        state.input = "/voice ".to_string();
+        state.input_cursor = state.input.chars().count();
+        assert_eq!(
+            first_args(&suggestions_for(&state), "/voice"),
+            vec!["10", "30", "60"]
+        );
+        assert_eq!(
+            command_usage("/voice "),
+            Some("voice [seconds | <audio path>]")
+        );
+        let hint = composer_hint(&state).expect("voice usage hint");
+        assert!(hint.contains("/voice [seconds, <audio path>]"), "{hint}");
+
+        handle_command(&mut state, &store, &engine_sender, "/voice 0");
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap()
+                .contains("1 to 300 seconds"),
+            "{:?}",
+            state.notice
+        );
+        assert!(state.voice_phase.is_none());
+
+        handle_command(&mut state, &store, &engine_sender, "/voice 301");
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("1 to 300 seconds"));
+        assert!(state.voice_phase.is_none());
+
+        handle_command(
+            &mut state,
+            &store,
+            &engine_sender,
+            "/voice /nonexistent-baton-voice.wav",
+        );
+        assert!(
+            state.notice.as_deref().unwrap().contains("cannot read"),
+            "{:?}",
+            state.notice
+        );
+        assert!(state.voice_phase.is_none());
+
+        let notes = home.path().join("notes.txt");
+        std::fs::write(&notes, b"plain text").unwrap();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_sender,
+            &format!("/voice {}", notes.display()),
+        );
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("unsupported audio file"));
+        assert!(state.voice_phase.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn voice_command_records_and_transcribes_through_the_env_recorder() {
+        let _env = EDITOR_ENV_LOCK.lock().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_sender, _engine_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let recorder = fake_voice_recorder(home.path());
+        let (whisper, model) = fake_voice_whisper(home.path());
+        let _guard = VoiceEnvGuard::set(&[
+            ("BATON_VOICE_RECORDER", recorder),
+            ("BATON_WHISPER_BIN", whisper),
+            ("BATON_WHISPER_MODEL", model),
+        ]);
+
+        handle_command(&mut state, &store, &engine_sender, "/voice");
+        assert!(
+            matches!(state.voice_phase, Some(voice::VoicePhase::Recording(_))),
+            "{:?}",
+            state.notice
+        );
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("recording voice input"));
+
+        // A second /voice while recording stops it, like pressing Enter.
+        handle_command(&mut state, &store, &engine_sender, "/voice");
+        assert!(matches!(
+            state.voice_phase,
+            Some(voice::VoicePhase::Transcribing { .. })
+        ));
+        let event = state
+            .voice_receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("transcription event");
+        apply_voice_event(&mut state, &store, event);
+        assert!(state.voice_phase.is_none());
+        assert_eq!(state.input, "hello from voice");
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("voice input added"));
+        let events = store.lock().unwrap().list_audit_events(10).unwrap();
+        let speech = events
+            .iter()
+            .find(|event| event.action == "speech.transcribe")
+            .expect("speech audit row");
+        assert_eq!(speech.actor, crate::audit::TUI_ACTOR);
+        assert_eq!(speech.scope, crate::audit::OPERATE_SCOPE);
+        assert_eq!(speech.target.as_deref(), Some("speech"));
+        assert_eq!(
+            speech.thread_id.as_deref(),
+            Some(state.thread.id.as_str())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn voice_recording_stops_on_enter_and_esc_cancels() {
+        let _env = EDITOR_ENV_LOCK.lock().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_sender, _engine_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let recorder = fake_voice_recorder(home.path());
+        let (whisper, model) = fake_voice_whisper(home.path());
+        let _guard = VoiceEnvGuard::set(&[
+            ("BATON_WHISPER_BIN", whisper),
+            ("BATON_WHISPER_MODEL", model),
+        ]);
+        let plan = voice::RecorderPlan {
+            program: recorder.clone(),
+            args: Vec::new(),
+        };
+
+        start_voice_recording_with_plan(&mut state, &plan, None);
+        assert!(matches!(
+            state.voice_phase,
+            Some(voice::VoicePhase::Recording(_))
+        ));
+        let hint = composer_hint(&state).unwrap();
+        assert!(hint.contains("recording voice input"), "{hint}");
+        assert!(hint.contains("enter stops"), "{hint}");
+
+        // A plain Enter stops the recorder instead of sending an empty draft.
+        handle_composer_key(&mut state, &store, &engine_sender, key(KeyCode::Enter));
+        assert!(matches!(
+            state.voice_phase,
+            Some(voice::VoicePhase::Transcribing { .. })
+        ));
+        assert!(composer_hint(&state)
+            .unwrap()
+            .contains("transcribing voice input"));
+        let event = state
+            .voice_receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("transcription event");
+        apply_voice_event(&mut state, &store, event);
+        assert_eq!(state.input, "hello from voice");
+
+        // Escape cancels a live recording without transcribing.
+        state.set_input(String::new());
+        start_voice_recording_with_plan(&mut state, &plan, None);
+        handle_composer_key(&mut state, &store, &engine_sender, key(KeyCode::Esc));
+        assert!(state.voice_phase.is_none());
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("voice recording cancelled"));
+        assert!(
+            state
+                .voice_receiver
+                .recv_timeout(Duration::from_millis(300))
+                .is_err(),
+            "cancel sends no transcription event"
+        );
+        assert_eq!(state.input, "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn voice_autostop_only_stops_its_own_recording() {
+        let _env = EDITOR_ENV_LOCK.lock().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let recorder = fake_voice_recorder(home.path());
+        let (whisper, model) = fake_voice_whisper(home.path());
+        let _guard = VoiceEnvGuard::set(&[
+            ("BATON_WHISPER_BIN", whisper),
+            ("BATON_WHISPER_MODEL", model),
+        ]);
+        let plan = voice::RecorderPlan {
+            program: recorder,
+            args: Vec::new(),
+        };
+        start_voice_recording_with_plan(&mut state, &plan, None);
+        let request = state
+            .voice_phase
+            .as_ref()
+            .map(voice::VoicePhase::request)
+            .unwrap();
+
+        apply_voice_event(
+            &mut state,
+            &store,
+            voice::VoiceEvent::AutoStop {
+                request: request + 1,
+            },
+        );
+        assert!(
+            matches!(state.voice_phase, Some(voice::VoicePhase::Recording(_))),
+            "a stale auto stop is ignored"
+        );
+
+        apply_voice_event(&mut state, &store, voice::VoiceEvent::AutoStop { request });
+        assert!(matches!(
+            state.voice_phase,
+            Some(voice::VoicePhase::Transcribing { .. })
+        ));
+        let event = state
+            .voice_receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("transcription event");
+        apply_voice_event(&mut state, &store, event);
+        assert_eq!(state.input, "hello from voice");
+    }
+
+    #[test]
+    fn voice_start_failure_names_the_recorder() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let plan = voice::RecorderPlan {
+            program: std::path::PathBuf::from("/nonexistent/baton-voice-recorder"),
+            args: Vec::new(),
+        };
+        start_voice_recording_with_plan(&mut state, &plan, None);
+        assert!(state.voice_phase.is_none());
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("cannot start"));
+    }
+
+    #[test]
+    fn voice_done_event_respects_request_cursor_and_thread_guards() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        state.set_input("hi  there".to_string());
+        let transcribing = |request: u64, thread_id: &str| voice::VoicePhase::Transcribing {
+            request,
+            thread_id: thread_id.to_string(),
+        };
+        let done = |request: u64, thread_id: &str, cursor: usize, text: &str| voice::VoiceEvent::Done {
+            request,
+            thread_id: thread_id.to_string(),
+            cursor,
+            result: Ok(crate::speech::Transcription {
+                text: text.to_string(),
+                backend: "whisper".to_string(),
+                model: None,
+            }),
+            audio_bytes: 4,
+            duration_ms: 5,
+            backend: "whisper".to_string(),
+            ok: true,
+        };
+
+        state.voice_phase = Some(transcribing(7, &thread_id));
+        apply_voice_event(&mut state, &store, done(6, &thread_id, 9, "stale"));
+        assert_eq!(state.input, "hi  there");
+        assert!(state.voice_phase.is_some(), "a stale request keeps the phase");
+
+        apply_voice_event(&mut state, &store, done(7, &thread_id, 3, "voice"));
+        assert_eq!(state.input, "hi voice there");
+        assert!(state.voice_phase.is_none());
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("voice input added"));
+
+        apply_voice_event(&mut state, &store, done(7, &thread_id, 0, "late"));
+        assert_eq!(state.input, "hi voice there", "a duplicate is ignored");
+
+        // Inserting next to a word keeps one space on each side.
+        state.set_input("say ".to_string());
+        state.voice_phase = Some(transcribing(10, &thread_id));
+        apply_voice_event(&mut state, &store, done(10, &thread_id, 0, "hello"));
+        assert_eq!(state.input, "hello say ");
+        state.set_input("hi  there".to_string());
+
+        // The user switched threads before the clip finished.
+        state.voice_phase = Some(transcribing(8, &thread_id));
+        state.thread.id = "another-thread".to_string();
+        apply_voice_event(&mut state, &store, done(8, &thread_id, 0, "left behind"));
+        assert_eq!(state.input, "hi  there", "a clip for another thread is not inserted");
+        assert!(state.voice_phase.is_none());
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("another thread"));
+
+        // A backend failure names the reason and the hint, and keeps the draft.
+        state.thread.id = thread_id.clone();
+        state.voice_phase = Some(transcribing(9, &thread_id));
+        apply_voice_event(
+            &mut state,
+            &store,
+            voice::VoiceEvent::Done {
+                request: 9,
+                thread_id: thread_id.clone(),
+                cursor: 0,
+                result: Err(crate::speech::SpeechError {
+                    code: "no_speech_backend",
+                    message: "Speech to text needs an OpenAI API key or a local Whisper install."
+                        .to_string(),
+                    hint: Some("Add an OpenAI API key in Settings, or install whisper.cpp.".into()),
+                }),
+                audio_bytes: 0,
+                duration_ms: 1,
+                backend: "none".to_string(),
+                ok: false,
+            },
+        );
+        let notice = state.notice.clone().unwrap();
+        assert!(notice.contains("voice transcription failed"), "{notice}");
+        assert!(notice.contains("install whisper.cpp"), "{notice}");
+        assert_eq!(state.input, "hi  there");
+        assert!(state.voice_phase.is_none());
+        let speech_rows = store
+            .lock()
+            .unwrap()
+            .list_audit_events(20)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.action == "speech.transcribe")
+            .count();
+        assert_eq!(
+            speech_rows, 4,
+            "each finished clip writes one row: ok, spaced insert, thread-switch, and failed"
+        );
+    }
+
+    #[test]
+    fn voice_done_event_with_empty_text_keeps_the_draft() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        state.set_input("keep me".to_string());
+        state.voice_phase = Some(voice::VoicePhase::Transcribing {
+            request: 3,
+            thread_id: thread_id.clone(),
+        });
+        apply_voice_event(
+            &mut state,
+            &store,
+            voice::VoiceEvent::Done {
+                request: 3,
+                thread_id,
+                cursor: 0,
+                result: Ok(crate::speech::Transcription {
+                    text: "   ".to_string(),
+                    backend: "whisper".to_string(),
+                    model: None,
+                }),
+                audio_bytes: 4,
+                duration_ms: 1,
+                backend: "whisper".to_string(),
+                ok: true,
+            },
+        );
+        assert_eq!(state.input, "keep me");
+        assert_eq!(state.notice.as_deref(), Some("no speech was recognized"));
     }
 }

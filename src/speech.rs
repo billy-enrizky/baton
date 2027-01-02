@@ -652,7 +652,7 @@ fn openai_transcription_url(
         .with_hint("Use an http or https URL."));
     };
     let trimmed = endpoint.trim_end_matches('/');
-    if azure {
+    if azure && !trimmed.ends_with("/openai/v1") && !trimmed.contains("/openai/v1/") {
         let version = std::env::var("OPENAI_API_VERSION")
             .ok()
             .map(|value| value.trim().to_string())
@@ -1070,6 +1070,33 @@ mod tests {
                 .unwrap(),
             "https://res.openai.azure.com/openai/deployments/deploy/audio/transcriptions?api-version=2024-10-21"
         );
+        assert_eq!(
+            openai_transcription_url(
+                Some("https://res.services.ai.azure.com/openai/v1"),
+                "m",
+                true
+            )
+            .unwrap(),
+            "https://res.services.ai.azure.com/openai/v1/audio/transcriptions"
+        );
+        assert_eq!(
+            openai_transcription_url(
+                Some("https://res.services.ai.azure.com/openai/v1/"),
+                "m",
+                true
+            )
+            .unwrap(),
+            "https://res.services.ai.azure.com/openai/v1/audio/transcriptions"
+        );
+        assert_eq!(
+            openai_transcription_url(
+                Some("https://res.services.ai.azure.com/openai/v1/audio/transcriptions"),
+                "m",
+                true
+            )
+            .unwrap(),
+            "https://res.services.ai.azure.com/openai/v1/audio/transcriptions"
+        );
         assert!(openai_transcription_url(Some("ftp://host/v1"), "m", false).is_err());
     }
 
@@ -1194,6 +1221,7 @@ mod tests {
         crate::test_support::write_executable(
             &script,
             r#"#!/bin/sh
+[ "$1" = "baton-readiness-probe" ] && exit 0
 while [ $# -gt 0 ]; do
   case "$1" in
     -m) model="$2"; shift 2 ;;
@@ -1370,7 +1398,10 @@ printf 'model=%s lang=%s\n' "$model" "${lang:-none}" >&2
         let whisper = root.path().join("fake-whisper");
         crate::test_support::write_executable(
             &whisper,
-            &format!("#!/bin/sh\nprintf ran > \"{}\"\n", marker.display()),
+            &format!(
+                "#!/bin/sh\n[ \"$1\" = \"baton-readiness-probe\" ] && exit 0\nprintf ran > \"{}\"\n",
+                marker.display()
+            ),
         );
         let model = root.path().join("ggml-test.bin");
         std::fs::write(&model, b"m").unwrap();
@@ -1426,7 +1457,7 @@ printf 'model=%s lang=%s\n' "$model" "${lang:-none}" >&2
         crate::test_support::write_executable(
             &whisper,
             &format!(
-                "#!/bin/sh\nprintf '%s' \"$$\" > \"{}\"\nsleep 30\n",
+                "#!/bin/sh\n[ \"$1\" = \"baton-readiness-probe\" ] && exit 0\nprintf '%s' \"$$\" > \"{}\"\nsleep 30\n",
                 pid_file.display()
             ),
         );

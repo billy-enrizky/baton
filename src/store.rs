@@ -4854,8 +4854,20 @@ impl BatonStore {
         let provider: crate::types::ProviderKey = provider.into();
         let explicit = model.is_some() as i64;
         self.write_execute(
-            "UPDATE threads SET current_provider = ?, current_model = ?, model_explicit = ?, context_window = NULL, context_used = NULL, context_model = NULL, updated_at = ? WHERE id = ?",
-            params![provider.as_str(), model, explicit, now_iso(), id],
+            "UPDATE threads SET current_provider = ?, current_model = ?, model_explicit = ?, context_window = CASE WHEN current_provider = ? AND current_model IS ? THEN context_window ELSE NULL END, context_used = CASE WHEN current_provider = ? AND current_model IS ? THEN context_used ELSE NULL END, context_model = CASE WHEN current_provider = ? AND current_model IS ? THEN context_model ELSE NULL END, updated_at = ? WHERE id = ?",
+            params![
+                provider.as_str(),
+                model,
+                explicit,
+                provider.as_str(),
+                model,
+                provider.as_str(),
+                model,
+                provider.as_str(),
+                model,
+                now_iso(),
+                id
+            ],
         )?;
         Ok(())
     }
@@ -4870,16 +4882,23 @@ impl BatonStore {
     ) -> Result<()> {
         let provider: crate::types::ProviderKey = provider.into();
         self.write_execute(
-            "UPDATE threads SET current_provider = ?, context_window = NULL, context_used = NULL, context_model = NULL, updated_at = ? WHERE id = ?",
-            params![provider.as_str(), now_iso(), id],
+            "UPDATE threads SET current_provider = ?, context_window = CASE WHEN current_provider = ? THEN context_window ELSE NULL END, context_used = CASE WHEN current_provider = ? THEN context_used ELSE NULL END, context_model = CASE WHEN current_provider = ? THEN context_model ELSE NULL END, updated_at = ? WHERE id = ?",
+            params![
+                provider.as_str(),
+                provider.as_str(),
+                provider.as_str(),
+                provider.as_str(),
+                now_iso(),
+                id
+            ],
         )?;
         Ok(())
     }
 
     pub fn set_thread_model(&self, id: &str, model: &str) -> Result<()> {
         self.write_execute(
-            "UPDATE threads SET current_model = ?, model_explicit = 1, context_window = NULL, context_used = NULL, context_model = NULL, updated_at = ? WHERE id = ?",
-            params![model, now_iso(), id],
+            "UPDATE threads SET current_model = ?, model_explicit = 1, context_window = CASE WHEN current_model IS ? THEN context_window ELSE NULL END, context_used = CASE WHEN current_model IS ? THEN context_used ELSE NULL END, context_model = CASE WHEN current_model IS ? THEN context_model ELSE NULL END, updated_at = ? WHERE id = ?",
+            params![model, model, model, model, now_iso(), id],
         )?;
         Ok(())
     }
@@ -9996,6 +10015,56 @@ mod tests {
                 "claude-opus-5-5",
                 None,
             )
+            .unwrap();
+        assert_eq!(
+            store.thread_context(&thread.id).unwrap(),
+            (None, None, None)
+        );
+    }
+
+    #[test]
+    fn an_effort_only_or_same_model_update_keeps_the_stored_context() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "context".into(),
+                cwd: "/tmp".into(),
+                provider_key: None,
+                current_provider: ProviderId::Claude,
+                current_model: Some("claude-opus-5-5".into()),
+            })
+            .unwrap();
+        store
+            .set_thread_context(
+                &thread.id,
+                Some(200_000),
+                Some(85_000),
+                Some("claude-opus-5-5"),
+            )
+            .unwrap();
+        let kept = (
+            Some(200_000),
+            Some(85_000),
+            Some("claude-opus-5-5".to_string()),
+        );
+        store
+            .set_thread_provider_keep_model(&thread.id, ProviderId::Claude)
+            .unwrap();
+        assert_eq!(store.thread_context(&thread.id).unwrap(), kept);
+        store
+            .set_thread_provider(
+                &thread.id,
+                ProviderId::Claude,
+                Some("claude-opus-5-5".into()),
+            )
+            .unwrap();
+        assert_eq!(store.thread_context(&thread.id).unwrap(), kept);
+        store
+            .set_thread_model(&thread.id, "claude-opus-5-5")
+            .unwrap();
+        assert_eq!(store.thread_context(&thread.id).unwrap(), kept);
+        store
+            .set_thread_provider_keep_model(&thread.id, ProviderId::Codex)
             .unwrap();
         assert_eq!(
             store.thread_context(&thread.id).unwrap(),

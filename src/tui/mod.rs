@@ -10676,7 +10676,14 @@ fn restore_context(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, thread:
         .unwrap()
         .thread_context(&thread.id)
         .unwrap_or((None, None, None));
-    if model.as_deref() != Some(resolved_thread_model(state, store, thread).as_str()) {
+    let effective = resolved_thread_model(state, store, thread);
+    let matches = match model.as_deref() {
+        Some(stored) => stored == effective,
+        // A row stored before the model was recorded (context_model NULL) was
+        // written while the thread followed its profile default.
+        None => thread.current_model.is_none(),
+    };
+    if !matches {
         return;
     }
     if let Some(window) = window {
@@ -82029,6 +82036,25 @@ exit 1
             .set_thread_context(&thread.id, Some(100_000), Some(1), Some("other-model"))
             .unwrap();
         restore_context(&mut state, &store, &thread);
+        assert!(!state.context_windows.contains_key(&thread.id));
+        assert!(!state.context_used.contains_key(&thread.id));
+
+        // A row stored before the model was recorded (context_model NULL) was
+        // written while the thread followed its profile default, so it still
+        // restores until the thread pins a model.
+        store
+            .lock()
+            .unwrap()
+            .set_thread_context(&thread.id, Some(150_000), Some(60_000), None)
+            .unwrap();
+        restore_context(&mut state, &store, &thread);
+        assert_eq!(state.context_windows.get(&thread.id), Some(&150_000));
+        assert_eq!(state.context_used.get(&thread.id), Some(&60_000));
+        state.context_windows.clear();
+        state.context_used.clear();
+        let mut pinned = thread.clone();
+        pinned.current_model = Some(model.clone());
+        restore_context(&mut state, &store, &pinned);
         assert!(!state.context_windows.contains_key(&thread.id));
         assert!(!state.context_used.contains_key(&thread.id));
     }

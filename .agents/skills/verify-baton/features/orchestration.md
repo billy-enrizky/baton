@@ -27,6 +27,7 @@
 - `/multi --worktrees` fan-out through a generated plan, one isolated worker per provider
 - `/worktree` conversation fork bound to a one-task orchestration run
 - `baton spawn` one-task shortcut without a coordinator or plan file
+- A finished Codex worker archives its thread in Codex history after naming it from the task title (a chosen name stays), restores an archived rollout before a follow-up, fork, revert, compact, or `baton resume` opens it, and re-archives after a follow-up; a plain `baton exec` thread is never archived
 
 ## How to get to it (user POV)
 
@@ -115,6 +116,13 @@ uv run --no-project python .agents/skills/verify-baton/scripts/planner_feed_prob
   --binary target/debug/baton --width 120 --height 40
 ```
 
+The Codex worker archive probe drives the real TUI through a PTY with a scripted Codex app-server and CLI. It forces the first two archive attempts to fail so the retry schedule is visible without blocking the run report, checks the thread is named from the task title before the first archive, opens the worker tab and sends a TUI follow-up that restores the rollout before `thread/resume` and re-archives through the adapter, runs `baton exec -t` for the same restore and adapter re-archive without a CLI archive, runs `baton resume` and proves the CLI unarchives before the native open, and runs a plain `baton exec` thread that is never archived:
+
+```sh
+uv run --no-project python .agents/skills/verify-baton/scripts/codex_worker_archive_probe.py \
+  --binary target/debug/baton --width 120 --height 40
+```
+
 For the full multi-harness coordinator path, omit `--plan-file` and ask for explicit harnesses, for example:
 
 ```sh
@@ -137,6 +145,7 @@ BATON_HOME="$home" target/debug/baton -C "$repo" --yolo orchestrate --max-tasks 
 - A trusted `baton.json` setup from the source identity root is selected once before workers start and runs in every worker worktree before the implementor hook and provider turn. This also applies to `/multi --worktrees` and `baton spawn`. An untrusted or changed config is skipped. Later config edits do not change the command list already selected for the run. A failed setup command stops only that worker, keeps its worktree, and writes one failed `project.setup` audit row with the source root as target and the worktree in the payload. Setup stdout and stderr are not shown in the run report; the report names the failing command number and exit code. Cancelling the run kills the running setup command, marks the worker cancelled, keeps its worktree, and audits the setup as cancelled.
 - Watch a run started by the TUI or another client with `baton runs wait <run-id> [--timeout-seconds N] [--json]`. It opens the store read-only, polls until the run leaves `running`, prints the report, and exits 1 on a timeout; the JSON form keeps `timed_out: true` and the current status. Proven by `runs_wait_times_out_on_a_running_run` and `runs_wait_returns_when_another_writer_settles_the_run`.
 - Answer a waiting worker from the CLI or an agent with `baton exec -t <worker-thread-id> "answer"`. It records the follow-up through the same path as the TUI, so the task leaves `needs_input` and the integration gate releases. `--json` returns a `worker_followup` object with the run, task, status, commit, question, and error.
+- A finished Codex worker's thread is archived in its own Codex home after the turn settles: naming runs once from the task title, then `thread/archive` (or `codex archive`) retries after 0s, 2s, and 10s while a closing Codex process holds the writer lock, and the thread stays live if every attempt fails. A resume, fork, revert, or compact cancels a pending retry and waits out an attempt already running before restoring an archived rollout and opening the thread. A TUI or `baton exec -t` follow-up re-archives through the loaded adapter, `baton resume` unarchives before the native CLI opens, and a plain `baton exec` thread never archives. The archived rollout stays in `archived_sessions` where the session scanner already lists it. Proven by `codex_worker_archive_probe.py` and the `codex-worker-archive-state-machine` gate.
 - Open a worker from the report and send a follow-up to continue its worktree. A successful follow-up commits the new changes, updates the task text and commit, refreshes the run verdict, and clears `merged_at` and `pr_url` when a new commit exists. A follow-up with no file changes keeps the previous commit and markers. A failed follow-up marks the task failed when it has no commit. If it already has a successful commit, the last result and its merge/PR markers stay intact; the thread shows the failure.
 - A follow-up turn that creates a new commit marks the task's review `pending`, clears the old verdict, and leaves the merge and PR markers cleared. The task is not integrable or shippable until the reviewer reads the new commit. In the TUI, a completed follow-up with a new commit starts the reviewer automatically when `roles.json` has review enabled. `baton exec -t` does the same for a worker answer; pass `--no-review` to skip it. Press `r` in the report and confirm, or run `baton orchestrate --review <run-id> [--task N]`, to do it manually. `--review` uses the reviewer role and the same diff and evidence caps; it prints the updated run report and exits non-zero when any reviewer turn failed.
 - `--open-prs` needs a git remote and `gh` on PATH. It uses `origin`, or the only remote when origin is absent, and bases each PR on the source checkout's current branch. Eligible tasks have a completed worker, a commit, a live branch, no merge marker, and no recorded PR. A retry skips recorded PRs and links an existing PR for the same head branch instead of creating a duplicate.

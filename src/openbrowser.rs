@@ -418,6 +418,7 @@ mod tests {
 
     #[test]
     fn skill_detection_reads_only_openbrowser_skills() {
+        let _env = crate::test_support::ENV_LOCK.lock().unwrap();
         let cwd = tempfile::tempdir().unwrap();
         let claude = tempfile::tempdir().unwrap();
         let codex = tempfile::tempdir().unwrap();

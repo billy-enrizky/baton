@@ -6415,7 +6415,15 @@ fn apply_engine_event(
             if !ok {
                 state.prompt_suggestions.remove(&thread_id);
             }
-            record_worker_followup(state, store, &thread_id, ok, error.as_deref(), phase);
+            record_worker_followup(
+                state,
+                store,
+                engine_command_sender,
+                &thread_id,
+                ok,
+                error.as_deref(),
+                phase,
+            );
             state
                 .approvals
                 .retain(|approval| approval.thread_id != thread_id);
@@ -8480,13 +8488,19 @@ fn maybe_auto_review(
 fn record_worker_followup(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
+    engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
     thread_id: &str,
     ok: bool,
     error: Option<&str>,
     phase: TurnPhase,
 ) {
-    let (outcome, cwd) = {
+    let (outcome, cwd, worker_thread) = {
         let guard = store.lock().unwrap();
+        let worker_thread = guard
+            .orchestration_task_for_thread(thread_id)
+            .ok()
+            .flatten()
+            .is_some();
         let outcome =
             orchestrate::record_worker_followup(&guard, &state.home, thread_id, ok, error, phase);
         let cwd = guard
@@ -8494,8 +8508,13 @@ fn record_worker_followup(
             .ok()
             .flatten()
             .map(|thread| thread.cwd);
-        (outcome, cwd)
+        (outcome, cwd, worker_thread)
     };
+    if worker_thread {
+        let _ = engine_command_sender.send(EngineCommand::ArchiveWorkerThread {
+            thread_id: thread_id.to_string(),
+        });
+    }
     let active = thread_id == state.thread.id;
     let cwd = cwd.unwrap_or_else(|| state.thread.cwd.clone());
     match outcome {
@@ -68527,6 +68546,7 @@ mod tests {
         record_worker_followup(
             &mut state,
             &store,
+            &engine_command_sender,
             &worker2.id,
             false,
             Some("follow-up failed"),

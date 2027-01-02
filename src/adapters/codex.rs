@@ -62,6 +62,36 @@ async fn request_on(
     }
 }
 
+/// Codex reports `session <id> is archived. Run codex unarchive ...`
+/// when a request that needs the rollout meets an archived one.
+fn codex_error_is_archived(error: &anyhow::Error) -> bool {
+    error
+        .to_string()
+        .to_ascii_lowercase()
+        .contains("is archived")
+}
+
+fn codex_single_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Codex names a thread after its first prompt and ends a clipped one with an
+/// ellipsis; any other name is someone's choice and stays.
+fn codex_has_chosen_name(thread: &Value) -> bool {
+    let name = codex_single_line(thread.get("name").and_then(Value::as_str).unwrap_or(""));
+    if name.is_empty() {
+        return false;
+    }
+    let Some(preview) = thread.get("preview").and_then(Value::as_str) else {
+        return true;
+    };
+    let preview = codex_single_line(preview);
+    match name.strip_suffix('\u{2026}') {
+        Some(stem) => !preview.starts_with(stem.trim_end()),
+        None => name != preview,
+    }
+}
+
 pub type HalvesSpawner = Arc<dyn Fn(&[(String, String)]) -> Result<TransportHalves> + Send + Sync>;
 
 /// Identifies the Codex CLI file a runtime was spawned from. A package upgrade
@@ -702,6 +732,73 @@ impl CodexAdapter {
             Duration::from_secs(60),
         )
         .await
+    }
+
+    async fn name_session(
+        &self,
+        runtime: &Arc<CodexRuntime>,
+        native_session_id: &str,
+        name: &str,
+    ) -> Result<bool> {
+        let name = codex_single_line(name);
+        if name.is_empty() {
+            return Ok(false);
+        }
+        let read = self
+            .request(
+                runtime,
+                "thread/read",
+                json!({ "threadId": native_session_id }),
+            )
+            .await?;
+        if read.get("thread").is_some_and(codex_has_chosen_name) {
+            return Ok(true);
+        }
+        self.request(
+            runtime,
+            "thread/name/set",
+            json!({ "threadId": native_session_id, "name": name }),
+        )
+        .await?;
+        Ok(true)
+    }
+
+    /// A finished orchestrate worker is archived so the harness history stops
+    /// listing it. Codex refuses to resume, fork, revert, or compact an
+    /// archived rollout, so restore it once and retry the request. When the
+    /// thread is live or the restore is refused, the retry reports Codex's own
+    /// answer instead of hiding it.
+    async fn request_resuming_thread(
+        &self,
+        runtime: &Arc<CodexRuntime>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value> {
+        // A pending worker archive retries in the background; a resume owns
+        // the thread now, so drop that job and wait out an attempt already
+        // running before Codex is asked to open the thread.
+        if let Some(thread_id) = params.get("threadId").and_then(Value::as_str) {
+            let thread_id = thread_id.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::orchestrate::cancel_codex_thread_archive(&thread_id)
+            })
+            .await;
+        }
+        match self.request(runtime, method, params.clone()).await {
+            Err(error) if codex_error_is_archived(&error) => {
+                if let Some(thread_id) = params.get("threadId").and_then(Value::as_str) {
+                    let _ = self
+                        .request(
+                            runtime,
+                            "thread/unarchive",
+                            json!({ "threadId": thread_id }),
+                        )
+                        .await;
+                }
+                self.request(runtime, method, params).await
+            }
+            other => other,
+        }
     }
 
     /// A failed request can leave the app-server child holding the turn's
@@ -1793,7 +1890,9 @@ impl BatonAdapter for CodexAdapter {
         if let Some(last_turn_id) = input.last_turn_id {
             params["lastTurnId"] = json!(last_turn_id);
         }
-        let response = self.request(&runtime, "thread/fork", params).await?;
+        let response = self
+            .request_resuming_thread(&runtime, "thread/fork", params)
+            .await?;
         let forked = response
             .pointer("/thread/id")
             .or_else(|| response.get("threadId"))
@@ -1810,7 +1909,7 @@ impl BatonAdapter for CodexAdapter {
         self.lifecycle.starting("native-revert");
         let runtime = self.ensure_runtime(&input.auth_env).await?;
         self.ensure_initialized(&runtime).await?;
-        self.request(
+        self.request_resuming_thread(
             &runtime,
             "thread/resume",
             json!({
@@ -1826,6 +1925,35 @@ impl BatonAdapter for CodexAdapter {
                 "threadId": input.session.native_session_id,
                 "beforeTurnId": input.before_turn_id
             }),
+        )
+        .await?;
+        Ok(true)
+    }
+
+    async fn archive_session(
+        &mut self,
+        native_session_id: &str,
+        name: Option<&str>,
+    ) -> Result<bool> {
+        let runtime = self.runtime.lock().await.clone();
+        let Some(runtime) = runtime else {
+            // Nothing loaded here holds the writer lock; the caller can use
+            // the Codex CLI against the same home instead.
+            return Ok(false);
+        };
+        let _turn_guard = AdapterTurnGuard::new(self.lifecycle.clone());
+        self.lifecycle.starting("native-archive");
+        self.ensure_initialized(&runtime).await?;
+        if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
+            // Naming is cosmetic: a Codex that refuses a name still archives.
+            let _ = self.name_session(&runtime, native_session_id, name).await;
+        }
+        // Codex answers an already archived thread with an empty archive
+        // list, so repeating the archive succeeds.
+        self.request(
+            &runtime,
+            "thread/archive",
+            json!({ "threadId": native_session_id }),
         )
         .await?;
         Ok(true)
@@ -1865,7 +1993,8 @@ impl BatonAdapter for CodexAdapter {
         let (thread_id, rollout_path) = match session {
             Some(session) => {
                 let params = json!({ "threadId": session.native_session_id, "excludeTurns": true });
-                self.request(&runtime, "thread/resume", params).await?;
+                self.request_resuming_thread(&runtime, "thread/resume", params)
+                    .await?;
                 (session.native_session_id, session.rollout_path)
             }
             None => {
@@ -2170,7 +2299,7 @@ impl BatonAdapter for CodexAdapter {
         if runtime.active_turn.lock().await.is_some() {
             anyhow::bail!("cannot compact while a codex turn is running");
         }
-        self.request(
+        self.request_resuming_thread(
             &runtime,
             "thread/resume",
             json!({ "threadId": input.native_session_id, "excludeTurns": true }),

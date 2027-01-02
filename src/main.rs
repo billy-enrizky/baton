@@ -1046,6 +1046,40 @@ fn main_result(started: Instant) -> Result<()> {
                     Err(_) => {}
                 }
             }
+            // An orchestration worker's follow-up turn ends with its Codex
+            // thread archived again. Archive through the loaded engine
+            // adapter before the engine shuts its Codex runtime down: the
+            // Codex CLI cannot take the writer lock while that runtime lives.
+            let mut worker_archived = false;
+            if !timed_out {
+                let worker_thread = {
+                    let guard = store.lock().unwrap();
+                    guard
+                        .orchestration_task_for_thread(&thread.id)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                        && orchestrate::codex_native_thread_id(&guard, &thread.id).is_some()
+                };
+                if worker_thread {
+                    let _ = engine_command_sender.send(EngineCommand::ArchiveWorkerThread {
+                        thread_id: thread.id.clone(),
+                    });
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                    while std::time::Instant::now() < deadline {
+                        {
+                            let guard = store.lock().unwrap();
+                            worker_archived = orchestrate::codex_worker_thread_is_archived(
+                                &home, &guard, &thread.id,
+                            );
+                        }
+                        if worker_archived {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                }
+            }
             let _ = engine_command_sender.send(EngineCommand::Quit);
             let _ = engine_task.join();
 
@@ -1228,6 +1262,29 @@ fn main_result(started: Instant) -> Result<()> {
                         ),
                         (None, None) => eprintln!("{label} in run {run} | no file changes"),
                     }
+                }
+            }
+            // A follow-up turn on an orchestration worker thread is the end
+            // of a worker process too. The adapter above already archived it
+            // while its Codex runtime lived; if that was refused, the Codex
+            // CLI can now take the writer lock the disposed runtime released.
+            if !worker_archived {
+                let worker_thread = {
+                    let guard = store.lock().unwrap();
+                    guard
+                        .orchestration_task_for_thread(&thread.id)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                        && orchestrate::codex_native_thread_id(&guard, &thread.id).is_some()
+                };
+                if worker_thread {
+                    orchestrate::archive_codex_worker_thread_briefly(
+                        &home,
+                        cli.host_id.as_deref(),
+                        &thread.id,
+                        std::time::Duration::from_secs(5),
+                    );
                 }
             }
             if !result_ok || !stream.saw_output {
@@ -4601,6 +4658,26 @@ fn main_result(started: Instant) -> Result<()> {
                 return Ok(());
             }
             let auth_env = config::provider_auth_env(&provider_config);
+            if provider == ProviderId::Codex {
+                // A worker thread is archived after its last turn; restore it
+                // before the native CLI opens it. The rollout path names the
+                // exact Codex home the session was written to. A live thread
+                // has no archived rollout, so the check avoids an extra Codex
+                // process.
+                orchestrate::cancel_codex_thread_archive(&session.native_session_id);
+                let resume_codex_home =
+                    orchestrate::codex_home_for_config(&provider_config, &session);
+                if orchestrate::codex_thread_rollout_is_archived(
+                    &resume_codex_home,
+                    &session.native_session_id,
+                ) {
+                    let _ = orchestrate::unarchive_codex_thread(
+                        &home,
+                        &resume_codex_home,
+                        &session.native_session_id,
+                    );
+                }
+            }
             let flags = config::codex_profile_spawn_flags_for(&codex_home, &auth_env)?;
             let command =
                 resume::build_with_codex_flags(provider, &session.native_session_id, fork, &flags)?;

@@ -3159,6 +3159,15 @@ fn run_worker(run: WorkerRun<'_>) -> (usize, WorkerResult) {
         quiet_after,
         profiles,
     );
+    if result.provider.builtin() == Some(ProviderId::Codex) {
+        if let Some(thread_id) = result.thread_id.clone() {
+            archive_codex_worker_thread_soon(
+                home.to_path_buf(),
+                host_id.map(str::to_string),
+                thread_id,
+            );
+        }
+    }
     emit(
         progress,
         OrchestrationProgress::WorkerFinished {
@@ -3170,6 +3179,627 @@ fn run_worker(run: WorkerRun<'_>) -> (usize, WorkerResult) {
         },
     );
     (index, result)
+}
+
+/// Codex retries an archive while the closing worker still holds the thread's
+/// writer lock. These are the same waits Orca uses: immediately, at 2s, at
+/// 12s.
+const CODEX_ARCHIVE_RETRY_DELAYS: [Duration; 3] = [
+    Duration::ZERO,
+    Duration::from_secs(2),
+    Duration::from_secs(10),
+];
+
+const CODEX_THREAD_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+const CODEX_THREAD_NAME_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Codex thread ids are UUIDs. The archive command also takes a session name,
+/// so anything else is refused rather than passed to Codex as an argument.
+fn codex_thread_id_is_uuid(thread_id: &str) -> bool {
+    let bytes = thread_id.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (index, byte) in bytes.iter().enumerate() {
+        match index {
+            8 | 13 | 18 | 23 => {
+                if *byte != b'-' {
+                    return false;
+                }
+            }
+            _ => {
+                if !byte.is_ascii_hexdigit() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// The Codex home that holds a session's rollout: the parent of its `sessions`
+/// or `archived_sessions` folder.
+fn codex_home_from_rollout_path(path: &str) -> Option<PathBuf> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut current = Path::new(trimmed).parent()?;
+    loop {
+        let name = current.file_name()?.to_str()?;
+        if name == "sessions" || name == "archived_sessions" {
+            return current.parent().map(Path::to_path_buf);
+        }
+        current = current.parent()?;
+    }
+}
+
+/// The Codex home a worker's session was written to. The rollout path is the
+/// exact home Codex used; when Codex reported no path, the resolved provider
+/// recipe and then the global Codex home decide, matching the adapter.
+pub fn codex_home_for_config(
+    config: &crate::config::EffectiveProviderConfig,
+    session: &crate::store::ProviderSessionRow,
+) -> PathBuf {
+    if let Some(session_home) = session
+        .rollout_path
+        .as_deref()
+        .and_then(codex_home_from_rollout_path)
+    {
+        return session_home;
+    }
+    if config.codex_profile.is_none() && config.mode == crate::types::AuthMode::Api {
+        if let Some(configured) = config.api_env.get("CODEX_HOME") {
+            let configured = configured.trim();
+            if !configured.is_empty() {
+                return PathBuf::from(configured);
+            }
+        }
+    }
+    crate::paths::codex_global_home()
+}
+
+fn codex_thread_config(
+    home: &Path,
+    store: &BatonStore,
+    thread_id: &str,
+) -> (crate::config::EffectiveProviderConfig, String) {
+    let cwd = store
+        .get_thread(thread_id)
+        .ok()
+        .flatten()
+        .map(|thread| thread.cwd)
+        .unwrap_or_default();
+    let pin = store
+        .thread_effective_profile(thread_id, ProviderId::Codex)
+        .ok()
+        .flatten();
+    let config = crate::config::resolve_provider_config_pinned(
+        ProviderId::Codex,
+        home,
+        Path::new(&cwd),
+        None,
+        None,
+        None,
+        pin.as_deref(),
+    );
+    (config, cwd)
+}
+
+/// The configured Codex command for a Baton home, without spawning it. The
+/// worker child resolved the same override from the same home.
+fn codex_command_for_home(home: &Path) -> (String, Vec<String>) {
+    crate::config::load_config_file(home)
+        .and_then(|file| crate::config::command_override(&file, ProviderId::Codex))
+        .unwrap_or_else(|| ("codex".to_string(), Vec::new()))
+}
+
+/// Everything a one-shot Codex name or archive command needs for a session's
+/// home, command override, profile flags, and credentials.
+struct CodexThreadContext {
+    codex_home: PathBuf,
+    cwd: PathBuf,
+    program: String,
+    leading: Vec<String>,
+    profile_flags: Vec<String>,
+    env: Vec<(String, String)>,
+}
+
+fn codex_thread_context(
+    home: &Path,
+    store: &BatonStore,
+    thread_id: &str,
+    session: &crate::store::ProviderSessionRow,
+) -> CodexThreadContext {
+    let (config, cwd) = codex_thread_config(home, store, thread_id);
+    let env = crate::config::provider_auth_env(&config);
+    let codex_home = codex_home_for_config(&config, session);
+    let profile_flags =
+        crate::config::codex_profile_spawn_flags_for(&codex_home, &env).unwrap_or_default();
+    let (program, leading) = codex_command_for_home(home);
+    CodexThreadContext {
+        codex_home,
+        cwd: if cwd.trim().is_empty() {
+            home.to_path_buf()
+        } else {
+            PathBuf::from(cwd)
+        },
+        program,
+        leading,
+        profile_flags,
+        env,
+    }
+}
+
+/// One pending archive for a Codex thread. The command mutex lets a cancel
+/// wait out an attempt already running; the flag stops the next retry.
+struct CodexArchiveJob {
+    cancelled: AtomicBool,
+    command: Mutex<()>,
+}
+
+fn codex_archive_jobs(
+) -> &'static Mutex<std::collections::HashMap<String, std::sync::Arc<CodexArchiveJob>>> {
+    static JOBS: std::sync::OnceLock<
+        Mutex<std::collections::HashMap<String, std::sync::Arc<CodexArchiveJob>>>,
+    > = std::sync::OnceLock::new();
+    JOBS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Codex archive and unarchive take one thread's writer lock, and a run can
+/// release many workers at once, so Baton runs one thread command at a time.
+static CODEX_THREAD_COMMAND: Mutex<()> = Mutex::new(());
+
+fn codex_archive_key(native_thread_id: &str) -> String {
+    native_thread_id.trim().to_ascii_lowercase()
+}
+
+fn begin_codex_archive_job(native_thread_id: &str) -> Option<std::sync::Arc<CodexArchiveJob>> {
+    let key = codex_archive_key(native_thread_id);
+    let mut jobs = codex_archive_jobs()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if jobs.contains_key(&key) {
+        return None;
+    }
+    let job = std::sync::Arc::new(CodexArchiveJob {
+        cancelled: AtomicBool::new(false),
+        command: Mutex::new(()),
+    });
+    jobs.insert(key, job.clone());
+    Some(job)
+}
+
+fn finish_codex_archive_job(native_thread_id: &str, job: &std::sync::Arc<CodexArchiveJob>) {
+    let key = codex_archive_key(native_thread_id);
+    let mut jobs = codex_archive_jobs()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if jobs
+        .get(&key)
+        .is_some_and(|current| std::sync::Arc::ptr_eq(current, job))
+    {
+        jobs.remove(&key);
+    }
+}
+
+/// Drops a pending archive for a thread that is about to resume and waits out
+/// an archive command already running, so a retry cannot archive the thread
+/// during its next turn.
+pub fn cancel_codex_thread_archive(native_thread_id: &str) {
+    let key = codex_archive_key(native_thread_id);
+    let job = {
+        let jobs = codex_archive_jobs()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        jobs.get(&key).cloned()
+    };
+    let Some(job) = job else {
+        return;
+    };
+    job.cancelled.store(true, Ordering::SeqCst);
+    drop(
+        job.command
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    );
+    finish_codex_archive_job(&key, &job);
+}
+
+fn run_codex_thread_command(
+    program: &str,
+    leading: &[String],
+    command: &str,
+    native_thread_id: &str,
+    codex_home: &Path,
+) -> bool {
+    let _serial = CODEX_THREAD_COMMAND
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut process = Command::new(crate::doctor::resolved_program(program));
+    process.args(leading);
+    process.args(["--no-daemon", command, native_thread_id]);
+    process.env("CODEX_HOME", codex_home);
+    match git_workflow::run_command_with_timeout(
+        process,
+        &format!("codex {command}"),
+        CODEX_THREAD_COMMAND_TIMEOUT,
+    ) {
+        Ok(output) => output.status.success(),
+        Err(_) => false,
+    }
+}
+
+/// The Codex session id of a Baton thread when its stored Codex session still
+/// addresses a real Codex thread.
+pub fn codex_native_thread_id(store: &BatonStore, thread_id: &str) -> Option<String> {
+    let session = store
+        .get_provider_session(thread_id, ProviderId::Codex)
+        .ok()
+        .flatten()?;
+    let native = session.native_session_id.trim();
+    codex_thread_id_is_uuid(native).then(|| native.to_string())
+}
+
+/// Archives a finished Codex worker's thread in the Codex home that holds its
+/// rollout, retrying while a closing Codex process still holds the writer
+/// lock. Returns true when Codex accepted an archive.
+pub fn archive_codex_worker_thread(home: &Path, store: &BatonStore, thread_id: &str) -> bool {
+    archive_codex_worker_thread_after(home, store, thread_id, &CODEX_ARCHIVE_RETRY_DELAYS)
+}
+
+fn archive_codex_worker_thread_after(
+    home: &Path,
+    store: &BatonStore,
+    thread_id: &str,
+    delays: &[Duration],
+) -> bool {
+    let job = CodexArchiveJob {
+        cancelled: AtomicBool::new(false),
+        command: Mutex::new(()),
+    };
+    archive_codex_worker_thread_job_after(home, store, thread_id, delays, &job, false)
+}
+
+fn archive_codex_worker_thread_job(
+    home: &Path,
+    store: &BatonStore,
+    thread_id: &str,
+    job: &CodexArchiveJob,
+) -> bool {
+    archive_codex_worker_thread_job_after(
+        home,
+        store,
+        thread_id,
+        &CODEX_ARCHIVE_RETRY_DELAYS,
+        job,
+        true,
+    )
+}
+
+fn archive_codex_worker_thread_job_after(
+    home: &Path,
+    store: &BatonStore,
+    thread_id: &str,
+    delays: &[Duration],
+    job: &CodexArchiveJob,
+    name_thread: bool,
+) -> bool {
+    let Ok(Some(session)) = store.get_provider_session(thread_id, ProviderId::Codex) else {
+        return false;
+    };
+    let native = session.native_session_id.trim().to_string();
+    if !codex_thread_id_is_uuid(&native) {
+        return false;
+    }
+    let context = codex_thread_context(home, store, thread_id, &session);
+    if name_thread && !job.cancelled.load(Ordering::SeqCst) {
+        let title = store
+            .get_thread(thread_id)
+            .ok()
+            .flatten()
+            .map(|thread| thread.title)
+            .unwrap_or_default();
+        let _ = name_codex_thread_cli(&context, &native, &title);
+    }
+    for delay in delays {
+        if !delay.is_zero() {
+            std::thread::sleep(*delay);
+        }
+        let _command = job
+            .command
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if job.cancelled.load(Ordering::SeqCst) {
+            return false;
+        }
+        if run_codex_thread_command(
+            &context.program,
+            &context.leading,
+            "archive",
+            &native,
+            &context.codex_home,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn open_archive_store(home: &Path, host_id: Option<&str>) -> Option<BatonStore> {
+    let path = home.join("baton.sqlite");
+    match host_id {
+        Some(host_id) => BatonStore::open_hosted(&path, host_id).ok(),
+        None => BatonStore::open(&path).ok(),
+    }
+}
+
+/// Archives a finished Codex worker on a background thread, so the worker
+/// result never waits for Codex and a missing or refused archive leaves the
+/// thread live. One job per native thread runs at a time.
+pub fn archive_codex_worker_thread_soon(home: PathBuf, host_id: Option<String>, thread_id: String) {
+    let Some(store) = open_archive_store(&home, host_id.as_deref()) else {
+        return;
+    };
+    let Some(native) = codex_native_thread_id(&store, &thread_id) else {
+        return;
+    };
+    let Some(job) = begin_codex_archive_job(&native) else {
+        return;
+    };
+    let job_native = native.clone();
+    let job_for_thread = job.clone();
+    let spawned = std::thread::Builder::new()
+        .name("baton-codex-archive".to_string())
+        .spawn(move || {
+            let _ = archive_codex_worker_thread_job(&home, &store, &thread_id, &job_for_thread);
+            finish_codex_archive_job(&job_native, &job_for_thread);
+        });
+    if spawned.is_err() {
+        finish_codex_archive_job(&native, &job);
+    }
+}
+
+/// Archives a finished worker and waits a short while for it, for a CLI
+/// process that is about to exit. A locked Codex CLI can outlast the process;
+/// the thread then stays live and the next follow-up archives it.
+pub fn archive_codex_worker_thread_briefly(
+    home: &Path,
+    host_id: Option<&str>,
+    thread_id: &str,
+    wait: Duration,
+) {
+    let home = home.to_path_buf();
+    let host_id = host_id.map(str::to_string);
+    let thread_id = thread_id.to_string();
+    let (done, receiver) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("baton-codex-archive".to_string())
+        .spawn(move || {
+            let archived = open_archive_store(&home, host_id.as_deref())
+                .is_some_and(|store| archive_codex_worker_thread(&home, &store, &thread_id));
+            let _ = done.send(archived);
+        });
+    if spawned.is_ok() {
+        let _ = receiver.recv_timeout(wait);
+    }
+}
+
+/// Whether a Codex thread's rollout sits in the home's `archived_sessions`
+/// folder, where Codex moves it when the thread is archived.
+pub fn codex_thread_rollout_is_archived(codex_home: &Path, native_session_id: &str) -> bool {
+    let id = native_session_id.trim();
+    if !codex_thread_id_is_uuid(id) {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(codex_home.join("archived_sessions")) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        name.starts_with("rollout-") && name.contains(id)
+    })
+}
+
+/// Whether the Baton thread's Codex rollout sits in its home's archive.
+pub fn codex_worker_thread_is_archived(home: &Path, store: &BatonStore, thread_id: &str) -> bool {
+    let Ok(Some(session)) = store.get_provider_session(thread_id, ProviderId::Codex) else {
+        return false;
+    };
+    let native = session.native_session_id.trim();
+    if !codex_thread_id_is_uuid(native) {
+        return false;
+    }
+    let (config, _cwd) = codex_thread_config(home, store, thread_id);
+    let codex_home = codex_home_for_config(&config, &session);
+    codex_thread_rollout_is_archived(&codex_home, native)
+}
+
+/// Restores an archived Codex thread through the Codex CLI so a native resume
+/// or follow-up can open it. Returns true when Codex unarchived it.
+pub fn unarchive_codex_thread(home: &Path, codex_home: &Path, native_session_id: &str) -> bool {
+    let id = native_session_id.trim();
+    if !codex_thread_id_is_uuid(id) {
+        return false;
+    }
+    let (program, leading) = codex_command_for_home(home);
+    run_codex_thread_command(&program, &leading, "unarchive", id, codex_home)
+}
+
+fn single_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Codex names a thread after its first prompt and ends a clipped one with an
+/// ellipsis; any other name is someone's choice and stays.
+fn codex_has_chosen_name(thread: &serde_json::Value) -> bool {
+    let name = single_line(
+        thread
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(""),
+    );
+    if name.is_empty() {
+        return false;
+    }
+    let Some(preview) = thread.get("preview").and_then(serde_json::Value::as_str) else {
+        return true;
+    };
+    let preview = single_line(preview);
+    match name.strip_suffix('\u{2026}') {
+        Some(stem) => !preview.starts_with(stem.trim_end()),
+        None => name != preview,
+    }
+}
+
+fn write_codex_frame(
+    stdin: &mut impl std::io::Write,
+    frame: &serde_json::Value,
+) -> std::io::Result<()> {
+    stdin.write_all(serde_json::to_string(frame)?.as_bytes())?;
+    stdin.write_all(b"\n")?;
+    stdin.flush()
+}
+
+fn read_codex_response(reader: &mut impl std::io::BufRead, id: u64) -> Option<serde_json::Value> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+            continue;
+        };
+        if value.get("id").and_then(serde_json::Value::as_u64) == Some(id) {
+            return Some(value);
+        }
+    }
+}
+
+/// Names a Codex thread after its task through a short-lived app-server
+/// session. Codex refuses a name until the thread's rollout exists, so the
+/// first attempt can come before the record lands. Returns true when the
+/// thread already carries a chosen name or Codex accepted the task title.
+fn name_codex_thread_cli(context: &CodexThreadContext, native_thread_id: &str, name: &str) -> bool {
+    let name = single_line(name);
+    if name.is_empty() || !codex_thread_id_is_uuid(native_thread_id) {
+        return false;
+    }
+    name_codex_thread_session(context, native_thread_id, &name)
+}
+
+fn name_codex_thread_session(
+    context: &CodexThreadContext,
+    native_thread_id: &str,
+    name: &str,
+) -> bool {
+    let _serial = CODEX_THREAD_COMMAND
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut process = Command::new(crate::doctor::resolved_program(&context.program));
+    process.args(&context.leading);
+    process.args(&context.profile_flags);
+    process.arg("app-server");
+    process.current_dir(&context.cwd);
+    for (key, value) in &context.env {
+        process.env(key, value);
+    }
+    process.env("CODEX_HOME", &context.codex_home);
+    process
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let Ok(mut child) = process.spawn() else {
+        return false;
+    };
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    };
+    let (done, receiver) = std::sync::mpsc::channel();
+    let native = native_thread_id.to_string();
+    let name = name.to_string();
+    let exchange = std::thread::Builder::new()
+        .name("baton-codex-name".to_string())
+        .spawn(move || {
+            let mut reader = std::io::BufReader::new(stdout);
+            let mut named = false;
+            let initialize = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "clientInfo": {
+                        "name": "baton",
+                        "title": "baton",
+                        "version": env!("CARGO_PKG_VERSION")
+                    },
+                    "capabilities": { "experimentalApi": true }
+                }
+            });
+            if write_codex_frame(&mut stdin, &initialize).is_ok() {
+                let initialized = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "initialized",
+                    "params": null
+                });
+                let _ = write_codex_frame(&mut stdin, &initialized);
+                if let Some(response) = read_codex_response(&mut reader, 1) {
+                    if response.get("error").is_none() {
+                        let read = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "thread/read",
+                            "params": { "threadId": native }
+                        });
+                        if write_codex_frame(&mut stdin, &read).is_ok() {
+                            if let Some(response) = read_codex_response(&mut reader, 2) {
+                                let chosen = response
+                                    .get("result")
+                                    .and_then(|result| result.get("thread"))
+                                    .is_some_and(codex_has_chosen_name);
+                                if chosen {
+                                    named = true;
+                                } else {
+                                    let set = serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": 3,
+                                        "method": "thread/name/set",
+                                        "params": { "threadId": native, "name": name }
+                                    });
+                                    if write_codex_frame(&mut stdin, &set).is_ok() {
+                                        named = read_codex_response(&mut reader, 3).is_some_and(
+                                            |response| {
+                                                response.get("error").is_none()
+                                                    && response.get("result").is_some()
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            drop(stdin);
+            let _ = done.send(named);
+        });
+    let named = if exchange.is_ok() {
+        receiver
+            .recv_timeout(CODEX_THREAD_NAME_TIMEOUT)
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    if let Ok(exchange) = exchange {
+        let _ = exchange.join();
+    }
+    named
 }
 
 fn explicit_worker_model(task: &PlanTask) -> Option<String> {
@@ -4261,9 +4891,13 @@ fn review_task(
         home,
         reviewer_thread.as_deref(),
     );
+    let mut reviewer_baton_thread = reviewer_thread.clone();
     let outcome = match run_command_cancellable(command, cancel) {
         Ok(result) => {
             let parsed = parse_exec_output(&result.stdout, &result.stderr);
+            if reviewer_baton_thread.is_none() {
+                reviewer_baton_thread = parsed.thread_id.clone();
+            }
             if !result.status.success() || parsed.phase.as_deref() != Some("completed") {
                 ReviewOutcome {
                     status: REVIEW_FAILED,
@@ -4284,6 +4918,15 @@ fn review_task(
             text: format!("cannot run reviewer: {error}"),
         },
     };
+    if reviewer.provider == ProviderId::Codex {
+        if let Some(thread_id) = reviewer_baton_thread {
+            archive_codex_worker_thread_soon(
+                home.to_path_buf(),
+                host_id.map(str::to_string),
+                thread_id,
+            );
+        }
+    }
     if let Err(error) = crate::roles::run_hooks(home, "after_review", &cwd) {
         return ReviewOutcome {
             status: REVIEW_FAILED,
@@ -13458,5 +14101,543 @@ printf 'worker\n' > worker.txt",
         let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
         file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(seconds))
             .unwrap();
+    }
+
+    const ARCHIVE_UUID: &str = "0195f3c2-7a10-7c34-9a1b-2f6d8e0c4b11";
+
+    fn fake_codex_archive(dir: &Path, log: &Path, fail_first: usize) -> PathBuf {
+        let script = dir.join("fake-codex-archive");
+        let counter = dir.join("fake-codex-archive-count");
+        let body = format!(
+            "#!/bin/sh\ncount=0\nif [ -f '{counter}' ]; then count=$(cat '{counter}'); fi\ncount=$((count + 1))\nprintf '%s\\n' \"$count\" > '{counter}'\nprintf '%s|%s\\n' \"${{CODEX_HOME:-}}\" \"$*\" >> '{log}'\nif [ \"$count\" -le {fail_first} ]; then exit 1; fi\nexit 0\n",
+            counter = counter.display(),
+            log = log.display(),
+        );
+        std::fs::write(&script, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        script
+    }
+
+    fn codex_archive_thread(
+        home: &Path,
+        store: &BatonStore,
+        native: &str,
+        rollout_path: Option<&str>,
+    ) -> String {
+        let thread = store
+            .create_thread(crate::store::NewThread {
+                title: "worker".to_string(),
+                cwd: home.to_string_lossy().to_string(),
+                provider_key: Some(ProviderId::Codex.into()),
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .upsert_provider_session(
+                &thread.id,
+                ProviderId::Codex,
+                native,
+                None,
+                rollout_path.map(str::to_string),
+            )
+            .unwrap();
+        thread.id
+    }
+
+    #[test]
+    fn codex_archive_runs_the_cli_against_the_sessions_codex_home() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("baton-home");
+        let codex_home = root.path().join("codex-home");
+        let session_dir = codex_home
+            .join("sessions")
+            .join("2027")
+            .join("01")
+            .join("02");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let log = root.path().join("codex.log");
+        let script = fake_codex_archive(root.path(), &log, 0);
+        std::fs::write(
+            home.join("config.json"),
+            serde_json::json!({
+                "commandOverrides": { "codex": [script.to_string_lossy()] }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let store = BatonStore::open(&home.join("baton.sqlite")).unwrap();
+        let rollout = session_dir.join(format!("rollout-2027-01-02T00-00-00-{ARCHIVE_UUID}.jsonl"));
+        let thread_id = codex_archive_thread(
+            &home,
+            &store,
+            ARCHIVE_UUID,
+            Some(&rollout.to_string_lossy()),
+        );
+
+        assert!(archive_codex_worker_thread(&home, &store, &thread_id));
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            logged.trim(),
+            format!(
+                "{}|--no-daemon archive {ARCHIVE_UUID}",
+                codex_home.display()
+            )
+        );
+    }
+
+    #[test]
+    fn codex_archive_uses_the_api_env_codex_home_without_a_rollout_path() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("baton-home");
+        let codex_home = root.path().join("api-codex-home");
+        std::fs::create_dir_all(&home).unwrap();
+        let log = root.path().join("codex.log");
+        let script = fake_codex_archive(root.path(), &log, 0);
+        std::fs::write(
+            home.join("config.json"),
+            serde_json::json!({
+                "commandOverrides": { "codex": [script.to_string_lossy()] },
+                "codex": {
+                    "mode": "api",
+                    "apiEnv": { "CODEX_HOME": codex_home.to_string_lossy() }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let store = BatonStore::open(&home.join("baton.sqlite")).unwrap();
+        let thread_id = codex_archive_thread(&home, &store, ARCHIVE_UUID, None);
+
+        assert!(archive_codex_worker_thread(&home, &store, &thread_id));
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            logged.starts_with(&format!("{}|", codex_home.display())),
+            "{logged}"
+        );
+    }
+
+    #[test]
+    fn codex_archive_retries_until_codex_accepts() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("baton-home");
+        std::fs::create_dir_all(&home).unwrap();
+        let log = root.path().join("codex.log");
+        let script = fake_codex_archive(root.path(), &log, 1);
+        std::fs::write(
+            home.join("config.json"),
+            serde_json::json!({
+                "commandOverrides": { "codex": [script.to_string_lossy()] }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let store = BatonStore::open(&home.join("baton.sqlite")).unwrap();
+        let thread_id = codex_archive_thread(&home, &store, ARCHIVE_UUID, None);
+
+        assert!(archive_codex_worker_thread_after(
+            &home,
+            &store,
+            &thread_id,
+            &[Duration::ZERO, Duration::ZERO]
+        ));
+        let attempts = std::fs::read_to_string(&log).unwrap().lines().count();
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn codex_archive_skips_a_thread_without_a_codex_session_or_uuid() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("baton-home");
+        std::fs::create_dir_all(&home).unwrap();
+        let log = root.path().join("codex.log");
+        let script = fake_codex_archive(root.path(), &log, 0);
+        std::fs::write(
+            home.join("config.json"),
+            serde_json::json!({
+                "commandOverrides": { "codex": [script.to_string_lossy()] }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let store = BatonStore::open(&home.join("baton.sqlite")).unwrap();
+        let no_session = store
+            .create_thread(crate::store::NewThread {
+                title: "plain".to_string(),
+                cwd: home.to_string_lossy().to_string(),
+                provider_key: Some(ProviderId::Codex.into()),
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap()
+            .id;
+        assert!(!archive_codex_worker_thread(&home, &store, &no_session));
+        let not_uuid = codex_archive_thread(&home, &store, "fake-native", None);
+        assert!(!archive_codex_worker_thread(&home, &store, &not_uuid));
+        assert!(!log.exists(), "a skipped archive must not run Codex");
+        assert_eq!(codex_native_thread_id(&store, &not_uuid), None);
+    }
+
+    #[test]
+    fn codex_rollout_home_and_archived_check_read_the_codex_layout() {
+        let root = tempfile::tempdir().unwrap();
+        let codex_home = root.path().join("codex-home");
+        let archived = codex_home.join("archived_sessions");
+        std::fs::create_dir_all(&archived).unwrap();
+        let rollout = codex_home
+            .join("sessions")
+            .join("2027")
+            .join("01")
+            .join("02")
+            .join(format!("rollout-2027-01-02T00-00-00-{ARCHIVE_UUID}.jsonl"));
+        assert_eq!(
+            codex_home_from_rollout_path(&rollout.to_string_lossy()),
+            Some(codex_home.clone())
+        );
+        assert!(!codex_thread_rollout_is_archived(&codex_home, ARCHIVE_UUID));
+        std::fs::write(
+            archived.join(format!(
+                "rollout-2027-01-02T00-00-00-{ARCHIVE_UUID}.jsonl.zst"
+            )),
+            b"archived",
+        )
+        .unwrap();
+        assert!(codex_thread_rollout_is_archived(&codex_home, ARCHIVE_UUID));
+        assert!(!codex_thread_rollout_is_archived(&codex_home, "not-a-uuid"));
+    }
+
+    #[test]
+    fn unarchive_runs_the_cli_against_the_given_codex_home() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("baton-home");
+        let codex_home = root.path().join("codex-home");
+        std::fs::create_dir_all(&home).unwrap();
+        let log = root.path().join("codex.log");
+        let script = fake_codex_archive(root.path(), &log, 0);
+        std::fs::write(
+            home.join("config.json"),
+            serde_json::json!({
+                "commandOverrides": { "codex": [script.to_string_lossy()] }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(unarchive_codex_thread(&home, &codex_home, ARCHIVE_UUID));
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            logged.trim(),
+            format!(
+                "{}|--no-daemon unarchive {ARCHIVE_UUID}",
+                codex_home.display()
+            )
+        );
+    }
+    const FAKE_CODEX_NAME_SERVER: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"id":1'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}' ;;
+    *'"method":"thread/read"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"thread":{"name":"__NAME__","preview":"__PREVIEW__"}}}' ;;
+    *'"method":"thread/name/set"'*) printf '%s\n' "$line" >> '__LOG__'; printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{}}' ;;
+  esac
+done
+"#;
+
+    const FAKE_CODEX_NAME_AND_ARCHIVE: &str = r#"#!/bin/sh
+case "$*" in
+  *app-server*)
+    while IFS= read -r line; do
+      case "$line" in
+        *'"id":1'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}' ;;
+        *'"method":"thread/read"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"thread":{"name":"__NAME__","preview":"__PREVIEW__"}}}' ;;
+        *'"method":"thread/name/set"'*) printf 'name %s\n' "$line" >> '__LOG__'; printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{}}' ;;
+      esac
+    done
+    ;;
+  *)
+    printf 'archive %s\n' "$*" >> '__LOG__'
+    ;;
+esac
+"#;
+
+    fn executable_script(path: &Path, body: &str) {
+        std::fs::write(path, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    fn write_codex_command(home: &Path, script: &Path) {
+        std::fs::write(
+            home.join("config.json"),
+            serde_json::json!({
+                "commandOverrides": { "codex": [script.to_string_lossy()] }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn codex_name_sets_the_worker_task_title_and_keeps_a_chosen_name() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("baton-home");
+        std::fs::create_dir_all(&home).unwrap();
+        let log = root.path().join("codex.log");
+        let script = root.path().join("fake-codex-name");
+        executable_script(
+            &script,
+            &FAKE_CODEX_NAME_SERVER
+                .replace("__NAME__", "You are a worker in an isolated\u{2026}")
+                .replace(
+                    "__PREVIEW__",
+                    "You are a worker in an isolated worktree. Do the task",
+                )
+                .replace("__LOG__", &log.to_string_lossy()),
+        );
+        write_codex_command(&home, &script);
+        let store = BatonStore::open(&home.join("baton.sqlite")).unwrap();
+        let thread_id = codex_archive_thread(&home, &store, ARCHIVE_UUID, None);
+        store
+            .set_thread_title(&thread_id, "fix the parser")
+            .unwrap();
+        let session = store
+            .get_provider_session(&thread_id, ProviderId::Codex)
+            .unwrap()
+            .unwrap();
+        let context = codex_thread_context(&home, &store, &thread_id, &session);
+        assert!(name_codex_thread_cli(
+            &context,
+            ARCHIVE_UUID,
+            "fix the parser"
+        ));
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            logged.contains("\"method\":\"thread/name/set\""),
+            "{logged}"
+        );
+        assert!(logged.contains("\"name\":\"fix the parser\""), "{logged}");
+
+        let chosen_log = root.path().join("chosen.log");
+        let chosen = root.path().join("fake-codex-chosen-name");
+        executable_script(
+            &chosen,
+            &FAKE_CODEX_NAME_SERVER
+                .replace("__NAME__", "My own title")
+                .replace(
+                    "__PREVIEW__",
+                    "You are a worker in an isolated worktree. Do the task",
+                )
+                .replace("__LOG__", &chosen_log.to_string_lossy()),
+        );
+        write_codex_command(&home, &chosen);
+        let context = codex_thread_context(&home, &store, &thread_id, &session);
+        assert!(name_codex_thread_cli(
+            &context,
+            ARCHIVE_UUID,
+            "fix the parser"
+        ));
+        assert!(
+            !chosen_log.exists(),
+            "a chosen name must not be overwritten"
+        );
+    }
+
+    #[test]
+    fn codex_archive_job_names_the_worker_before_archiving() {
+        const SOON_UUID: &str = "7a1c2f3e-4b5d-4e6f-8a9b-0c1d2e3f4a5b";
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("baton-home");
+        std::fs::create_dir_all(&home).unwrap();
+        let log = root.path().join("codex.log");
+        let script = root.path().join("fake-codex-both");
+        executable_script(
+            &script,
+            &FAKE_CODEX_NAME_AND_ARCHIVE
+                .replace("__NAME__", "You are a worker in an isolated\u{2026}")
+                .replace(
+                    "__PREVIEW__",
+                    "You are a worker in an isolated worktree. Do the task",
+                )
+                .replace("__LOG__", &log.to_string_lossy()),
+        );
+        write_codex_command(&home, &script);
+        let store = BatonStore::open(&home.join("baton.sqlite")).unwrap();
+        let thread_id = codex_archive_thread(&home, &store, SOON_UUID, None);
+        store.set_thread_title(&thread_id, "archive probe").unwrap();
+        drop(store);
+
+        archive_codex_worker_thread_soon(home.clone(), None, thread_id);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut lines = Vec::new();
+        while std::time::Instant::now() < deadline {
+            if let Ok(text) = std::fs::read_to_string(&log) {
+                lines = text.lines().map(str::to_string).collect();
+                if lines.iter().any(|line| line.starts_with("archive ")) {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].starts_with("name "), "{lines:?}");
+        assert!(lines[0].contains("\"name\":\"archive probe\""), "{lines:?}");
+        assert_eq!(lines[1], format!("archive --no-daemon archive {SOON_UUID}"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if !codex_archive_jobs()
+                .lock()
+                .unwrap()
+                .contains_key(&codex_archive_key(SOON_UUID))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!codex_archive_jobs()
+            .lock()
+            .unwrap()
+            .contains_key(&codex_archive_key(SOON_UUID)));
+    }
+
+    #[test]
+    fn cancel_codex_thread_archive_stops_a_pending_retry() {
+        const CANCEL_UUID: &str = "2b3c4d5e-6f70-4a8b-9c0d-1e2f3a4b5c6d";
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("baton-home");
+        std::fs::create_dir_all(&home).unwrap();
+        let log = root.path().join("codex.log");
+        let script = fake_codex_archive(root.path(), &log, 99);
+        write_codex_command(&home, &script);
+        let store = BatonStore::open(&home.join("baton.sqlite")).unwrap();
+        let thread_id = codex_archive_thread(&home, &store, CANCEL_UUID, None);
+        let job = begin_codex_archive_job(CANCEL_UUID).expect("first job");
+        let worker = {
+            let home = home.clone();
+            let job = job.clone();
+            let thread_id = thread_id.clone();
+            std::thread::spawn(move || {
+                let store = BatonStore::open(&home.join("baton.sqlite")).unwrap();
+                archive_codex_worker_thread_job_after(
+                    &home,
+                    &store,
+                    &thread_id,
+                    &[
+                        Duration::ZERO,
+                        Duration::from_millis(800),
+                        Duration::from_millis(800),
+                    ],
+                    &job,
+                    false,
+                )
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if std::fs::read_to_string(&log)
+                .map(|text| text.lines().count())
+                .unwrap_or(0)
+                >= 1
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+        cancel_codex_thread_archive(&CANCEL_UUID.to_uppercase());
+        assert!(!worker.join().unwrap(), "a cancelled job must not archive");
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap().lines().count(),
+            1,
+            "a cancelled job must not retry"
+        );
+        let reopened = begin_codex_archive_job(CANCEL_UUID).expect("the job unregisters");
+        finish_codex_archive_job(CANCEL_UUID, &reopened);
+        assert!(codex_archive_jobs()
+            .lock()
+            .unwrap()
+            .get(&codex_archive_key(CANCEL_UUID))
+            .is_none());
+    }
+
+    #[test]
+    fn codex_thread_commands_run_one_at_a_time() {
+        const FIRST_UUID: &str = "3c4d5e6f-7081-4b9c-ad1e-2f3a4b5c6d7e";
+        const SECOND_UUID: &str = "4d5e6f70-8192-4cad-be2f-3a4b5c6d7e8f";
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("baton-home");
+        std::fs::create_dir_all(&home).unwrap();
+        let log = root.path().join("codex.log");
+        let guard = root.path().join("guard");
+        let script = root.path().join("fake-codex-serial");
+        executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nif ! mkdir '{guard}' 2>/dev/null; then\n  printf 'overlap\\n' >> '{log}'\n  exit 9\nfi\nprintf '%s\\n' \"$*\" >> '{log}'\nsleep 0.3\nrmdir '{guard}'\nexit 0\n",
+                guard = guard.display(),
+                log = log.display(),
+            ),
+        );
+        write_codex_command(&home, &script);
+        let store = BatonStore::open(&home.join("baton.sqlite")).unwrap();
+        let first_thread = codex_archive_thread(&home, &store, FIRST_UUID, None);
+        let second_thread = codex_archive_thread(&home, &store, SECOND_UUID, None);
+        drop(store);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let spawn = |thread_id: String| {
+            let home = home.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                let store = BatonStore::open(&home.join("baton.sqlite")).unwrap();
+                barrier.wait();
+                archive_codex_worker_thread_after(&home, &store, &thread_id, &[Duration::ZERO])
+            })
+        };
+        let first = spawn(first_thread);
+        let second = spawn(second_thread);
+        barrier.wait();
+        assert!(first.join().unwrap());
+        assert!(second.join().unwrap());
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(!logged.contains("overlap"), "{logged}");
+        assert_eq!(logged.lines().count(), 2, "{logged}");
+    }
+
+    #[test]
+    fn codex_worker_thread_is_archived_reads_the_sessions_rollout_home() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("baton-home");
+        let codex_home = root.path().join("codex-home");
+        let session_dir = codex_home
+            .join("sessions")
+            .join("2027")
+            .join("01")
+            .join("02");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let store = BatonStore::open(&home.join("baton.sqlite")).unwrap();
+        let rollout = session_dir.join(format!("rollout-2027-01-02T00-00-00-{ARCHIVE_UUID}.jsonl"));
+        let thread_id = codex_archive_thread(
+            &home,
+            &store,
+            ARCHIVE_UUID,
+            Some(&rollout.to_string_lossy()),
+        );
+        assert!(!codex_worker_thread_is_archived(&home, &store, &thread_id));
+        let archived = codex_home.join("archived_sessions");
+        std::fs::create_dir_all(&archived).unwrap();
+        std::fs::write(
+            archived.join(format!("rollout-2027-01-02T00-00-00-{ARCHIVE_UUID}.jsonl")),
+            b"archived",
+        )
+        .unwrap();
+        assert!(codex_worker_thread_is_archived(&home, &store, &thread_id));
     }
 }

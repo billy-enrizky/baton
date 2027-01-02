@@ -376,6 +376,12 @@ pub enum EngineCommand {
         provider: crate::types::ProviderKey,
         cwd: String,
     },
+    /// Archives a finished Codex worker thread through the adapter runtime
+    /// that still holds its writer lock, falling back to the Codex CLI when
+    /// no runtime is loaded or Codex refuses the request.
+    ArchiveWorkerThread {
+        thread_id: String,
+    },
     Quit,
 }
 
@@ -1870,6 +1876,50 @@ pub async fn run_engine(store: SharedStore, input: EngineInput) -> Result<()> {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .remove(&key);
+                });
+            }
+            EngineCommand::ArchiveWorkerThread { thread_id } => {
+                let adapters = adapters.clone();
+                let adapter_indices = adapter_indices.clone();
+                let home = home.clone();
+                let store = store.clone();
+                tokio::spawn(async move {
+                    let (session, title) = {
+                        let guard = store.lock().unwrap();
+                        let session = guard
+                            .get_provider_session(&thread_id, ProviderId::Codex)
+                            .ok()
+                            .flatten();
+                        let title = guard
+                            .get_thread(&thread_id)
+                            .ok()
+                            .flatten()
+                            .map(|thread| thread.title);
+                        (session, title)
+                    };
+                    let Some(session) = session else {
+                        return;
+                    };
+                    let key: crate::types::ProviderKey = ProviderId::Codex.into();
+                    let archived = match adapter_indices
+                        .get(&key)
+                        .and_then(|index| adapters.get(*index))
+                    {
+                        Some(adapter) => adapter
+                            .lock()
+                            .await
+                            .archive_session(&session.native_session_id, title.as_deref())
+                            .await
+                            .unwrap_or(false),
+                        None => false,
+                    };
+                    if archived {
+                        return;
+                    }
+                    // The runtime is gone or Codex refused the RPC. The Codex
+                    // CLI reaches the same home without a loaded writer.
+                    let host_id = store.lock().unwrap().host_id().map(str::to_string);
+                    crate::orchestrate::archive_codex_worker_thread_soon(home, host_id, thread_id);
                 });
             }
             EngineCommand::Interrupt { thread_id } => {
@@ -6049,8 +6099,8 @@ mod tests {
         assert_eq!(echo, "token ***");
     }
 
-    #[tokio::test]
-    async fn claude_payload_uses_native_skill_syntax_and_keeps_the_transcript_token() {
+    #[test]
+    fn claude_payload_uses_native_skill_syntax_and_keeps_the_transcript_token() {
         struct RestoreEnv(Option<std::ffi::OsString>);
         impl Drop for RestoreEnv {
             fn drop(&mut self) {
@@ -6061,6 +6111,7 @@ mod tests {
             }
         }
 
+        let _env = crate::test_support::ENV_LOCK.lock().unwrap();
         let claude_root = tempfile::tempdir().unwrap();
         let skill_dir = claude_root.path().join("skills").join("review");
         std::fs::create_dir_all(&skill_dir).unwrap();
@@ -6097,7 +6148,11 @@ mod tests {
         let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
         let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
-        let result = execute_turn(ExecuteTurn {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(execute_turn(ExecuteTurn {
             store: &store,
             home: home.path(),
             adapters: &adapters,
@@ -6118,8 +6173,7 @@ mod tests {
             wake: false,
             wake_sender: None,
             drain_id: None,
-        })
-        .await;
+        }));
         assert!(result.is_ok());
         assert_eq!(
             captured.lock().unwrap().as_deref(),
@@ -6232,8 +6286,8 @@ mod tests {
         assert_eq!(echo, raw);
     }
 
-    #[tokio::test]
-    async fn a_quoted_skill_mention_does_not_dispatch_while_a_comment_mention_does() {
+    #[test]
+    fn a_quoted_skill_mention_does_not_dispatch_while_a_comment_mention_does() {
         struct RestoreEnv(Option<std::ffi::OsString>);
         impl Drop for RestoreEnv {
             fn drop(&mut self) {
@@ -6244,6 +6298,7 @@ mod tests {
             }
         }
 
+        let _env = crate::test_support::ENV_LOCK.lock().unwrap();
         let claude_root = tempfile::tempdir().unwrap();
         let skill_dir = claude_root.path().join("skills").join("review");
         std::fs::create_dir_all(&skill_dir).unwrap();
@@ -6323,8 +6378,16 @@ mod tests {
             None,
             "What did it mean? ",
         );
-        let quoted_prompt =
-            captured_claude_turn(&store, home.path(), &quoted_thread.id, &quoted_raw).await;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let quoted_prompt = runtime.block_on(captured_claude_turn(
+            &store,
+            home.path(),
+            &quoted_thread.id,
+            &quoted_raw,
+        ));
         assert!(!quoted_prompt.starts_with("/review"), "{quoted_prompt}");
         assert!(
             quoted_prompt.contains("<assistant_citations>"),
@@ -6341,8 +6404,12 @@ mod tests {
             Some("then run $review for me"),
             "What did it mean? ",
         );
-        let commented_prompt =
-            captured_claude_turn(&store, home.path(), &commented_thread.id, &commented_raw).await;
+        let commented_prompt = runtime.block_on(captured_claude_turn(
+            &store,
+            home.path(),
+            &commented_thread.id,
+            &commented_raw,
+        ));
         assert!(
             commented_prompt.starts_with("/review "),
             "{commented_prompt}"
@@ -9945,6 +10012,125 @@ mod tests {
             warms.load(std::sync::atomic::Ordering::SeqCst),
             2,
             "a warm after the first settles starts a new bootstrap"
+        );
+        command_sender.send(EngineCommand::Quit).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), engine)
+            .await
+            .expect("the engine exits")
+            .expect("the engine task joins")
+            .expect("the engine loop returns");
+    }
+
+    type ArchivedCalls = Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
+
+    struct ArchiveRecordingAdapter {
+        archived: ArchivedCalls,
+    }
+
+    #[async_trait::async_trait]
+    impl BatonAdapter for ArchiveRecordingAdapter {
+        fn id(&self) -> crate::types::ProviderKey {
+            ProviderId::Codex.into()
+        }
+
+        fn interrupt_handle(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+
+        async fn archive_session(
+            &mut self,
+            native_session_id: &str,
+            name: Option<&str>,
+        ) -> Result<bool> {
+            self.archived
+                .lock()
+                .unwrap()
+                .push((native_session_id.to_string(), name.map(str::to_string)));
+            Ok(true)
+        }
+
+        async fn start_turn(
+            &mut self,
+            _input: TurnStartInput,
+            _session: Option<crate::types::NativeSessionRef>,
+            _emit: TurnEventSender,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        async fn dispose(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn archive_worker_thread_uses_the_loaded_codex_adapter() {
+        use super::*;
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "worker".into(),
+                cwd: "/tmp/worker".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .upsert_provider_session(
+                &thread.id,
+                ProviderId::Codex,
+                "0195f3c2-7a10-7c34-9a1b-2f6d8e0c4b11",
+                None,
+                None,
+            )
+            .unwrap();
+        let archived: ArchivedCalls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(Box::new(
+            ArchiveRecordingAdapter {
+                archived: archived.clone(),
+            },
+        )
+            as Box<dyn BatonAdapter>))];
+        let (command_sender, command_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+        let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
+        let engine = tokio::spawn(run_engine(
+            store,
+            EngineInput {
+                home: std::path::PathBuf::from("/tmp"),
+                adapters,
+                interrupt_handles: Vec::new(),
+                steer_handles: Vec::new(),
+                command_receiver,
+                engine_event_sender: event_sender,
+                turn_event_sender: turn_sender,
+            },
+        ));
+
+        command_sender
+            .send(EngineCommand::ArchiveWorkerThread {
+                thread_id: thread.id.clone(),
+            })
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while archived.lock().unwrap().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the archive never reached the Codex adapter"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            archived.lock().unwrap().as_slice(),
+            [(
+                "0195f3c2-7a10-7c34-9a1b-2f6d8e0c4b11".to_string(),
+                Some("worker".to_string()),
+            )]
         );
         command_sender.send(EngineCommand::Quit).unwrap();
         tokio::time::timeout(Duration::from_secs(5), engine)
